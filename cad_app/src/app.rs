@@ -2,6 +2,7 @@
 // All geometry comes from cad_kernel — no math defined in this file.
 
 use eframe::egui;
+use crate::dock::DockHost;   // brings `.show()` into scope for the dock host
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -25,17 +26,25 @@ mod pedit;
 // 5 million pairs is roughly half a second on this CPU.
 const PAIR_LIMIT: usize = 5_000_000;
 
-// ── Properties-panel chrome (app-layer only — no kernel involvement) ──────
-const PP_BG_LO:  egui::Color32 = egui::Color32::from_rgb(0x14, 0x1c, 0x25);
-const PP_BG_HI:  egui::Color32 = egui::Color32::from_rgb(0x22, 0x2b, 0x34);
-const PP_BORDER: egui::Color32 = egui::Color32::from_rgb(0x3b, 0x49, 0x4c);
-const PP_TEXT:   egui::Color32 = egui::Color32::from_rgb(0xda, 0xe3, 0xef);
-const PP_LABEL:  egui::Color32 = egui::Color32::from_rgb(0xba, 0xc9, 0xcc);
-const PP_MUTED:  egui::Color32 = egui::Color32::from_rgb(0xb4, 0xb5, 0xb7);
-const PP_ACCENT: egui::Color32 = egui::Color32::from_rgb(0x00, 0xda, 0xf3);
-const PP_LABEL_W: f32 = 84.0;   // fixed left-label column width
-const PP_ROW_H:   f32 = 24.0;   // uniform field height
-const PP_ROW_GAP: f32 = 7.0;    // vertical gap between rows
+// ── Properties-panel chrome ────────────────────────────────────────────────
+// These now ALIAS the design-token module (`crate::theme`) — the single source
+// of truth (THEME_SYSTEM.md §5). Do not put raw hex here; change values in
+// `theme.rs`. Kept as `PP_*` names so the (many) existing call sites are
+// untouched while the token migration proceeds panel-by-panel.
+const PP_BG_LO:  egui::Color32 = crate::theme::color::SURFACE_0;
+const PP_BG_HI:  egui::Color32 = crate::theme::color::SURFACE_2;
+const PP_BORDER: egui::Color32 = crate::theme::color::BORDER;
+const PP_TEXT:   egui::Color32 = crate::theme::color::TEXT_PRIMARY;
+const PP_LABEL:  egui::Color32 = crate::theme::color::TEXT_MUTED;
+const PP_MUTED:  egui::Color32 = crate::theme::color::TEXT_SECONDARY;
+const PP_ACCENT: egui::Color32 = crate::theme::color::ACCENT;
+const PP_LABEL_W: f32 = 84.0;                       // fixed left-label column width
+const PP_ROW_H:   f32 = crate::theme::space::CONTROL_H;  // uniform field height (24)
+const PP_ROW_GAP: f32 = crate::theme::space::ROW_GAP;    // vertical gap between rows (8)
+/// Trailing area (name/value + dropdown arrow) reserved to the right of the
+/// linetype dash / lineweight bar preview, so both previews share one length.
+/// Wide enough for a 10-letter linetype name + variant (e.g. "Continuous").
+const PP_PREVIEW_TRAIL: f32 = 96.0;
 
 /// A labelled property row: muted fixed-width label on the left, a value
 /// area that fills the rest. `add` receives the value-cell width so every
@@ -44,17 +53,160 @@ fn pp_row(ui: &mut egui::Ui, label: &str, add: impl FnOnce(&mut egui::Ui, f32)) 
     ui.horizontal(|ui| {
         let (lr, _) = ui.allocate_exact_size(
             egui::vec2(PP_LABEL_W, PP_ROW_H), egui::Sense::hover());
-        ui.painter().text(egui::pos2(lr.left(), lr.center().y),
+        let ltr = ui.painter().text(egui::pos2(lr.left(), lr.center().y),
             egui::Align2::LEFT_CENTER, label,
-            egui::FontId::proportional(13.0), PP_LABEL);
-        pp_capture(ui, &format!("{} · label", label), lr);
+            crate::theme::typ::body(), PP_LABEL);
+        pp_capture(ui, &format!(
+            "{lbl} · LABEL  text='{lbl}' color={} font=13px  col-width={:.0}  pad-top={:.1}",
+            pp_hex(PP_LABEL), PP_LABEL_W, ltr.top() - lr.top(), lbl = label), lr);
         let w = (ui.available_width() - 2.0).max(40.0);
-        let vx = lr.right() + ui.spacing().item_spacing.x;
-        pp_capture(ui, &format!("{} · value", label),
-            egui::Rect::from_min_size(egui::pos2(vx, lr.top()), egui::vec2(w, PP_ROW_H)));
         add(ui, w);
     });
     ui.add_space(PP_ROW_GAP);
+}
+
+/// Color32 → `#RRGGBB` for the UI-inspect dump.
+fn pp_hex(c: egui::Color32) -> String { format!("#{:02X}{:02X}{:02X}", c.r(), c.g(), c.b()) }
+
+/// Painted downward dropdown triangle (▼) — a real shape, since the `▾` char
+/// renders as a tofu box in the default font. Sits `input-pad`(8)+ from the
+/// field's right edge, vertically centered. Returns its rect (for capture).
+fn pp_arrow(p: &egui::Painter, box_rect: egui::Rect) -> egui::Rect {
+    let cx = box_rect.right() - 12.0;
+    let cy = box_rect.center().y;
+    let s = 3.5;
+    p.add(egui::Shape::convex_polygon(
+        vec![egui::pos2(cx - s, cy - s * 0.5), egui::pos2(cx + s, cy - s * 0.5),
+             egui::pos2(cx, cy + s * 0.75)],
+        PP_LABEL, egui::Stroke::NONE));
+    egui::Rect::from_center_size(egui::pos2(cx, cy), egui::vec2(2.0 * s, 2.0 * s))
+}
+
+/// Rich capture for a field, so the UI-inspect dump can be rebuilt as HTML:
+/// records the box (fill / border / radius) + the value text (content, color,
+/// font, and REAL measured top/bottom/left padding from the drawn text rect) +
+/// whether it carries a dropdown arrow.
+fn pp_cap_field(ui: &egui::Ui, label: &str, box_rect: egui::Rect,
+                text_rect: egui::Rect, text: &str, text_col: egui::Color32,
+                font: f32, arrow: bool) {
+    let pl = text_rect.left() - box_rect.left();
+    let pt = text_rect.top() - box_rect.top();
+    let pb = box_rect.bottom() - text_rect.bottom();
+    let detail = format!(
+        "{lbl} · FIELD  w={:.0} h={:.0} @({:.0},{:.0})  |  box fill={} border={} radius={}  |  \
+text='{txt}' color={tc} font={ft:.0}px  pad-left={:.1} pad-top={:.1} pad-bottom={:.1}  |  arrow={arw}",
+        box_rect.width(), box_rect.height(), box_rect.left(), box_rect.top(),
+        pp_hex(PP_BG_LO), pp_hex(PP_BORDER), crate::theme::radius::SM,
+        pl, pt, pb,
+        lbl = label, txt = text, tc = pp_hex(text_col), ft = font,
+        arw = if arrow { "down-triangle ▼" } else { "none" });
+    pp_capture(ui, &detail, box_rect);
+}
+
+/// Read-only key/value row — muted label + a muted mono value at the unified
+/// value start, with NO field box (design: derived/computed values like Length,
+/// Angle, Area render borderless and muted).
+fn pp_kv(ui: &mut egui::Ui, label: &str, value: &str) {
+    pp_row(ui, label, |ui, _w| {
+        let r = ui.add(egui::Label::new(
+            egui::RichText::new(value).font(crate::theme::typ::data_value()).color(PP_MUTED)));
+        pp_capture(ui, &format!(
+            "{lbl} · READ-ONLY  value='{val}' color={} font=12px-mono  NO box/border",
+            pp_hex(PP_MUTED), lbl = label, val = value), r.rect);
+    });
+}
+
+/// Two column headers ("Start" / "End", or "X" / "Y") above a coordinate-pair
+/// row — aligned over the two value boxes.
+fn pp_pair_headers(ui: &mut egui::Ui, a: &str, b: &str) {
+    ui.horizontal(|ui| {
+        let (lr, _) = ui.allocate_exact_size(
+            egui::vec2(PP_LABEL_W, 13.0), egui::Sense::hover());
+        let vx = lr.right() + ui.spacing().item_spacing.x;
+        let gap = crate::theme::space::COLUMN_GAP;
+        let half = (ui.available_width() - gap) / 2.0;
+        let y = lr.center().y;
+        let p = ui.painter();
+        // Lighter than field labels: dim colour, 11/400 regular (MENTOR §5.1).
+        let hdr = crate::theme::color::COLUMN_HEADER;
+        p.text(egui::pos2(vx, y), egui::Align2::LEFT_CENTER, a,
+            crate::theme::typ::hint(), hdr);
+        p.text(egui::pos2(vx + half + gap, y), egui::Align2::LEFT_CENTER, b,
+            crate::theme::typ::hint(), hdr);
+    });
+    ui.add_space(2.0);
+}
+
+/// Paint a numeric field that looks EXACTLY like a `pp_box` field (surface-0,
+/// radius 4, 1px border drawn UNCLIPPED so the whole border shows) with a
+/// frameless Mono-12 DragValue inside, instead of egui's default DragValue
+/// chrome. The caller supplies the exact `rect`, so a Start/End pair gets precise
+/// geometry (equal halves + an 8px gap summing to the full field width).
+/// Widget-visual + font overrides are saved/restored so they don't leak.
+/// INSPECTOR_DESIGN_MENTOR §5.
+fn pp_num_field(ui: &mut egui::Ui, rect: egui::Rect, v: &mut f64) -> egui::Response {
+    ui.painter().rect(rect, egui::Rounding::same(crate::theme::radius::SM),
+        PP_BG_LO, egui::Stroke::new(1.0, PP_BORDER));
+    let pad = crate::theme::space::INPUT_PAD;
+    let inner = egui::Rect::from_min_size(
+        egui::pos2(rect.left() + pad, rect.center().y - 8.0),
+        egui::vec2((rect.width() - 2.0 * pad).max(10.0), 16.0));
+    let saved_font = ui.style().override_font_id.clone();
+    let saved_widgets = ui.visuals().widgets.clone();
+    ui.style_mut().override_font_id = Some(crate::theme::typ::data_value());
+    {
+        let vis = ui.visuals_mut();
+        for st in [&mut vis.widgets.inactive, &mut vis.widgets.hovered,
+                   &mut vis.widgets.active] {
+            st.weak_bg_fill = egui::Color32::TRANSPARENT;
+            st.bg_fill = egui::Color32::TRANSPARENT;
+            st.bg_stroke = egui::Stroke::NONE;
+        }
+    }
+    let r = ui.put(inner, egui::DragValue::new(v).speed(0.5).max_decimals(2));
+    ui.style_mut().override_font_id = saved_font;
+    ui.visuals_mut().widgets = saved_widgets;
+    r
+}
+
+/// A label + two side-by-side numeric fields (Start/End or X/Y). Returns
+/// (changed, [both responses]) so the caller can snapshot + write back.
+fn pp_pair_row(ui: &mut egui::Ui, label: &str, a: &mut f64, b: &mut f64)
+    -> (bool, Vec<egui::Response>) {
+    let mut changed = false;
+    let mut resps = Vec::new();
+    pp_row(ui, label, |ui, w| {
+        let gap = crate::theme::space::COLUMN_GAP;
+        let half = ((w - gap) / 2.0).max(40.0);
+        // Explicit rects so the pair spans the full value width exactly:
+        // [half] + gap(8) + [half] = w, matching the GENERAL bars.
+        let (row, _) = ui.allocate_exact_size(egui::vec2(w, PP_ROW_H), egui::Sense::hover());
+        let a_rect = egui::Rect::from_min_size(row.min, egui::vec2(half, PP_ROW_H));
+        let b_rect = egui::Rect::from_min_size(
+            egui::pos2(row.left() + half + gap, row.top()), egui::vec2(half, PP_ROW_H));
+        let ra = pp_num_field(ui, a_rect, a);
+        let rb = pp_num_field(ui, b_rect, b);
+        changed = ra.changed() || rb.changed();
+        let cap = |ui: &egui::Ui, tag: &str, r: &egui::Rect, v: f64| pp_capture(ui,
+            &format!("{lbl} {tag} · FIELD  w={:.0} h={:.0} @({:.0},{:.0})  |  box \
+pp_box fill=#141C25 border=#34414B radius=4  |  value='{:.2}' color={} font=12px-mono  |  arrow=none",
+                r.width(), r.height(), r.left(), r.top(), v, pp_hex(PP_TEXT), lbl=label, tag=tag), *r);
+        cap(ui, "start", &a_rect, *a);
+        cap(ui, "end", &b_rect, *b);
+        resps.push(ra); resps.push(rb);
+    });
+    (changed, resps)
+}
+
+/// A label + one numeric field (Radius, Lt scale). Returns (changed, response).
+fn pp_num_row(ui: &mut egui::Ui, label: &str, v: &mut f64) -> (bool, egui::Response) {
+    let mut out = None;
+    pp_row(ui, label, |ui, w| {
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(w, PP_ROW_H), egui::Sense::hover());
+        out = Some(pp_num_field(ui, rect, v));
+    });
+    let r = out.expect("pp_row always invokes the body");
+    (r.changed(), r)
 }
 
 /// Draw a flat bordered field box of `w × PP_ROW_H`. Returns its rect +
@@ -62,15 +214,36 @@ fn pp_row(ui: &mut egui::Ui, label: &str, add: impl FnOnce(&mut egui::Ui, f32)) 
 fn pp_box(ui: &mut egui::Ui, w: f32, clickable: bool) -> (egui::Rect, egui::Response) {
     let sense = if clickable { egui::Sense::click() } else { egui::Sense::hover() };
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, PP_ROW_H), sense);
-    let p = ui.painter_at(rect);
-    p.rect_filled(rect, egui::Rounding::ZERO, PP_BG_LO);
+    // Draw with the UNCLIPPED ui painter: `painter_at(rect)` clips a boundary
+    // stroke to its inner half, so the 1px border showed only faintly at the
+    // rounded corners. surface-0 fill, 1px border, radius sm(4) — MENTOR §4.
     let edge = if clickable && resp.hovered() { PP_ACCENT } else { PP_BORDER };
-    let s = egui::Stroke::new(1.0, edge);
-    p.line_segment([rect.left_top(),    rect.right_top()],    s);
-    p.line_segment([rect.left_bottom(), rect.right_bottom()], s);
-    p.line_segment([rect.left_top(),    rect.left_bottom()],  s);
-    p.line_segment([rect.right_top(),   rect.right_bottom()], s);
+    ui.painter().rect(rect, egui::Rounding::same(crate::theme::radius::SM), PP_BG_LO,
+        egui::Stroke::new(1.0, edge));
     (rect, resp)
+}
+
+/// Abbreviate a linetype name for the Inspector field (INSPECTOR_DESIGN_MENTOR
+/// §5): first 10 letters of the base + the size-variant's first letter in parens.
+/// Real names are like "Divide" / "Divide (small)" / "Center (tiny)", so
+/// "Divide (small)" → "Divide (s)", "Dot" → "Dot". Full name is shown on hover.
+fn abbrev_linetype(name: &str) -> String {
+    if let Some(open) = name.find('(') {
+        let base: String = name[..open].trim().chars().take(10).collect();
+        let variant = name[open + 1..].trim_start();
+        let first = variant.chars().next().unwrap_or(' ').to_ascii_lowercase();
+        format!("{} ({})", base, first)
+    } else {
+        name.chars().take(10).collect()
+    }
+}
+
+/// Shared preview length `L` for the linetype dash and the lineweight bar so
+/// they stay matched at any field width (INSPECTOR_DESIGN_MENTOR §5): starts at
+/// the input pad and stretches with the box, reserving a fixed trailing area
+/// (`PP_PREVIEW_TRAIL`) for the abbreviated name / value + the dropdown arrow.
+fn pp_preview_len(box_w: f32) -> f32 {
+    (box_w - crate::theme::space::INPUT_PAD - 9.0 - PP_PREVIEW_TRAIL).max(24.0)
 }
 
 /// Record one element's rect into the layout-capture buffer (egui temp
@@ -85,6 +258,44 @@ fn pp_capture(ui: &egui::Ui, name: &str, rect: egui::Rect) {
         v.push((name.to_string(), rect));
         d.insert_temp(id, v);
     });
+}
+
+/// UI-inspect: draw a devtools-style spacing dimension across a gap `band`
+/// between two captured boxes — a translucent amber fill, a centered measure
+/// line with end ticks, and a px label chip. `vertical` = the gap is measured
+/// top↕bottom (else left↔right). Amber so it reads distinct from the cyan box
+/// outlines. Used to verify row/section spacing against the §5.1 tokens.
+fn pp_gap_dim(painter: &egui::Painter, band: egui::Rect, vertical: bool, gap: f32) {
+    let amber = egui::Color32::from_rgb(0xF2, 0xB5, 0x3D);
+    painter.rect_filled(band, 0.0,
+        egui::Color32::from_rgba_unmultiplied(0xF2, 0xB5, 0x3D, 36));
+    let stroke = egui::Stroke::new(1.0, amber);
+    if vertical {
+        let x = band.center().x;
+        painter.line_segment([egui::pos2(x, band.top()), egui::pos2(x, band.bottom())], stroke);
+        for y in [band.top(), band.bottom()] {
+            painter.line_segment([egui::pos2(x - 4.0, y), egui::pos2(x + 4.0, y)], stroke);
+        }
+    } else {
+        let y = band.center().y;
+        painter.line_segment([egui::pos2(band.left(), y), egui::pos2(band.right(), y)], stroke);
+        for x in [band.left(), band.right()] {
+            painter.line_segment([egui::pos2(x, y - 4.0), egui::pos2(x, y + 4.0)], stroke);
+        }
+    }
+    // px label — integer when the gap is (near) whole, else one decimal.
+    let label = if (gap - gap.round()).abs() < 0.05 {
+        format!("{:.0}", gap)
+    } else {
+        format!("{:.1}", gap)
+    };
+    let galley = painter.layout_no_wrap(label, crate::theme::typ::data_code(), egui::Color32::BLACK);
+    let c = band.center();
+    let lp = egui::pos2(c.x - galley.size().x / 2.0, c.y - galley.size().y / 2.0);
+    let chip = egui::Rect::from_min_size(lp - egui::vec2(4.0, 2.0),
+        galley.size() + egui::vec2(8.0, 4.0));
+    painter.rect_filled(chip, 3.0, amber);
+    painter.galley(lp, galley, egui::Color32::BLACK);
 }
 
 /// Auto-close a top category menu once the pointer has left BOTH the menu bar
@@ -109,6 +320,33 @@ fn pp_cap_ui(ui: &egui::Ui, name: &str) {
     pp_capture(ui, name, ui.min_rect());
 }
 
+/// A lightweight text-only "button" with a UNIFIED hover affordance: the label
+/// brightens (muted → primary) and gets a faint rounded highlight, so plain
+/// clickable text (rail footer + / reset, etc.) reads as pressable — matching
+/// the header × treatment. Returns the click response.
+fn text_button(ui: &mut egui::Ui, text: &str, size: f32) -> egui::Response {
+    let galley = ui.fonts(|f| f.layout_no_wrap(
+        text.to_owned(), egui::FontId::proportional(size), egui::Color32::PLACEHOLDER));
+    let pad = egui::vec2(8.0, 3.0);
+    let (rect, resp) = ui.allocate_exact_size(galley.size() + pad * 2.0, egui::Sense::click());
+    let hov = resp.hovered();
+    if hov {
+        ui.painter().rect_filled(rect, crate::theme::radius::SM,
+            egui::Color32::from_rgba_unmultiplied(255, 255, 255, 14));
+    }
+    let col = if hov { crate::theme::color::TEXT_PRIMARY }
+              else { crate::theme::color::TEXT_MUTED };
+    ui.painter().galley(rect.min + pad, galley, col);
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// A menu section heading — readable caption size + a legible muted token
+/// (the old `.small()` at ~9px was too small/low-contrast to read).
+fn menu_heading(ui: &mut egui::Ui, text: &str) {
+    ui.label(egui::RichText::new(text).font(crate::theme::typ::caption())
+        .color(crate::theme::color::TEXT_SECONDARY));
+}
+
 /// A 1px full-width divider line in the panel border colour.
 fn pp_divider(ui: &mut egui::Ui) {
     let w = ui.available_width();
@@ -122,7 +360,12 @@ fn pp_divider(ui: &mut egui::Ui) {
 /// (label colour, 30% larger than the title) + caps title. No body indent /
 /// left vline. Open state persists per `id_src`.
 fn pp_section(ui: &mut egui::Ui, id_src: &str, title: &str,
-              default_open: bool, body: impl FnOnce(&mut egui::Ui)) {
+              default_open: bool, divider: bool, body: impl FnOnce(&mut egui::Ui)) {
+    // 1px hairline above every section header except the first (MENTOR §3).
+    if divider {
+        pp_divider(ui);
+        ui.add_space(crate::theme::space::SM);
+    }
     let id = ui.make_persistent_id(id_src);
     let mut open = ui.data_mut(|d| d.get_temp::<bool>(id)).unwrap_or(default_open);
     let w = ui.available_width();
@@ -140,13 +383,17 @@ fn pp_section(ui: &mut egui::Ui, id_src: &str, title: &str,
              egui::pos2(c.x + sz * 0.7, c.y)]
     };
     p.add(egui::Shape::convex_polygon(tri, PP_LABEL, egui::Stroke::NONE));
+    // Caption 11/500 (THEME_SYSTEM §5.7), not the old monospace 10.
     p.text(egui::pos2(rect.left() + 20.0, rect.center().y),
-        egui::Align2::LEFT_CENTER, title, egui::FontId::monospace(10.0), PP_LABEL);
-    pp_capture(ui, &format!("SECTION: {}", title), rect);
+        egui::Align2::LEFT_CENTER, title, crate::theme::typ::caption(), PP_LABEL);
+    pp_capture(ui, &format!(
+        "SECTION '{title}' · HEADER  h=18  caption color={} font=11px  chevron={}",
+        pp_hex(PP_LABEL), if open { "▼ open" } else { "▸ collapsed" }, title = title), rect);
     if resp.clicked() { open = !open; }
     ui.data_mut(|d| d.insert_temp(id, open));
-    if open { ui.add_space(3.0); body(ui); }
-    ui.add_space(5.0);
+    // Section header → content = 12 (SECTION_GAP); between sections = 12 (GROUP_GAP).
+    if open { ui.add_space(crate::theme::space::SECTION_GAP); body(ui); }
+    ui.add_space(crate::theme::space::GROUP_GAP);
 }
 
 /// Where the user's customised ACI-wheel permutation lives. Sits next to
@@ -1016,33 +1263,59 @@ pub struct CadApp {
     /// keep a hover-opened category menu open while the pointer is still over
     /// its button, and close it once the pointer leaves both bar and popup.
     menubar_rect:        egui::Rect,
-    /// When true the command bar is docked as a bottom strip (above the status
-    /// bar, under the canvas) instead of floating. Drag the floating window to
-    /// the bottom edge to dock; the ⏏ button in the docked strip undocks.
-    cmd_docked:          bool,
+    /// Command-bar docking state (docked region vs floating), driven by the
+    /// unified dock host (see dock.rs) — the same engine the Inspector uses.
+    /// Defaults to floating lower-left; drag its header to an edge to dock
+    /// (Bottom = the AutoCAD-style command strip), drag out to float again.
+    cmd_dock_state:      crate::dock::DockState,
     layers_window_open:  bool,
     pens_window_open:    bool,
     info_window_open:    bool,
+    /// Inspector docking state (docked region vs floating), driven by the
+    /// unified dock host (see dock.rs). Drag the header out to float; drag the
+    /// float to an edge to re-dock.
+    inspector_dock_state: crate::dock::DockState,
     /// One-shot: when true, the next Properties-panel render records the
     /// pixel geometry of every element into the session recorder, then
     /// clears the flag. Activated from the recorder window.
     props_layout_capture: bool,
+    /// Live UI inspector: when on, every `pp_capture`'d element is measured each
+    /// frame and hovering one shows its name + exact w×h + position — a
+    /// devtools-style ruler for comparing the build against the design spec.
+    ui_inspect: bool,
+    /// Click-to-log buffer for the UI inspector: each click records the clicked
+    /// element + its full box hierarchy (name, w, h, x, y). Shown in a copyable
+    /// "UI Inspect Log" window so the user can dump a precise report.
+    ui_inspect_log: Vec<String>,
     /// Left command rails (Phase 1): which are shown + the last-invoked
     /// command name for the active-icon highlight.
     draw_rail_open:      bool,
     modify_rail_open:    bool,
-    /// A rail is either docked (SidePanel, canvas reflows after it) or
-    /// floating (draggable Area over the canvas). Drag the strip to undock;
-    /// drag back to the left edge to re-dock.
-    draw_rail_floating:  bool,
-    modify_rail_floating: bool,
-    draw_rail_pos:       egui::Pos2,
-    modify_rail_pos:     egui::Pos2,
+    /// Rail docking state (docked Left vs floating), driven by the unified dock
+    /// host (dock.rs) — the SAME engine as the Inspector and command bar. Rails
+    /// dock only to the Left edge; drag the header out to float, drag to the left
+    /// edge to re-dock.
+    draw_rail_dock_state:   crate::dock::DockState,
+    modify_rail_dock_state: crate::dock::DockState,
     rail_active:         String,
+    /// Two-click rail-icon remove: which `(is_draw, idx)` is armed for the
+    /// "Confirm — remove" second click. Reset when a menu re-opens.
+    rail_remove_confirm: Option<(bool, usize)>,
+    /// Last docked rail's panel height (menu→status, captured each frame). Drives
+    /// the 1-vs-2-column decision from the rail's OWN stable height — NOT the
+    /// canvas, which shrinks when the command bar docks (so docking the command
+    /// bar no longer reflows the rails).
+    rail_panel_h:        f32,
     /// Per-rail visible command lists (indices into DRAW_CMDS / MODIFY_CMDS)
     /// so the user can delete (right-click) and re-add (+) commands.
     draw_items:          Vec<usize>,
     modify_items:        Vec<usize>,
+    /// Command metadata registry (COMMAND_REGISTRY_MENTOR). Derived from
+    /// `DRAW_CMDS`/`MODIFY_CMDS` at startup (Phase 2). Nothing renders/executes
+    /// from it yet; rails still read the arrays until Phase 3.
+    command_registry:    crate::command::CommandRegistry,
+    /// Temporary Phase-2 verification: Tools ▸ Debug ▸ "Command registry dump".
+    cmd_dump_open:       bool,
     /// Last method picked from a command's ▼ flyout (cmd → method key). The
     /// rail icon renders THAT method's glyph so the button reflects the last
     /// variant used (e.g. circle shows the 3-Point glyph after picking 3P).
@@ -2800,20 +3073,25 @@ impl Default for CadApp {
             press_pos:           None,
             cmd_window_open:     true,
             menubar_rect:        egui::Rect::NOTHING,
-            cmd_docked:          false,
+            cmd_dock_state:      crate::dock::DockState::Floating(egui::pos2(360.0, 560.0)),
             layers_window_open:  false,
             pens_window_open:    false,
             info_window_open:    false,
+            inspector_dock_state: crate::dock::DockState::Docked(crate::dock::DockRegion::Right),
             props_layout_capture: false,
+            ui_inspect:          false,
+            ui_inspect_log:      Vec::new(),
             draw_rail_open:      true,
             modify_rail_open:    true,
-            draw_rail_floating:  false,
-            modify_rail_floating: false,
-            draw_rail_pos:       egui::pos2(120.0, 90.0),
-            modify_rail_pos:     egui::pos2(190.0, 90.0),
+            draw_rail_dock_state:   crate::dock::DockState::Docked(crate::dock::DockRegion::Left),
+            modify_rail_dock_state: crate::dock::DockState::Docked(crate::dock::DockRegion::Left),
             rail_active:         "line".to_string(),
+            rail_remove_confirm: None,
+            rail_panel_h:        600.0,
             draw_items:          (0..DRAW_CMDS.len()).collect(),
             modify_items:        (0..MODIFY_CMDS.len()).collect(),
+            command_registry:    crate::command::build(DRAW_CMDS, MODIFY_CMDS),
+            cmd_dump_open:        false,
             rail_last_method:    std::collections::HashMap::new(),
             dobjects_window_open: false,
             aci_picker:          {
@@ -4793,9 +5071,9 @@ impl CadApp {
                             self.selection.len()
                         } else if self.selected.is_some() { 1 } else { 0 };
                         self.history.push(if n == 0 {
-                            "  Properties — select dobject(s) to edit".into()
+                            "  Inspector — select dobject(s) to edit".into()
                         } else {
-                            format!("  Properties — editing {} dobject(s)", n)
+                            format!("  Inspector — editing {} dobject(s)", n)
                         });
                     }
                     Some((prop, val)) => {
@@ -7453,7 +7731,7 @@ impl CadApp {
                                 p.text(label_pos,
                                     egui::Align2::CENTER_CENTER,
                                     *name,
-                                    egui::FontId::proportional(11.0),
+                                    crate::theme::typ::body(),
                                     label_col);
                                 if resp.clicked() {
                                     self.hatch_dialog_name =
@@ -7739,7 +8017,7 @@ impl CadApp {
                             p.text(label_pos,
                                 egui::Align2::CENTER_CENTER,
                                 *name,
-                                egui::FontId::proportional(11.0),
+                                crate::theme::typ::body(),
                                 label_col);
                             if resp.clicked() {
                                 self.hatch_dialog_name = (*name).to_string();
@@ -7830,12 +8108,12 @@ impl CadApp {
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     if ui.add_sized([110.0, 28.0],
-                        egui::Button::new(egui::RichText::new("✔ Confirm").size(13.0))
+                        egui::Button::new(egui::RichText::new("✔ Confirm").font(crate::theme::typ::body_strong()))
                             .fill(egui::Color32::from_rgb(40, 110, 60)))
                         .on_hover_text("Accept this hatch and end the hatch flow  [cmd: c / y / Enter]")
                         .clicked() { do_confirm = true; }
                     if ui.add_sized([110.0, 28.0],
-                        egui::Button::new(egui::RichText::new("✗ Discard").size(13.0))
+                        egui::Button::new(egui::RichText::new("✗ Discard").font(crate::theme::typ::body_strong()))
                             .fill(egui::Color32::from_rgb(140, 50, 50)))
                         .on_hover_text("Revert to the state BEFORE this hatch flow started  [cmd: d / n]")
                         .clicked() { do_discard = true; }
@@ -9610,7 +9888,7 @@ impl CadApp {
             .collapsible(true);
         let win = self.apply_dock_pos("Screen Stats", ctx, win);
         let resp = win.show(ctx, |ui| {
-            ui.style_mut().override_font_id = Some(egui::FontId::monospace(12.0));
+            ui.style_mut().override_font_id = Some(crate::theme::typ::data_value());
             let cull_ratio = if stats.total > 0 {
                 100.0 * stats.in_viewport as f32 / stats.total as f32
             } else { 0.0 };
@@ -10323,157 +10601,157 @@ impl CadApp {
     //      bulk-edit layer / visibility / color.
 
     fn render_info_panel(&mut self, ctx: &egui::Context) {
-        // Scoped "Properties" palette (dark teal-grey, cyan accent) — applied
-        // only to this window's ui so the rest of the app is untouched.
-        let bg     = egui::Color32::from_rgb(0x18, 0x20, 0x29);
-        let bg_lo  = egui::Color32::from_rgb(0x14, 0x1c, 0x25);
-        let bg_hi  = egui::Color32::from_rgb(0x22, 0x2b, 0x34);
-        let border = egui::Color32::from_rgb(0x3b, 0x49, 0x4c);
-        let text   = egui::Color32::from_rgb(0xda, 0xe3, 0xef);
-        let muted  = egui::Color32::from_rgb(0xb4, 0xb5, 0xb7);
-        let accent = egui::Color32::from_rgb(0x00, 0xda, 0xf3);
-
         if !self.info_window_open { return; }
-
-        // A right-docked, width-stable panel (egui SidePanel). Its width is
-        // driven by the resize handle / default_width — content NEVER auto-
-        // grows the panel (the bug we had with a resizable Window + fill-width
-        // ScrollArea). The CentralPanel canvas reflows to the left of it.
-        let frame = egui::Frame::none()
-            .fill(bg)
-            .stroke(egui::Stroke::new(1.0, border))
-            .inner_margin(egui::Margin::symmetric(10.0, 8.0));
-
-        // Capture is armed once per frame at the TOP of update() (so it works
-        // for EVERY open menu, not just this panel). Here we only note whether
-        // it's active so we can add the panel-frame rect below.
-        let capturing = self.props_layout_capture;
-
-        // Floating, DRAGGABLE window (drag its title bar). Width is FIXED —
-        // resizable(false) + an explicit content width below — so it can't
-        // auto-stretch (the bug we hit with a resizable fill-width window).
+        // Rendered through the UNIFIED dock host (dock.rs) — same docking
+        // behaviour as every other dockable panel, and the engine is swappable.
+        // Type chip for the header (per the design: the dobject type shows in the
+        // header, not as a field). Single = "Line"; uniform many = "Line (3)";
+        // mixed = "Mixed (n)"; empty = none.
+        let badge_txt: Option<String> = {
+            let mut t: Vec<usize> = if !self.selection.is_empty() { self.selection.clone() }
+                else if let Some(i) = self.selected { vec![i] } else { Vec::new() };
+            t.retain(|&i| i < self.doc.dobjects.len());
+            let cap1 = |s: &str| { let mut c = s.chars();
+                c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str())
+                    .unwrap_or_default() };
+            if t.is_empty() { None }
+            else if t.len() == 1 {
+                self.doc.dobjects.get(t[0]).map(|d| cap1(dobject_kind_name(&d.geom)))
+            } else if self.targets_uniform_tag(&t).is_some() {
+                self.doc.dobjects.get(t[0])
+                    .map(|d| format!("{} ({})", cap1(dobject_kind_name(&d.geom)), t.len()))
+            } else { Some(format!("Mixed ({})", t.len())) }
+        };
+        let cfg = crate::dock::DockConfig {
+            // INSPECTOR_DESIGN_MENTOR §2: the type pill is no longer in the header
+            // — it's a centered full-width capsule below it, painted in
+            // `inspector_body`. So the shared header carries no badge here.
+            id: "inspector", title: "Inspector", badge: None,
+            dock_region: crate::dock::DockRegion::Right,
+            size: 264.0, min: 264.0, max: 520.0,
+            // flush_body: the Inspector paints its own padding (panel-edge 16,
+            // panel-header→content 24) per INSPECTOR_DESIGN §2.
+            resizable: true, flush_body: true, float_w: 264.0, float_max_h_frac: 0.5,
+        };
+        let mut state = self.inspector_dock_state;
         let mut open = self.info_window_open;
-        let resp = egui::Window::new("Properties")
-            .open(&mut open)
-            .resizable(false)
-            .collapsible(false)
-            .frame(frame)
-            .default_pos(egui::pos2(900.0, 70.0))
-            .show(ctx, |ui| {
-                ui.set_width(300.0);   // lock content width → no stretch
-                {
-                    let v = ui.visuals_mut();
-                    v.override_text_color = Some(text);
-                    v.widgets.inactive.weak_bg_fill = bg_lo;
-                    v.widgets.inactive.bg_fill = bg_lo;
-                    v.widgets.hovered.weak_bg_fill = bg_hi;
-                    v.widgets.hovered.bg_fill = bg_hi;
-                    v.widgets.active.weak_bg_fill = bg_hi;
-                    v.widgets.active.bg_fill = bg_hi;
-                    v.widgets.open.weak_bg_fill = bg_lo;
-                    v.widgets.inactive.bg_stroke = egui::Stroke::new(1.0, border);
-                    v.widgets.hovered.bg_stroke = egui::Stroke::new(1.0, accent);
-                    v.selection.bg_fill = egui::Color32::from_rgba_unmultiplied(0, 218, 243, 60);
-                    v.selection.stroke = egui::Stroke::new(1.0, accent);
-                    v.hyperlink_color = accent;
-                    v.indent_has_left_vline = false;
-                    // TextEdit / DragValue backgrounds use extreme_bg_color, not
-                    // widgets.*.bg_fill — match it to the painted boxes. Square
-                    // the widget corners too so all fields look identical.
-                    v.extreme_bg_color = bg_lo;
-                    v.widgets.inactive.rounding = egui::Rounding::ZERO;
-                    v.widgets.hovered.rounding  = egui::Rounding::ZERO;
-                    v.widgets.active.rounding   = egui::Rounding::ZERO;
-                }
-                ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
-
-                // Target set: the basket (group) takes priority; otherwise
-                // the single click-selected dobject. Deduped + sorted so the
-                // "shared value / *VARIES*" scan and the apply loop agree.
-                let mut targets: Vec<usize> = if !self.selection.is_empty() {
-                    self.selection.clone()
-                } else if let Some(i) = self.selected {
-                    vec![i]
-                } else {
-                    Vec::new()
-                };
-                targets.retain(|&i| i < self.doc.dobjects.len());
-                targets.sort_unstable();
-                targets.dedup();
-
-                // ---- Header: selection-count badge (title + close are on
-                // the draggable window title bar) ----
-                ui.add_space(2.0);
-                if !targets.is_empty() {
-                    ui.horizontal(|ui| {
-                        let label = if targets.len() == 1 {
-                            self.doc.dobjects.get(targets[0])
-                                .map(|d| dobject_kind_name(&d.geom).to_uppercase())
-                                .unwrap_or_else(|| "DOBJECT".into())
-                        } else if self.targets_uniform_tag(&targets).is_some() {
-                            let k = self.doc.dobjects.get(targets[0])
-                                .map(|d| dobject_kind_name(&d.geom).to_uppercase())
-                                .unwrap_or_else(|| "DOBJECT".into());
-                            format!("{} ({})", k, targets.len())
-                        } else {
-                            format!("MIXED ({})", targets.len())
-                        };
-                        let br = egui::Frame::none()
-                            .fill(egui::Color32::from_rgb(0x2d, 0x36, 0x3f))
-                            .rounding(8.0)
-                            .inner_margin(egui::Margin::symmetric(7.0, 1.0))
-                            .show(ui, |ui| {
-                                ui.label(egui::RichText::new(label).monospace().size(10.0).color(accent));
-                            });
-                        pp_capture(ui, "selection badge", br.response.rect);
-                    });
-                    ui.add_space(2.0);
-                }
-                pp_divider(ui);
-                ui.add_space(8.0);
-
-                if targets.is_empty() {
-                    ui.colored_label(muted,
-                        "No selection — click a dobject, or use select / props.");
-                    return;
-                }
-
-                // ---- Search ----
-                let search_id = egui::Id::new("props_search_box");
-                let mut q: String = ui.data_mut(|d| d.get_temp::<String>(search_id).unwrap_or_default());
-                let avail = ui.available_width();
-                let sr = egui::Frame::none().fill(bg_lo).stroke(egui::Stroke::new(1.0, border))
-                    .rounding(4.0).inner_margin(egui::Margin::symmetric(6.0, 3.0))
-                    .show(ui, |ui| {
-                        ui.add_sized([avail - 16.0, 16.0], egui::TextEdit::singleline(&mut q)
-                            .hint_text("Search parameters…")
-                            .frame(false));
-                    });
-                pp_capture(ui, "search box", sr.response.rect);
-                ui.data_mut(|d| d.insert_temp(search_id, q.clone()));
-                ui.add_space(6.0);
-
-                // Body fills remaining height; the panel width is stable, so
-                // the fill-width ScrollArea can't grow it. Changes auto-apply;
-                // Ctrl+Z undoes.
-                egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                    self.render_props_body(ui, &targets, &q);
-                });
-            });
+        let capturing = self.props_layout_capture;
+        let pill = badge_txt.clone();
+        let rect = crate::dock::HOST.show(ctx, &cfg, &mut state, &mut open, |ui, cap| {
+            self.inspector_body(ui, cap, pill.as_deref());
+        });
+        self.inspector_dock_state = state;
         self.info_window_open = open;
-
-        // Add this panel's outer frame rect into the shared capture buffer.
-        // The actual dump (all menus together) happens at frame-end in update().
-        if capturing {
-            let frame_rect = resp.as_ref().map(|r| r.response.rect)
-                .unwrap_or(egui::Rect::NOTHING);
+        if capturing && rect.is_finite() {
             ctx.data_mut(|d| {
                 let id = egui::Id::new("pp_cap_buf");
                 let mut v: Vec<(String, egui::Rect)> = d.get_temp(id).unwrap_or_default();
-                v.push(("Properties · PANEL FRAME".to_string(), frame_rect));
+                v.push(("Inspector · PANEL FRAME".to_string(), rect));
                 d.insert_temp(id, v);
             });
         }
+    }
+
+    /// The Inspector's CONTENT — scoped visuals, selection badge, search box,
+    /// and the property body. Shared by the docked and floating renderers.
+    /// `scroll_max_h`: Some caps the property scroll area (floating, ≤50% screen);
+    /// None lets it fill (docked).
+    fn inspector_body(&mut self, ui: &mut egui::Ui, scroll_max_h: Option<f32>,
+                      pill: Option<&str>) {
+        // Design tokens (THEME_SYSTEM §5) — no raw hex; the Inspector's widget
+        // visuals now read the SAME palette as its property rows (which use PP_*).
+        let bg_lo  = crate::theme::color::SURFACE_0;
+        let bg_hi  = crate::theme::color::SURFACE_2;
+        let border = crate::theme::color::BORDER;
+        let text   = crate::theme::color::TEXT_PRIMARY;
+        let muted  = crate::theme::color::TEXT_SECONDARY;
+        let accent = crate::theme::color::ACCENT;
+        {
+            let v = ui.visuals_mut();
+            v.override_text_color = Some(text);
+            v.widgets.inactive.weak_bg_fill = bg_lo;
+            v.widgets.inactive.bg_fill = bg_lo;
+            v.widgets.hovered.weak_bg_fill = bg_hi;
+            v.widgets.hovered.bg_fill = bg_hi;
+            v.widgets.active.weak_bg_fill = bg_hi;
+            v.widgets.active.bg_fill = bg_hi;
+            v.widgets.open.weak_bg_fill = bg_lo;
+            v.widgets.inactive.bg_stroke = egui::Stroke::new(1.0, border);
+            v.widgets.hovered.bg_stroke = egui::Stroke::new(1.0, accent);
+            v.selection.bg_fill = egui::Color32::from_rgba_unmultiplied(0, 0xe5, 0xff, 60);
+            v.selection.stroke = egui::Stroke::new(1.0, accent);
+            v.hyperlink_color = accent;
+            v.indent_has_left_vline = false;
+            v.extreme_bg_color = bg_lo;
+            // Inputs / value boxes = 4px radius (sm), per THEME_SYSTEM §5.2.
+            let fld = egui::Rounding::same(crate::theme::radius::SM);
+            v.widgets.inactive.rounding = fld;
+            v.widgets.hovered.rounding  = fld;
+            v.widgets.active.rounding   = fld;
+        }
+        // Horizontal item gap = label→input (8); vertical = 0 so EVERY vertical
+        // gap is an explicit token (row gap 8, section gap 12, group gap 12) and
+        // the measured layout matches the spec exactly.
+        ui.spacing_mut().item_spacing =
+            egui::vec2(crate::theme::space::LABEL_INPUT, 0.0);
+
+        // Target set: the basket (group) takes priority; otherwise the single
+        // click-selected dobject. Deduped + sorted so the shared-value scan and
+        // the apply loop agree.
+        let mut targets: Vec<usize> = if !self.selection.is_empty() {
+            self.selection.clone()
+        } else if let Some(i) = self.selected {
+            vec![i]
+        } else {
+            Vec::new()
+        };
+        targets.retain(|&i| i < self.doc.dobjects.len());
+        targets.sort_unstable();
+        targets.dedup();
+
+        // Content padded per INSPECTOR_DESIGN_MENTOR §2: sides = panel-edge (16),
+        // top = header→pill (12) — the pill row sits here, above the sections —
+        // bottom = 16.
+        egui::Frame::none()
+            .inner_margin(egui::Margin {
+                left:   crate::theme::space::PANEL_EDGE,
+                right:  crate::theme::space::PANEL_EDGE,
+                top:    crate::theme::space::HEADER_TO_PILL,
+                bottom: crate::theme::space::PANEL_EDGE,
+            })
+            .show(ui, |ui| {
+                if targets.is_empty() {
+                    ui.colored_label(muted,
+                        "No selection — click a dobject to edit its properties.");
+                    return;
+                }
+                // Type pill (INSPECTOR_DESIGN_MENTOR §2): a full-content-width,
+                // full-radius capsule, type text centered, accent @ ~10% fill.
+                // Painted ABOVE the scroll area so it stays put; 12px below the
+                // header (frame top margin) and 12px above GENERAL.
+                if let Some(txt) = pill {
+                    let pw = ui.available_width();
+                    let (pr, _) = ui.allocate_exact_size(
+                        egui::vec2(pw, crate::theme::space::PILL_H), egui::Sense::hover());
+                    let p = ui.painter();
+                    p.rect_filled(pr,
+                        egui::Rounding::same(crate::theme::space::PILL_H / 2.0),
+                        egui::Color32::from_rgba_unmultiplied(0x00, 0xe5, 0xff, 26));
+                    p.text(pr.center(), egui::Align2::CENTER_CENTER, txt,
+                        crate::theme::typ::caption(), accent);
+                    pp_capture(ui, &format!(
+                        "Type pill · '{}'  full-width capsule h={}", txt,
+                        crate::theme::space::PILL_H), pr);
+                    ui.add_space(crate::theme::space::PILL_TO_SECTION);
+                }
+                // Docked: fill height. Floating: grow to content, cap ~50% screen.
+                let shrink_v = scroll_max_h.is_some();
+                let mut sa = egui::ScrollArea::vertical().auto_shrink([false, shrink_v]);
+                if let Some(h) = scroll_max_h { sa = sa.max_height(h); }
+                sa.show(ui, |ui| {
+                    self.render_props_body(ui, &targets, "");
+                });
+            });
     }
 
     /// Dispatch a rail command. Most go through `run_command`; `array` opens
@@ -10542,17 +10820,20 @@ impl CadApp {
     /// The scrolling icon list + pinned footer (+ / reset) for one rail.
     /// Right-click an icon to remove it. `ui.available_height()` must be
     /// bounded (docked panel height, or the floating rail's set_height).
-    fn rail_inner(&mut self, ui: &mut egui::Ui, is_draw: bool) {
-        let muted = egui::Color32::from_rgb(0x88, 0x93, 0xab);
-        let footer_h = 48.0;
-        let body_h = (ui.available_height() - footer_h).max(48.0);
+    fn rail_inner(&mut self, ui: &mut egui::Ui, is_draw: bool, cols: usize) {
         let items = if is_draw { self.draw_items.clone() } else { self.modify_items.clone() };
         let mut del: Option<usize> = None;
         // (from_slot, to_slot) when an icon is dropped onto another to reorder.
         let mut reorder: Option<(usize, usize)> = None;
-        ui.allocate_ui(egui::vec2(ui.available_width(), body_h), |ui| {
-            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                ui.add_space(3.0);
+        // Icons flow top-to-bottom in `cols` columns (1 or 2) — NO scrollbar; the
+        // rail widens to a second column when they won't fit the height. Small
+        // inset (the body is edge-to-edge so the footer below can be full-width).
+        egui::Frame::none()
+            .inner_margin(egui::Margin { left: 6.0, right: 6.0, top: 4.0, bottom: 0.0 })
+            .show(ui, |ui| {
+        egui::Grid::new(if is_draw { "rail_grid_draw" } else { "rail_grid_modify" })
+            .spacing(egui::vec2(4.0, 4.0))
+            .show(ui, |ui| {
                 for (pos, &idx) in items.iter().enumerate() {
                     let (cmd, nm) = if is_draw { (DRAW_CMDS[idx].1, DRAW_CMDS[idx].2) }
                                     else { (MODIFY_CMDS[idx].1, MODIFY_CMDS[idx].2) };
@@ -10574,17 +10855,15 @@ impl CadApp {
                     // ONE response drives everything: click = run command,
                     // right-click = remove menu, drag = reorder. The payload
                     // tags the rail so a Draw icon can't drop onto Modify.
-                    let resp = ui.vertical_centered(|ui| {
-                        rail_icon_btn(ui, active, &tip_owned, |p, c, pen, ink| {
-                            if let Some(k) = &last_m {
-                                draw_method_glyph(p, c, cmd, k, pen, ink);
-                            } else {
-                                let dot = |q| { p.circle_filled(q, 1.6, ink); };
-                                if is_draw { draw_draw_glyph(p, c, DRAW_CMDS[idx].0, pen, dot, ink); }
-                                else { draw_cmd_glyph(p, c, MODIFY_CMDS[idx].0, pen, dot, ink); }
-                            }
-                        })
-                    }).inner;
+                    let resp = rail_icon_btn(ui, active, &tip_owned, |p, c, pen, ink| {
+                        if let Some(k) = &last_m {
+                            draw_method_glyph(p, c, cmd, k, pen, ink);
+                        } else {
+                            let dot = |q| { p.circle_filled(q, 1.6, ink); };
+                            if is_draw { draw_draw_glyph(p, c, DRAW_CMDS[idx].0, pen, dot, ink); }
+                            else { draw_cmd_glyph(p, c, MODIFY_CMDS[idx].0, pen, dot, ink); }
+                        }
+                    });
                     // Arm the drag payload only while THIS icon is being dragged.
                     resp.dnd_set_drag_payload(RailDnd { is_draw, pos });
                     // ▼ method flyout: commands with multiple creation methods
@@ -10687,23 +10966,38 @@ impl CadApp {
                         }
                     }
                     let short = nm.split("  ").next().unwrap_or(nm).to_string();
+                    // Opening the menu (right-click) always restarts at step 1.
+                    if resp.secondary_clicked() { self.rail_remove_confirm = None; }
                     resp.context_menu(|ui| {
-                        // Two-step, both next to the icon: "Remove <command>"
-                        // opens a "Confirm" submenu. Both items name the actual
-                        // command (not "the icon"). Click-outside cancels at
-                        // either level without removing.
-                        ui.menu_button(format!("Remove  {}", short), |ui| {
-                            if ui.button(format!("Confirm — remove  {}", short)).clicked() {
-                                del = Some(idx); ui.close_menu();
+                        ui.set_min_width(150.0);
+                        // Two CLICKS in place (no hover submenu): click "Remove X"
+                        // and the row swaps to a red "Confirm — remove X"; click
+                        // that to actually remove. Click-outside cancels.
+                        let confirming = self.rail_remove_confirm == Some((is_draw, idx));
+                        let (txt, col) = if confirming {
+                            (format!("Confirm — remove  {}", short), crate::theme::color::DANGER)
+                        } else {
+                            (format!("Remove  {}", short), ui.visuals().text_color())
+                        };
+                        let item = ui.add(egui::Label::new(egui::RichText::new(txt).color(col))
+                            .sense(egui::Sense::click()))
+                            .on_hover_cursor(egui::CursorIcon::PointingHand);
+                        if item.clicked() {
+                            if confirming {
+                                del = Some(idx);
+                                self.rail_remove_confirm = None;
+                                ui.close_menu();
+                            } else {
+                                self.rail_remove_confirm = Some((is_draw, idx));
                             }
-                            pp_cap_ui(ui, &format!("rail remove confirm · {}", short));
-                        });
+                        }
                         pp_cap_ui(ui, &format!("rail remove menu · {}", short));
                     });
+                    // Break to the next grid row after every `cols` icons.
+                    if (pos + 1) % cols == 0 { ui.end_row(); }
                 }
-                ui.add_space(4.0);
             });
-        });
+            });
         if let Some((from, to)) = reorder {
             let v = if is_draw { &mut self.draw_items } else { &mut self.modify_items };
             if from < v.len() && to < v.len() {
@@ -10715,15 +11009,19 @@ impl CadApp {
             if is_draw { self.draw_items.retain(|&x| x != idx); }
             else { self.modify_items.retain(|&x| x != idx); }
         }
-        // ---- footer: + opens an anchored add-popup; reset below ----
-        ui.add_space(3.0);
+        // ---- footer band (same chrome look as the header) PINNED to the bottom
+        // so both rails' footers line up; the gap above it varies with each
+        // rail's icon count. Two lines: "+" (add) then "reset". ----
+        let footer_h = 58.0;
+        let pad = (ui.available_height() - footer_h).max(0.0);
+        ui.add_space(pad);
         let mut add: Option<usize> = None;
+        let fr = egui::Frame::none()
+            .fill(crate::theme::color::CHROME)
+            .inner_margin(egui::Margin { left: 4.0, right: 4.0, top: 6.0, bottom: 10.0 })
+            .show(ui, |ui| {
         ui.vertical_centered(|ui| {
-            let plus = ui.add(egui::Label::new(
-                egui::RichText::new("+").size(20.0).color(muted))
-                .sense(egui::Sense::click()))
-                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                .on_hover_text("Add commands");
+            let plus = text_button(ui, "+", 20.0).on_hover_text("Add commands");
             let popup_id = ui.make_persistent_id(
                 if is_draw { "rail_add_draw" } else { "rail_add_modify" });
             if plus.clicked() { ui.memory_mut(|m| m.toggle_popup(popup_id)); }
@@ -10752,12 +11050,17 @@ impl CadApp {
                             let (r, painter) = ui.allocate_painter(egui::vec2(46.0, 42.0), sense);
                             let rect = r.rect;
                             let hov = r.hovered() && !on_rail;
-                            // Hovered tile = teal-tinted raised surface; idle = panel raised bg.
-                            painter.rect(rect, 5.0,
-                                if hov { egui::Color32::from_rgb(0x1c, 0x3a, 0x40) }
-                                else { PP_BG_HI },
-                                egui::Stroke::new(1.0, PP_BORDER));
-                            let ink = if on_rail { PP_MUTED }
+                            // Addable = raised tile + bright ink; already-on-rail =
+                            // flat (recedes into the panel) + disabled ink, so the
+                            // two states read very differently.
+                            let tile_bg = if hov { egui::Color32::from_rgb(0x1c, 0x3a, 0x40) }
+                                          else if on_rail { PP_BG_LO }
+                                          else { PP_BG_HI };
+                            let tile_stroke = egui::Stroke::new(1.0,
+                                if on_rail { egui::Color32::from_rgb(0x24, 0x2c, 0x35) }
+                                else { PP_BORDER });
+                            painter.rect(rect, 5.0, tile_bg, tile_stroke);
+                            let ink = if on_rail { crate::theme::color::TEXT_DISABLED }
                                       else { PP_TEXT };
                             let pen = egui::Stroke::new(1.6, ink);
                             let c = rect.center() - egui::vec2(0.0, 5.0);
@@ -10775,74 +11078,37 @@ impl CadApp {
                     });
                     pp_cap_ui(ui, "rail add popup");
                 });
-            let reset = ui.add(egui::Label::new(
-                egui::RichText::new("reset").size(10.0).underline().color(muted))
-                .sense(egui::Sense::click()))
-                .on_hover_cursor(egui::CursorIcon::PointingHand);
+            let reset = text_button(ui, "reset", 11.0);
             pp_capture(ui, "rail footer · reset", reset.rect);
             if reset.clicked() {
                 if is_draw { self.draw_items = (0..DRAW_CMDS.len()).collect(); }
                 else { self.modify_items = (0..MODIFY_CMDS.len()).collect(); }
             }
         });
+            });
+        // Top hairline — mirrors the header's bottom border.
+        ui.painter().hline(fr.response.rect.x_range(), fr.response.rect.top(),
+            egui::Stroke::new(1.0, crate::theme::color::BORDER));
         if let Some(j) = add {
             if is_draw { if !self.draw_items.contains(&j) { self.draw_items.push(j); } }
             else if !self.modify_items.contains(&j) { self.modify_items.push(j); }
         }
     }
 
-    /// A floating (undocked) rail — a draggable Area over the canvas. Fixed
-    /// height (so its footer pins + scroll behaves). Drop near the left edge
-    /// to re-dock.
-    fn rail_floating(&mut self, ctx: &egui::Context, name: &str, is_draw: bool,
-                     side: egui::Color32, strip: egui::Color32,
-                     line: egui::Color32, muted: egui::Color32) {
-        let id = if is_draw { "cmd_rail_draw_float" } else { "cmd_rail_modify_float" };
-        let pos = if is_draw { self.draw_rail_pos } else { self.modify_rail_pos };
-        let h = (ctx.screen_rect().height() - pos.y - 30.0).clamp(220.0, 560.0);
-        let mut collapse = false;
-        let mut delta = egui::Vec2::ZERO;
-        egui::Area::new(egui::Id::new(id)).order(egui::Order::Middle).fixed_pos(pos)
-            .show(ctx, |ui| {
-                egui::Frame::none().fill(side).stroke(egui::Stroke::new(1.0, line))
-                    .shadow(egui::epaint::Shadow {
-                        offset: egui::vec2(0.0, 4.0), blur: 16.0, spread: 0.0,
-                        color: egui::Color32::from_black_alpha(110) })
-                    .show(ui, |ui| {
-                        ui.set_width(46.0);
-                        ui.set_height(h);
-                        let (c, dr) = rail_strip(ui, name, strip, line, muted);
-                        collapse = c;
-                        if dr.dragged() { delta = dr.drag_delta(); }
-                        self.rail_inner(ui, is_draw);
-                        pp_cap_ui(ui, &format!("{} rail (floating)", name));
-                    });
-            });
-        let np = pos + delta;
-        let np = egui::pos2(np.x.max(0.0), np.y.max(44.0));
-        let dock = np.x < 28.0;
-        if is_draw {
-            self.draw_rail_pos = np;
-            if collapse { self.draw_rail_open = false; self.draw_rail_floating = false; }
-            else if dock { self.draw_rail_floating = false; }
-        } else {
-            self.modify_rail_pos = np;
-            if collapse { self.modify_rail_open = false; self.modify_rail_floating = false; }
-            else if dock { self.modify_rail_floating = false; }
-        }
-    }
-
     /// Shared body of the command bar — the history scroll, the current-prompt
-    /// line, and the input row. Used by BOTH the floating Command window and the
-    /// docked-at-bottom panel so the two can't drift.
-    fn command_bar_body(&mut self, ui: &mut egui::Ui) {
+    /// line, and the input row. Used by BOTH docking modes through the unified
+    /// dock host so the two can't drift. `scroll_cap`: `Some` when floating
+    /// (the Area imposes no height, so cap the history to ≤50% of the screen);
+    /// `None` when docked (fill the panel).
+    fn command_bar_body(&mut self, ui: &mut egui::Ui, scroll_cap: Option<f32>) {
         // Reserve space at the bottom for: prompt line (always shown) +
         // the input row.
         let bottom_reserve = 32.0 + 18.0;
+        let avail_h = scroll_cap.unwrap_or_else(|| ui.available_height());
         egui::ScrollArea::vertical()
             .id_salt("hist_scroll")
             .stick_to_bottom(true)
-            .max_height((ui.available_height() - bottom_reserve).max(24.0))
+            .max_height((avail_h - bottom_reserve).max(24.0))
             .show(ui, |ui| {
                 for h in &self.history {
                     ui.monospace(h);
@@ -10905,71 +11171,81 @@ impl CadApp {
         });
     }
 
-    /// Left command rails (Draw + Modify). Docked (SidePanel) by default;
-    /// dragging the strip undocks to a floating Area.
+    /// Left command rails (Draw + Modify), rendered through the UNIFIED dock host
+    /// (dock.rs) — the SAME swappable engine as the Inspector and command bar.
+    /// Rails dock only to the LEFT edge and carry NO title in their header. Icons
+    /// flow into 1 or 2 columns so they always fit the height WITHOUT a scrollbar.
     fn render_command_rails(&mut self, ctx: &egui::Context) {
-        // Palette matches the Properties panel (PP_*) so every surface reads as
-        // one theme. side = panel bg, strip = a slightly darker header band,
-        // line = panel border, muted = label text.
-        let side  = PP_BG_LO;                                     // #141c25 panel bg
-        let strip = egui::Color32::from_rgb(0x0d, 0x14, 0x1b);    // darker header band
-        let line  = PP_BORDER;                                    // #3b494c panel border
-        let muted = PP_LABEL;                                     // #bac9cc label text
-        let frame = egui::Frame::none().fill(side).stroke(egui::Stroke::new(1.0, line));
+        // Rows that fit in the rail body (rail height minus header + footer)
+        // decide 1 vs 2 columns — never a scrollbar. Uses the rail's OWN height
+        // (captured below), which spans menu→status and is UNAFFECTED by the
+        // command bar docking — so docking it doesn't reflow the rails.
+        let rows_fit = (((self.rail_panel_h - 88.0) / 36.0).floor() as usize).max(3);
+        let cols_for = |n: usize| if n <= rows_fit { 1usize } else { 2usize };
+        let width_for = |cols: usize| if cols == 1 { 50.0 } else { 92.0 };
 
         // DRAW
         if self.draw_rail_open {
-            if self.draw_rail_floating {
-                self.rail_floating(ctx, "DRAW", true, side, strip, line, muted);
-            } else {
-                egui::SidePanel::left("cmd_rail_draw").exact_width(46.0)
-                    .frame(frame).show(ctx, |ui| {
-                        let (collapse, dr) = rail_strip(ui, "DRAW", strip, line, muted);
-                        if collapse { self.draw_rail_open = false; }
-                        if dr.drag_started() {
-                            let pp = dr.interact_pointer_pos().unwrap_or(dr.rect.center());
-                            self.draw_rail_pos = pp - egui::vec2(23.0, 12.0);
-                            self.draw_rail_floating = true;
-                        }
-                        self.rail_inner(ui, true);
-                        pp_cap_ui(ui, "DRAW rail (docked)");
-                    });
+            let cols = cols_for(self.draw_items.len());
+            let w = width_for(cols);
+            let cfg = crate::dock::DockConfig {
+                id: "rail_draw", title: "", badge: None,
+                dock_region: crate::dock::DockRegion::Left,
+                size: w, min: w, max: w, resizable: false,
+                flush_body: true, float_w: w, float_max_h_frac: 0.92,
+            };
+            let mut state = self.draw_rail_dock_state;
+            let mut open = self.draw_rail_open;
+            let rect = crate::dock::HOST.show(ctx, &cfg, &mut state, &mut open, |ui, _cap| {
+                self.rail_inner(ui, true, cols);
+                pp_cap_ui(ui, "DRAW rail");
+            });
+            self.draw_rail_dock_state = state;
+            self.draw_rail_open = open;
+            // Capture the DOCKED rail height (full menu→status) to drive the
+            // column decision from a height that doesn't move with the command bar.
+            if matches!(state, crate::dock::DockState::Docked(_)) && rect.is_finite() {
+                self.rail_panel_h = rect.height();
             }
         }
         // MODIFY
         if self.modify_rail_open {
-            if self.modify_rail_floating {
-                self.rail_floating(ctx, "MODIFY", false, side, strip, line, muted);
-            } else {
-                egui::SidePanel::left("cmd_rail_modify").exact_width(46.0)
-                    .frame(frame).show(ctx, |ui| {
-                        let (collapse, dr) = rail_strip(ui, "MODIFY", strip, line, muted);
-                        if collapse { self.modify_rail_open = false; }
-                        if dr.drag_started() {
-                            let pp = dr.interact_pointer_pos().unwrap_or(dr.rect.center());
-                            self.modify_rail_pos = pp - egui::vec2(23.0, 12.0);
-                            self.modify_rail_floating = true;
-                        }
-                        self.rail_inner(ui, false);
-                        pp_cap_ui(ui, "MODIFY rail (docked)");
-                    });
-            }
+            let cols = cols_for(self.modify_items.len());
+            let w = width_for(cols);
+            let cfg = crate::dock::DockConfig {
+                id: "rail_modify", title: "", badge: None,
+                dock_region: crate::dock::DockRegion::Left,
+                size: w, min: w, max: w, resizable: false,
+                flush_body: true, float_w: w, float_max_h_frac: 0.92,
+            };
+            let mut state = self.modify_rail_dock_state;
+            let mut open = self.modify_rail_open;
+            crate::dock::HOST.show(ctx, &cfg, &mut state, &mut open, |ui, _cap| {
+                self.rail_inner(ui, false, cols);
+                pp_cap_ui(ui, "MODIFY rail");
+            });
+            self.modify_rail_dock_state = state;
+            self.modify_rail_open = open;
         }
-        // Reopen handles for collapsed rails.
+        // Reopen handles for collapsed (closed) rails.
         if !self.draw_rail_open || !self.modify_rail_open {
+            let strip = egui::Color32::from_rgb(0x0d, 0x14, 0x1b);
+            let line  = PP_BORDER;
             egui::SidePanel::left("cmd_rail_reopen").exact_width(18.0)
                 .frame(egui::Frame::none().fill(strip).stroke(egui::Stroke::new(1.0, line)))
                 .show(ctx, |ui| {
                     ui.add_space(8.0);
+                    let dock_left =
+                        crate::dock::DockState::Docked(crate::dock::DockRegion::Left);
                     if !self.draw_rail_open
                         && ui.small_button("D").on_hover_text("Show Draw rail").clicked() {
                         self.draw_rail_open = true;
-                        self.draw_rail_floating = false;
+                        self.draw_rail_dock_state = dock_left;
                     }
                     if !self.modify_rail_open
                         && ui.small_button("M").on_hover_text("Show Modify rail").clicked() {
                         self.modify_rail_open = true;
-                        self.modify_rail_floating = false;
+                        self.modify_rail_dock_state = dock_left;
                     }
                 });
         }
@@ -11053,42 +11329,82 @@ impl CadApp {
         let n = targets.len();
         let uniform = self.targets_uniform_tag(targets);
 
-        // ---- Identity line -------------------------------------------
-        if n == 1 {
-            let idx = targets[0];
-            let handle = self.doc.dobjects.get(idx).map(|d| d.handle).unwrap_or(0);
-            ui.monospace(format!("#{}   handle 0x{:X}", idx, handle));
-        } else {
-            ui.monospace(self.props_kind_breakdown(targets));
-        }
-        ui.add_space(4.0);
-
-        // ---- General (common Style) ----------------------------------
-        pp_section(ui, "pp_sec_general", "GENERAL", true, |ui| {
+        // ---- GENERAL (common Style) ----------------------------------
+        pp_section(ui, "pp_sec_general", "GENERAL", true, false, |ui| {
             self.render_props_general(ui, targets, query);
         });
 
-        // ---- Type-specific (homogeneous only) ------------------------
+        // ---- GEOMETRY (per-type coordinate pairs + read-only derived) -
+        if n == 1 {
+            pp_section(ui, "pp_sec_geometry", "GEOMETRY", true, true, |ui| {
+                self.render_props_geometry(ui, targets[0]);
+            });
+        } else if uniform.is_none() {
+            ui.add_space(2.0);
+            ui.colored_label(crate::theme::color::TEXT_MUTED,
+                "Mixed types — only general properties apply.");
+            ui.add_space(4.0);
+        }
+
+        // ---- Type-specific extras (hatch fill, etc.) -----------------
         if let Some(tag) = uniform {
-            if matches!(tag, 0 | 5 | 6 | 7 | 9 | 10 | 11 | 12) {
-                let title = if tag == 7 { "FILL / HATCH" } else { "TYPE PROPERTIES" };
-                pp_section(ui, "pp_sec_type", title, true, |ui| {
+            if matches!(tag, 7) {
+                pp_section(ui, "pp_sec_hatch", "HATCH", false, true, |ui| {
                     self.render_props_type_specific(ui, targets, tag);
                 });
             }
-        } else {
-            ui.add_space(4.0);
-            ui.colored_label(egui::Color32::from_rgb(150, 165, 185),
-                "Mixed types — only general properties apply.");
         }
 
-        // ---- Geometry (read-only; coordinates edited via grips) ------
+        // ---- MISC (handle / index) -----------------------------------
         if n == 1 {
-            pp_section(ui, "pp_sec_geometry", "GEOMETRY", false, |ui| {
-                let desc = describe(&self.doc.dobjects[targets[0]].geom);
-                ui.monospace(desc);
-                ui.small("Coordinates are edited on-canvas with grips, not here.");
+            pp_section(ui, "pp_sec_misc", "MISC", false, true, |ui| {
+                let idx = targets[0];
+                let handle = self.doc.dobjects.get(idx).map(|d| d.handle).unwrap_or(0);
+                pp_kv(ui, "Handle", &format!("0x{:X}", handle));
+                pp_kv(ui, "Index", &format!("#{}", idx));
             });
+        }
+    }
+
+    /// GEOMETRY section — per-type coordinate pairs (editable) + read-only
+    /// derived values (Length/Angle/Area), laid out per the finalized design.
+    fn render_props_geometry(&mut self, ui: &mut egui::Ui, idx: usize) {
+        let geom = match self.doc.dobjects.get(idx) { Some(d) => d.geom.clone(), None => return };
+        let targets = [idx];
+        match geom {
+            Geom::Line(l) => {
+                pp_pair_headers(ui, "Start", "End");
+                let (mut ax, mut bx) = (l.a.x, l.b.x);
+                let (cx, rx) = pp_pair_row(ui, "X", &mut ax, &mut bx);
+                for r in &rx { self.props_gesture_snapshot(r); }
+                if cx { self.props_apply(&targets, false, |d| {
+                    if let Geom::Line(l) = &mut d.geom { l.a.x = ax; l.b.x = bx; } }); }
+                let (mut ay, mut by) = (l.a.y, l.b.y);
+                let (cy, ry) = pp_pair_row(ui, "Y", &mut ay, &mut by);
+                for r in &ry { self.props_gesture_snapshot(r); }
+                if cy { self.props_apply(&targets, false, |d| {
+                    if let Geom::Line(l) = &mut d.geom { l.a.y = ay; l.b.y = by; } }); }
+                pp_kv(ui, "Length", &format!("{:.2}", (l.b - l.a).len()));
+                pp_kv(ui, "Angle", &format!("{:.2}°", (l.b - l.a).angle().to_degrees()));
+            }
+            Geom::Circle(c) => {
+                pp_pair_headers(ui, "X", "Y");
+                let (mut cx, mut cy) = (c.center.x, c.center.y);
+                let (cc, rr) = pp_pair_row(ui, "Center", &mut cx, &mut cy);
+                for r in &rr { self.props_gesture_snapshot(r); }
+                if cc { self.props_apply(&targets, false, |d| {
+                    if let Geom::Circle(c) = &mut d.geom { c.center.x = cx; c.center.y = cy; } }); }
+                let mut r = c.radius;
+                let (cr, rp) = pp_num_row(ui, "Radius", &mut r);
+                self.props_gesture_snapshot(&rp);
+                if cr { self.props_apply(&targets, false, |d| {
+                    if let Geom::Circle(c) = &mut d.geom { c.radius = r.max(0.0); } }); }
+                pp_kv(ui, "Area", &format!("{:.2}", std::f64::consts::PI * c.radius * c.radius));
+            }
+            other => {
+                ui.add_space(2.0);
+                ui.monospace(describe(&other));
+            }
         }
     }
 
@@ -11151,13 +11467,14 @@ impl CadApp {
             pp_row(ui, "Layer", |ui, w| {
                 let (rect, resp) = pp_box(ui, w, true);
                 let p = ui.painter_at(rect);
-                let sw = egui::Rect::from_center_size(
-                    egui::pos2(rect.left() + 13.0, rect.center().y), egui::vec2(13.0, 13.0));
-                p.rect_filled(sw, egui::Rounding::ZERO, lcol);
-                p.text(egui::pos2(sw.right() + 8.0, rect.center().y),
-                    egui::Align2::LEFT_CENTER, &name, egui::FontId::proportional(13.0), PP_TEXT);
-                p.text(egui::pos2(rect.right() - 11.0, rect.center().y),
-                    egui::Align2::CENTER_CENTER, "▾", egui::FontId::proportional(12.0), PP_LABEL);
+                let sw = egui::Rect::from_min_size(
+                    egui::pos2(rect.left() + 8.0, rect.center().y - 6.5), egui::vec2(13.0, 13.0));
+                p.rect_filled(sw, egui::Rounding::same(crate::theme::radius::XS), lcol);
+                pp_capture(ui, &format!("Layer · swatch  size=13 radius=2 color={}", pp_hex(lcol)), sw);
+                let tr = p.text(egui::pos2(sw.right() + 9.0, rect.center().y),
+                    egui::Align2::LEFT_CENTER, &name, crate::theme::typ::body(), PP_TEXT);
+                pp_arrow(&p, rect);
+                pp_cap_field(ui, "Layer", rect, tr, &name, PP_TEXT, 13.0, true);
                 let pid = ui.make_persistent_id("pp_layer_popup");
                 if resp.clicked() { ui.memory_mut(|m| m.toggle_popup(pid)); }
                 egui::popup_below_widget(ui, pid, &resp,
@@ -11193,17 +11510,16 @@ impl CadApp {
             pp_row(ui, "Color", |ui, w| {
                 let (rect, resp) = pp_box(ui, w, true);
                 let p = ui.painter_at(rect);
-                let sw = egui::Rect::from_center_size(
-                    egui::pos2(rect.left() + 13.0, rect.center().y), egui::vec2(13.0, 13.0));
-                p.rect_filled(sw, egui::Rounding::ZERO, c32);
-                let s = egui::Stroke::new(1.0, PP_BORDER);
-                p.line_segment([sw.left_top(), sw.right_top()], s);
-                p.line_segment([sw.left_bottom(), sw.right_bottom()], s);
-                p.line_segment([sw.left_top(), sw.left_bottom()], s);
-                p.line_segment([sw.right_top(), sw.right_bottom()], s);
+                let sw = egui::Rect::from_min_size(
+                    egui::pos2(rect.left() + 8.0, rect.center().y - 6.5), egui::vec2(13.0, 13.0));
+                p.rect(sw, egui::Rounding::same(crate::theme::radius::XS), c32,
+                    egui::Stroke::new(1.0, PP_BORDER));
+                pp_capture(ui, &format!("Color · swatch  size=13 radius=2 color={}", pp_hex(c32)), sw);
                 let col = if italic { PP_MUTED } else { PP_TEXT };
-                p.text(egui::pos2(sw.right() + 8.0, rect.center().y),
-                    egui::Align2::LEFT_CENTER, &label, egui::FontId::proportional(13.0), col);
+                let tr = p.text(egui::pos2(sw.right() + 9.0, rect.center().y),
+                    egui::Align2::LEFT_CENTER, &label, crate::theme::typ::body(), col);
+                pp_arrow(&p, rect);
+                pp_cap_field(ui, "Color", rect, tr, &label, col, 13.0, true);
                 let resp = resp.on_hover_text("Click to choose a colour (ACI / TrueColor)");
                 if resp.clicked() { open_wheel = true; }
             });
@@ -11223,21 +11539,29 @@ impl CadApp {
             };
             let solid = matches!(shared_lt, Some(id)
                 if self.doc.linetypes.get(id).map(|l| l.pattern.is_empty()).unwrap_or(true));
+            // Abbreviated field name (+ full name for the hover tooltip).
+            let (full, abbr) = match shared_lt {
+                Some(_) => (name.clone(), abbrev_linetype(&name)),
+                None    => ("Mixed".to_string(), "Mixed".to_string()),
+            };
             let lts: Vec<(u32, String)> = (0..self.doc.linetypes.len() as u32)
                 .filter_map(|id| self.doc.linetypes.get(id).map(|l| (id, l.name.clone())))
                 .collect();
             let mut pick: Option<u32> = None;
             pp_row(ui, "Line Type", |ui, w| {
                 let (rect, resp) = pp_box(ui, w, true);
+                let resp = resp.on_hover_text(full.as_str());
                 let p = ui.painter_at(rect);
-                p.text(egui::pos2(rect.left() + 8.0, rect.center().y),
-                    egui::Align2::LEFT_CENTER, &name, egui::FontId::proportional(13.0), PP_TEXT);
                 let y = rect.center().y;
-                let (x0, x1) = (rect.center().x + 6.0, rect.right() - 20.0);
-                let s = egui::Stroke::new(1.4, PP_LABEL);
+                // Preview FIRST: dash/solid stroke of the shared length L, then
+                // 9px, then the abbreviated name (INSPECTOR_DESIGN_MENTOR §5).
+                let x0 = rect.left() + crate::theme::space::INPUT_PAD;
+                let l  = pp_preview_len(rect.width());
+                let s  = egui::Stroke::new(1.5, PP_TEXT);
                 if solid {
-                    p.line_segment([egui::pos2(x0, y), egui::pos2(x1, y)], s);
+                    p.line_segment([egui::pos2(x0, y), egui::pos2(x0 + l, y)], s);
                 } else {
+                    let x1 = x0 + l;
                     let mut x = x0;
                     while x < x1 {
                         let e = (x + 7.0).min(x1);
@@ -11245,8 +11569,11 @@ impl CadApp {
                         x += 11.0;
                     }
                 }
-                p.text(egui::pos2(rect.right() - 11.0, y),
-                    egui::Align2::CENTER_CENTER, "▾", egui::FontId::proportional(12.0), PP_LABEL);
+                let name_x = x0 + l + 9.0;
+                let tr = p.text(egui::pos2(name_x, y),
+                    egui::Align2::LEFT_CENTER, &abbr, crate::theme::typ::body(), PP_TEXT);
+                pp_arrow(&p, rect);
+                pp_cap_field(ui, "Line Type", rect, tr, &abbr, PP_TEXT, 13.0, true);
                 let pid = ui.make_persistent_id("pp_lt_popup");
                 if resp.clicked() { ui.memory_mut(|m| m.toggle_popup(pid)); }
                 egui::popup_below_widget(ui, pid, &resp,
@@ -11267,10 +11594,18 @@ impl CadApp {
             let shared_sc = self.shared_style(targets, |s| s.linetype_scale);
             let buf_id = egui::Id::new("pp_ltscale_buf");
             pp_row(ui, "Lt Scale", |ui, w| {
+                // Painted box + a FRAMELESS editor placed centered inside it, so
+                // the number is vertically centered (a plain add_sized TextEdit
+                // top-aligns its text in the 24px box — the "1.000 too high" bug).
+                let (rect, _) = pp_box(ui, w, false);
+                let disp = shared_sc.map(|v| format!("{:.3}", v)).unwrap_or_default();
                 let mut buf = ui.data_mut(|d| d.get_temp::<String>(buf_id))
-                    .unwrap_or_else(|| shared_sc.map(|v| format!("{:.3}", v)).unwrap_or_default());
-                let r = ui.add_sized([w, PP_ROW_H],
-                    egui::TextEdit::singleline(&mut buf).hint_text("≠"));
+                    .unwrap_or_else(|| disp.clone());
+                let inner = egui::Rect::from_min_size(
+                    egui::pos2(rect.left() + 8.0, rect.center().y - 8.0),
+                    egui::vec2((w - 16.0).max(10.0), 16.0));
+                let r = ui.put(inner, egui::TextEdit::singleline(&mut buf)
+                    .frame(false).hint_text("≠"));
                 self.props_gesture_snapshot(&r);
                 if r.changed() {
                     if let Ok(v) = buf.trim().parse::<f32>() {
@@ -11278,10 +11613,9 @@ impl CadApp {
                             d.style.linetype_scale = v.clamp(0.01, 1000.0));
                     }
                 }
-                if !r.has_focus() {
-                    buf = shared_sc.map(|v| format!("{:.3}", v)).unwrap_or_default();
-                }
+                if !r.has_focus() { buf = disp.clone(); }
                 ui.data_mut(|d| d.insert_temp(buf_id, buf));
+                pp_cap_field(ui, "Lt Scale", rect, inner, &disp, PP_TEXT, 13.0, false);
             });
         }
 
@@ -11299,10 +11633,25 @@ impl CadApp {
             pp_row(ui, "Line Weight", |ui, w| {
                 let (rect, resp) = pp_box(ui, w, true);
                 let p = ui.painter_at(rect);
-                p.text(egui::pos2(rect.left() + 8.0, rect.center().y),
-                    egui::Align2::LEFT_CENTER, &lw_text, egui::FontId::proportional(13.0), PP_TEXT);
-                p.text(egui::pos2(rect.right() - 11.0, rect.center().y),
-                    egui::Align2::CENTER_CENTER, "▾", egui::FontId::proportional(12.0), PP_LABEL);
+                let y = rect.center().y;
+                // Thickness bar FIRST (same length L as the linetype dash so they
+                // stay matched); height encodes the weight, capped ~4px. Then the
+                // value in Mono 12 (INSPECTOR_DESIGN_MENTOR §5).
+                let x0 = rect.left() + crate::theme::space::INPUT_PAD;
+                let l  = pp_preview_len(rect.width());
+                let h  = match shared_lw {
+                    Some(Lineweight::Custom(mm)) => (mm * 4.0).clamp(1.0, 4.0),
+                    _ => 1.0,
+                };
+                p.rect_filled(
+                    egui::Rect::from_min_max(egui::pos2(x0, y - h / 2.0),
+                                             egui::pos2(x0 + l, y + h / 2.0)),
+                    0.0, PP_TEXT);
+                let vx = x0 + l + 9.0;
+                let tr = p.text(egui::pos2(vx, y),
+                    egui::Align2::LEFT_CENTER, &lw_text, crate::theme::typ::data_value(), PP_TEXT);
+                pp_arrow(&p, rect);
+                pp_cap_field(ui, "Line Weight", rect, tr, &lw_text, PP_TEXT, 12.0, true);
                 let pid = ui.make_persistent_id("pp_lw_popup");
                 if resp.clicked() { ui.memory_mut(|m| m.toggle_popup(pid)); }
                 egui::popup_below_widget(ui, pid, &resp,
@@ -11320,18 +11669,49 @@ impl CadApp {
             if let Some(v) = pick { self.props_apply(targets, true, |d| d.style.lineweight = v); }
         }
 
-        // ---- Visible (click toggles) ----
+        // ---- Visible (16×16 checkbox — INSPECTOR_DESIGN_MENTOR §5) ----
         if show("Visible") {
             let shared_vis = self.shared_style(targets, |s| s.visible);
-            let on = matches!(shared_vis, Some(true) | None);
-            let txt = match shared_vis { Some(true) => "shown", Some(false) => "hidden", None => "(varies)" };
+            let on    = matches!(shared_vis, Some(true));
+            let mixed = shared_vis.is_none();
             let mut toggle = false;
             pp_row(ui, "Visible", |ui, w| {
-                let (rect, resp) = pp_box(ui, w, true);
-                let p = ui.painter_at(rect);
-                p.text(egui::pos2(rect.left() + 8.0, rect.center().y),
-                    egui::Align2::LEFT_CENTER, txt, egui::FontId::proportional(13.0),
-                    if on { PP_TEXT } else { PP_MUTED });
+                // 16×16 box at the value start; the rest of the row is empty.
+                let (cell, resp) =
+                    ui.allocate_exact_size(egui::vec2(w, PP_ROW_H), egui::Sense::click());
+                let sz = 16.0;
+                let bx = egui::Rect::from_min_size(
+                    egui::pos2(cell.left(), cell.center().y - sz / 2.0),
+                    egui::vec2(sz, sz));
+                let p = ui.painter_at(cell);
+                let r4 = egui::Rounding::same(crate::theme::radius::SM);
+                let on_acc = crate::theme::color::ON_ACCENT;
+                if on || mixed {
+                    p.rect(bx, r4, PP_ACCENT, egui::Stroke::new(1.0, PP_ACCENT));
+                    if on {
+                        // check glyph in on-accent
+                        let c = bx.center();
+                        p.line_segment(
+                            [egui::pos2(bx.left() + 3.5, c.y + 0.5),
+                             egui::pos2(bx.left() + 6.5, c.y + 3.5)],
+                            egui::Stroke::new(1.6, on_acc));
+                        p.line_segment(
+                            [egui::pos2(bx.left() + 6.5, c.y + 3.5),
+                             egui::pos2(bx.right() - 3.0, c.y - 3.5)],
+                            egui::Stroke::new(1.6, on_acc));
+                    } else {
+                        // indeterminate (Mixed): a horizontal dash in on-accent
+                        let c = bx.center();
+                        p.line_segment(
+                            [egui::pos2(bx.left() + 3.5, c.y), egui::pos2(bx.right() - 3.5, c.y)],
+                            egui::Stroke::new(2.0, on_acc));
+                    }
+                } else {
+                    let edge = if resp.hovered() { PP_ACCENT } else { PP_BORDER };
+                    p.rect(bx, r4, PP_BG_LO, egui::Stroke::new(1.0, edge));
+                }
+                pp_capture(ui, &format!("Visible · checkbox 16x16 radius=4 state={}",
+                    if on { "on" } else if mixed { "mixed" } else { "off" }), bx);
                 if resp.clicked() { toggle = true; }
             });
             if toggle {
@@ -11363,7 +11743,7 @@ impl CadApp {
                 let (rect, _) = pp_box(ui, half, false);
                 ui.painter_at(rect).text(egui::pos2(rect.left() + 8.0, rect.center().y),
                     egui::Align2::LEFT_CENTER, "various",
-                    egui::FontId::proportional(13.0), PP_MUTED);
+                    crate::theme::typ::body(), PP_MUTED);
                 pp_capture(ui, name, rect);
             };
             ui.horizontal(|ui| {
@@ -12155,7 +12535,7 @@ impl CadApp {
             fp.doc = Some(pdoc);
         } else {
             painter.text(prect.center(), egui::Align2::CENTER_CENTER,
-                "no preview", egui::FontId::monospace(11.0),
+                "no preview", crate::theme::typ::data_code(),
                 egui::Color32::from_gray(140));
         }
         self.file_preview = Some(fp);
@@ -13012,282 +13392,266 @@ impl CadApp {
         // AND preselect the file name.
         let mut pending_filename: Option<String> = None;
 
-        // ---- list the current directory (folders + filtered files) -------
-        let mut entries: Vec<EntryInfo> = Vec::new();
+        // List the current directory (dirs + files matching the active type).
+        let mut dirs: Vec<String> = Vec::new();
+        let mut files: Vec<String> = Vec::new();
         match std::fs::read_dir(&dlg.dir) {
             Ok(rd) => {
                 for e in rd.flatten() {
                     let name = e.file_name().to_string_lossy().to_string();
                     if name.starts_with('.') { continue; }   // hide dotfiles
-                    let md = e.metadata().ok();
-                    let is_dir = md.as_ref().map(|m| m.is_dir()).unwrap_or(false);
-                    if !is_dir {
+                    // Hide Windows hidden/system entries ($RECYCLE.BIN, System
+                    // Volume Information, …) so the list matches Explorer.
+                    #[cfg(windows)]
+                    {
+                        use std::os::windows::fs::MetadataExt;
+                        const HIDDEN: u32 = 0x2;
+                        const SYSTEM: u32 = 0x4;
+                        if let Ok(md) = e.metadata() {
+                            if md.file_attributes() & (HIDDEN | SYSTEM) != 0 { continue; }
+                        }
+                    }
+                    let is_dir = e.file_type().map(|t| t.is_dir()).unwrap_or(false);
+                    if is_dir {
+                        dirs.push(name);
+                    } else {
                         let l = name.to_ascii_lowercase();
+                        // Import modes list image files; Open/Save list by the
+                        // Type/Format toggle (.dxf / .rsm).
                         let keep = if matches!(dlg.mode,
                             FileDialogMode::ImportImage | FileDialogMode::ImportRaster) {
-                            l.ends_with(".png") || l.ends_with(".jpg")
-                                || l.ends_with(".jpeg") || l.ends_with(".bmp")
-                                || l.ends_with(".tif") || l.ends_with(".tiff")
-                        } else if dlg.mode == FileDialogMode::Open {
-                            // .dwg opens via the external converter (→ DXF).
-                            l.ends_with(".dxf") || l.ends_with(".rsm") || l.ends_with(".dwg")
+                            l.ends_with(".png") || l.ends_with(".jpg") || l.ends_with(".jpeg")
+                                || l.ends_with(".bmp") || l.ends_with(".tif") || l.ends_with(".tiff")
                         } else {
-                            l.ends_with(".dxf") || l.ends_with(".rsm")
+                            l.ends_with(&dlg.ext)
                         };
-                        if !keep { continue; }
+                        if keep { files.push(name); }
                     }
-                    let len = md.as_ref().map(|m| m.len()).unwrap_or(0);
-                    let modified = md.as_ref().and_then(|m| m.modified().ok())
-                        .map(fmt_mtime).unwrap_or_default();
-                    entries.push(EntryInfo { name, is_dir, len, modified });
                 }
-                // Folders first, then case-insensitive by name (GIMP order).
-                entries.sort_by(|a, b| b.is_dir.cmp(&a.is_dir)
-                    .then(a.name.to_lowercase().cmp(&b.name.to_lowercase())));
+                dirs.sort_unstable();
+                files.sort_unstable();
             }
             Err(e) => dlg.error = Some(format!("cannot read directory: {}", e)),
         }
 
         let title = match dlg.mode {
-            FileDialogMode::Open         => "Open  ·  .dxf / .rsm / .dwg",
-            FileDialogMode::Save         => "Save As",
+            FileDialogMode::Open => "Open  .dxf / .rsm",
+            FileDialogMode::Save => "Save As",
             FileDialogMode::ImportImage  => "Open Image  ·  raster → vector",
             FileDialogMode::ImportRaster => "Open Image  ·  raster underlay",
         };
-
-        // Rebuild the preview ONLY when the selection changes — build_file_preview
-        // does disk I/O + a texture upload, not something to run every frame.
-        let sel_path = {
-            let n = dlg.filename.trim();
-            if n.is_empty() { None } else { Some(dlg.dir.join(n)) }
-        };
-        if sel_path != dlg.preview_path {
-            dlg.preview = match &sel_path {
-                Some(p) if p.is_file() => build_file_preview(ctx, p),
-                _ => PreviewState::None,
-            };
-            dlg.preview_path = sel_path;
-        }
-        // Bytes-on-disk of the current selection (for the preview metadata line).
-        let sel_bytes: Option<u64> = entries.iter()
-            .find(|en| !en.is_dir && en.name.eq_ignore_ascii_case(dlg.filename.trim()))
-            .map(|en| en.len);
-
+        // Cap the window to the screen so the bottom controls (Type / File /
+        // Open / Cancel) are never pushed off-screen.
+        let screen = ctx.screen_rect();
+        let max_h = (screen.height() - 80.0).max(320.0);
+        let max_w = (screen.width()  - 80.0).max(420.0);
         egui::Window::new(title)
             .id(egui::Id::new("file_dialog"))
             .open(&mut open)
             .resizable(true)
             .collapsible(false)
-            .default_size(egui::vec2(940.0, 560.0))
-            .min_width(720.0)
-            .default_pos(egui::pos2(140.0, 60.0))
+            .default_size(egui::vec2(680.0_f32.min(max_w), 480.0_f32.min(max_h)))
+            .max_height(max_h)
+            .max_width(max_w)
+            .default_pos(egui::pos2(160.0, 60.0))
             .show(ctx, |ui| {
-                // ---- breadcrumb path bar (Up + clickable components) ------
-                ui.horizontal(|ui| {
-                    if ui.button("⬅ Up").clicked() {
-                        navigate = dlg.dir.parent().map(|p| p.to_path_buf());
-                    }
-                    ui.separator();
-                    let mut acc = std::path::PathBuf::new();
-                    for comp in dlg.dir.iter() {
-                        acc.push(comp);
-                        let txt = comp.to_string_lossy();
-                        let label = if txt == "/" { "/".to_string() } else { txt.to_string() };
-                        if ui.button(label).clicked() { navigate = Some(acc.clone()); }
-                    }
-                });
-                ui.separator();
+                // Layout = pinned TOP (path bar) + pinned BOTTOM (type/file/
+                // buttons) + filling CENTER (list + preview). Panels keep the
+                // footer always visible and give the center a BOUNDED height
+                // that tracks the window's (user-resized) size — so the window
+                // fits the screen and its height is freely adjustable.
 
-                // Three fixed-size panes: Places | file list | preview. Fixed
-                // sizing (allocate_ui_with_layout) avoids the layout-feedback loop
-                // that set_min_width + auto_shrink-false once caused (full-screen
-                // grow → crash); top_down keeps the lists from flowing sideways.
-                let body_h = (ui.available_height() - 70.0).max(240.0);
-                ui.horizontal_top(|ui| {
-                    // ---- PLACES sidebar -----------------------------------
-                    ui.allocate_ui_with_layout(egui::vec2(150.0, body_h),
-                        egui::Layout::top_down(egui::Align::Min), |ui| {
-                        ui.label(egui::RichText::new("Places").strong());
-                        ui.add_space(2.0);
-                        egui::ScrollArea::vertical().id_salt("places")
-                            .auto_shrink([false, false]).show(ui, |ui| {
-                            for (label, path) in user_places() {
-                                let here = dlg.dir == path;
-                                if ui.selectable_label(here, label).clicked() {
-                                    navigate = Some(path);
-                                }
-                            }
-                            // Project bookmark (jump straight to the workspace).
-                            let ws = std::path::PathBuf::from("/home/HSI/workspace");
-                            if ws.is_dir() {
-                                ui.separator();
-                                if ui.selectable_label(dlg.dir == ws, "📌 workspace").clicked() {
-                                    navigate = Some(ws);
+                // ---- TOP: path bar ------------------------------------------
+                egui::TopBottomPanel::top("file_dialog_header")
+                    .resizable(false)
+                    .show_inside(ui, |ui| {
+                        ui.add_space(3.0);
+                        ui.horizontal(|ui| {
+                            // Drive picker — click a drive root to jump there.
+                            let cur_drive: String = {
+                                #[cfg(windows)]
+                                { dlg.dir.to_string_lossy().chars().take(2).collect() }
+                                #[cfg(not(windows))]
+                                { "/".to_string() }
+                            };
+                            egui::ComboBox::from_id_source("file_dialog_drive")
+                                .selected_text(cur_drive)
+                                .width(52.0)
+                                .show_ui(ui, |ui| {
+                                    for root in list_drive_roots() {
+                                        let label = root.to_string_lossy().to_string();
+                                        if ui.selectable_label(false, &label).clicked() {
+                                            navigate = Some(root);
+                                        }
+                                    }
+                                });
+                            ui.label("Path");
+                            let go = ui.button("Go").clicked();
+                            let resp = ui.add_sized(
+                                [ui.available_width().max(80.0),
+                                 ui.spacing().interact_size.y],
+                                egui::TextEdit::singleline(&mut dlg.path_buf)
+                                    .hint_text("type or paste a path, then Enter"));
+                            let enter = resp.lost_focus()
+                                && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                            if enter || go {
+                                let p = std::path::PathBuf::from(dlg.path_buf.trim());
+                                if p.is_dir() {
+                                    navigate = Some(p);
+                                } else if p.is_file() {
+                                    if let Some(parent) = p.parent() {
+                                        navigate = Some(parent.to_path_buf());
+                                    }
+                                    pending_filename = p.file_name()
+                                        .map(|n| n.to_string_lossy().to_string());
+                                } else {
+                                    dlg.error = Some(format!("not found: {}", dlg.path_buf.trim()));
                                 }
                             }
                         });
+                        ui.add_space(3.0);
                     });
-                    ui.separator();
 
-                    // ---- FILE LIST  (Name | Size | Type | Modified) -------
-                    ui.allocate_ui_with_layout(egui::vec2(430.0, body_h),
-                        egui::Layout::top_down(egui::Align::Min), |ui| {
-                        egui::ScrollArea::vertical().id_salt("file_list")
-                            .auto_shrink([false, false]).show(ui, |ui| {
-                            egui::Grid::new("file_grid").num_columns(4)
-                                .striped(true).spacing(egui::vec2(14.0, 3.0))
-                                .show(ui, |ui| {
-                                    ui.label(egui::RichText::new("Name").strong());
-                                    ui.label(egui::RichText::new("Size").strong());
-                                    ui.label(egui::RichText::new("Type").strong());
-                                    ui.label(egui::RichText::new("Modified").strong());
-                                    ui.end_row();
-                                    for en in &entries {
-                                        let icon = if en.is_dir { "📁" } else { "📄" };
-                                        // Truncate long names so rows stay one line.
-                                        let disp = if en.name.chars().count() > 34 {
-                                            let s: String = en.name.chars().take(31).collect();
-                                            format!("{}…", s)
-                                        } else { en.name.clone() };
-                                        let sel = !en.is_dir
-                                            && dlg.filename.eq_ignore_ascii_case(&en.name);
-                                        let resp = ui.selectable_label(
-                                            sel, format!("{} {}", icon, disp));
-                                        ui.label(if en.is_dir { String::new() }
-                                                 else { human_size(en.len) });
-                                        ui.label(file_kind_label(&en.name, en.is_dir));
-                                        ui.label(en.modified.as_str());
-                                        ui.end_row();
-                                        if en.is_dir {
-                                            if resp.clicked() || resp.double_clicked() {
-                                                navigate = Some(dlg.dir.join(&en.name));
+                // ---- BOTTOM: type/format + filename + action buttons --------
+                egui::TopBottomPanel::bottom("file_dialog_footer")
+                    .resizable(false)
+                    .show_inside(ui, |ui| {
+                        ui.add_space(3.0);
+                        // Format/type toggle is only meaningful for the
+                        // drawing Open/Save modes (image import filters by
+                        // image extensions, handled in the file list).
+                        let is_import = matches!(dlg.mode,
+                            FileDialogMode::ImportImage | FileDialogMode::ImportRaster);
+                        if !is_import {
+                            ui.horizontal(|ui| {
+                                ui.label(match dlg.mode {
+                                    FileDialogMode::Save => "Format",
+                                    _ => "Type  ",
+                                });
+                                let before = dlg.ext.clone();
+                                ui.selectable_value(&mut dlg.ext, ".dxf".to_string(), "DXF (*.dxf)");
+                                ui.selectable_value(&mut dlg.ext, ".rsm".to_string(), "Native (*.rsm)");
+                                if dlg.mode == FileDialogMode::Open && dlg.ext != before
+                                    && !dlg.filename.to_ascii_lowercase().ends_with(&dlg.ext)
+                                {
+                                    dlg.filename.clear();
+                                }
+                            });
+                        }
+                        ui.horizontal(|ui| {
+                            ui.label("File");
+                            ui.add(egui::TextEdit::singleline(&mut dlg.filename)
+                                .desired_width(260.0)
+                                .hint_text(match dlg.mode {
+                                    FileDialogMode::Open => "pick a file above",
+                                    FileDialogMode::Save => "drawing name",
+                                    FileDialogMode::ImportImage
+                                    | FileDialogMode::ImportRaster => "pick an image above",
+                                }));
+                        });
+                        if let Some(err) = &dlg.error {
+                            ui.colored_label(egui::Color32::from_rgb(240, 120, 120), err);
+                        }
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui.button("Cancel").clicked() { do_cancel = true; }
+                                let label = match dlg.mode {
+                                    FileDialogMode::Open         => "Open",
+                                    FileDialogMode::Save         => "Save",
+                                    FileDialogMode::ImportImage  => "Open",
+                                    FileDialogMode::ImportRaster => "Place",
+                                };
+                                if ui.button(label).clicked() { do_confirm = true; }
+                            });
+                        });
+                        ui.add_space(2.0);
+                    });
+
+                // ---- CENTER: file list (left) + preview (right) -------------
+                egui::CentralPanel::default().show_inside(ui, |ui| {
+                    let body_h = ui.available_height().max(80.0);
+                    let list_w = 280.0_f32;
+                    ui.horizontal_top(|ui| {
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(list_w, body_h),
+                            egui::Layout::top_down(egui::Align::Min),
+                            |ui| {
+                                egui::ScrollArea::vertical()
+                                    .auto_shrink([false, false])
+                                    .show(ui, |ui| {
+                                        // Up one level.
+                                        if dlg.dir.parent().is_some()
+                                            && ui.selectable_label(false, "📁 ..").clicked()
+                                        {
+                                            if let Some(p) = dlg.dir.parent() {
+                                                navigate = Some(p.to_path_buf());
                                             }
-                                        } else {
+                                        }
+                                        for d in &dirs {
+                                            if ui.selectable_label(false, format!("📁 {}", d)).clicked() {
+                                                navigate = Some(dlg.dir.join(d));
+                                            }
+                                        }
+                                        for f in &files {
+                                            let selected = dlg.filename.eq_ignore_ascii_case(f);
+                                            let resp = ui.selectable_label(
+                                                selected, format!("📄 {}", f));
                                             if resp.clicked() {
-                                                dlg.filename = en.name.clone();
-                                                let l = en.name.to_ascii_lowercase();
+                                                dlg.filename = f.clone();
+                                                let l = f.to_ascii_lowercase();
                                                 if l.ends_with(".rsm") { dlg.ext = ".rsm".into(); }
                                                 else if l.ends_with(".dxf") { dlg.ext = ".dxf".into(); }
                                             }
                                             if resp.double_clicked() {
-                                                dlg.filename = en.name.clone();
+                                                dlg.filename = f.clone();
                                                 do_confirm = true;
                                             }
                                         }
-                                    }
-                                });
-                            if entries.is_empty() { ui.weak("(no matching files)"); }
-                        });
-                    });
-                    ui.separator();
-
-                    // ---- PREVIEW pane (image/drawing + metadata) ----------
-                    ui.allocate_ui_with_layout(egui::vec2(300.0, body_h),
-                        egui::Layout::top_down(egui::Align::Min), |ui| {
-                        ui.label(egui::RichText::new("Preview").strong());
-                        ui.add_space(2.0);
-                        let (p_resp, painter) = ui.allocate_painter(
-                            egui::vec2(290.0, (body_h - 96.0).max(120.0)),
-                            egui::Sense::hover());
-                        let pr = p_resp.rect;
-                        painter.rect_filled(pr, 4.0, egui::Color32::from_rgb(16, 20, 26));
-                        painter.rect_stroke(pr, 4.0,
-                            egui::Stroke::new(1.0, egui::Color32::from_rgb(70, 80, 95)));
-                        let note = |painter: &egui::Painter, txt: &str, col: egui::Color32| {
-                            painter.text(pr.center(), egui::Align2::CENTER_CENTER, txt,
-                                egui::FontId::proportional(13.0), col);
-                        };
-                        let dim = egui::Color32::from_rgb(120, 130, 145);
-                        let mut meta: Vec<String> = Vec::new();   // lines under the box
-                        match &dlg.preview {
-                            PreviewState::None         => note(&painter, "select a file", dim),
-                            PreviewState::Unsupported  => note(&painter, "no preview for this type", dim),
-                            PreviewState::Error(e)     => note(&painter, e, egui::Color32::from_rgb(230, 120, 120)),
-                            PreviewState::Image { tex, w, h } => {
-                                let ts = tex.size_vec2();
-                                let s = ((pr.width() - 12.0) / ts.x)
-                                    .min((pr.height() - 12.0) / ts.y).min(1.0).max(0.01);
-                                let img_rect = egui::Rect::from_center_size(
-                                    pr.center(), egui::vec2(ts.x * s, ts.y * s));
-                                painter.image(tex.id(), img_rect,
-                                    egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-                                    egui::Color32::WHITE);
-                                meta.push(format!("{} × {} pixels", w, h));
-                            }
-                            PreviewState::Drawing { polys, count } => {
-                                let mut mn = Vec2::new(f64::INFINITY, f64::INFINITY);
-                                let mut mx = Vec2::new(f64::NEG_INFINITY, f64::NEG_INFINITY);
-                                for pl in polys { for p in pl {
-                                    mn.x = mn.x.min(p.x); mn.y = mn.y.min(p.y);
-                                    mx.x = mx.x.max(p.x); mx.y = mx.y.max(p.y);
-                                }}
-                                if mx.x >= mn.x && mx.y >= mn.y {
-                                    let sz = mx - mn;
-                                    let s = ((pr.width() as f64 - 16.0) / sz.x.max(1e-9))
-                                        .min((pr.height() as f64 - 16.0) / sz.y.max(1e-9));
-                                    let cw = (mn + mx) * 0.5;
-                                    let ctr = pr.center();
-                                    let w2s = |p: Vec2| egui::pos2(
-                                        ctr.x + ((p.x - cw.x) * s) as f32,
-                                        ctr.y - ((p.y - cw.y) * s) as f32);
-                                    let col = egui::Color32::from_rgb(150, 200, 235);
-                                    for pl in polys { if pl.len() >= 2 {
-                                        let pts: Vec<egui::Pos2> = pl.iter().map(|p| w2s(*p)).collect();
-                                        painter.add(egui::Shape::line(pts, egui::Stroke::new(1.0, col)));
-                                    }}
-                                } else { note(&painter, "(empty drawing)", dim); }
-                                meta.push(format!("{} objects", count));
-                            }
-                        }
-                        // metadata block (GIMP-style: name / size / dimensions)
-                        ui.add_space(6.0);
-                        let name = dlg.filename.trim();
-                        if !name.is_empty() {
-                            ui.label(egui::RichText::new(name).italics());
-                            if let Some(b) = sel_bytes {
-                                ui.label(egui::RichText::new(human_size(b)).weak());
-                            }
-                            for m in &meta { ui.label(egui::RichText::new(m).weak()); }
-                        }
-                    });
-                });
-
-                ui.separator();
-                // ---- filename + (Save) format + actions -------------------
-                ui.horizontal(|ui| {
-                    ui.label("File");
-                    ui.add(egui::TextEdit::singleline(&mut dlg.filename)
-                        .desired_width(360.0)
-                        .hint_text(match dlg.mode {
-                            FileDialogMode::Open => "pick a file above",
-                            FileDialogMode::Save => "drawing name",
-                            FileDialogMode::ImportImage | FileDialogMode::ImportRaster
-                                => "pick an image above",
-                        }));
-                    if dlg.mode == FileDialogMode::Save {
+                                        if dirs.is_empty() && files.is_empty() {
+                                            ui.weak(format!("(no folders or *{} files here)", dlg.ext));
+                                        }
+                                    });
+                            });
                         ui.separator();
-                        ui.label("Format");
-                        ui.selectable_value(&mut dlg.ext, ".dxf".to_string(), "DXF");
-                        ui.selectable_value(&mut dlg.ext, ".rsm".to_string(), "RSM");
-                    }
-                });
-                if let Some(err) = &dlg.error {
-                    ui.colored_label(egui::Color32::from_rgb(240, 120, 120), err);
-                }
-                ui.add_space(4.0);
-                ui.horizontal(|ui| {
-                    ui.with_layout(
-                        egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let label = match dlg.mode {
-                            FileDialogMode::Open         => "Open",
-                            FileDialogMode::Save         => "Save",
-                            FileDialogMode::ImportImage  => "Open",
-                            FileDialogMode::ImportRaster => "Place",
-                        };
-                        if ui.button(egui::RichText::new(label).strong()).clicked() {
-                            do_confirm = true;
-                        }
-                        if ui.button("Cancel").clicked() { do_cancel = true; }
+                        // Preview pane — fills the remaining width; the preview
+                        // box is squared to the available space.
+                        let prev_w = ui.available_width().max(120.0);
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(prev_w, body_h),
+                            egui::Layout::top_down(egui::Align::Min),
+                            |ui| {
+                                ui.label("Preview");
+                                let side = (prev_w - 6.0).min(body_h - 24.0).max(60.0);
+                                let (prect, _) = ui.allocate_exact_size(
+                                    egui::vec2(side, side), egui::Sense::hover());
+                                let sel = if dlg.filename.trim().is_empty() {
+                                    None
+                                } else {
+                                    let p = dlg.dir.join(dlg.filename.trim());
+                                    if p.is_file() { Some(p) } else { None }
+                                };
+                                match sel {
+                                    Some(p) => {
+                                        self.update_file_preview(&p);
+                                        self.render_file_preview(ui.painter(), prect);
+                                        if let Some(fp) = &self.file_preview {
+                                            ui.weak(&fp.info);
+                                        }
+                                    }
+                                    None => {
+                                        ui.painter().rect_filled(prect, 2.0,
+                                            egui::Color32::from_rgb(24, 28, 34));
+                                        ui.painter().rect_stroke(prect, 2.0,
+                                            egui::Stroke::new(1.0, egui::Color32::from_gray(70)));
+                                        ui.painter().text(prect.center(),
+                                            egui::Align2::CENTER_CENTER, "(select a file)",
+                                            crate::theme::typ::data_code(),
+                                            egui::Color32::from_gray(140));
+                                    }
+                                }
+                            });
                     });
                 });
             });
@@ -14124,7 +14488,7 @@ impl CadApp {
                                 pc.text(w2s(b) + egui::vec2(8.0, -8.0),
                                     egui::Align2::LEFT_BOTTOM,
                                     format!("{:.1}", (b - a0).len()),
-                                    egui::FontId::monospace(12.0), mcol);
+                                    crate::theme::typ::data_value(), mcol);
                             }
                         }
                         if gesturing && cresp.clicked() {
@@ -14754,7 +15118,7 @@ impl CadApp {
         self.gpu_dirty = true;
         self.index_dirty = true;
         self.history.push(format!(
-            "  ✔ block '{}' is now parametric — {} param(s). Insert it, then set values in Properties.",
+            "  ✔ block '{}' is now parametric — {} param(s). Insert it, then set values in the Inspector.",
             name, n));
     }
 
@@ -16874,7 +17238,7 @@ impl CadApp {
                             ui.label(egui::RichText::new(format!(
                                 "{} variables  ·  edits to Active/Planned vars persist to ~/.config/rust_cad/user_env.txt",
                                 crate::varreg::VARS.iter().filter(|v| v.section == self.settings_section).count()))
-                                .size(11.0).color(egui::Color32::from_rgb(140, 150, 165)));
+                                .font(crate::theme::typ::hint()).color(egui::Color32::from_rgb(140, 150, 165)));
                             ui.separator();
                             let sec = self.settings_section.clone();
                             egui::ScrollArea::vertical().id_salt("set_rows")
@@ -19368,7 +19732,7 @@ fn polar_angle_picker(ui: &mut egui::Ui, angle_deg: &mut f64, size: f32) -> egui
         egui::pos2(rect.center().x, rect.bottom() - 14.0),
         egui::Align2::CENTER_CENTER,
         format!("{:.1}°", *angle_deg),
-        egui::FontId::proportional(13.0),
+        crate::theme::typ::data_value(),
         egui::Color32::from_rgb(220, 230, 240));
     response
 }
@@ -20649,12 +21013,12 @@ fn rail_icon_btn(
     let (resp, painter) = ui.allocate_painter(egui::vec2(38.0, 32.0), egui::Sense::click_and_drag());
     let rect = resp.rect;
     if active {
-        // Teal accent (PP_ACCENT #00daf3) translucent fill + solid edge.
+        // Accent (PP_ACCENT #00E5FF) translucent fill + solid edge.
         painter.rect(rect, 4.0,
-            egui::Color32::from_rgba_unmultiplied(0x00, 0xda, 0xf3, 38),
+            egui::Color32::from_rgba_unmultiplied(0x00, 0xe5, 0xff, 38),
             egui::Stroke::new(1.0, PP_ACCENT));
     } else if resp.dragged() {
-        painter.rect_filled(rect, 4.0, egui::Color32::from_rgba_unmultiplied(0x00, 0xda, 0xf3, 28));
+        painter.rect_filled(rect, 4.0, egui::Color32::from_rgba_unmultiplied(0x00, 0xe5, 0xff, 28));
     } else if resp.hovered() {
         painter.rect_filled(rect, 4.0, egui::Color32::from_rgba_unmultiplied(255, 255, 255, 16));
     }
@@ -20663,42 +21027,6 @@ fn rail_icon_btn(
     paint(&painter, rect.center(), pen, ink);
     pp_capture(ui, &format!("rail icon · {}", tip.split("  ").next().unwrap_or(tip)), rect);
     resp.on_hover_text(tip)
-}
-
-/// Small painted ✕ (collapse) button — never depends on a font glyph.
-fn rail_xbtn(ui: &mut egui::Ui, col: egui::Color32) -> bool {
-    let (resp, p) = ui.allocate_painter(egui::vec2(14.0, 14.0), egui::Sense::click());
-    let r = resp.rect; let c = r.center(); let s = 3.5;
-    let st = egui::Stroke::new(1.4,
-        if resp.hovered() { egui::Color32::from_rgb(231, 236, 246) } else { col });
-    p.line_segment([egui::pos2(c.x - s, c.y - s), egui::pos2(c.x + s, c.y + s)], st);
-    p.line_segment([egui::pos2(c.x - s, c.y + s), egui::pos2(c.x + s, c.y - s)], st);
-    resp.clicked()
-}
-
-/// Two-row rail strip (✕ collapse top-right, category name below) that ALSO
-/// acts as a drag handle. Returns (collapse_clicked, strip_drag_response).
-fn rail_strip(ui: &mut egui::Ui, name: &str, strip: egui::Color32,
-              line: egui::Color32, muted: egui::Color32) -> (bool, egui::Response) {
-    let w = ui.available_width();
-    let (rect, dragr) = ui.allocate_exact_size(
-        egui::vec2(w, 30.0), egui::Sense::click_and_drag());
-    let p = ui.painter_at(rect);
-    p.rect_filled(rect, 0.0, strip);
-    p.line_segment([rect.left_bottom(), rect.right_bottom()], egui::Stroke::new(1.0, line));
-    p.text(egui::pos2(rect.center().x, rect.bottom() - 8.0),
-        egui::Align2::CENTER_CENTER, name, egui::FontId::proportional(8.0), muted);
-    // Collapse ✕ (top-right), interacted on top of the drag area.
-    let xr = egui::Rect::from_min_size(
-        egui::pos2(rect.right() - 16.0, rect.top() + 3.0), egui::vec2(13.0, 13.0));
-    let xresp = ui.interact(xr.expand(1.0), ui.id().with((name, "railx")), egui::Sense::click());
-    let xc = xr.center(); let s = 3.3;
-    let xcol = if xresp.hovered() { egui::Color32::from_rgb(231, 236, 246) } else { muted };
-    let xs = egui::Stroke::new(1.4, xcol);
-    p.line_segment([egui::pos2(xc.x - s, xc.y - s), egui::pos2(xc.x + s, xc.y + s)], xs);
-    p.line_segment([egui::pos2(xc.x - s, xc.y + s), egui::pos2(xc.x + s, xc.y - s)], xs);
-    let dragr = dragr.on_hover_cursor(egui::CursorIcon::Grab);
-    (xresp.clicked(), dragr)
 }
 
 fn cmd_button(
@@ -20749,8 +21077,9 @@ fn cmd_button_resp(
 
 /// Placeholder glyphs for `cmd_button`. Each variant is a few
 /// strokes — gets the idea across; we'll swap to real icons later.
-#[derive(Copy, Clone)]
-enum GlyphKind {
+/// `pub(crate)` so the command registry ([`crate::command::IconId`]) can name it.
+#[derive(Copy, Clone, Debug)]
+pub(crate) enum GlyphKind {
     Move, Copy, Rotate, Scale, Mirror, Stretch, Align,
     Trim, Extend, Fillet, Chamfer, Offset, Join, Break, Lengthen,
     Erase, MatchProps, ChangeLayer, ArrayGrid, Reverse,
@@ -21567,20 +21896,20 @@ impl eframe::App for CadApp {
         ctx.request_repaint();
         self.trim_debug_frame = self.trim_debug_frame.wrapping_add(1);
 
-        // Square corners on ALL menus, popups, and tooltips (menu_rounding
-        // drives Frame::menu + Frame::popup; windows keep their own rounding).
-        if ctx.style().visuals.menu_rounding != egui::Rounding::ZERO {
-            ctx.style_mut(|s| s.visuals.menu_rounding = egui::Rounding::ZERO);
-        }
+        // Install the global design-token Visuals so every default-styled widget
+        // (menus, dialogs, buttons, checkboxes, fields) reads the one teal-navy
+        // theme. Also fixes square menu corners (menu_rounding = ZERO).
+        crate::theme::apply(ctx);
 
         // Menu-layout recorder: arm geometry capture for THIS whole frame and
         // reset the shared buffer BEFORE any panel/menu renders. Every menu that
         // calls pp_capture / pp_cap_ui records into it; the dump runs at the very
         // end of update() so it captures ANY open menu (rails, dropdowns, popups,
         // Properties) — not just the Properties panel.
+        let cap_on = self.props_layout_capture || self.ui_inspect;
         ctx.data_mut(|d| {
-            d.insert_temp(egui::Id::new("pp_cap_on"), self.props_layout_capture);
-            if self.props_layout_capture {
+            d.insert_temp(egui::Id::new("pp_cap_on"), cap_on);
+            if cap_on {
                 d.insert_temp(egui::Id::new("pp_cap_buf"),
                     Vec::<(String, egui::Rect)>::new());
             }
@@ -22538,7 +22867,7 @@ impl eframe::App for CadApp {
                         self.run_command("explode");
                         ui.close_menu();
                     }
-                    if ui.button("Properties…")
+                    if ui.button("Inspector…")
                         .on_hover_text("Edit common properties of the selected \
                                         dobject(s) — layer, color, linetype, \
                                         lineweight, and type-specific style")
@@ -22726,11 +23055,10 @@ impl eframe::App for CadApp {
                     ui.checkbox(&mut self.cmd_window_open,      "Command palette");
                     ui.checkbox(&mut self.layers_window_open,   "Layers");
                     ui.checkbox(&mut self.pens_window_open,     "Pens");
-                    ui.checkbox(&mut self.info_window_open,     "Info / Properties");
+                    ui.checkbox(&mut self.info_window_open,     "Inspector");
                     ui.checkbox(&mut self.dobjects_window_open, "DObjects list");
                     ui.separator();
-                    ui.label(egui::RichText::new("Command rails").small().color(
-                        egui::Color32::from_rgb(150, 165, 185)));
+                    menu_heading(ui, "Command rails");
                     ui.checkbox(&mut self.draw_rail_open,   "Draw rail (left)");
                     ui.checkbox(&mut self.modify_rail_open, "Modify rail (left)");
                     ui.separator();
@@ -22761,8 +23089,7 @@ impl eframe::App for CadApp {
                         ui.close_menu();
                     }
                     ui.separator();
-                    ui.label(egui::RichText::new("Inquiry").small().color(
-                        egui::Color32::from_rgb(150, 165, 185)));
+                    menu_heading(ui, "Inquiry");
                     if ui.button("Distance (2 clicks)").clicked() {
                         self.run_command("dist");
                         ui.close_menu();
@@ -22786,6 +23113,12 @@ impl eframe::App for CadApp {
                             .on_hover_text("Log every click + state transition during trim/extend");
                         ui.checkbox(&mut self.hatch_debug_open, "Hatch Debug Log")
                             .on_hover_text("Log dialog + pick-point + apply + render for hatch");
+                        ui.checkbox(&mut self.ui_inspect, "UI inspect (element sizes)")
+                            .on_hover_text("Devtools ruler: hover any panel element to read its \
+                                exact w×h + position, to compare the build against the design spec");
+                        ui.checkbox(&mut self.cmd_dump_open, "Command registry dump")
+                            .on_hover_text("Phase-2 verify: list every command the registry was \
+                                derived from (id / dispatch / title / category / icon)");
                         ui.separator();
                         // Spatial index — rebuild + status
                         let idx_label = if self.index_dirty || self.index.is_none() {
@@ -22800,8 +23133,7 @@ impl eframe::App for CadApp {
                         ui.separator();
                         // Intersection visualizer (diagnostic — shows ∩
                         // points so the user can verify a query).
-                        ui.label(egui::RichText::new("Intersect visualizer").small().color(
-                            egui::Color32::from_rgb(150, 165, 185)));
+                        menu_heading(ui, "Intersect visualizer");
                         if ui.button("∩ view (whole viewport)").clicked() {
                             self.intersect_view_pending = true;
                             ui.close_menu();
@@ -23116,11 +23448,6 @@ impl eframe::App for CadApp {
         // ---- left panel (further left): Pen palette (Slice C) -----------
         if self.pen_panel_open {
             self.render_pen_palette(ctx);
-        }
-
-        // ---- left panel: Entity Info (Slice D) --------------------------
-        if self.info_panel_open {
-            self.render_info_panel(ctx);
         }
 
         // ---- floating: Trim Debug log (instrumentation) ----------------
@@ -23461,179 +23788,36 @@ impl eframe::App for CadApp {
                 });
             });
 
-        // ---- Cmd palette — floating Window (AutoCAD-style) -------------
-        // History + prompt + input combined in one draggable, resizable
-        // window. Default position: lower-left of the screen.
-        let cmd_default_pos = {
-            let r = ctx.screen_rect();
-            egui::pos2(r.left() + 360.0, r.bottom() - 220.0)
-        };
-        let mut cmd_open = self.cmd_window_open;
-        // ---- Docked variant: a bottom strip ABOVE the status bar, under the
-        // canvas (status_bar is added first, so this bottom panel stacks above
-        // it). Full width — the AutoCAD-style command line position. ----
-        if self.cmd_docked {
-            egui::TopBottomPanel::bottom("cmd_dock")
-                .resizable(true)
-                .default_height(150.0)
-                .min_height(96.0)
-                .show(ctx, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(egui::RichText::new("Command").strong().color(PP_LABEL));
-                        ui.with_layout(
-                            egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if ui.small_button("⏏ undock")
-                                    .on_hover_text("Float the command bar again")
-                                    .clicked()
-                                {
-                                    self.cmd_docked = false;
-                                }
-                            });
-                    });
-                    self.command_bar_body(ui);
-                });
-        }
-        // ---- Floating variant: the draggable Command window ----
-        let resp = if self.cmd_docked { None } else {
-            let win = egui::Window::new("Command")
-                .open(&mut cmd_open)
-                .default_pos(cmd_default_pos)
-                .default_size(egui::vec2(720.0, 180.0))
-                .min_width(360.0)
-                .min_height(120.0)
-                .resizable(true)
-                .collapsible(true);
-            win.show(ctx, |ui| {
-                // Reserve space at the bottom for: prompt line (always shown) +
-                // the input row.
-                let bottom_reserve = 32.0 + 18.0;
-                egui::ScrollArea::vertical()
-                    .id_salt("hist_scroll")
-                    .stick_to_bottom(true)
-                    .max_height(ui.available_height() - bottom_reserve)
-                    .show(ui, |ui| {
-                        for h in &self.history {
-                            ui.monospace(h);
-                        }
-                    });
-                // The line directly above the input is the CURRENT prompt for
-                // the active command — or the idle "command:" ready prompt when
-                // nothing is active (e.g. right after Esc). It always shows, so
-                // the user always knows what the line expects.
-                if self.current_prompt.is_empty() {
-                    ui.colored_label(
-                        egui::Color32::from_rgb(150, 200, 235),
-                        "command:",
-                    );
-                } else {
-                    // Active-command prompt line — green #184C04.
-                    ui.colored_label(
-                        egui::Color32::from_rgb(0x18, 0x4c, 0x04),
-                        &self.current_prompt,
-                    );
-                }
-                ui.horizontal(|ui| {
-                    ui.label(">");
-                    let btn_w = 56.0_f32;
-                    let row_h = ui.spacing().interact_size.y;
-                    let text_resp = ui.add_sized(
-                        [(ui.available_width() - btn_w - 8.0).max(40.0), row_h],
-                        egui::TextEdit::singleline(&mut self.cmd),
-                    );
-                    let run_clicked = ui.button("run").clicked();
-                    // Enter is detected both via the lost-focus pattern AND
-                    // by a global pressed-this-frame check while focused, so
-                    // the input never silently drops.
-                    let enter_pressed = (text_resp.lost_focus()
-                        && ui.input(|i| i.key_pressed(egui::Key::Enter)))
-                        || (text_resp.has_focus()
-                            && ui.input(|i| i.key_pressed(egui::Key::Enter)));
-                    // AutoCAD-style "Space submits". In the cmd line — and
-                    // only in the cmd line — any non-empty input commits
-                    // when the user presses Space, exactly as Enter would.
-                    // (Other text edits like layer rename or the picker's
-                    // manual ACI box still treat Space as a literal char,
-                    // because this check is scoped to `text_resp.has_focus()`.)
-                    //
-                    // Trade-off: one-liner syntax like `line 0,0 10,10`
-                    // cannot be typed at the prompt — the first space
-                    // commits `line` and enters draw mode. The user can
-                    // still feed multi-arg commands via menu actions or
-                    // by typing each arg followed by Space at the next
-                    // prompt (the AutoCAD interaction model).
-                    let space_pressed = text_resp.has_focus()
-                        && ui.input(|i| i.key_pressed(egui::Key::Space));
-                    // CRITICAL: while typing a text body, Space is a
-                    // literal space character — NOT a submit. Otherwise
-                    // "Hello world" gets committed as "Hello" on the
-                    // first space, and Backspace can't recover it
-                    // (commit already happened). Same gate applies to
-                    // the height-entry sub-state.
-                    let in_text_body = matches!(self.text_draft,
-                        TextDraftState::WaitingForString(_))
-                        || self.text_waiting_height;
-                    let submit_via_space = space_pressed
-                        && !self.cmd.trim_end_matches(' ').is_empty()
-                        && !in_text_body;
-                    if submit_via_space {
-                        // Strip the trailing space the TextEdit already
-                        // appended to self.cmd before we got control.
-                        self.cmd = self.cmd.trim_end_matches(' ').to_string();
-                    }
-                    if enter_pressed || run_clicked || submit_via_space {
-                        if !self.cmd.trim().is_empty() {
-                            let c = std::mem::take(&mut self.cmd);
-                            self.run_command(&c);
-                        }
-                        self.refocus_cmd = true;
-                    }
-                    // Always-listen: keep keyboard focus on the command line
-                    // by default. We yield it only when some other widget
-                    // ACTIVELY has focus (a DragValue being edited, another
-                    // TextEdit). Canvas clicks land without grabbing focus
-                    // themselves, but the OS may have dropped it — the
-                    // `refocus_cmd` flag (set after canvas clicks) forces a
-                    // reclaim on the next frame.
-                    let other_focused = ctx.memory(|m| {
-                        m.focused().is_some_and(|id| id != text_resp.id)
-                    });
-                    // Modal text edits elsewhere in the UI must own focus
-                    // exclusively (layer rename today; will grow as more
-                    // dialogs land). Suppress the always-listen reclaim
-                    // while any are active.
-                    let modal_textedit_active = self.layer_rename.is_some();
-                    if modal_textedit_active {
-                        self.refocus_cmd = false;
-                    } else if self.refocus_cmd && !other_focused {
-                        text_resp.request_focus();
-                        self.refocus_cmd = false;
-                        // Force the focus-grant frame NOW so it settles before
-                        // the user types — egui applies focus at end-of-frame,
-                        // so without this the first keystroke right after a
-                        // drag-select can be dropped (intermittent erase bug).
-                        ui.ctx().request_repaint();
-                    } else if !other_focused && !text_resp.has_focus() {
-                        text_resp.request_focus();
-                        ui.ctx().request_repaint();
-                    }
-                });
-            })
-        };
-        self.cmd_window_open = cmd_open;
-        // Drag-to-dock: when the floating window's bottom edge is dragged down
-        // near the canvas bottom (just above the status bar), dock it as a strip.
-        if let Some(r) = &resp {
-            if let Some(canvas) = self.canvas_screen_rect {
-                let wr = r.response.rect;
-                if r.response.dragged() && wr.bottom() >= canvas.bottom() - 26.0 {
-                    self.cmd_docked = true;
-                }
-            }
+        // ---- left command rails + right Inspector dock — added BEFORE the
+        // command bar so the rails + dock span full height (menu → status) and
+        // the command bar stays confined to the CENTER column (WORKSPACE_SYSTEM).
+        self.render_command_rails(ctx);
+        if self.info_panel_open {
+            self.render_info_panel(ctx);
         }
 
-        // ---- left command rails (Draw / Modify) — before the CentralPanel
-        // so the canvas reflows to their right.
-        self.render_command_rails(ctx);
+        // ---- Command bar — rendered through the UNIFIED dock host (dock.rs),
+        // the same swappable engine the Inspector uses. Floats by default
+        // (lower-left); drag its header to the bottom edge to dock it as the
+        // AutoCAD-style command strip above the status bar. Because it renders
+        // after the left rails + right Inspector, the docked strip is confined
+        // to the CENTER column (WORKSPACE_SYSTEM). The history/prompt/input body
+        // is `command_bar_body` — one implementation for both docking modes.
+        {
+            let cfg = crate::dock::DockConfig {
+                id: "command", title: "Command", badge: None,
+                dock_region: crate::dock::DockRegion::Bottom,
+                size: 150.0, min: 96.0, max: 320.0,
+                resizable: true, flush_body: false, float_w: 720.0, float_max_h_frac: 0.5,
+            };
+            let mut state = self.cmd_dock_state;
+            let mut open = self.cmd_window_open;
+            crate::dock::HOST.show(ctx, &cfg, &mut state, &mut open, |ui, cap| {
+                self.command_bar_body(ui, cap);
+            });
+            self.cmd_dock_state = state;
+            self.cmd_window_open = open;
+        }
 
         // ---- central panel: canvas --------------------------------------
         // Keep the underlay texture cache in step with the document (covers
@@ -23713,7 +23897,7 @@ impl eframe::App for CadApp {
                         });
                     });
                     ui.separator();
-                    if ui.button("Properties").clicked() {
+                    if ui.button("Inspector").clicked() {
                         self.info_window_open = true;
                         ui.close_menu();
                     }
@@ -26149,7 +26333,7 @@ impl eframe::App for CadApp {
                 format!("FPS {:>5.1}    drawn {}  sub-px-skip {}  /{}    {}    {}",
                     self.fps_smooth, drawn, skipped, self.doc.dobjects.len(),
                     idx_state, mode_str),
-                egui::FontId::monospace(11.0),
+                crate::theme::typ::data_code(),
                 egui::Color32::from_rgb(200, 220, 240),
             );
             // ---- Left-corner perf NOTICE (advisory only — NO forced switch).
@@ -26219,7 +26403,7 @@ impl eframe::App for CadApp {
                         cur + egui::vec2(0.0, 60.0),
                         egui::Align2::CENTER_CENTER,
                         "click to ∩ here (Esc cancels)",
-                        egui::FontId::monospace(11.0),
+                        crate::theme::typ::data_code(),
                         egui::Color32::from_rgb(255, 220, 100),
                     );
                 }
@@ -26354,7 +26538,7 @@ impl eframe::App for CadApp {
                     sp + egui::vec2(12.0, -12.0),
                     egui::Align2::LEFT_BOTTOM,
                     label,
-                    egui::FontId::monospace(11.0),
+                    crate::theme::typ::data_code(),
                     glyph_col,
                 );
                 if snap_candidates.len() > 1 {
@@ -26540,7 +26724,7 @@ impl eframe::App for CadApp {
                         format!(
                             "d={:.3}  Δ=({:+.3},{:+.3})  ∠{:+.2}°",
                             d, dx, dy, ang),
-                        egui::FontId::monospace(11.0),
+                        crate::theme::typ::data_code(),
                         egui::Color32::from_rgb(255, 220, 140));
                 }
             }
@@ -26561,7 +26745,7 @@ impl eframe::App for CadApp {
                         cur_s + egui::vec2(12.0, 12.0),
                         egui::Align2::LEFT_TOP,
                         "zoom window",
-                        egui::FontId::monospace(11.0),
+                        crate::theme::typ::data_code(),
                         egui::Color32::from_rgb(255, 220, 140));
                     // Keep the preview tracking the cursor smoothly.
                     ctx.request_repaint();
@@ -26759,7 +26943,7 @@ impl eframe::App for CadApp {
                             cur_s + egui::vec2(12.0, -12.0),
                             egui::Align2::LEFT_BOTTOM,
                             format!("{:.1}°{}", deg, if self.rotate_copy { "  (copy)" } else { "" }),
-                            egui::FontId::monospace(12.0), mark);
+                            crate::theme::typ::data_value(), mark);
                     }
                 }
                 RotateState::WaitingForRefSrc2(_, s1) => {
@@ -26811,7 +26995,7 @@ impl eframe::App for CadApp {
                             egui::Align2::LEFT_BOTTOM,
                             format!("{:.1}°{}", dtheta.to_degrees(),
                                 if self.rotate_copy { "  (copy)" } else { "" }),
-                            egui::FontId::monospace(12.0), mark);
+                            crate::theme::typ::data_value(), mark);
                     }
                 }
                 _ => {}
@@ -26857,7 +27041,7 @@ impl eframe::App for CadApp {
                             egui::Align2::LEFT_BOTTOM,
                             format!("×{:.3}{}", factor,
                                 if self.scale_copy { "  (copy)" } else { "" }),
-                            egui::FontId::monospace(12.0), mark);
+                            crate::theme::typ::data_value(), mark);
                     }
                 }
                 ScaleState::WaitingForRefEnd(_, s) => {
@@ -27290,7 +27474,7 @@ impl eframe::App for CadApp {
                         "cursor: ({:>9.3}, {:>9.3})   scale: {:>6.2} px/u",
                         w.x, w.y, self.scale
                     ),
-                    egui::FontId::monospace(11.0),
+                    crate::theme::typ::data_code(),
                     egui::Color32::from_rgb(200, 220, 240),
                 );
             }
@@ -27298,7 +27482,7 @@ impl eframe::App for CadApp {
                 rect.left_top() + egui::vec2(10.0, 28.0),
                 egui::Align2::LEFT_TOP,
                 current_hint(self.tool, self.arc_method, self.pending.len()),
-                egui::FontId::monospace(11.0),
+                crate::theme::typ::data_code(),
                 egui::Color32::from_rgb(255, 220, 120),
             );
 
@@ -27317,7 +27501,7 @@ impl eframe::App for CadApp {
                     rect.left_top() + egui::vec2(10.0, 48.0),
                     egui::Align2::LEFT_TOP,
                     hint_text,
-                    egui::FontId::monospace(11.0),
+                    crate::theme::typ::data_code(),
                     egui::Color32::from_rgb(255, 200, 100),
                 );
 
@@ -27364,7 +27548,7 @@ impl eframe::App for CadApp {
                     rect.left_top() + egui::vec2(10.0, 48.0),
                     egui::Align2::LEFT_TOP,
                     hint_text,
-                    egui::FontId::monospace(11.0),
+                    crate::theme::typ::data_code(),
                     egui::Color32::from_rgb(150, 230, 170),
                 );
 
@@ -27408,7 +27592,7 @@ impl eframe::App for CadApp {
                     rect.left_top() + egui::vec2(10.0, 48.0),
                     egui::Align2::LEFT_TOP,
                     hint_text,
-                    egui::FontId::monospace(11.0),
+                    crate::theme::typ::data_code(),
                     egui::Color32::from_rgb(150, 230, 170),
                 );
                 if let PasteState::WaitingForDest(base) = self.paste_state {
@@ -27473,7 +27657,7 @@ impl eframe::App for CadApp {
                 };
                 painter.text(rect.left_top() + egui::vec2(10.0, 48.0),
                     egui::Align2::LEFT_TOP, hint,
-                    egui::FontId::monospace(11.0),
+                    crate::theme::typ::data_code(),
                     egui::Color32::from_rgb(200, 160, 255));
             }
 
@@ -27534,7 +27718,7 @@ impl eframe::App for CadApp {
                     rect.left_top() + egui::vec2(10.0, 48.0),
                     egui::Align2::LEFT_TOP,
                     format!("{}    [{} selected]", label, self.selection.len()),
-                    egui::FontId::monospace(11.0),
+                    crate::theme::typ::data_code(),
                     egui::Color32::from_rgb(255, 220, 120),
                 );
 
@@ -27616,6 +27800,195 @@ impl eframe::App for CadApp {
         // the object-snap popup, and the Properties panel). One-shot: disarms
         // itself. Open the menu(s) you want measured, THEN click "Capture menu
         // layout" so they're on-screen during the captured frame.
+        // ---- Live UI inspector overlay (devtools-style ruler) -------------
+        // All captured elements get a faint outline; the smallest one under the
+        // pointer is highlighted with its name + exact w×h + position.
+        if self.ui_inspect {
+            let buf: Vec<(String, egui::Rect)> = ctx.data(|d|
+                d.get_temp(egui::Id::new("pp_cap_buf")).unwrap_or_default());
+            let painter = ctx.layer_painter(egui::LayerId::new(
+                egui::Order::Foreground, egui::Id::new("ui_inspect_overlay")));
+            for (_, r) in &buf {
+                painter.rect_stroke(*r, 0.0, egui::Stroke::new(1.0,
+                    egui::Color32::from_rgba_unmultiplied(0, 0xe5, 0xff, 40)));
+            }
+            if let Some(p) = ctx.pointer_hover_pos() {
+                if let Some((name, r)) = buf.iter()
+                    .filter(|(_, r)| r.contains(p))
+                    .min_by(|a, b| (a.1.width() * a.1.height())
+                        .partial_cmp(&(b.1.width() * b.1.height()))
+                        .unwrap_or(std::cmp::Ordering::Equal))
+                {
+                    painter.rect_stroke(*r, 0.0,
+                        egui::Stroke::new(1.5, egui::Color32::from_rgb(0, 0xe5, 0xff)));
+                    // Multi-line tooltip: geometry first, then each " | " segment
+                    // of the rich capture on its own (wrapped) line.
+                    let mut lines = vec![format!("▸ {:.0}×{:.0}   @({:.0}, {:.0})",
+                        r.width(), r.height(), r.left(), r.top())];
+                    for part in name.split(" | ") { lines.push(part.trim().to_string()); }
+                    let font = crate::theme::typ::data_code();
+                    let galley = painter.layout(lines.join("\n"), font,
+                        egui::Color32::from_rgb(0xda, 0xe3, 0xef), 360.0);
+                    let sz = galley.size();
+                    let sr = ctx.screen_rect();
+                    let mut lp = egui::pos2(p.x + 14.0, p.y + 16.0);
+                    if lp.x + sz.x + 10.0 > sr.right() { lp.x = (sr.right() - sz.x - 10.0).max(4.0); }
+                    if lp.y + sz.y + 10.0 > sr.bottom() { lp.y = (p.y - sz.y - 16.0).max(4.0); }
+                    let bg = egui::Rect::from_min_size(lp - egui::vec2(7.0, 6.0),
+                        sz + egui::vec2(14.0, 12.0));
+                    painter.rect(bg, 4.0, egui::Color32::from_black_alpha(238),
+                        egui::Stroke::new(1.0, egui::Color32::from_rgb(0, 0xe5, 0xff)));
+                    painter.galley(lp, galley, egui::Color32::WHITE);
+                }
+                // ---- Spacing: pointer in the whitespace BETWEEN two boxes →
+                // draw the gap (px) so row/section spacing can be checked against
+                // the §5.1 tokens (ROW_GAP 8, GROUP_GAP 12, SECTION_GAP 12, …).
+                let containing: Vec<egui::Rect> =
+                    buf.iter().map(|(_, r)| *r).filter(|r| r.contains(p)).collect();
+                let cmpf = |a: &f32, b: &f32|
+                    a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal);
+                // Vertical gap: nearest box above & below along the pointer column.
+                let up = buf.iter().map(|(_, r)| *r)
+                    .filter(|r| !r.contains(p) && r.left() <= p.x && p.x <= r.right() && r.bottom() <= p.y)
+                    .max_by(|a, b| cmpf(&a.bottom(), &b.bottom()));
+                let down = buf.iter().map(|(_, r)| *r)
+                    .filter(|r| !r.contains(p) && r.left() <= p.x && p.x <= r.right() && r.top() >= p.y)
+                    .min_by(|a, b| cmpf(&a.top(), &b.top()));
+                if let (Some(u), Some(d)) = (up, down) {
+                    let gap = d.top() - u.bottom();
+                    // Only when it's true whitespace — no leaf box sits in the band.
+                    let inside_leaf = containing.iter()
+                        .any(|c| c.top() >= u.bottom() - 1.0 && c.bottom() <= d.top() + 1.0);
+                    if gap > 0.5 && gap <= 400.0 && !inside_leaf {
+                        let l = u.left().max(d.left());
+                        let rgt = u.right().min(d.right());
+                        pp_gap_dim(&painter, egui::Rect::from_min_max(
+                            egui::pos2(l, u.bottom()), egui::pos2(rgt, d.top())), true, gap);
+                    }
+                }
+                // Horizontal gap: nearest box left & right along the pointer row.
+                let lft = buf.iter().map(|(_, r)| *r)
+                    .filter(|r| !r.contains(p) && r.top() <= p.y && p.y <= r.bottom() && r.right() <= p.x)
+                    .max_by(|a, b| cmpf(&a.right(), &b.right()));
+                let rgh = buf.iter().map(|(_, r)| *r)
+                    .filter(|r| !r.contains(p) && r.top() <= p.y && p.y <= r.bottom() && r.left() >= p.x)
+                    .min_by(|a, b| cmpf(&a.left(), &b.left()));
+                if let (Some(a), Some(b)) = (lft, rgh) {
+                    let gap = b.left() - a.right();
+                    let inside_leaf = containing.iter()
+                        .any(|c| c.left() >= a.right() - 1.0 && c.right() <= b.left() + 1.0);
+                    if gap > 0.5 && gap <= 400.0 && !inside_leaf {
+                        let t = a.top().max(b.top());
+                        let bot = a.bottom().min(b.bottom());
+                        pp_gap_dim(&painter, egui::Rect::from_min_max(
+                            egui::pos2(a.right(), t), egui::pos2(b.left(), bot)), false, gap);
+                    }
+                }
+            }
+            // ---- Click-to-log: record the clicked element + its box hierarchy.
+            if ctx.input(|i| i.pointer.primary_clicked()) {
+                if let Some(p) = ctx.input(|i| i.pointer.interact_pos()) {
+                    let mut under: Vec<&(String, egui::Rect)> =
+                        buf.iter().filter(|(_, r)| r.contains(p)).collect();
+                    if !under.is_empty() {
+                        // outer → inner (largest area first); last = the smallest,
+                        // i.e. the element actually clicked.
+                        under.sort_by(|a, b| (b.1.width() * b.1.height())
+                            .partial_cmp(&(a.1.width() * a.1.height()))
+                            .unwrap_or(std::cmp::Ordering::Equal));
+                        let (tn, tr) = under.last().unwrap();
+                        self.ui_inspect_log.push(format!(
+                            "═══ CLICK: {}   →   {:.0}×{:.0}  @({:.0}, {:.0})",
+                            tn, tr.width(), tr.height(), tr.left(), tr.top()));
+                        self.ui_inspect_log.push(
+                            "    box hierarchy (outer → inner):".to_string());
+                        for (n, r) in &under {
+                            self.ui_inspect_log.push(format!(
+                                "      {:<30} w={:6.1} h={:5.1}   x={:7.1} y={:7.1}",
+                                n, r.width(), r.height(), r.left(), r.top()));
+                        }
+                        self.ui_inspect_log.push(String::new());
+                    }
+                }
+            }
+            ctx.request_repaint();
+        }
+
+        // ---- UI Inspect Log window (copyable report) ----------------------
+        if self.ui_inspect {
+            // The title-bar × closes the whole UI-inspect tool (overlay + window);
+            // re-enable via Tools ▸ Debug ▸ "UI inspect". `open` is a local so the
+            // window's &mut borrow doesn't clash with the body closure's &mut self.
+            let mut open = true;
+            egui::Window::new("UI Inspect Log")
+                .open(&mut open)
+                .default_width(560.0)
+                .default_pos(egui::pos2(60.0, 90.0))
+                .show(ctx, |ui| {
+                    let full = self.ui_inspect_log.join("\n");
+                    ui.horizontal(|ui| {
+                        if ui.button("📋 Copy dump").clicked() {
+                            ui.output_mut(|o| o.copied_text = full.clone());
+                        }
+                        if ui.button("Clear").clicked() { self.ui_inspect_log.clear(); }
+                        ui.label(format!("{} lines — click an element, Copy, paste to me",
+                            self.ui_inspect_log.len()));
+                    });
+                    let mut text = full;
+                    egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+                        ui.add(egui::TextEdit::multiline(&mut text)
+                            .font(egui::TextStyle::Monospace)
+                            .desired_rows(14)
+                            .desired_width(f32::INFINITY));
+                    });
+                });
+            // Closing the window turns the inspector off entirely.
+            if !open { self.ui_inspect = false; }
+        }
+
+        // ---- Command registry dump (Phase-2 verification, temporary) ------
+        // Proof the registry populated from DRAW_CMDS/MODIFY_CMDS. Nothing else
+        // reads the registry yet (rails still use the arrays until Phase 3).
+        if self.cmd_dump_open {
+            let mut entries: Vec<&crate::command::CommandInfo> =
+                self.command_registry.commands.values().collect();
+            // HashMap is unordered — sort for a stable dump (category, then id).
+            entries.sort_by(|a, b|
+                (a.category as u8, &a.id).cmp(&(b.category as u8, &b.id)));
+            let mut text = format!("Command registry — {} entries\n\n", entries.len());
+            text.push_str(&format!("{:<16} {:<14} {:<18} {:<7} icon\n",
+                "id", "dispatch", "title", "cat"));
+            for e in &entries {
+                let cat = match e.category {
+                    crate::command::CommandCategory::Draw => "Draw",
+                    crate::command::CommandCategory::Modify => "Modify",
+                };
+                text.push_str(&format!("{:<16} {:<14} {:<18} {:<7} {:?}\n",
+                    e.id, e.dispatch, e.title, cat, e.icon));
+            }
+            let mut open = true;
+            egui::Window::new("Command registry dump")
+                .open(&mut open)
+                .default_width(600.0)
+                .default_pos(egui::pos2(90.0, 120.0))
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        if ui.button("📋 Copy").clicked() {
+                            ui.output_mut(|o| o.copied_text = text.clone());
+                        }
+                        ui.label(format!("{} commands (Draw + Modify)", entries.len()));
+                    });
+                    let mut body = text.clone();
+                    egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
+                        ui.add(egui::TextEdit::multiline(&mut body)
+                            .font(egui::TextStyle::Monospace)
+                            .desired_rows(20)
+                            .desired_width(f32::INFINITY));
+                    });
+                });
+            if !open { self.cmd_dump_open = false; }
+        }
+
         if self.props_layout_capture {
             let buf: Vec<(String, egui::Rect)> = ctx.data(|d|
                 d.get_temp(egui::Id::new("pp_cap_buf")).unwrap_or_default());
@@ -28078,7 +28451,7 @@ fn draw_ucs_icon(painter: &egui::Painter, rect: egui::Rect, app: &CadApp) {
         x_tip + egui::vec2(4.0, -4.0),
         egui::Align2::LEFT_BOTTOM,
         "X",
-        egui::FontId::monospace(12.0),
+        crate::theme::typ::data_value(),
         label,
     );
 
@@ -28092,7 +28465,7 @@ fn draw_ucs_icon(painter: &egui::Painter, rect: egui::Rect, app: &CadApp) {
         y_tip + egui::vec2(-4.0, -2.0),
         egui::Align2::RIGHT_BOTTOM,
         "Y",
-        egui::FontId::monospace(12.0),
+        crate::theme::typ::data_value(),
         label,
     );
 
@@ -28473,7 +28846,7 @@ fn graphical_linetype_combo(
                 ui.painter().text(
                     egui::pos2(sr.right() + 8.0, rect.center().y),
                     egui::Align2::LEFT_CENTER, name,
-                    egui::FontId::proportional(13.0), ui.visuals().text_color());
+                    crate::theme::typ::body(), ui.visuals().text_color());
                 if resp.clicked() { picked = Some(*id); }
             }
         });
@@ -29246,7 +29619,7 @@ fn draw_wall_style_preview(painter: &egui::Painter, rect: egui::Rect, style: &ca
     }
     painter.text(egui::pos2(cx, r.bottom() + 14.0), egui::Align2::CENTER_TOP,
         format!("t = {:.3}", style.thickness),
-        egui::FontId::proportional(13.0), face_col);
+        crate::theme::typ::data_value(), face_col);
 }
 
 fn draw_dim_style_preview(

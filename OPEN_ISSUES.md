@@ -4,7 +4,24 @@ A living list of bugs that are NOT fully fixed and jobs not finished. Updated as
 work progresses. Ask any time and I'll give you the current list.
 
 Branch: `windows-ui-session-2026-06-20`
-Last updated: 2026-06-25
+Last updated: 2026-07-01
+
+## ⏸ HELD — come back to fix (dock/panel polish, revisit together)
+- **Inspector dock resize won't stick.** When a dobject is selected, dragging
+  the docked Inspector's left-edge splitter snaps back to the content's natural
+  width and won't accept a smaller size (works fine when nothing is selected).
+  Root cause: egui refuses to shrink a `SidePanel` below its content min width;
+  fixing needs `render_props_body` rows to allow shrinking (ellipsis/clip values,
+  flexible label column) or a self-managed width.
+- **Inspector float header not full-width in all cases.** Floating Inspector is
+  hard-capped at `float_w` (264) so the header spans it, but a wide selection's
+  values can still clip; a proper fix ties into the resize/content-width rework
+  above (flexible/clipping rows). Same root cause.
+- **Inspector float height doesn't cap at 50% of canvas.** The floating
+  Inspector grows to content height; the intended `float_max_h_frac = 0.5` cap
+  isn't visibly limiting it. Revisit with the width rework.
+
+All three share the "content drives the panel size" root cause — fix as one pass.
 
 ## ▶ RESUME HERE (next session)
 UI redesign of the top bar is in progress and looking good. Done so far: two-line
@@ -94,6 +111,26 @@ Legend: 🔴 broken / confirmed not working · 🟡 partial / needs follow-up ·
   title was renamed to "AutoRASM 2026" in the meantime.
 
 ## 🔵 NOT STARTED / DEFERRED
+
+### E1. Ellipse & Ellipse-arc rail commands don't start an interactive tool 🔴
+- **Symptom (session dump 2026-07-02):** picking/typing `ellipse` errors
+  `usage: ellipse cx,cy …` (it's a **parametric** command needing coords, no
+  interactive click-tool); typing `ellipsearc` → `unknown command 'ellipsearc'`
+  (the parser has no such command). Because the tool never switches, the next
+  canvas click draws with the **previously-active tool** — e.g. a Rectangle.
+- **Where:** `DRAW_CMDS` dispatch tokens `("ellipse","ellipse",…)` and
+  `("ellarc","ellipsearc",…)` in `cad_app/src/app.rs`; the parser/`run_command`
+  don't provide an interactive ellipse / ellipse-arc tool for these tokens.
+- **Status:** PRE-EXISTING; surfaced by the Command-Registry work (the registry
+  faithfully mirrors the arrays). **Out of scope for the registry migration** —
+  `run_command`/parser are frozen there. Needs a dedicated tool/parser fix
+  (add interactive ellipse + ellipse-arc tools, or correct the dispatch tokens).
+
+### E2. DObject-snap extension / tracking lines not implemented
+- **Symptom:** object snaps don't project **extension lines** (AutoCAD-style
+  osnap tracking — hovering an endpoint/edge should rubber-band an alignment
+  guide). Requested 2026-07-02; not part of the original UI/registry work.
+- **Status:** pending feature — parked for later.
 
 ### 5. Groups not persisted to `.rsm`
 - Groups are in-session only; saving/reloading drops them.
