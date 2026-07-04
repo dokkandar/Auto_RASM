@@ -410,7 +410,7 @@ fn aci_mapping_path() -> std::path::PathBuf {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Tool { None, Line, Circle, Arc, Ellipse, EllipseArc, Point, Polyline, Spline, Wall, Text, Dim, Rectangle }
+pub(crate) enum Tool { None, Line, Circle, Arc, Ellipse, EllipseArc, Point, Polyline, Spline, Wall, Text, Dim, Rectangle }
 
 /// Sub-mode for the polyline draw tool — mirrors AutoCAD PLINE's Line /
 /// Arc toggle. `a` (or `arc`) switches Line→Arc; `l` (or `line`)
@@ -9408,6 +9408,27 @@ impl CadApp {
         self.render_mode = m;
         self.gpu_dirty = true;
         self.history.push(format!("  render mode → {:?}", m));
+    }
+
+    /// Build the read-only [`crate::command::Ctx`] projection for the command
+    /// registry's context predicates (Phase 6b). A cheap per-frame snapshot of
+    /// just the values a predicate reads — never a `&mut CadApp`. (Registry data
+    /// model ported from origin; consumers — palette / registry-driven menus —
+    /// land in a later, staged UI pass.)
+    fn build_ctx(&self) -> crate::command::Ctx {
+        let selection_count = if !self.selection.is_empty() {
+            self.selection.len()
+        } else if self.selected.is_some() {
+            1
+        } else {
+            0
+        };
+        crate::command::Ctx {
+            selection_count,
+            has_selection: selection_count > 0,
+            active_tool: self.tool,
+            has_clipboard: !self.clipboard_dobjects.is_empty(),
+        }
     }
 
     /// If the dobject is a STROKED geom with a non-continuous linetype
