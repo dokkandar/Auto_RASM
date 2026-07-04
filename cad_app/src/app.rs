@@ -24160,12 +24160,16 @@ impl eframe::App for CadApp {
                                     self.history.push(
                                         "  ! snap missed — used raw click".into());
                                 }
-                                // Apply CARD + grid-snap (priority osnap >
-                                // CARD > grid > raw), same as the click_world
-                                // used for move/copy/etc. WITHOUT this the
-                                // committed draw point ignored CARD and grid
-                                // even though the live preview honoured them.
-                                self.apply_constraints(world)
+                                // Priority: osnap > extension-track > CARD >
+                                // grid > raw, IDENTICAL to the preview /
+                                // move/copy click_world. WITHOUT track_project
+                                // here, the committed draw point ignored
+                                // extension tracking (and, before, CARD/grid)
+                                // even though the live preview honoured it —
+                                // the click landed on the raw pointer, not the
+                                // tracked extension point.
+                                self.track_project(world)
+                                    .unwrap_or_else(|| self.apply_constraints(world))
                             }
                         };
                         if self.snap_override.is_some() {
