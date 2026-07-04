@@ -820,242 +820,6 @@ fn ttr_foot(g: &Geom, c: Vec2) -> Vec2 {
     }
 }
 
-/// Tessellate a geom into world-space preview polylines (approximate; for the
-/// file browser thumbnail). Resolves `BlockRef` via `blocks`; non-curve geoms
-/// fall back to their bbox rectangle.
-/// Push one world-space segment into the GPU line batch, converting to
-/// camera-relative f32 coords (f64 add first for precision far from origin).
-fn gpu_push_seg(lines: &mut Vec<LineInstance>, a: Vec2, b: Vec2,
-                ox: f64, oy: f64, half_w: f32, color: u32) {
-    lines.push(LineInstance {
-        ax: (a.x + ox) as f32, ay: (a.y + oy) as f32,
-        bx: (b.x + ox) as f32, by: (b.y + oy) as f32,
-        half_w, color,
-    });
-}
-
-fn preview_polys(g: &Geom, blocks: &cad_kernel::BlockTable, out: &mut Vec<Vec<Vec2>>) {
-    use std::f64::consts::TAU;
-    let n = 40usize;
-    match g {
-        Geom::Line(l) => out.push(vec![l.a, l.b]),
-        Geom::Polyline(p) => {
-            let mut v: Vec<Vec2> = p.vertices.iter().map(|x| x.pos).collect();
-            if p.closed { if let Some(&f) = v.first() { v.push(f); } }
-            out.push(v);
-        }
-        Geom::Circle(c) => out.push((0..=n).map(|i| {
-            let t = i as f64 / n as f64 * TAU;
-            Vec2::new(c.center.x + c.radius * t.cos(), c.center.y + c.radius * t.sin())
-        }).collect()),
-        Geom::Arc(a) => out.push((0..=n).map(|i| {
-            let t = a.start_angle + (i as f64 / n as f64) * a.sweep_angle;
-            Vec2::new(a.center.x + a.radius * t.cos(), a.center.y + a.radius * t.sin())
-        }).collect()),
-        Geom::Ellipse(e) => out.push((0..=n).map(|i| e.point_at(i as f64 / n as f64 * TAU)).collect()),
-        Geom::EllipseArc(ea) => out.push((0..=n).map(|i| {
-            ea.ellipse.point_at(ea.start_param + (i as f64 / n as f64) * ea.sweep_param)
-        }).collect()),
-        Geom::Spline(s) => out.push(s.tessellate(48)),
-        Geom::Wall(w) => out.push(vec![w.start, w.end]),
-        Geom::BlockRef(br) => {
-            if let Some(b) = blocks.get(br.block) {
-                for cd in &b.dobjects {
-                    let wg = br.transform_geom(&cd.geom, b.base);
-                    preview_polys(&wg, blocks, out);
-                }
-            }
-        }
-        other => {
-            let (mn, mx) = other.bbox();
-            out.push(vec![
-                Vec2::new(mn.x, mn.y), Vec2::new(mx.x, mn.y),
-                Vec2::new(mx.x, mx.y), Vec2::new(mn.x, mx.y), Vec2::new(mn.x, mn.y),
-            ]);
-        }
-    }
-}
-
-/// Build the file-browser preview for a path: raster → texture thumbnail,
-/// drawing (.dxf/.rsm) → wireframe polylines, else Unsupported.
-/// Locate the DWG→DXF converter (RUSTCAD_DWGCONV → wrapper beside the binary →
-/// ~/.local/bin → on PATH). None if unavailable.
-fn dwg_converter() -> Option<String> {
-    if let Ok(c) = std::env::var("RUSTCAD_DWGCONV") {
-        let c = c.trim().to_string();
-        if !c.is_empty() { return Some(c); }
-    }
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(repo) = exe.ancestors().nth(3) {
-            let w = repo.join("tools/dwgconv/dwgconv.sh");
-            if w.is_file() { return Some(w.to_string_lossy().to_string()); }
-        }
-    }
-    if let Some(home) = std::env::var_os("HOME") {
-        let w = std::path::Path::new(&home).join(".local/bin/dwgconv");
-        if w.is_file() { return Some(w.to_string_lossy().to_string()); }
-    }
-    for name in ["dwgconv", "dwgconv.sh"] {
-        if std::process::Command::new(name).output().is_ok() {
-            return Some(name.to_string());
-        }
-    }
-    None
-}
-
-/// Run the converter `conv` to turn `dwg` into `out` (a .dxf). Bare-exe form is
-/// spawned directly (cross-platform); a `{in}/{out}` template runs via the shell.
-fn run_dwg_conversion(conv: &str, dwg: &str, out: &std::path::Path) -> Result<(), String> {
-    let _ = std::fs::remove_file(out);
-    let out_s = out.to_string_lossy().to_string();
-    let status = if conv.contains("{in}") {
-        let q = |s: &str| format!("'{}'", s.replace('\'', "'\\''"));
-        let cmd = conv.replace("{in}", &q(dwg)).replace("{out}", &q(&out_s));
-        std::process::Command::new("sh").arg("-c").arg(&cmd).status()
-    } else {
-        std::process::Command::new(conv).arg(dwg).arg(&out_s).status()
-    };
-    match status {
-        Ok(_) if out.exists() => Ok(()),
-        Ok(s) => Err(format!("converter exited {s} (no DXF produced)")),
-        Err(e) => Err(format!("could not run converter '{conv}': {e}")),
-    }
-}
-
-fn build_file_preview(ctx: &egui::Context, path: &std::path::Path) -> PreviewState {
-    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
-    match ext.as_str() {
-        "png" | "jpg" | "jpeg" | "bmp" | "tif" | "tiff" => match image::open(path) {
-            Ok(img) => {
-                let (w, h) = (img.width(), img.height());
-                let thumb = img.thumbnail(360, 360).to_rgba8();
-                let size = [thumb.width() as usize, thumb.height() as usize];
-                let ci = egui::ColorImage::from_rgba_unmultiplied(size, thumb.as_raw());
-                let tex = ctx.load_texture("file_preview", ci, egui::TextureOptions::LINEAR);
-                PreviewState::Image { tex, w, h }
-            }
-            Err(e) => PreviewState::Error(format!("{}", e)),
-        },
-        "dxf" | "rsm" => {
-            let doc = if ext == "dxf" {
-                std::fs::read_to_string(path).ok()
-                    .and_then(|t| cad_io::dxf::read_dxf(&t).ok())
-            } else {
-                std::fs::read(path).ok().and_then(|b| cad_io::rsm::read_rsm(&b).ok())
-            };
-            match doc {
-                Some(d) => {
-                    let mut polys = Vec::new();
-                    for ob in &d.dobjects { preview_polys(&ob.geom, &d.blocks, &mut polys); }
-                    PreviewState::Drawing { polys, count: d.dobjects.len() }
-                }
-                None => PreviewState::Error("could not read drawing".into()),
-            }
-        }
-        "dwg" => {
-            // Convert to a temp DXF (separate file from the open path) then
-            // reuse the wireframe preview. Synchronous — fine for the small
-            // drawings typical here; very large files are skipped to avoid a
-            // long UI stall while arrowing through the list.
-            let big = std::fs::metadata(path).map(|m| m.len() > 40_000_000).unwrap_or(false);
-            if big { return PreviewState::Error("DWG too large to preview".into()); }
-            let Some(conv) = dwg_converter() else {
-                return PreviewState::Error("DWG preview needs the converter\n(see tools/dwgconv)".into());
-            };
-            let tmp = std::env::temp_dir().join("rustcad_preview.dxf");
-            match run_dwg_conversion(&conv, &path.to_string_lossy(), &tmp) {
-                Ok(()) => {
-                    let doc = std::fs::read_to_string(&tmp).ok()
-                        .and_then(|t| cad_io::dxf::read_dxf(&t).ok());
-                    match doc {
-                        Some(d) => {
-                            let mut polys = Vec::new();
-                            for ob in &d.dobjects { preview_polys(&ob.geom, &d.blocks, &mut polys); }
-                            PreviewState::Drawing { polys, count: d.dobjects.len() }
-                        }
-                        None => PreviewState::Error("could not read converted DXF".into()),
-                    }
-                }
-                Err(e) => PreviewState::Error(format!("DWG convert: {e}")),
-            }
-        }
-        _ => PreviewState::Unsupported,
-    }
-}
-
-/// One row in the file browser's list — name + the metadata GIMP shows in its
-/// Size / Type / Modified columns. Gathered once per directory listing.
-struct EntryInfo {
-    name: String,
-    is_dir: bool,
-    len: u64,
-    modified: String,
-}
-
-/// Human-readable byte size (GIMP shows "1.0 MB", "810.9 kB" …).
-fn human_size(b: u64) -> String {
-    const U: [&str; 5] = ["B", "kB", "MB", "GB", "TB"];
-    if b < 1024 { return format!("{} B", b); }
-    let mut f = b as f64;
-    let mut i = 0usize;
-    while f >= 1024.0 && i < U.len() - 1 { f /= 1024.0; i += 1; }
-    format!("{:.1} {}", f, U[i])
-}
-
-/// Short content-type label for the Type column.
-fn file_kind_label(name: &str, is_dir: bool) -> &'static str {
-    if is_dir { return "Folder"; }
-    let ext = std::path::Path::new(name).extension()
-        .and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
-    match ext.as_str() {
-        "png" | "jpg" | "jpeg" | "bmp" | "tif" | "tiff" => "Image",
-        "dxf" => "DXF drawing",
-        "rsm" => "RSM drawing",
-        "" => "File",
-        _ => "File",
-    }
-}
-
-/// Format a file's mtime as `YYYY-MM-DD HH:MM` (UTC). Pure std — converts the
-/// UNIX timestamp to a civil date via Howard Hinnant's algorithm (no chrono).
-fn fmt_mtime(t: std::time::SystemTime) -> String {
-    let secs = match t.duration_since(std::time::UNIX_EPOCH) {
-        Ok(d) => d.as_secs() as i64,
-        Err(_) => return String::new(),
-    };
-    let days = secs.div_euclid(86_400);
-    let tod  = secs.rem_euclid(86_400);
-    let (hh, mm) = (tod / 3600, (tod % 3600) / 60);
-    // civil_from_days: days since 1970-01-01 → (year, month, day)
-    let z = days + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = z - era * 146_097;                       // [0, 146096]
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365; // [0,399]
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100); // [0,365]
-    let mp = (5 * doy + 2) / 153;                       // [0,11]
-    let d = doy - (153 * mp + 2) / 5 + 1;              // [1,31]
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };     // [1,12]
-    let year = y + if m <= 2 { 1 } else { 0 };
-    format!("{:04}-{:02}-{:02} {:02}:{:02}", year, m, d, hh, mm)
-}
-
-/// The "Places" sidebar shortcuts — Home + standard XDG user dirs that exist,
-/// then filesystem root. (GIMP's left rail.)
-fn user_places() -> Vec<(String, std::path::PathBuf)> {
-    let mut v: Vec<(String, std::path::PathBuf)> = Vec::new();
-    if let Some(home) = std::env::var_os("HOME") {
-        let h = std::path::PathBuf::from(home);
-        v.push(("⌂ Home".into(), h.clone()));
-        for sub in ["Desktop", "Documents", "Downloads", "Pictures", "Music", "Videos"] {
-            let p = h.join(sub);
-            if p.is_dir() { v.push((format!("📁 {}", sub), p)); }
-        }
-    }
-    v.push(("🖥 Filesystem".into(), std::path::PathBuf::from("/")));
-    v
-}
-
 /// Parse a typed coordinate `x,y` into a point. None unless both parse.
 fn parse_xy(s: &str) -> Option<Vec2> {
     let (a, b) = s.split_once(',')?;
@@ -1298,28 +1062,39 @@ pub struct CadApp {
     draw_rail_dock_state:   crate::dock::DockState,
     modify_rail_dock_state: crate::dock::DockState,
     rail_active:         String,
-    /// Two-click rail-icon remove: which `(is_draw, idx)` is armed for the
+    /// Two-click rail-icon remove: which `(is_draw, id)` is armed for the
     /// "Confirm — remove" second click. Reset when a menu re-opens.
-    rail_remove_confirm: Option<(bool, usize)>,
+    rail_remove_confirm: Option<(bool, crate::command::CommandId)>,
     /// Last docked rail's panel height (menu→status, captured each frame). Drives
     /// the 1-vs-2-column decision from the rail's OWN stable height — NOT the
     /// canvas, which shrinks when the command bar docks (so docking the command
     /// bar no longer reflows the rails).
     rail_panel_h:        f32,
-    /// Per-rail visible command lists (indices into DRAW_CMDS / MODIFY_CMDS)
-    /// so the user can delete (right-click) and re-add (+) commands.
-    draw_items:          Vec<usize>,
-    modify_items:        Vec<usize>,
+    /// Per-rail visible command lists — **registry ids** (`"draw.line"`), the
+    /// user-custom order (Phase 3). `registry.get(id)` supplies icon/tooltip;
+    /// order lives in the Vec. So the user can delete (right-click) / re-add (+).
+    draw_items:          Vec<crate::command::CommandId>,
+    modify_items:        Vec<crate::command::CommandId>,
     /// Command metadata registry (COMMAND_REGISTRY_MENTOR). Derived from
     /// `DRAW_CMDS`/`MODIFY_CMDS` at startup (Phase 2). Nothing renders/executes
     /// from it yet; rails still read the arrays until Phase 3.
     command_registry:    crate::command::CommandRegistry,
     /// Temporary Phase-2 verification: Tools ▸ Debug ▸ "Command registry dump".
     cmd_dump_open:       bool,
-    /// Last method picked from a command's ▼ flyout (cmd → method key). The
-    /// rail icon renders THAT method's glyph so the button reflects the last
-    /// variant used (e.g. circle shows the 3-Point glyph after picking 3P).
-    rail_last_method:    std::collections::HashMap<String, String>,
+    /// Command palette (Phase 7): registry-driven fuzzy command search.
+    /// Ctrl+Shift+P or Tools ▸ "Command palette". Searches title + keywords,
+    /// dispatches via `execute(id)` (D2), applies the 6b predicates.
+    palette_open:        bool,
+    palette_query:       String,
+    palette_sel:         usize,
+    /// One-shot: request focus on the search box the frame after opening.
+    palette_focus:       bool,
+    /// Per-command **preferred method** (dispatch token → method key), session
+    /// level. Set by a command's ▼ flyout; APPLIED by `execute(id)` so every
+    /// surface (menu, rail, palette, shortcut) runs the remembered method. The
+    /// rail icon also renders that method's glyph. (Command line is exempt — it
+    /// runs base/explicit until the deferred command-methods track.)
+    command_method:      std::collections::HashMap<String, String>,
     dobjects_window_open: bool,
     /// Pattern args for the in-progress hatch op — set when the user
     /// runs `hatch [NAME] [scale] [angle]`, consumed by `apply_hatch`
@@ -1646,21 +1421,22 @@ pub struct CadApp {
     stretch_window_box: Option<(Vec2, Vec2)>,
     /// In-app file browser (Open / Save As). `None` when closed.
     file_dialog: Option<FileDialog>,
-    /// Directory the file browser last sat in, so reopening lands there.
-    file_dialog_dir: Option<std::path::PathBuf>,
-    /// Imported raster (File ▸ Import ▸ Image) awaiting the raster→vector
-    /// editor. Holds the Photoshop-style layer stack. See `cad_raster`.
+    /// Imported raster awaiting the raster→vector editor (see `cad_raster`).
     raster_doc: Option<cad_raster::RasterDoc>,
     /// The open raster→vector editor (examine + adjust). `Some` after import.
     raster_editor: Option<RasterEditor>,
     /// GPU texture cache for the document's raster underlays
     /// (`doc.raster_images`), index-aligned. Rebuilt by `sync_underlay_textures`
-    /// whenever `underlay_sig` (a cheap signature of the image set) changes —
-    /// covers import, detach, file-open, and undo/redo in one place.
+    /// whenever `underlay_sig` (a cheap signature of the image set) changes.
     underlay_tex: Vec<egui::TextureHandle>,
     underlay_sig: u64,
-    /// Parsed preview of the file currently selected in the Open dialog (teammate
-    /// preview system; used by their auto-merged open-navigation hooks).
+    /// Parametric-sketch session (constraints, solver, DOF). See `param_editor`.
+    parametric: crate::param_editor::ParamSession,
+    /// Directory the file browser last sat in, so reopening lands there.
+    file_dialog_dir: Option<std::path::PathBuf>,
+    /// Parsed preview of the file currently selected in the Open dialog.
+    /// Rebuilt only when the selection changes; rendered as a fit-to-rect
+    /// wireframe in the dialog's preview pane.
     file_preview: Option<FilePreview>,
     /// Path of the currently open/saved drawing — set on successful open/save.
     /// `Save` writes here directly; `None` falls back to Save As.
@@ -1688,10 +1464,6 @@ pub struct CadApp {
     /// open. While set, the main canvas pointer interaction is GATED OFF so
     /// nothing bleeds into the main screen. See `BlockEditor`.
     block_editor:   Option<BlockEditor>,
-    /// Parametric MODE state (cad_param constraint solver). The normal tools
-    /// draw into the drawing; this adds a constraint layer + Solve. See
-    /// `param_editor.rs`. `active` gates the Parametric panel.
-    parametric:     crate::param_editor::ParamSession,
     /// Active prompt-driven command flow (AutoCAD-style prompt sequence).
     /// `Some` while a command like CIRCLE is collecting its inputs. See
     /// `CmdFlow` + COMMAND_LINE.md.
@@ -2344,7 +2116,7 @@ pub struct BlockTaskRec {
     pub recorded:     Vec<ParamRow>,
 }
 
-/// Open vs Save As vs Import-image for the in-app file browser.
+/// Open vs Save As for the in-app file browser.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum FileDialogMode { Open, Save, ImportImage, ImportRaster }
 
@@ -2364,204 +2136,19 @@ pub struct FileDialog {
     /// ".dxf" or ".rsm". The directory list shows only files matching it.
     pub ext:      String,
     pub error:    Option<String>,
-    /// Cached preview of the currently-selected file + which file it's for
-    /// (rebuilt only when the selection changes).
-    pub preview:      PreviewState,
-    pub preview_path: Option<std::path::PathBuf>,
 }
 
 impl FileDialog {
     fn new(mode: FileDialogMode, dir: std::path::PathBuf, ext: &str) -> Self {
         let path_buf = dir.to_string_lossy().to_string();
         FileDialog { mode, dir, filename: String::new(), path_buf,
-                     ext: ext.to_string(), error: None,
-                     preview: PreviewState::None, preview_path: None }
+                     ext: ext.to_string(), error: None }
     }
 }
 
-/// First raster→vector EDITOR (Slice 4 v1): every imported image opens here so
-/// the user can EXAMINE + ADJUST (grayscale / brightness-contrast / invert /
-/// threshold) and re-analyze. The analyzer verdict is ADVISORY — the app never
-/// refuses an image. Trace→DObjects engines arrive in later slices.
-/// Output geometry a buffer layer converts its marked line-work into.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum BufferGeom { Lines, Arcs, Nurbs }
-impl BufferGeom {
-    pub fn label(self) -> &'static str {
-        match self { BufferGeom::Lines => "Straight lines",
-                     BufferGeom::Arcs => "Arcs", BufferGeom::Nurbs => "NURBS" }
-    }
-}
-
-/// A BUFFER LAYER — one conversion job AND a destructive raster carve. Marking
-/// an area with the brush *moves ownership* of those pixels (at their original
-/// positions) from the source into this layer's `mask` — exclusively, so a
-/// pixel belongs to exactly one layer. The source image thus splits apart layer
-/// by layer (Photoshop-style). On Convert the owned pixels are traced as `geom`
-/// and emitted as DObjects of `dobject_aci` on CAD layer `cad_layer`.
-pub struct BufferLayer {
-    pub id:          u64,
-    pub name:        String,
-    pub geom:        BufferGeom,
-    pub cad_layer:   String,
-    pub dobject_aci: u8,
-    /// Identity colour — also the tint shown over this layer's carved pixels.
-    pub marker:      egui::Color32,
-    /// 255 = this pixel was carved (moved) into THIS layer. Same size as the
-    /// editor preview base; positions follow the original image exactly.
-    pub mask:        image::GrayImage,
-    /// Show this layer's carved pixels in the composite. Hide it → the hole it
-    /// left in the source shows through, so you can watch the image peel apart.
-    pub visible:     bool,
-    /// Tint carved pixels with `marker` (see which layer owns them); off = show
-    /// the original pixels in place.
-    pub tint:        bool,
-}
-
-impl BufferLayer {
-    pub fn new(id: u64, name: String, w: u32, h: u32, marker: egui::Color32) -> Self {
-        Self { id, name, geom: BufferGeom::Lines, cad_layer: "0".into(),
-               dobject_aci: 7, marker, mask: image::GrayImage::new(w, h),
-               visible: true, tint: true }
-    }
-    /// Number of pixels carved into this layer.
-    pub fn marked(&self) -> usize {
-        self.mask.pixels().filter(|p| p.0[0] > 0).count()
-    }
-}
-
-pub struct RasterEditor {
-    /// Filename (for the title).
-    pub name:        String,
-    /// Downscaled preview base (fast adjust loop); full-res lives in raster_doc.
-    pub base:        image::DynamicImage,
-    pub grayscale:   bool,
-    pub brightness:  i32,
-    pub contrast:    f32,
-    pub invert:      bool,
-    pub threshold_on: bool,
-    pub threshold:   u8,
-    /// Re-derive the working source + report next frame (adjustment changed).
-    pub dirty:       bool,
-    /// Re-composite the display next frame (a carve / visibility / tint change).
-    pub composite_dirty: bool,
-    pub tex:         Option<egui::TextureHandle>,
-    pub report:      Option<cad_raster::Report>,
-    /// Buffer (conversion) layers + which one the brush paints into.
-    pub buffers:     Vec<BufferLayer>,
-    pub active_buf:  Option<usize>,
-    pub next_buf_id: u64,
-    /// Brush radius in screen pixels.
-    pub brush:       f32,
-}
-
-impl RasterEditor {
-    pub fn new(name: String, base: image::DynamicImage) -> Self {
-        Self { name, base, grayscale: false, brightness: 0, contrast: 1.0,
-               invert: false, threshold_on: false, threshold: 128,
-               dirty: true, composite_dirty: false, tex: None, report: None,
-               buffers: Vec::new(), active_buf: None, next_buf_id: 1, brush: 14.0 }
-    }
-    /// Add a buffer layer (sized to the preview base) with a fresh marker colour.
-    pub fn add_buffer(&mut self) {
-        use image::GenericImageView;
-        let (w, h) = self.base.dimensions();
-        let id = self.next_buf_id; self.next_buf_id += 1;
-        let marker = editor_param_color((id as usize).wrapping_sub(1));
-        self.buffers.push(BufferLayer::new(id, format!("buffer {}", id), w, h, marker));
-        self.active_buf = Some(self.buffers.len() - 1);
-    }
-    /// CARVE: move a filled disc (radius `r` px, centre image pixel cx,cy) into
-    /// buffer layer `ai`. Ownership is EXCLUSIVE — every pixel touched is set in
-    /// `ai`'s mask and cleared from every other layer, so the source splits into
-    /// disjoint layers. Positions are preserved (the layer mask is base-sized).
-    pub fn carve(&mut self, ai: usize, cx: i32, cy: i32, r: i32) {
-        use image::GenericImageView;
-        let (w, h) = self.base.dimensions();
-        let (w, h) = (w as i32, h as i32);
-        let r2 = r * r;
-        for dy in -r..=r {
-            for dx in -r..=r {
-                if dx * dx + dy * dy > r2 { continue; }
-                let (x, y) = (cx + dx, cy + dy);
-                if x < 0 || y < 0 || x >= w || y >= h { continue; }
-                let (ux, uy) = (x as u32, y as u32);
-                for (i, b) in self.buffers.iter_mut().enumerate() {
-                    if i == ai {
-                        b.mask.put_pixel(ux, uy, image::Luma([255]));
-                    } else if b.mask.get_pixel(ux, uy).0[0] > 0 {
-                        b.mask.put_pixel(ux, uy, image::Luma([0]));
-                    }
-                }
-            }
-        }
-        self.composite_dirty = true;
-    }
-    /// Build the display composite from the adjusted source `work`: source pixels
-    /// stay in place; each carved pixel is tinted by its layer's marker (if
-    /// `tint`), shown as-is (if visible & not tinted), or punched transparent
-    /// (if the layer is hidden — revealing the peel). Transparent holes show the
-    /// dark canvas behind, so hiding a layer reads as "those pixels left here".
-    pub fn composite_image(&self, work: &image::DynamicImage) -> image::RgbaImage {
-        let mut out = work.to_rgba8();
-        let (w, h) = (out.width(), out.height());
-        for b in &self.buffers {
-            if b.mask.width() != w || b.mask.height() != h { continue; }
-            let (mr, mg, mb) = (b.marker.r() as u32, b.marker.g() as u32, b.marker.b() as u32);
-            for y in 0..h {
-                for x in 0..w {
-                    if b.mask.get_pixel(x, y).0[0] == 0 { continue; }
-                    if !b.visible {
-                        out.put_pixel(x, y, image::Rgba([0, 0, 0, 0]));   // hole
-                    } else if b.tint {
-                        let o = out.get_pixel(x, y).0;
-                        // 55% marker over the original pixel
-                        let mix = |c: u32, m: u32| ((c * 45 + m * 55) / 100) as u8;
-                        out.put_pixel(x, y, image::Rgba([
-                            mix(o[0] as u32, mr), mix(o[1] as u32, mg),
-                            mix(o[2] as u32, mb), 255]));
-                    }
-                    // visible & not tinted → leave the original pixel in place
-                }
-            }
-        }
-        out
-    }
-    /// Apply the current adjustments to the preview base.
-    pub fn working(&self) -> image::DynamicImage {
-        use cad_raster::AdjustKind;
-        let mut img = self.base.clone();
-        if self.grayscale { img = AdjustKind::Grayscale.apply(&img); }
-        if self.brightness != 0 || (self.contrast - 1.0).abs() > 1e-3 {
-            img = AdjustKind::BrightnessContrast {
-                brightness: self.brightness, contrast: self.contrast }.apply(&img);
-        }
-        if self.invert { img = AdjustKind::Invert.apply(&img); }
-        if self.threshold_on { img = AdjustKind::Threshold(self.threshold).apply(&img); }
-        img
-    }
-    pub fn reset(&mut self) {
-        self.grayscale = false; self.brightness = 0; self.contrast = 1.0;
-        self.invert = false; self.threshold_on = false; self.threshold = 128;
-        self.dirty = true;
-    }
-}
-
-/// File-browser preview of the selected file.
-pub enum PreviewState {
-    None,
-    Unsupported,
-    Error(String),
-    /// Raster thumbnail (loaded into a GPU texture) + the FULL image's pixel
-    /// dimensions (for the metadata line, GIMP-style).
-    Image { tex: egui::TextureHandle, w: u32, h: u32 },
-    /// Drawing wireframe — world-space polylines, fitted into the preview box,
-    /// plus the object count for the metadata line.
-    Drawing { polys: Vec<Vec<Vec2>>, count: usize },
-}
-
-/// Cached, parsed preview of the file selected in the Open dialog (teammate
-/// preview system; feeds `update_file_preview` / `render_file_preview`).
+/// Cached, parsed preview of the file selected in the Open dialog. Built once
+/// per selection by `update_file_preview`; `render_file_preview` draws `doc`
+/// fit-to-rect each frame. `doc` is None when the file couldn't be parsed.
 struct FilePreview {
     path: std::path::PathBuf,
     doc:  Option<Document>,
@@ -3051,6 +2638,12 @@ pub enum AciPickRequest {
 
 impl Default for CadApp {
     fn default() -> Self {
+        // Build the command registry from the seed arrays FIRST, then derive the
+        // default rail lists as ids in canonical (array) order (Phase 3). One
+        // source: the arrays → registry → item ids.
+        let command_registry = crate::command::build(DRAW_CMDS, MODIFY_CMDS);
+        let draw_items   = command_registry.by_category(crate::command::CommandCategory::Draw);
+        let modify_items = command_registry.by_category(crate::command::CommandCategory::Modify);
         let mut s = Self {
             doc:           Document::default(),
             intersections: Vec::new(),
@@ -3088,11 +2681,15 @@ impl Default for CadApp {
             rail_active:         "line".to_string(),
             rail_remove_confirm: None,
             rail_panel_h:        600.0,
-            draw_items:          (0..DRAW_CMDS.len()).collect(),
-            modify_items:        (0..MODIFY_CMDS.len()).collect(),
-            command_registry:    crate::command::build(DRAW_CMDS, MODIFY_CMDS),
+            draw_items,
+            modify_items,
+            command_registry,
             cmd_dump_open:        false,
-            rail_last_method:    std::collections::HashMap::new(),
+            palette_open:         false,
+            palette_query:        String::new(),
+            palette_sel:          0,
+            palette_focus:        false,
+            command_method:    std::collections::HashMap::new(),
             dobjects_window_open: false,
             aci_picker:          {
                 let mut p = crate::aci_picker::AciPickerState::default();
@@ -3202,11 +2799,12 @@ impl Default for CadApp {
             pending_release_swallow: false,
             stretch_window_box: None,
             file_dialog: None,
-            file_dialog_dir: None,
             raster_doc: None,
             raster_editor: None,
             underlay_tex: Vec::new(),
             underlay_sig: 0,
+            parametric: crate::param_editor::ParamSession::new(),
+            file_dialog_dir: None,
             file_preview: None,
             current_file: None,
             clipboard_dobjects: Vec::new(),
@@ -3219,7 +2817,6 @@ impl Default for CadApp {
             dist_state:     DistState::Off,
             props_edit_gesture: false,
             block_editor:   None,
-            parametric:     crate::param_editor::ParamSession::new(),
             cmd_flow:       None,
             cmd_undo_base:  None,
             cmd_base_objs:  None,
@@ -5290,7 +4887,7 @@ impl CadApp {
                     self.begin_selection(SelectMode::ForSelect);
                     self.queued_op = QueuedOp::Explode;
                     self.set_prompt(
-                        "explode: select blocks / walls / polylines / rectangles, Enter to apply  [Esc=cancel]");
+                        "explode: select blocks / walls / polylines, Enter to apply  [Esc=cancel]");
                 } else {
                     self.apply_explode();
                 }
@@ -5951,36 +5548,8 @@ impl CadApp {
         user_scale: f64,
         user_angle_deg: f64,
     ) {
-        let (segs, circs) =
-            self.hatch_pattern_geometry(loops, name, user_scale, user_angle_deg);
-        let stroke = egui::Stroke::new(0.9, color);
-        for (a, b) in segs {
-            painter.line_segment([self.w2s(a, rect), self.w2s(b, rect)], stroke);
-        }
-        for (centre, r_world) in circs {
-            let r_px = (r_world as f32) * self.scale;
-            if r_px < 0.5 { continue; }
-            painter.circle_stroke(self.w2s(centre, rect), r_px, stroke);
-        }
-    }
-
-    /// Resolve a named PATTERN hatch to WORLD-space line segments +
-    /// (centre, world_radius) circles. Single source of truth for pattern
-    /// geometry: the egui painter path (CPU mode) and the GPU line/circle
-    /// pipelines (GPU mode) both consume it, so they can never drift.
-    /// Solid fills are NOT handled here (see `render_hatch_solid`). Returns
-    /// empties for an unknown pattern name or a degenerate bbox.
-    fn hatch_pattern_geometry(
-        &self,
-        loops: &[Vec<Vec2>],
-        name: &str,
-        user_scale: f64,
-        user_angle_deg: f64,
-    ) -> (Vec<(Vec2, Vec2)>, Vec<(Vec2, f64)>) {
-        let mut segs: Vec<(Vec2, Vec2)> = Vec::new();
-        let mut circs: Vec<(Vec2, f64)> = Vec::new();
         let pat = cad_kernel::patterns::lookup(name);
-        if pat.is_empty() { return (segs, circs); }
+        if pat.is_empty() { return; }
         // Union bbox of all loops in world coords.
         let mut min = Vec2::new(f64::INFINITY, f64::INFINITY);
         let mut max = Vec2::new(f64::NEG_INFINITY, f64::NEG_INFINITY);
@@ -5992,15 +5561,17 @@ impl CadApp {
                 if v.y > max.y { max.y = v.y; }
             }
         }
-        if !min.x.is_finite() || !max.x.is_finite() { return (segs, circs); }
+        if !min.x.is_finite() || !max.x.is_finite() { return; }
         let user_angle = user_angle_deg.to_radians();
+        let stroke = egui::Stroke::new(0.9, color);
         let families = match &pat {
             cad_kernel::patterns::Pattern::Families(fs) => fs.as_slice(),
             cad_kernel::patterns::Pattern::Tile { period_x, period_y, segments, circles } => {
-                self.hatch_tile_geometry(
-                    loops, *period_x, *period_y, segments, circles,
-                    user_scale, user_angle, min, max, &mut segs, &mut circs);
-                return (segs, circs);
+                self.render_hatch_tile(
+                    painter, rect, loops, stroke,
+                    *period_x, *period_y, segments, circles,
+                    user_scale, user_angle, min, max);
+                return;
             }
         };
         for fam in families {
@@ -6062,7 +5633,9 @@ impl CadApp {
                         if (t1 - t0).abs() > 1e-6 {
                             let p0 = line_origin + u * t0;
                             let p1 = line_origin + u * t1;
-                            segs.push((p0, p1));
+                            painter.line_segment(
+                                [self.w2s(p0, rect), self.w2s(p1, rect)],
+                                stroke);
                         }
                         i += 2;
                     }
@@ -6070,40 +5643,23 @@ impl CadApp {
                 s += spacing;
             }
         }
-        (segs, circs)
     }
 
-    /// GPU-mode helper: resolve a hatch's PATTERN geometry (loops + named
-    /// pattern) to world-space segments + circles. Empty for Solid hatches
-    /// (those stay on the egui fill path). Mirrors the loop resolution the
-    /// egui `render_hatch_fill` does for patterns.
-    fn hatch_pattern_world_geometry(
-        &self,
-        h: &cad_kernel::Hatch,
-    ) -> (Vec<(Vec2, Vec2)>, Vec<(Vec2, f64)>) {
-        if let cad_kernel::HatchPattern::Pattern { name, scale, angle_deg } = &h.pattern {
-            let loops = self.resolve_hatch_loops(h);
-            if loops.is_empty() { return (Vec::new(), Vec::new()); }
-            self.hatch_pattern_geometry(&loops, name, *scale, *angle_deg)
-        } else {
-            (Vec::new(), Vec::new())
-        }
-    }
-
-    /// Tile-pattern GEOMETRY — tiles a finite-segment cell across the
+    /// Tile-pattern renderer — tiles a finite-segment cell across the
     /// boundary bbox and clips each segment against the loops using the
     /// same infinite-line + even-odd machinery as families, then clamps
     /// the resulting visible intervals to the segment's own length so
-    /// only its in-cell portion is emitted. Appends world-space segments
-    /// to `segs` and (centre, world_radius) circles to `circs` — the egui
-    /// painter path and the GPU pipelines both consume the same output.
+    /// only its in-cell portion is drawn.
     ///
     /// `user_scale` multiplies the period AND the segment coords; the
     /// user_angle rotates the whole pattern about the origin.
     #[allow(clippy::too_many_arguments)]
-    fn hatch_tile_geometry(
+    fn render_hatch_tile(
         &self,
+        painter:    &egui::Painter,
+        rect:       egui::Rect,
         loops:      &[Vec<Vec2>],
+        stroke:     egui::Stroke,
         period_x:   f64,
         period_y:   f64,
         segments:   &[cad_kernel::patterns::PatternSegment],
@@ -6112,8 +5668,6 @@ impl CadApp {
         user_angle: f64,
         min:        Vec2,
         max:        Vec2,
-        segs:       &mut Vec<(Vec2, Vec2)>,
-        circs:      &mut Vec<(Vec2, f64)>,
     ) {
         let s = user_scale.abs().max(1e-9);
         let px = period_x * s;
@@ -6204,7 +5758,9 @@ impl CadApp {
                         |acc, l| acc ^ point_in_polygon(a, l.iter().copied()));
                     if hits.is_empty() {
                         if !a_in { continue; }
-                        segs.push((a, b));
+                        painter.line_segment(
+                            [self.w2s(a, rect), self.w2s(b, rect)],
+                            stroke);
                         continue;
                     }
                     hits.sort_by(|x, y| x.partial_cmp(y).unwrap_or(std::cmp::Ordering::Equal));
@@ -6221,7 +5777,9 @@ impl CadApp {
                         if t1 - t0 > 1e-6 {
                             let p0 = a + dvec * t0;
                             let p1 = a + dvec * t1;
-                            segs.push((p0, p1));
+                            painter.line_segment(
+                                [self.w2s(p0, rect), self.w2s(p1, rect)],
+                                stroke);
                         }
                     }
                 }
@@ -6242,7 +5800,9 @@ impl CadApp {
                     let inside = loops.iter().fold(false,
                         |acc, l| acc ^ point_in_polygon(centre, l.iter().copied()));
                     if !inside { continue; }
-                    circs.push((centre, r_world));
+                    let r_px = (r_world as f32) * self.scale;
+                    if r_px < 0.5 { continue; }
+                    painter.circle_stroke(self.w2s(centre, rect), r_px, stroke);
                 }
             }
         }
@@ -7302,13 +6862,18 @@ impl CadApp {
         true
     }
 
-    /// Selection click model (AutoCAD/SolidWorks-style):
+    /// Click on a dobject during a selection session. Plain click = ADD
+    /// (no-op if already in the basket). Shift+click = REMOVE (no-op if
+    /// not in the basket). The persistent `remove` sub-command from the
+    /// command line flips the default: while it's on, plain clicks act
+    /// like Shift+clicks and Shift+clicks act like plain clicks.
+    #[track_caller]
+    /// Selection click model:
     ///   • Alt (or active deselect mode) → REMOVE the dobject.
     ///   • Shift                         → ADD to the current selection.
     ///   • plain + `fresh`               → REPLACE (select only this).
     ///   • plain inside a command select session → ADD (accumulate the basket).
     /// `fresh` is true for pointer-mode picks (a new selection bunch).
-    #[track_caller]
     fn click_select(&mut self, i: usize, shift: bool, alt: bool, fresh: bool) {
         let basket_before = self.selection.clone();
         let remove = alt || (self.select_remove_mode && !shift);
@@ -9400,86 +8965,6 @@ impl CadApp {
     /// Floating Recorder window. Controls + live counters + buttons
     /// for Note / Snap-now / Clear / Copy. Inspector / replay UI ships
     /// in Slice C.
-    /// Switch the render mode directly (CPU / GPU / APX are mutually
-    /// exclusive). No-op if already in that mode. Marks the GPU batch dirty
-    /// so the next frame rebuilds for the new path.
-    fn set_render_mode(&mut self, m: RenderMode) {
-        if self.render_mode == m { return; }
-        self.render_mode = m;
-        self.gpu_dirty = true;
-        self.history.push(format!("  render mode → {:?}", m));
-    }
-
-    /// Build the read-only [`crate::command::Ctx`] projection for the command
-    /// registry's context predicates (Phase 6b). A cheap per-frame snapshot of
-    /// just the values a predicate reads — never a `&mut CadApp`. (Registry data
-    /// model ported from origin; consumers — palette / registry-driven menus —
-    /// land in a later, staged UI pass.)
-    fn build_ctx(&self) -> crate::command::Ctx {
-        let selection_count = if !self.selection.is_empty() {
-            self.selection.len()
-        } else if self.selected.is_some() {
-            1
-        } else {
-            0
-        };
-        crate::command::Ctx {
-            selection_count,
-            has_selection: selection_count > 0,
-            active_tool: self.tool,
-            has_clipboard: !self.clipboard_dobjects.is_empty(),
-        }
-    }
-
-    /// If the dobject is a STROKED geom with a non-continuous linetype
-    /// (its own, else ByLayer), return the WORLD-unit dash pattern (already
-    /// multiplied by the per-dobject linetype scale) so the GPU path can walk
-    /// dashes. `None` = solid (continuous, or a non-stroked geom). Mirrors the
-    /// resolution in `paint_dobject_with_style`.
-    fn effective_dash_pattern(&self, e: &DObject) -> Option<Vec<f32>> {
-        use cad_kernel::LinetypeTable;
-        if !matches!(e.geom,
-            Geom::Line(_) | Geom::Polyline(_) | Geom::Circle(_) | Geom::Arc(_)
-            | Geom::Ellipse(_) | Geom::EllipseArc(_) | Geom::Spline(_)) {
-            return None;
-        }
-        let lt_id = if e.style.linetype == LinetypeTable::CONTINUOUS {
-            self.doc.layers.get(e.style.layer)
-                .map(|l| l.linetype).unwrap_or(LinetypeTable::CONTINUOUS)
-        } else {
-            e.style.linetype
-        };
-        let lt = self.doc.linetypes.get(lt_id)?;
-        if lt.is_continuous() { return None; }
-        let lt_scale = if e.style.linetype_scale > 1e-6 { e.style.linetype_scale } else { 1.0 };
-        Some(lt.pattern.iter().map(|p| *p * lt_scale).collect())
-    }
-
-    /// Generate the (expensive) COLOUR-LESS render geometry for the hatch at
-    /// dobject index `i`. World space. Pattern → clipped lines/circles; solid
-    /// → ear-clipped fill/hole triangles per boundary loop. Non-hatch or a
-    /// missing index yields an empty entry. Cached by `hatch_cache`.
-    fn build_hatch_cache_entry(&self, i: usize) -> HatchCacheEntry {
-        let mut out = HatchCacheEntry::default();
-        let Some(d) = self.doc.dobjects.get(i) else { return out; };
-        let Geom::Hatch(h) = &d.geom else { return out; };
-        match &h.pattern {
-            cad_kernel::HatchPattern::Pattern { .. } => {
-                let (segs, circs) = self.hatch_pattern_world_geometry(h);
-                out.segs = segs;
-                out.circs = circs;
-            }
-            cad_kernel::HatchPattern::Solid => {
-                for (li, lp) in self.resolve_hatch_loops(h).iter().enumerate() {
-                    let tris = ear_clip(lp);
-                    if li % 2 == 0 { out.fills.extend(tris); }
-                    else           { out.holes.extend(tris); }
-                }
-            }
-        }
-        out
-    }
-
     fn render_dbg_recorder_window(&mut self, ctx: &egui::Context) {
         if !self.dbg_window_open { return; }
         let mut open = self.dbg_window_open;
@@ -9532,24 +9017,6 @@ impl CadApp {
                 if is_recording { "🔴 RECORDING" } else { "⚪ idle" },
                 self.dbg.events.len(),
                 self.dbg.snapshots.len()));
-            // Crash-durable mirror: every event is written to this file
-            // as it happens, so a force-close / hang / OOM still leaves the
-            // dump on disk. Show the path (click 📋 to copy it).
-            if let Some(p) = self.dbg.log_path.clone() {
-                let s = p.display().to_string();
-                ui.horizontal(|ui| {
-                    ui.small("💾 durable mirror:");
-                    if ui.small_button("📋").on_hover_text("Copy the log path").clicked() {
-                        ctx.copy_text(s.clone());
-                        self.history.push(format!("  🛰 recorder log path: {}", s));
-                    }
-                    ui.monospace(
-                        egui::RichText::new(&s)
-                            .small()
-                            .color(egui::Color32::from_rgb(150, 190, 150)));
-                });
-                ui.small("Survives a force-close — after a crash, read this file for the dump.");
-            }
             ui.add_space(6.0);
             ui.separator();
             // ---- Smart-block authoring: capture base geometry ----------
@@ -10775,19 +10242,225 @@ impl CadApp {
             });
     }
 
-    /// Dispatch a rail command. Most go through `run_command`; `array` opens
-    /// its own dialog instead of a command flow.
-    fn rail_dispatch(&mut self, cmd: &str) {
-        // A command with a remembered method (chosen via the ▼ flyout or a
-        // shortkey) RUNS in that method by default — the last-used method is
-        // the default until another is picked. Keeps the rail icon's glyph and
-        // the actual running method in sync.
-        if matches!(cmd, "arc" | "circle" | "fillet") {
-            if let Some(key) = self.rail_last_method.get(cmd).cloned() {
-                self.rail_flyout_dispatch(cmd, &key);
-                return;
+    /// The ONE execution seam (COMMAND_REGISTRY_MENTOR): resolve a registry `id`
+    /// (`"draw.line"`) → its `dispatch` token and run it. EVERY UI surface
+    /// dispatches through this — **never `run_command(id)`** (an id isn't a
+    /// dispatch token; it would no-op). Defensive: an unknown/stale id is a
+    /// graceful no-op.
+    ///
+    /// It **applies the command-level preferred method** (`command_method`, set
+    /// via a ▼ flyout): if this command has a remembered method, run it
+    /// (`rail_flyout_dispatch`); otherwise the base/default form (`dispatch_base`).
+    /// So the remembered method is honored consistently from every surface —
+    /// menu, rail, palette, shortcut. (The command line is exempt; it stays
+    /// base/explicit until the deferred command-methods track.)
+    fn execute(&mut self, id: &str) {
+        if let Some(dispatch) = self.command_registry.get(id).map(|c| c.dispatch) {
+            if let Some(key) = self.command_method.get(dispatch).cloned() {
+                self.rail_flyout_dispatch(dispatch, &key);
+            } else {
+                self.dispatch_base(dispatch);
             }
         }
+    }
+
+    /// Build the read-only [`crate::command::Ctx`] projection for context
+    /// predicates (Phase 6b) — a cheap, `Copy` snapshot of the app state a
+    /// predicate may read. Pure (`&self`): no mutation, and it hands the registry
+    /// COPIED values, never a gateway back into `CadApp` (D7). Call once per
+    /// frame; surfaces read the snapshot to filter/grey commands.
+    fn build_ctx(&self) -> crate::command::Ctx {
+        let selection_count = if !self.selection.is_empty() {
+            self.selection.len()
+        } else if self.selected.is_some() {
+            1
+        } else {
+            0
+        };
+        crate::command::Ctx {
+            selection_count,
+            has_selection: selection_count > 0,
+            active_tool: self.tool,
+            has_clipboard: !self.clipboard_dobjects.is_empty(),
+        }
+    }
+
+    /// Command palette (Phase 7): registry-driven fuzzy search over `title` +
+    /// `keywords`, dispatch via `execute(id)` (D2 — so it also respects the
+    /// `command_method` memory, like menus). Opens on Ctrl+Shift+P or Tools ▸
+    /// "Command palette". Applies the 6b predicates (hidden if `!visible`, greyed
+    /// if `!enabled`). Keyboard: ↑/↓ move, Enter runs, Esc closes. It NEVER
+    /// touches the parser or parser aliases (D6).
+    fn render_command_palette(&mut self, ctx: &egui::Context) {
+        // A single hotkey to OPEN the palette (this is NOT the deferred
+        // per-command accel→id shortcut map).
+        if ctx.input(|i| i.modifiers.command && i.modifiers.shift
+                          && i.key_pressed(egui::Key::P)) {
+            self.palette_open = true;
+            self.palette_focus = true;
+            self.palette_query.clear();
+            self.palette_sel = 0;
+        }
+        if !self.palette_open { return; }
+
+        let cmd_ctx = self.build_ctx();
+        let q = self.palette_query.to_lowercase();
+
+        // Filtered, visible commands in canonical order (owned — the registry
+        // borrow drops before we execute).
+        struct Hit { id: String, title: String, icon: crate::command::IconId, enabled: bool }
+        let mut hits: Vec<Hit> = Vec::new();
+        for id in &self.command_registry.order {
+            if let Some(info) = self.command_registry.commands.get(id) {
+                if !(info.visible)(&cmd_ctx) { continue; }              // 6b: hidden
+                let hay = format!("{} {}", info.title, info.keywords.join(" ")).to_lowercase();
+                if palette_fuzzy(&q, &hay) {
+                    hits.push(Hit { id: id.clone(), title: info.title.clone(),
+                                    icon: info.icon, enabled: (info.enabled)(&cmd_ctx) });
+                }
+            }
+        }
+        if self.palette_sel >= hits.len() { self.palette_sel = hits.len().saturating_sub(1); }
+
+        // Keyboard nav (raw key events).
+        let (mut down, mut up, mut enter, mut esc) = (false, false, false, false);
+        ctx.input(|i| {
+            down  = i.key_pressed(egui::Key::ArrowDown);
+            up    = i.key_pressed(egui::Key::ArrowUp);
+            enter = i.key_pressed(egui::Key::Enter);
+            esc   = i.key_pressed(egui::Key::Escape);
+        });
+        if down && !hits.is_empty() { self.palette_sel = (self.palette_sel + 1).min(hits.len() - 1); }
+        if up { self.palette_sel = self.palette_sel.saturating_sub(1); }
+        if esc { self.palette_open = false; }
+
+        let sel = self.palette_sel;
+        let mut click: Option<usize> = None;
+        let mut open = self.palette_open;
+        egui::Window::new("Command palette")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .default_width(440.0)
+            .default_pos(egui::pos2(80.0, 70.0))
+            .show(ctx, |ui| {
+                let te = ui.add(egui::TextEdit::singleline(&mut self.palette_query)
+                    .hint_text("Search commands — title + keywords")
+                    .desired_width(f32::INFINITY));
+                if self.palette_focus { te.request_focus(); self.palette_focus = false; }
+                if te.changed() { self.palette_sel = 0; }
+                ui.separator();
+                if hits.is_empty() { ui.weak("No matching commands."); }
+                egui::ScrollArea::vertical().max_height(360.0).auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        for (i, h) in hits.iter().enumerate() {
+                            ui.horizontal(|ui| {
+                                // small icon glyph (via IconId)
+                                let (r, _) = ui.allocate_exact_size(
+                                    egui::vec2(18.0, 18.0), egui::Sense::hover());
+                                let ink = if h.enabled { PP_TEXT }
+                                          else { crate::theme::color::TEXT_DISABLED };
+                                let p = ui.painter_at(r);
+                                let gc = r.center();
+                                let pen = egui::Stroke::new(1.4, ink);
+                                let dot = |q| { p.circle_filled(q, 1.3, ink); };
+                                match h.icon {
+                                    crate::command::IconId::DrawGlyph(s) =>
+                                        draw_draw_glyph(&p, gc, s, pen, dot, ink),
+                                    crate::command::IconId::ModifyGlyph(k) =>
+                                        draw_cmd_glyph(&p, gc, k, pen, dot, ink),
+                                }
+                                let resp = ui.add_enabled(h.enabled,
+                                    egui::SelectableLabel::new(i == sel, h.title.as_str()));
+                                if resp.clicked() { click = Some(i); }
+                            });
+                        }
+                    });
+            });
+
+        // Resolve the action: a click runs the clicked item; else Enter runs the
+        // highlighted one. Dispatch via execute(id) (never run_command).
+        let run: Option<String> = if let Some(i) = click {
+            hits.get(i).filter(|h| h.enabled).map(|h| { self.palette_sel = i; h.id.clone() })
+        } else if enter {
+            hits.get(sel).filter(|h| h.enabled).map(|h| h.id.clone())
+        } else {
+            None
+        };
+        self.palette_open = open;   // window × close
+        if let Some(id) = run {
+            self.execute(&id);
+            self.palette_open = false;
+            self.palette_query.clear();
+        }
+    }
+
+    /// Render a CURATED ordered list of plain command menu items (Phase 6):
+    /// `(menu label, registry id)` pairs. The menu is a *designed arrangement*
+    /// (COMMAND_SYSTEM §4), not a `by_category` dump — order/membership are the
+    /// caller's config. Labels are kept VERBATIM (not the registry `title`,
+    /// which is a temporary Phase-2 seed); each click dispatches through the
+    /// `execute(id)` seam. Defensive: `execute` no-ops on a stale/unknown id.
+    /// Special items (dialogs, submenus, custom-tooltip / non-registry commands)
+    /// stay hand-authored and interleaved by the caller.
+    fn menu_cmd_items(&mut self, ui: &mut egui::Ui, ctx: &crate::command::Ctx,
+                      items: &[(&str, &str)]) {
+        for &(label, id) in items {
+            // Phase 6b: apply the command's predicates. visible==false hides the
+            // item; enabled==false renders it disabled (greyed, non-clickable via
+            // add_enabled). Pure — no mutation/execution here. (All default now.)
+            let (vis, ena) = self.command_registry.get(id)
+                .map(|c| ((c.visible)(ctx), (c.enabled)(ctx)))
+                .unwrap_or((false, false));
+            if !vis { continue; }
+            if ui.add_enabled(ena, egui::Button::new(label)).clicked() {
+                self.execute(id);
+                ui.close_menu();
+            }
+        }
+    }
+
+    /// The ONE canonical short-code (`"3P"`, `"CR"`, `"F"`, …) for a command's
+    /// CURRENT method — the remembered `command_method`, or the command's default
+    /// (first ▼-flyout item) when none is set. Sourced from `rail_flyout_items` /
+    /// `ArcMethod::short()` so the rail flyout, rail tooltip, and menus all use
+    /// the SAME notation. Empty for commands without methods.
+    fn current_method_short(&self, cmd: &str) -> String {
+        let methods = rail_flyout_items(cmd);
+        match self.command_method.get(cmd) {
+            Some(k) => methods.iter().find(|(_, _, key)| key == k)
+                .map(|(s, _, _)| s.clone()).unwrap_or_default(),
+            None => methods.first().map(|(s, _, _)| s.clone()).unwrap_or_default(),
+        }
+    }
+
+    /// Render an arc/circle/fillet menu item whose label reflects the CURRENT
+    /// method via the canonical short-code — e.g. `"Circle (3P)"`, `"Arc (SCE)"`.
+    /// The default method is shown explicitly (e.g. `"Circle (CR)"`), so the label
+    /// always carries a method and never flickers in/out. (This deliberately
+    /// overrides "labels verbatim" for these three commands only.) Dispatches via
+    /// the `execute(id)` seam like any plain item.
+    fn menu_cmd_item_method(&mut self, ui: &mut egui::Ui, ctx: &crate::command::Ctx,
+                            base: &str, id: &str, cmd: &str) {
+        let (vis, ena) = self.command_registry.get(id)
+            .map(|c| ((c.visible)(ctx), (c.enabled)(ctx)))
+            .unwrap_or((false, false));
+        if !vis { return; }
+        let short = self.current_method_short(cmd);
+        let label = if short.is_empty() { base.to_string() }
+                    else { format!("{} ({})", base, short) };
+        if ui.add_enabled(ena, egui::Button::new(label)).clicked() {
+            self.execute(id);
+            ui.close_menu();
+        }
+    }
+
+    /// Dispatch a command's **base (default) form** — the path `execute(id)` takes
+    /// when the command has no remembered method. Handles the non-`run_command`
+    /// specials every surface shares — `pointer` → selection mode, `array` → its
+    /// dialog — and otherwise runs `run_command(cmd)`. The preferred-method branch
+    /// lives in `execute` (`command_method`), not here.
+    fn dispatch_base(&mut self, cmd: &str) {
         match cmd {
             "pointer" => { self.tool = Tool::None; }   // selection mode
             "array"   => self.array_open = true,
@@ -10801,7 +10474,7 @@ impl CadApp {
     fn rail_flyout_dispatch(&mut self, cmd: &str, key: &str) {
         // Remember the chosen method so the rail icon shows its glyph.
         if matches!(cmd, "arc" | "circle" | "fillet") {
-            self.rail_last_method.insert(cmd.to_string(), key.to_string());
+            self.command_method.insert(cmd.to_string(), key.to_string());
         }
         match cmd {
             "arc" => {
@@ -10834,7 +10507,7 @@ impl CadApp {
                 }
                 self.rail_active = "fillet".into();
             }
-            _ => self.rail_dispatch(cmd),
+            _ => self.dispatch_base(cmd),
         }
     }
 
@@ -10843,7 +10516,10 @@ impl CadApp {
     /// bounded (docked panel height, or the floating rail's set_height).
     fn rail_inner(&mut self, ui: &mut egui::Ui, is_draw: bool, cols: usize) {
         let items = if is_draw { self.draw_items.clone() } else { self.modify_items.clone() };
-        let mut del: Option<usize> = None;
+        // Phase 6b: one read-only Ctx snapshot; each rail item filters/greys
+        // against its predicates (all-default now → nothing hidden/greyed).
+        let cmd_ctx = self.build_ctx();
+        let mut del: Option<crate::command::CommandId> = None;
         // (from_slot, to_slot) when an icon is dropped onto another to reorder.
         let mut reorder: Option<(usize, usize)> = None;
         // Icons flow top-to-bottom in `cols` columns (1 or 2) — NO scrollbar; the
@@ -10855,14 +10531,21 @@ impl CadApp {
         egui::Grid::new(if is_draw { "rail_grid_draw" } else { "rail_grid_modify" })
             .spacing(egui::vec2(4.0, 4.0))
             .show(ui, |ui| {
-                for (pos, &idx) in items.iter().enumerate() {
-                    let (cmd, nm) = if is_draw { (DRAW_CMDS[idx].1, DRAW_CMDS[idx].2) }
-                                    else { (MODIFY_CMDS[idx].1, MODIFY_CMDS[idx].2) };
+                for (pos, id) in items.iter().enumerate() {
+                    // Defensive lookup (Phase 3): a stale/unknown id is SKIPPED on
+                    // render, never a panic. cmd = dispatch token · nm = tooltip.
+                    let (cmd, nm_owned, icon, vis, ena) = match self.command_registry.get(id) {
+                        Some(info) => (info.dispatch, info.tooltip.clone(), info.icon,
+                                       (info.visible)(&cmd_ctx), (info.enabled)(&cmd_ctx)),
+                        None => continue,
+                    };
+                    if !vis { continue; }   // Phase 6b: hidden by its predicate
+                    let nm: &str = &nm_owned;
                     let active = self.rail_active == cmd;
                     // If a method was last picked from this command's flyout,
                     // the icon renders THAT method's glyph; otherwise the base
                     // command glyph.
-                    let last_m = self.rail_last_method.get(cmd).cloned();
+                    let last_m = self.command_method.get(cmd).cloned();
                     let methods = rail_flyout_items(cmd);
                     // Tooltip: "Circle (3P)" when a method is active, else the
                     // plain command label.
@@ -10881,17 +10564,27 @@ impl CadApp {
                             draw_method_glyph(p, c, cmd, k, pen, ink);
                         } else {
                             let dot = |q| { p.circle_filled(q, 1.6, ink); };
-                            if is_draw { draw_draw_glyph(p, c, DRAW_CMDS[idx].0, pen, dot, ink); }
-                            else { draw_cmd_glyph(p, c, MODIFY_CMDS[idx].0, pen, dot, ink); }
+                            match icon {
+                                crate::command::IconId::DrawGlyph(s) =>
+                                    draw_draw_glyph(p, c, s, pen, dot, ink),
+                                crate::command::IconId::ModifyGlyph(k) =>
+                                    draw_cmd_glyph(p, c, k, pen, dot, ink),
+                            }
                         }
                     });
+                    // Phase 6b: a disabled command is dimmed + non-clickable
+                    // (dormant now — all commands enabled).
+                    if !ena {
+                        ui.painter().rect_filled(resp.rect, crate::theme::radius::MD,
+                            egui::Color32::from_black_alpha(120));
+                    }
                     // Arm the drag payload only while THIS icon is being dragged.
                     resp.dnd_set_drag_payload(RailDnd { is_draw, pos });
                     // ▼ method flyout: commands with multiple creation methods
                     // (arc, circle, fillet) get a small triangle in the
                     // bottom-right corner. A click there opens the method list;
                     // a click anywhere else on the icon runs the default command.
-                    let fly_id = ui.make_persistent_id(("rail_fly", is_draw, idx));
+                    let fly_id = ui.make_persistent_id(("rail_fly", id.as_str()));
                     let corner = egui::Rect::from_min_max(
                         egui::pos2(resp.rect.right() - 12.0, resp.rect.bottom() - 12.0),
                         resp.rect.right_bottom());
@@ -10909,9 +10602,12 @@ impl CadApp {
                             && resp.interact_pointer_pos().is_some_and(|p| corner.contains(p));
                         if on_corner {
                             ui.memory_mut(|m| m.toggle_popup(fly_id));
-                        } else {
+                        } else if ena {
+                            // Phase 6b: only dispatch when enabled by its predicate.
                             self.rail_active = cmd.to_string();
-                            self.rail_dispatch(cmd);
+                            // execute(id) applies the command's remembered method
+                            // (command_method) itself — no rail-only branch needed.
+                            self.execute(id);
                         }
                     }
                     // Method flyout — a SQUARE popup to the RIGHT of the icon,
@@ -10994,7 +10690,8 @@ impl CadApp {
                         // Two CLICKS in place (no hover submenu): click "Remove X"
                         // and the row swaps to a red "Confirm — remove X"; click
                         // that to actually remove. Click-outside cancels.
-                        let confirming = self.rail_remove_confirm == Some((is_draw, idx));
+                        let confirming = matches!(&self.rail_remove_confirm,
+                            Some((d, i)) if *d == is_draw && i == id);
                         let (txt, col) = if confirming {
                             (format!("Confirm — remove  {}", short), crate::theme::color::DANGER)
                         } else {
@@ -11005,11 +10702,11 @@ impl CadApp {
                             .on_hover_cursor(egui::CursorIcon::PointingHand);
                         if item.clicked() {
                             if confirming {
-                                del = Some(idx);
+                                del = Some(id.clone());
                                 self.rail_remove_confirm = None;
                                 ui.close_menu();
                             } else {
-                                self.rail_remove_confirm = Some((is_draw, idx));
+                                self.rail_remove_confirm = Some((is_draw, id.clone()));
                             }
                         }
                         pp_cap_ui(ui, &format!("rail remove menu · {}", short));
@@ -11026,9 +10723,9 @@ impl CadApp {
                 v.insert(to, x);
             }
         }
-        if let Some(idx) = del {
-            if is_draw { self.draw_items.retain(|&x| x != idx); }
-            else { self.modify_items.retain(|&x| x != idx); }
+        if let Some(d) = del {
+            if is_draw { self.draw_items.retain(|x| x != &d); }
+            else { self.modify_items.retain(|x| x != &d); }
         }
         // ---- footer band (same chrome look as the header) PINNED to the bottom
         // so both rails' footers line up; the gap above it varies with each
@@ -11036,7 +10733,7 @@ impl CadApp {
         let footer_h = 58.0;
         let pad = (ui.available_height() - footer_h).max(0.0);
         ui.add_space(pad);
-        let mut add: Option<usize> = None;
+        let mut add: Option<crate::command::CommandId> = None;
         let fr = egui::Frame::none()
             .fill(crate::theme::color::CHROME)
             .inner_margin(egui::Margin { left: 4.0, right: 4.0, top: 6.0, bottom: 10.0 })
@@ -11054,8 +10751,21 @@ impl CadApp {
                 v.window_fill = PP_BG_LO;
                 v.window_stroke = egui::Stroke::new(1.0, PP_BORDER);
             }
-            let present: std::collections::HashSet<usize> = items.iter().copied().collect();
-            let n = if is_draw { DRAW_CMDS.len() } else { MODIFY_CMDS.len() };
+            let present: std::collections::HashSet<&str> =
+                items.iter().map(|s| s.as_str()).collect();
+            let cat = if is_draw { crate::command::CommandCategory::Draw }
+                      else { crate::command::CommandCategory::Modify };
+            // Precompute (id, short-name, icon) so the popup closure needs no
+            // registry borrow. "Available tools" = by_category (canonical order),
+            // defensively filtered.
+            let available: Vec<(crate::command::CommandId, String, crate::command::IconId)> =
+                self.command_registry.by_category(cat).into_iter()
+                    .filter_map(|aid| self.command_registry.get(&aid).map(|info| {
+                        let short = info.tooltip.split("  ").next()
+                            .unwrap_or(&info.tooltip).to_string();
+                        (aid, short, info.icon)
+                    }))
+                    .collect();
             egui::popup_above_or_below_widget(ui, popup_id, &plus,
                 egui::AboveOrBelow::Above, egui::PopupCloseBehavior::CloseOnClickOutside, |ui| {
                     ui.set_min_width(252.0);
@@ -11063,10 +10773,9 @@ impl CadApp {
                         .small().color(PP_LABEL));
                     ui.add_space(3.0);
                     egui::Grid::new("rail_add_grid").spacing([5.0, 5.0]).show(ui, |ui| {
-                        for j in 0..n {
-                            let on_rail = present.contains(&j);
-                            let nm = if is_draw { DRAW_CMDS[j].2 } else { MODIFY_CMDS[j].2 };
-                            let short = nm.split("  ").next().unwrap_or(nm);
+                        for (gi, (aid, short, icon)) in available.iter().enumerate() {
+                            let on_rail = present.contains(aid.as_str());
+                            let short = short.as_str();
                             let sense = if on_rail { egui::Sense::hover() } else { egui::Sense::click() };
                             let (r, painter) = ui.allocate_painter(egui::vec2(46.0, 42.0), sense);
                             let rect = r.rect;
@@ -11086,15 +10795,19 @@ impl CadApp {
                             let pen = egui::Stroke::new(1.6, ink);
                             let c = rect.center() - egui::vec2(0.0, 5.0);
                             let dot = |q| { painter.circle_filled(q, 1.5, ink); };
-                            if is_draw { draw_draw_glyph(&painter, c, DRAW_CMDS[j].0, pen, dot, ink); }
-                            else { draw_cmd_glyph(&painter, c, MODIFY_CMDS[j].0, pen, dot, ink); }
+                            match *icon {
+                                crate::command::IconId::DrawGlyph(s) =>
+                                    draw_draw_glyph(&painter, c, s, pen, dot, ink),
+                                crate::command::IconId::ModifyGlyph(k) =>
+                                    draw_cmd_glyph(&painter, c, k, pen, dot, ink),
+                            }
                             painter.text(egui::pos2(rect.center().x, rect.bottom() - 6.0),
                                 egui::Align2::CENTER_CENTER, short, egui::FontId::proportional(7.5), ink);
                             if !on_rail && r.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                                add = Some(j);
+                                add = Some(aid.clone());
                             }
                             pp_capture(ui, &format!("rail add tile · {}", short), rect);
-                            if (j + 1) % 5 == 0 { ui.end_row(); }
+                            if (gi + 1) % 5 == 0 { ui.end_row(); }
                         }
                     });
                     pp_cap_ui(ui, "rail add popup");
@@ -11102,17 +10815,18 @@ impl CadApp {
             let reset = text_button(ui, "reset", 11.0);
             pp_capture(ui, "rail footer · reset", reset.rect);
             if reset.clicked() {
-                if is_draw { self.draw_items = (0..DRAW_CMDS.len()).collect(); }
-                else { self.modify_items = (0..MODIFY_CMDS.len()).collect(); }
+                // Reset = default rail (all commands of this category, canonical order).
+                let ids = self.command_registry.by_category(cat);
+                if is_draw { self.draw_items = ids; } else { self.modify_items = ids; }
             }
         });
             });
         // Top hairline — mirrors the header's bottom border.
         ui.painter().hline(fr.response.rect.x_range(), fr.response.rect.top(),
             egui::Stroke::new(1.0, crate::theme::color::BORDER));
-        if let Some(j) = add {
-            if is_draw { if !self.draw_items.contains(&j) { self.draw_items.push(j); } }
-            else if !self.modify_items.contains(&j) { self.modify_items.push(j); }
+        if let Some(aid) = add {
+            if is_draw { if !self.draw_items.contains(&aid) { self.draw_items.push(aid); } }
+            else if !self.modify_items.contains(&aid) { self.modify_items.push(aid); }
         }
     }
 
@@ -12122,11 +11836,7 @@ impl CadApp {
                     if resp.changed() {
                         self.props_gesture_snapshot(&resp);
                         self.props_apply(targets, false, |d| {
-                            if let Geom::BlockRef(b) = &mut d.geom {
-                                // Keep the block's aspect ratio when rescaling.
-                                let r = if b.scale.abs() > 1e-12 { b.scale_y / b.scale } else { 1.0 };
-                                b.scale = sc; b.scale_y = sc * r;
-                            } });
+                            if let Geom::BlockRef(b) = &mut d.geom { b.scale = sc; } });
                     } else { self.props_gesture_snapshot(&resp); }
                     ui.end_row();
 
@@ -12208,18 +11918,6 @@ impl CadApp {
     // Slice H — File I/O (DXF for now; .rsm in Slice I)
     // ===================================================================
 
-    /// Convert a `.dwg` to a temp `.dxf` via the external converter (free fns
-    /// `dwg_converter` / `run_dwg_conversion`, shared with the file-preview path).
-    fn convert_dwg_to_dxf(&self, dwg: &str) -> Result<std::path::PathBuf, String> {
-        let conv = dwg_converter().ok_or_else(|| {
-            "no DWG converter found — set RUSTCAD_DWGCONV to \"cmd {in} {out}\" \
-             or put dwgconv on PATH".to_string()
-        })?;
-        let out = std::env::temp_dir().join("rustcad_dwg_open.dxf");
-        run_dwg_conversion(&conv, dwg, &out)?;
-        Ok(out)
-    }
-
     fn do_open(&mut self, path: &str) {
         let lower = path.to_ascii_lowercase();
         let doc_result = if lower.ends_with(".dxf") {
@@ -12241,24 +11939,15 @@ impl CadApp {
         } else if lower.ends_with(".dwg") {
             // DWG isn't read natively — convert to DXF via the external
             // converter (ACadSharp), then parse the DXF.
-            let conv = dwg_converter();
-            crate::dbg_event!(self, crate::dbg_recorder::DbgEvent::Note {
-                message: format!("DWG open '{}' — converter: {}", path,
-                    conv.clone().unwrap_or_else(|| "<NONE FOUND>".into())),
-            });
             match self.convert_dwg_to_dxf(path) {
                 Ok(dxf) => match std::fs::read_to_string(&dxf) {
                     Ok(text) => cad_io::dxf::read_dxf(&text),
                     Err(e) => {
-                        crate::dbg_event!(self, crate::dbg_recorder::DbgEvent::Note {
-                            message: format!("DWG open: DXF read failed: {}", e) });
                         self.history.push(format!("  ! open '{}' failed: {}", path, e));
                         return;
                     }
                 },
                 Err(e) => {
-                    crate::dbg_event!(self, crate::dbg_recorder::DbgEvent::Note {
-                        message: format!("DWG convert FAILED: {}", e) });
                     self.history.push(format!("  ! DWG convert '{}': {}", path, e));
                     return;
                 }
@@ -12569,840 +12258,10 @@ impl CadApp {
         self.file_dialog = Some(FileDialog::new(mode, dir, ext));
     }
 
-    /// File ▸ Import ▸ Image — load a raster into a `RasterDoc` and run the
-    /// convertibility analyzer. The interactive raster→vector editor is a
-    /// later slice; for now the doc is held in memory and the report logged.
-    fn do_import_image(&mut self, path: &str) {
-        match cad_raster::RasterDoc::load(path) {
-            Ok(doc) => {
-                let name = std::path::Path::new(path).file_name()
-                    .map(|s| s.to_string_lossy().to_string())
-                    .unwrap_or_else(|| path.to_string());
-                self.history.push(format!(
-                    "  ✔ imported '{}'  {}×{} — opening raster editor", name,
-                    doc.width(), doc.height()));
-                // Downscaled preview base for a fast adjust loop; the analyzer
-                // verdict is ADVISORY — the editor opens regardless of class.
-                let preview_base = doc.base.thumbnail(900, 900);
-                self.raster_editor = Some(RasterEditor::new(name, preview_base));
-                self.raster_doc = Some(doc);
-            }
-            Err(e) => self.history.push(format!("  ! import image '{}': {}", path, e)),
-        }
-    }
-
-    /// File ▸ Import ▸ Image as raster — embed the image in the DOCUMENT as a
-    /// reference UNDERLAY (no vectorization; persisted in RSM). Stores the raw
-    /// encoded bytes + placement at 1 unit/px with its bottom-left corner at the
-    /// world origin, then fits the view to it. The GPU texture is built lazily
-    /// by `sync_underlay_textures`.
-    fn import_raster_underlay(&mut self, path: &str) {
-        let bytes = match std::fs::read(path) {
-            Ok(b) => b,
-            Err(e) => { self.history.push(format!("  ! import raster '{}': {}", path, e)); return; }
-        };
-        // Decode once just to learn the pixel dimensions for placement.
-        let (w, h) = match image::load_from_memory(&bytes) {
-            Ok(im) => (im.width(), im.height()),
-            Err(e) => { self.history.push(format!("  ! import raster '{}': {}", path, e)); return; }
-        };
-        let name = std::path::Path::new(path).file_name()
-            .map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| path.to_string());
-        let (world_w, world_h) = (w as f64, h as f64);
-        self.snapshot_doc();
-        self.doc.raster_images.push(cad_kernel::RasterImage {
-            name: name.clone(), data: std::sync::Arc::new(bytes),
-            insert: Vec2::new(0.0, world_h), world_w, world_h,
-        });
-        // Fit the view to the freshly placed image (centre + scale to canvas).
-        if let Some(rect) = self.canvas_screen_rect {
-            self.world_offset = egui::vec2(-(world_w as f32) / 2.0, -(world_h as f32) / 2.0);
-            let s = ((rect.width() / world_w as f32).min(rect.height() / world_h as f32)) * 0.9;
-            if s.is_finite() && s > 0.0 { self.scale = s; }
-        }
-        self.gpu_dirty = true;
-        self.history.push(format!(
-            "  ✔ embedded raster underlay '{}'  {}×{}  (saved in RSM; drafted over, not vectorized)",
-            name, w, h));
-    }
-
-    /// Rebuild the underlay texture cache from `doc.raster_images` when the set
-    /// changes (import / detach / file-open / undo / redo). A cheap signature
-    /// (count + each Arc identity + insert) detects the change without flags.
-    fn sync_underlay_textures(&mut self, ctx: &egui::Context) {
-        let mut sig = self.doc.raster_images.len() as u64;
-        for img in &self.doc.raster_images {
-            sig = sig.wrapping_mul(1099511628211)
-                     .wrapping_add(std::sync::Arc::as_ptr(&img.data) as u64);
-            sig = sig.wrapping_add(img.insert.x.to_bits());
-        }
-        if sig == self.underlay_sig && self.underlay_tex.len() == self.doc.raster_images.len() {
-            return;
-        }
-        self.underlay_tex.clear();
-        for (i, img) in self.doc.raster_images.iter().enumerate() {
-            let tex = match image::load_from_memory(&img.data) {
-                Ok(im) => {
-                    // Cap the texture so huge scans don't blow the GPU budget.
-                    let im = if im.width().max(im.height()) > 4000 { im.thumbnail(4000, 4000) } else { im };
-                    let rgba = im.to_rgba8();
-                    let ci = egui::ColorImage::from_rgba_unmultiplied(
-                        [rgba.width() as usize, rgba.height() as usize], rgba.as_raw());
-                    ctx.load_texture(format!("underlay_{}", i), ci, egui::TextureOptions::LINEAR)
-                }
-                Err(_) => {
-                    // Keep index alignment with a 1×1 transparent placeholder.
-                    let ci = egui::ColorImage::new([1, 1], egui::Color32::TRANSPARENT);
-                    ctx.load_texture(format!("underlay_bad_{}", i), ci, egui::TextureOptions::NEAREST)
-                }
-            };
-            self.underlay_tex.push(tex);
-        }
-        self.underlay_sig = sig;
-    }
-
-    /// Draw the reference raster underlays behind the geometry.
-    fn draw_raster_underlays(&self, painter: &egui::Painter, rect: egui::Rect) {
-        let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
-        for (img, tex) in self.doc.raster_images.iter().zip(&self.underlay_tex) {
-            let tl = self.w2s(img.insert, rect);                                  // top-left
-            let br = self.w2s(Vec2::new(img.insert.x + img.world_w,
-                                        img.insert.y - img.world_h), rect);       // bottom-right
-            painter.image(tex.id(), egui::Rect::from_two_pos(tl, br), uv, egui::Color32::WHITE);
-        }
-    }
-
-    // (file preview helpers are free fns below: `build_file_preview` + `preview_polys`)
-
     /// Render the file browser window. Pure `std::fs` — lists sub-dirs and
     /// .dxf/.rsm files, supports navigation (`..`, click a folder), name
     /// entry, and a format toggle for Save. Confirm routes to do_open /
     /// do_save.
-    /// Raster→vector EDITOR window (Slice 4 v1): examine + adjust an imported
-    /// scan. Analyzer verdict is advisory; the app never refuses an image.
-    fn render_raster_editor(&mut self, ctx: &egui::Context) {
-        let Some(mut ed) = self.raster_editor.take() else { return; };
-        let mut open = true;
-        let mut do_convert = false;
-
-        // Rebuild the display when an adjustment (dirty) OR a carve / layer
-        // visibility change (composite_dirty) happened. The displayed texture is
-        // the COMPOSITE: adjusted source with each layer's carved pixels tinted /
-        // shown / hidden in place.
-        if ed.dirty || ed.composite_dirty {
-            let work = ed.working();
-            if ed.dirty { ed.report = Some(cad_raster::analyze(&work)); }
-            let comp = ed.composite_image(&work);
-            let size = [comp.width() as usize, comp.height() as usize];
-            let ci = egui::ColorImage::from_rgba_unmultiplied(size, comp.as_raw());
-            ed.tex = Some(ctx.load_texture("raster_editor", ci, egui::TextureOptions::LINEAR));
-            ed.dirty = false;
-            ed.composite_dirty = false;
-        }
-
-        egui::Window::new(format!("Raster → Vector — {}", ed.name))
-            .id(egui::Id::new("raster_editor"))
-            .open(&mut open)
-            .resizable(true)
-            .default_size(egui::vec2(900.0, 640.0))
-            .default_pos(egui::pos2(120.0, 60.0))
-            .show(ctx, |ui| {
-                let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
-                ui.horizontal_top(|ui| {
-                    // LEFT — adjustments + buffer layers (scroll, fixed width).
-                    ui.allocate_ui_with_layout(egui::vec2(268.0, 580.0),
-                        egui::Layout::top_down(egui::Align::Min), |ui| {
-                      egui::ScrollArea::vertical().id_salt("rast_left").show(ui, |ui| {
-                        ui.label(egui::RichText::new("Adjustments").strong());
-                        let mut changed = false;
-                        changed |= ui.checkbox(&mut ed.grayscale, "Grayscale").changed();
-                        changed |= ui.add(egui::Slider::new(&mut ed.brightness, -128..=128)
-                            .text("brightness")).changed();
-                        changed |= ui.add(egui::Slider::new(&mut ed.contrast, 0.0..=4.0)
-                            .text("contrast")).changed();
-                        changed |= ui.checkbox(&mut ed.invert, "Invert").changed();
-                        changed |= ui.checkbox(&mut ed.threshold_on, "Threshold (B/W)").changed();
-                        if ed.threshold_on {
-                            changed |= ui.add(egui::Slider::new(&mut ed.threshold, 0..=255)
-                                .text("level")).changed();
-                        }
-                        if ui.button("Reset").clicked() { ed.reset(); }
-                        if changed { ed.dirty = true; }
-
-                        ui.add_space(6.0);
-                        if let Some(r) = &ed.report {
-                            ui.small(format!("Looks like: {:?} · ~{} colours · edge {:.3}",
-                                r.class, r.approx_colors, r.edge_density));
-                        }
-                        ui.add_space(6.0);
-                        ui.separator();
-
-                        // ---- Buffer layers ----------------------------------
-                        ui.label(egui::RichText::new("Buffer layers").strong());
-                        ui.small("Brush-mark line-work → those pixels MOVE into the \
-                                  active layer (👁 hide a layer to watch the source \
-                                  peel apart; 🎨 toggles the colour tint).");
-                        ui.add(egui::Slider::new(&mut ed.brush, 2.0..=60.0).text("brush"));
-                        if ui.button("➕ New buffer layer").clicked() { ed.add_buffer(); }
-                        ui.add_space(2.0);
-
-                        let mut del: Option<usize> = None;
-                        let mut recomposite = false;
-                        for i in 0..ed.buffers.len() {
-                            let active = ed.active_buf == Some(i);
-                            ui.horizontal(|ui| {
-                                // marker swatch = active selector.
-                                let (rect, sresp) = ui.allocate_exact_size(
-                                    egui::vec2(16.0, 16.0), egui::Sense::click());
-                                ui.painter().rect_filled(rect, 2.0, ed.buffers[i].marker);
-                                if active {
-                                    ui.painter().rect_stroke(rect, 2.0,
-                                        egui::Stroke::new(2.0, egui::Color32::WHITE));
-                                }
-                                if sresp.clicked() { ed.active_buf = Some(i); }
-                                let b = &mut ed.buffers[i];
-                                ui.add(egui::TextEdit::singleline(&mut b.name)
-                                    .desired_width(56.0));
-                                if ui.color_edit_button_srgba(&mut b.marker).changed() {
-                                    recomposite = true;
-                                }
-                                if ui.selectable_label(b.visible, "👁")
-                                    .on_hover_text("show / hide this layer").clicked() {
-                                    b.visible = !b.visible; recomposite = true;
-                                }
-                                if ui.selectable_label(b.tint, "🎨")
-                                    .on_hover_text("tint carved pixels by marker").clicked() {
-                                    b.tint = !b.tint; recomposite = true;
-                                }
-                                if ui.small_button("✕").clicked() { del = Some(i); }
-                            });
-                            let b = &mut ed.buffers[i];
-                            ui.horizontal(|ui| {
-                                egui::ComboBox::from_id_salt(("geom", b.id))
-                                    .selected_text(b.geom.label())
-                                    .show_ui(ui, |ui| {
-                                        ui.selectable_value(&mut b.geom, BufferGeom::Lines, "Straight lines");
-                                        ui.selectable_value(&mut b.geom, BufferGeom::Arcs, "Arcs");
-                                        ui.selectable_value(&mut b.geom, BufferGeom::Nurbs, "NURBS");
-                                    });
-                                ui.label("ACI");
-                                ui.add(egui::DragValue::new(&mut b.dobject_aci).range(0..=255));
-                            });
-                            ui.horizontal(|ui| {
-                                ui.label("CAD layer");
-                                ui.add(egui::TextEdit::singleline(&mut b.cad_layer)
-                                    .desired_width(90.0));
-                            });
-                            ui.separator();
-                        }
-                        if let Some(i) = del {
-                            ed.buffers.remove(i);
-                            ed.active_buf = match ed.active_buf {
-                                Some(a) if a == i => None,
-                                Some(a) if a > i => Some(a - 1),
-                                other => other,
-                            };
-                            recomposite = true;
-                        }
-                        if recomposite { ed.composite_dirty = true; }
-                        if ui.add(egui::Button::new(
-                            egui::RichText::new("Convert to DObjects ▶").strong())).clicked() {
-                            do_convert = true;
-                        }
-                        ui.small("Trace engines (line/arc/NURBS fit) land next slice; \
-                                  strokes + settings are captured now.");
-                      });
-                    });
-
-                    ui.separator();
-                    // RIGHT — the composite image; the brush CARVES into the
-                    // active layer (the displayed texture already reflects each
-                    // layer's tint / visibility, so there are no overlays to draw).
-                    let avail = ui.available_size();
-                    let (resp, painter) = ui.allocate_painter(avail, egui::Sense::click_and_drag());
-                    let pr = resp.rect;
-                    painter.rect_filled(pr, 0.0, egui::Color32::from_rgb(16, 20, 26));
-                    // Fit the image into the canvas; capture its rect + pixel size.
-                    let img_rect = ed.tex.as_ref().map(|tex| {
-                        let ts = tex.size_vec2();
-                        let s = ((pr.width() - 8.0) / ts.x)
-                            .min((pr.height() - 8.0) / ts.y).max(0.01);
-                        let r = egui::Rect::from_center_size(pr.center(), egui::vec2(ts.x * s, ts.y * s));
-                        painter.image(tex.id(), r, uv, egui::Color32::WHITE);
-                        (r, ts)
-                    });
-                    if let Some((r, ts)) = img_rect {
-                        if let Some(ai) = ed.active_buf {
-                            // CARVE the active layer where the brush drags.
-                            if resp.dragged() || resp.clicked() {
-                                if let Some(cur) = resp.interact_pointer_pos() {
-                                    if r.contains(cur) {
-                                        let u = (cur.x - r.min.x) / r.width();
-                                        let v = (cur.y - r.min.y) / r.height();
-                                        let px = (u * ts.x) as i32;
-                                        let py = (v * ts.y) as i32;
-                                        let rad = (ed.brush * ts.x / r.width()).max(1.0) as i32;
-                                        ed.carve(ai, px, py, rad);
-                                    }
-                                }
-                            }
-                            // Brush cursor (marker colour) for feedback.
-                            if let Some(cur) = resp.hover_pos().or(resp.interact_pointer_pos()) {
-                                if r.contains(cur) {
-                                    let col = ed.buffers.get(ai).map(|b| b.marker)
-                                        .unwrap_or(egui::Color32::WHITE);
-                                    painter.circle_stroke(cur, ed.brush,
-                                        egui::Stroke::new(1.5, col));
-                                }
-                            }
-                        }
-                    }
-                });
-            });
-        // A carve / toggle done this frame needs one more frame to re-composite.
-        if ed.composite_dirty { ctx.request_repaint(); }
-
-        if do_convert {
-            if !ed.buffers.iter().any(|b| b.marked() > 0) {
-                self.history.push(
-                    "  raster→vector: paint line-work into a buffer layer first".into());
-            } else {
-                self.snapshot_doc();
-                let work = ed.working();
-                let img_h = work.height();
-                let mut grand = 0usize;
-                self.history.push(format!(
-                    "  raster→vector: converting {} buffer layer(s) —", ed.buffers.len()));
-                for b in &ed.buffers {
-                    if b.marked() == 0 { continue; }
-                    // Ensure the target CAD layer exists — if the drawing has no
-                    // such layer, CREATE it from this buffer layer (name + ACI).
-                    let lname = {
-                        let t = b.cad_layer.trim();
-                        if t.is_empty() { format!("RASTER_{}", b.id) } else { t.to_string() }
-                    };
-                    let lid = match self.doc.layers.find(&lname) {
-                        Some(id) => id,
-                        None => {
-                            let id = self.doc.layers.add(Layer {
-                                name: lname.clone(), color: Color::Aci(b.dobject_aci),
-                                ..Layer::layer_zero()
-                            });
-                            self.history.push(format!(
-                                "    + new CAD layer '{}' (ACI {})", lname, b.dobject_aci));
-                            id
-                        }
-                    };
-                    let fit = match b.geom {
-                        BufferGeom::Lines => cad_raster::FitKind::Lines,
-                        BufferGeom::Arcs  => cad_raster::FitKind::Arcs,
-                        BufferGeom::Nurbs => cad_raster::FitKind::Nurbs,
-                    };
-                    let params = cad_raster::TraceParams { img_height: img_h, ..Default::default() };
-                    let geoms = cad_raster::trace_layer(&b.mask, &work, fit, &params);
-                    // DObjects inherit the layer colour (ByLayer) so the CAD layer
-                    // drives their appearance.
-                    let style = Style { layer: lid, color: Color::ByLayer, ..Style::default() };
-                    let n = geoms.len();
-                    for g in geoms { self.doc.push(DObject::with_style(g, style)); }
-                    grand += n;
-                    self.history.push(format!(
-                        "    • {} → {} {} on '{}'  ({} px)",
-                        b.name, n, b.geom.label(), lname, b.marked()));
-                }
-                self.index_dirty = true;
-                self.history.push(format!(
-                    "  raster→vector: added {} DObject(s) — close this window to see them \
-                     (geometry is at ~1 unit/px near the origin).", grand));
-            }
-        }
-        if !open {
-            self.history.push("  raster editor closed".into());
-            return;
-        }
-        self.raster_editor = Some(ed);
-    }
-
-    /// Handles of the currently-selected LINEAR dobjects — lines and straight
-    /// wall centerlines, which the solver treats identically. (Curved walls have
-    /// an arc centerline and aren't constrainable yet.)
-    fn selected_linear_handles(&self) -> Vec<Handle> {
-        self.selection.iter().filter_map(|&i| {
-            self.doc.dobjects.get(i)
-                .filter(|d| matches!(&d.geom, Geom::Line(_))
-                    || matches!(&d.geom, Geom::Wall(w) if w.bulge.abs() < 1e-9))
-                .map(|d| d.handle)
-        }).collect()
-    }
-
-    /// Handles of the currently-selected CIRCLE dobjects (for radius / concentric
-    /// / tangent constraints).
-    fn selected_circle_handles(&self) -> Vec<Handle> {
-        self.selection.iter().filter_map(|&i| {
-            self.doc.dobjects.get(i)
-                .filter(|d| matches!(d.geom, Geom::Circle(_)))
-                .map(|d| d.handle)
-        }).collect()
-    }
-
-    /// Keep the constraint LINK live: if the drawing's geometry changed since the
-    /// last solve (the user moved/rotated/stretched/grip-edited something), re-run
-    /// the solver with the current SELECTION pinned as the driver — so the edited
-    /// entity stays where the user put it and every linked entity follows. Runs
-    /// each frame while parametric mode is active (skipped while a drawing tool is
-    /// mid-stroke, to not perturb new geometry being placed).
-    fn param_auto_resolve(&mut self) {
-        if !self.parametric.active || !self.parametric.keep_link { return; }
-        if self.parametric.constraints.is_empty() { return; }
-        if self.tool != Tool::None { return; } // don't tug geometry while drawing
-        let sig = crate::param_editor::geom_signature(&self.doc);
-        if sig == self.parametric.last_solved_sig { return; } // nothing edited
-        let drivers: std::collections::HashSet<Handle> = self.selection.iter()
-            .filter_map(|&i| self.doc.dobjects.get(i).map(|d| d.handle))
-            .collect();
-        let out = crate::param_editor::solve_doc_driven(&mut self.doc, &self.parametric, &drivers);
-        self.parametric.last_trace = out.trace;
-        self.parametric.last_solved_sig = crate::param_editor::geom_signature(&self.doc);
-        self.index_dirty = true;
-        self.gpu_dirty = true;
-    }
-
-    /// Parametric MODE panel — add geometric/dimensional/variable constraints to
-    /// the selected geometry, see the degrees-of-freedom diagnosis, and Solve.
-    /// The drawing is built with the NORMAL tools; this only adds the constraint
-    /// layer (the cad_param solver moves the geometry on Solve).
-    fn render_param_panel(&mut self, ctx: &egui::Context) {
-        if !self.parametric.active { return; }
-        use crate::param_editor::{CRef, PendingKind};
-
-        // Keep the link live: re-solve if the user edited geometry this frame.
-        self.param_auto_resolve();
-
-        // Drop constraints whose geometry has been deleted (handles gone) so old
-        // edits don't linger and make every solve "apply to everything".
-        crate::param_editor::prune_constraints(&self.doc, &mut self.parametric.constraints);
-
-        // ---- recompute the DOF diagnosis for this frame (drives the readout +
-        //      the blue/green canvas overlay). Cheap for small sketches. ----
-        let (rep, defined) = crate::param_editor::analyze_doc(&self.doc, &self.parametric);
-        self.parametric.defined = defined;
-        self.parametric.dof = rep.dof;
-        self.parametric.fully_defined = rep.fully_defined;
-        self.parametric.redundant = rep.redundant;
-
-        let lines = self.selected_linear_handles();
-        let circles = self.selected_circle_handles();
-        // resolve variables once for value display + field evaluation
-        let var_env = self.parametric.vars.resolve();
-
-        let mut to_add: Vec<CRef> = Vec::new();
-        let mut arm: Option<(PendingKind, Handle)> = None;
-        let mut cancel_pending = false;
-        let mut remove_var: Option<String> = None;
-        let mut remove_constraint: Option<usize> = None;
-        let mut add_var = false;
-        let (mut do_solve, mut clear_c, mut close) = (false, false, false);
-
-        // ---- reference→target: if a constraint was armed with a first entity,
-        //      and the user has now picked a different target, complete it. ----
-        if let Some((kind, first)) = self.parametric.pending {
-            let target = if kind.target_is_circle() {
-                circles.iter().copied().find(|&h| h != first)
-            } else if kind == PendingKind::Tangent {
-                lines.iter().chain(circles.iter()).copied().find(|&h| h != first)
-            } else {
-                lines.iter().copied().find(|&h| h != first)
-            };
-            if let Some(t) = target {
-                to_add.push(kind.to_cref(first, t));
-                self.parametric.pending = None;
-            }
-        }
-
-        let blue = egui::Color32::from_rgb(90, 160, 255);
-        let green = egui::Color32::from_rgb(120, 220, 140);
-
-        egui::Window::new("Parametric  ·  constraints")
-            .id(egui::Id::new("param_panel"))
-            .resizable(true)
-            .default_width(300.0)
-            .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-8.0, 64.0))
-            .show(ctx, |ui| {
-                // ---- DOF status banner ("fully defined" / "N DOF") ----
-                if self.parametric.fully_defined {
-                    ui.colored_label(green, egui::RichText::new("✔ Fully defined").strong());
-                } else {
-                    ui.colored_label(blue, egui::RichText::new(
-                        format!("◇ Under-defined — {} DOF", self.parametric.dof)).strong());
-                }
-                if self.parametric.redundant {
-                    ui.colored_label(egui::Color32::from_rgb(240, 180, 80),
-                        "⚠ redundant / conflicting constraints");
-                }
-                // pending reference→target prompt
-                if let Some((kind, _)) = self.parametric.pending {
-                    ui.horizontal(|ui| {
-                        ui.colored_label(egui::Color32::from_rgb(255, 210, 120),
-                            format!("⏳ {} — now pick the target", kind.label()));
-                        if ui.small_button("cancel").clicked() { cancel_pending = true; }
-                    });
-                }
-                ui.checkbox(&mut self.parametric.show_dof, "colour geometry by DOF (blue=free, green=locked)");
-                ui.checkbox(&mut self.parametric.keep_link,
-                    "keep link live (move one → linked geometry follows)");
-                ui.separator();
-                ui.small("Draw with the normal tools (Line, Circle, snaps…), select \
-                          geometry, then add constraints. Adding auto-solves.");
-
-                egui::ScrollArea::vertical().max_height(440.0).id_salt("param_scroll").show(ui, |ui| {
-                    ui.label(format!("selected: {} line/wall(s), {} circle(s)", lines.len(), circles.len()));
-
-                    // ===== Per-entity math inspector =====
-                    ui.horizontal(|ui| {
-                        let hdr = if self.parametric.show_inspect { "🔍 Inspect selected ▼" } else { "🔍 Inspect selected ▶" };
-                        if ui.selectable_label(false, hdr).clicked() {
-                            self.parametric.show_inspect = !self.parametric.show_inspect;
-                        }
-                    });
-                    if self.parametric.show_inspect {
-                        let target = if lines.len() == 1 && circles.is_empty() {
-                            Some(lines[0])
-                        } else if circles.len() == 1 && lines.is_empty() {
-                            Some(circles[0])
-                        } else {
-                            None
-                        };
-                        match target {
-                            Some(h) => match crate::param_editor::inspect_handle(&self.doc, &self.parametric, h) {
-                                Some(ls) => for ln in &ls { ui.small(egui::RichText::new(ln).monospace()); },
-                                None => { ui.small("(selected entity is not a constrainable line/wall/circle)"); }
-                            },
-                            None => { ui.small("select exactly ONE line/wall or circle to inspect its math"); }
-                        }
-                    }
-
-                    // ===== Geometric relations (lines & straight walls) =====
-                    // Binary relations work two ways: select BOTH then click, OR
-                    // select ONE, click, then pick the target ("reference→target").
-                    ui.add_space(2.0);
-                    ui.strong("Lines & walls");
-                    ui.horizontal_wrapped(|ui| {
-                        // Horizontal/Vertical apply to EVERY selected line.
-                        if ui.add_enabled(!lines.is_empty(), egui::Button::new("Horizontal")).clicked() {
-                            for &h in &lines { to_add.push(CRef::Horizontal(h)); }
-                        }
-                        if ui.add_enabled(!lines.is_empty(), egui::Button::new("Vertical")).clicked() {
-                            for &h in &lines { to_add.push(CRef::Vertical(h)); }
-                        }
-                        // Binary relations: select 2 then click, OR select 1 then
-                        // pick a target. Parallel/Collinear/Equal CHAIN across the
-                        // whole selection (all become equal/parallel/collinear);
-                        // Perpendicular is pairwise (>2 has no meaning in 2D).
-                        for (kind, lbl, chain) in [
-                            (PendingKind::Parallel, "Parallel", true),
-                            (PendingKind::Perpendicular, "Perpendicular", false),
-                            (PendingKind::Collinear, "Collinear", true),
-                            (PendingKind::Equal, "Equal len", true),
-                        ] {
-                            if ui.add_enabled(!lines.is_empty(), egui::Button::new(lbl)).clicked() {
-                                if lines.len() == 1 {
-                                    arm = Some((kind, lines[0]));
-                                } else if chain {
-                                    for i in 1..lines.len() { to_add.push(kind.to_cref(lines[0], lines[i])); }
-                                } else {
-                                    to_add.push(kind.to_cref(lines[0], lines[1]));
-                                }
-                            }
-                        }
-                    });
-                    // length dimension (driving) on one line
-                    ui.horizontal(|ui| {
-                        ui.label("Length");
-                        ui.add(egui::TextEdit::singleline(&mut self.parametric.length_input)
-                            .desired_width(70.0).hint_text("100 or =W/2"));
-                        let ok = lines.len() == 1;
-                        if ui.add_enabled(ok, egui::Button::new("set")).clicked() {
-                            if let Ok(d) = self.parametric.eval_field(&self.parametric.length_input) {
-                                to_add.push(CRef::Length(lines[0], d));
-                            }
-                        }
-                    });
-                    // angle dimension between two lines
-                    ui.horizontal(|ui| {
-                        ui.label("Angle°");
-                        ui.add(egui::TextEdit::singleline(&mut self.parametric.angle_input)
-                            .desired_width(70.0).hint_text("90 or =A"));
-                        let ok = lines.len() == 2;
-                        if ui.add_enabled(ok, egui::Button::new("set")).clicked() {
-                            if let Ok(deg) = self.parametric.eval_field(&self.parametric.angle_input) {
-                                to_add.push(CRef::Angle(lines[0], lines[1], deg.to_radians()));
-                            }
-                        }
-                    });
-
-                    // ===== Circles =====
-                    ui.add_space(4.0);
-                    ui.strong("Circles");
-                    ui.horizontal_wrapped(|ui| {
-                        // Concentric / Equal radius CHAIN across all selected circles.
-                        for (kind, lbl) in [
-                            (PendingKind::Concentric, "Concentric"),
-                            (PendingKind::EqualRadius, "Equal radius"),
-                        ] {
-                            if ui.add_enabled(!circles.is_empty(), egui::Button::new(lbl)).clicked() {
-                                if circles.len() == 1 {
-                                    arm = Some((kind, circles[0]));
-                                } else {
-                                    for i in 1..circles.len() { to_add.push(kind.to_cref(circles[0], circles[i])); }
-                                }
-                            }
-                        }
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label("Value");
-                        ui.add(egui::TextEdit::singleline(&mut self.parametric.value_input)
-                            .desired_width(70.0).hint_text("50 or =R"));
-                        // Radius/Diameter apply to EVERY selected circle.
-                        let ok = !circles.is_empty();
-                        if ui.add_enabled(ok, egui::Button::new("Radius")).clicked() {
-                            if let Ok(r) = self.parametric.eval_field(&self.parametric.value_input) {
-                                for &h in &circles { to_add.push(CRef::Radius(h, r)); }
-                            }
-                        }
-                        if ui.add_enabled(ok, egui::Button::new("Diameter")).clicked() {
-                            if let Ok(d) = self.parametric.eval_field(&self.parametric.value_input) {
-                                for &h in &circles { to_add.push(CRef::Radius(h, d * 0.5)); }
-                            }
-                        }
-                    });
-
-                    // ===== Tangent (line+circle or circle+circle) =====
-                    ui.add_space(4.0);
-                    ui.strong("Tangent");
-                    let tan_lc = lines.len() == 1 && circles.len() == 1;
-                    let tan_cc = lines.is_empty() && circles.len() == 2;
-                    // also armable from a single entity (line OR circle) → pick target
-                    let tan_one = (lines.len() == 1 && circles.is_empty())
-                        || (circles.len() == 1 && lines.is_empty());
-                    if ui.add_enabled(tan_lc || tan_cc || tan_one, egui::Button::new("Tangent")).clicked() {
-                        if tan_lc {
-                            to_add.push(CRef::Tangent(lines[0], circles[0]));
-                        } else if tan_cc {
-                            to_add.push(CRef::Tangent(circles[0], circles[1]));
-                        } else if tan_one {
-                            let first = if lines.len() == 1 { lines[0] } else { circles[0] };
-                            arm = Some((PendingKind::Tangent, first));
-                        }
-                    }
-
-                    // ===== Reference (driven) measurement =====
-                    ui.add_space(4.0);
-                    ui.strong("Reference (read-only)");
-                    if lines.len() == 1 {
-                        let ends = self.doc.dobjects.iter().find(|d| d.handle == lines[0])
-                            .and_then(|d| match &d.geom {
-                                Geom::Line(l) => Some((l.a, l.b)),
-                                Geom::Wall(w) => Some((w.start, w.end)),
-                                _ => None,
-                            });
-                        if let Some((a, b)) = ends {
-                            ui.small(format!("length = ({:.4})", (b - a).len()));
-                        }
-                    } else if circles.len() == 1 {
-                        if let Some(Geom::Circle(c)) =
-                            self.doc.dobjects.iter().find(|d| d.handle == circles[0]).map(|d| &d.geom) {
-                            ui.small(format!("radius = ({:.4})   diameter = ({:.4})", c.radius, c.radius * 2.0));
-                        }
-                    } else {
-                        ui.small("select 1 line or 1 circle to measure");
-                    }
-
-                    // ===== Global variables / equations =====
-                    ui.add_space(6.0);
-                    ui.separator();
-                    ui.strong("Global variables  (use as  =name  in fields)");
-                    let mut idx_to_remove = None;
-                    for (i, v) in self.parametric.vars.vars.iter_mut().enumerate() {
-                        ui.horizontal(|ui| {
-                            ui.add(egui::TextEdit::singleline(&mut v.name).desired_width(70.0).hint_text("name"));
-                            ui.label("=");
-                            ui.add(egui::TextEdit::singleline(&mut v.expr).desired_width(90.0).hint_text("expr"));
-                            match &var_env {
-                                Ok(env) => match env.get(&v.name) {
-                                    Some(val) => { ui.small(format!("= {val:.4}")); }
-                                    None => { ui.small(""); }
-                                },
-                                Err(_) => { ui.colored_label(egui::Color32::from_rgb(240,120,120), "err"); }
-                            }
-                            if ui.small_button("✖").clicked() { idx_to_remove = Some(i); }
-                        });
-                    }
-                    if let Some(i) = idx_to_remove {
-                        if let Some(v) = self.parametric.vars.vars.get(i) { remove_var = Some(v.name.clone()); }
-                    }
-                    ui.horizontal(|ui| {
-                        ui.add(egui::TextEdit::singleline(&mut self.parametric.new_var_name)
-                            .desired_width(70.0).hint_text("name"));
-                        ui.label("=");
-                        ui.add(egui::TextEdit::singleline(&mut self.parametric.new_var_expr)
-                            .desired_width(90.0).hint_text("expr"));
-                        if ui.button("＋ add").clicked() { add_var = true; }
-                    });
-                    if let Err(e) = &var_env {
-                        ui.colored_label(egui::Color32::from_rgb(240,120,120), e);
-                    }
-
-                    // ===== constraint list =====
-                    ui.add_space(6.0);
-                    ui.separator();
-                    ui.label(format!("constraints ({}) — only these are applied", self.parametric.constraints.len()));
-                    for (i, c) in self.parametric.constraints.iter().enumerate() {
-                        ui.horizontal(|ui| {
-                            if ui.small_button("✖").clicked() { remove_constraint = Some(i); }
-                            ui.small(format!("{}. {}", i + 1, c.label()));
-                        });
-                    }
-
-                    // ===== Solver diagnostics (the math recorder) =====
-                    ui.add_space(6.0);
-                    ui.separator();
-                    ui.horizontal(|ui| {
-                        let hdr = if self.parametric.show_trace { "🔬 Solver diagnostics ▼" } else { "🔬 Solver diagnostics ▶" };
-                        if ui.selectable_label(false, hdr).clicked() {
-                            self.parametric.show_trace = !self.parametric.show_trace;
-                        }
-                        if !self.parametric.last_trace.lines.is_empty()
-                            && ui.small_button("📋 copy log").clicked() {
-                            ui.ctx().copy_text(self.parametric.last_trace.lines.join("\n"));
-                            self.parametric.status = "solve log copied to clipboard".into();
-                        }
-                    });
-                    if self.parametric.show_trace {
-                        if self.parametric.last_trace.lines.is_empty() {
-                            ui.small("(apply or re-solve a constraint to record a trace)");
-                        } else {
-                            for ln in &self.parametric.last_trace.lines {
-                                ui.small(egui::RichText::new(ln).monospace());
-                            }
-                        }
-                    }
-                });
-
-                ui.separator();
-                ui.horizontal(|ui| {
-                    if ui.add(egui::Button::new(egui::RichText::new("Solve").strong())).clicked() {
-                        do_solve = true;
-                    }
-                    if ui.button("Clear constraints").clicked() { clear_c = true; }
-                    if ui.button("Exit").clicked() { close = true; }
-                });
-                ui.label(egui::RichText::new(&self.parametric.status).weak());
-            });
-
-        // ---- arm / cancel a reference→target pick ----
-        if cancel_pending {
-            self.parametric.pending = None;
-            self.parametric.status = "pick cancelled".into();
-        }
-        if let Some((kind, first)) = arm {
-            self.parametric.pending = Some((kind, first));
-            self.parametric.status =
-                format!("⏳ {}: now select the target entity", kind.label());
-            crate::dbg_event!(self, crate::dbg_recorder::DbgEvent::Note {
-                message: format!("param: armed {} (ref handle picked)", kind.label()) });
-        }
-
-        // ---- apply variable edits ----
-        if add_var {
-            let name = self.parametric.new_var_name.trim().to_string();
-            if !name.is_empty() {
-                let expr = self.parametric.new_var_expr.clone();
-                self.parametric.vars.set(&name, &expr);
-                self.parametric.new_var_name.clear();
-                self.parametric.new_var_expr.clear();
-            }
-        }
-        if let Some(name) = remove_var {
-            self.parametric.vars.remove(&name);
-        }
-
-        // Removing a single constraint re-solves with the rest.
-        if let Some(i) = remove_constraint {
-            if i < self.parametric.constraints.len() {
-                let lbl = self.parametric.constraints[i].label();
-                self.parametric.constraints.remove(i);
-                self.parametric.status = format!("removed: {lbl}");
-                do_solve = true;
-            }
-        }
-
-        // `just_added` tracks how many constraints THIS frame added — only those
-        // get rolled back on non-convergence (a fresh constraint that conflicts).
-        let mut just_added: usize = 0;
-        let mut just_added_label: Option<String> = None;
-        if !to_add.is_empty() {
-            just_added = to_add.len();
-            just_added_label = Some(if to_add.len() == 1 {
-                to_add[0].label()
-            } else {
-                format!("{} ×{}", to_add[0].label(), to_add.len())
-            });
-            for c in to_add {
-                crate::dbg_event!(self, crate::dbg_recorder::DbgEvent::Note {
-                    message: format!("param: + {} (lines={}, circles={})", c.label(), lines.len(), circles.len()) });
-                self.parametric.constraints.push(c);
-            }
-            self.parametric.pending = None; // the pair is complete
-            do_solve = true;   // auto-solve so the constraint takes effect immediately
-        }
-        if clear_c {
-            self.parametric.constraints.clear();
-            self.parametric.pending = None;
-            self.parametric.status = "constraints cleared".into();
-        }
-        if do_solve {
-            // keep a clean copy so a conflicting constraint can be rolled back
-            // WITHOUT leaving the geometry half-solved ("half is gone").
-            let before = self.doc.clone();
-            self.snapshot_doc();
-            let out = crate::param_editor::solve_doc(&mut self.doc, &self.parametric);
-            let full_trace = out.trace.lines.join("\n");
-            let converged = out.converged;
-            let msg = out.msg;
-            let trace = out.trace;
-
-            if let (Some(lbl), false) = (just_added_label.as_ref(), converged) {
-                if just_added > 0 {
-                    // The just-added constraint(s) conflict / over-define the
-                    // sketch. Restore geometry, drop them, and undo the snapshot
-                    // (SolidWorks: "would over-define the sketch").
-                    self.doc = before;
-                    self.undo_stack.pop();
-                    let keep = self.parametric.constraints.len().saturating_sub(just_added);
-                    self.parametric.constraints.truncate(keep);
-                }
-                self.parametric.status =
-                    format!("⚠ '{lbl}' conflicts / over-defines — NOT applied (use ✖ to free up constraints first)");
-            } else {
-                self.history.push(format!("  parametric: {}", msg));
-                self.parametric.status = msg;
-            }
-            self.parametric.last_trace = trace;
-            // Record the FULL math trace (geometry + sketch + residuals in/out)
-            // into the session recorder so a Start/Stop dump captures everything.
-            crate::dbg_event!(self, crate::dbg_recorder::DbgEvent::Note { message: full_trace });
-            self.index_dirty = true;
-            self.gpu_dirty = true;
-            // record the post-solve geometry so keep-link doesn't re-fire on it
-            self.parametric.last_solved_sig = crate::param_editor::geom_signature(&self.doc);
-        }
-        if close {
-            self.parametric.active = false;
-            self.parametric.pending = None;
-            self.parametric.status = "exited parametric mode".into();
-        }
-    }
-
     fn render_file_dialog(&mut self, ctx: &egui::Context) {
         let Some(mut dlg) = self.file_dialog.take() else { return; };
         let mut open      = true;
@@ -13433,20 +12292,22 @@ impl CadApp {
                         }
                     }
                     let is_dir = e.file_type().map(|t| t.is_dir()).unwrap_or(false);
+                    let lname = name.to_ascii_lowercase();
+                    // Open shows every readable drawing type (.dxf/.rsm/.dwg);
+                    // Save filters to the chosen output extension.
+                    let shows = match dlg.mode {
+                        FileDialogMode::Open =>
+                            lname.ends_with(".dxf") || lname.ends_with(".rsm")
+                            || lname.ends_with(".dwg"),
+                        FileDialogMode::ImportImage | FileDialogMode::ImportRaster =>
+                            ["png", "jpg", "jpeg", "bmp", "tif", "tiff"]
+                                .iter().any(|x| lname.ends_with(&format!(".{x}"))),
+                        FileDialogMode::Save => lname.ends_with(&dlg.ext),
+                    };
                     if is_dir {
                         dirs.push(name);
-                    } else {
-                        let l = name.to_ascii_lowercase();
-                        // Import modes list image files; Open/Save list by the
-                        // Type/Format toggle (.dxf / .rsm).
-                        let keep = if matches!(dlg.mode,
-                            FileDialogMode::ImportImage | FileDialogMode::ImportRaster) {
-                            l.ends_with(".png") || l.ends_with(".jpg") || l.ends_with(".jpeg")
-                                || l.ends_with(".bmp") || l.ends_with(".tif") || l.ends_with(".tiff")
-                        } else {
-                            l.ends_with(&dlg.ext)
-                        };
-                        if keep { files.push(name); }
+                    } else if shows {
+                        files.push(name);
                     }
                 }
                 dirs.sort_unstable();
@@ -13456,10 +12317,10 @@ impl CadApp {
         }
 
         let title = match dlg.mode {
-            FileDialogMode::Open => "Open  .dxf / .rsm",
-            FileDialogMode::Save => "Save As",
+            FileDialogMode::Open => "Open  .dxf / .rsm / .dwg",
             FileDialogMode::ImportImage  => "Open Image  ·  raster → vector",
             FileDialogMode::ImportRaster => "Open Image  ·  raster underlay",
+            FileDialogMode::Save => "Save As",
         };
         // Cap the window to the screen so the bottom controls (Type / File /
         // Open / Cancel) are never pushed off-screen.
@@ -13538,36 +12399,29 @@ impl CadApp {
                     .resizable(false)
                     .show_inside(ui, |ui| {
                         ui.add_space(3.0);
-                        // Format/type toggle is only meaningful for the
-                        // drawing Open/Save modes (image import filters by
-                        // image extensions, handled in the file list).
-                        let is_import = matches!(dlg.mode,
-                            FileDialogMode::ImportImage | FileDialogMode::ImportRaster);
-                        if !is_import {
-                            ui.horizontal(|ui| {
-                                ui.label(match dlg.mode {
-                                    FileDialogMode::Save => "Format",
-                                    _ => "Type  ",
-                                });
-                                let before = dlg.ext.clone();
-                                ui.selectable_value(&mut dlg.ext, ".dxf".to_string(), "DXF (*.dxf)");
-                                ui.selectable_value(&mut dlg.ext, ".rsm".to_string(), "Native (*.rsm)");
-                                if dlg.mode == FileDialogMode::Open && dlg.ext != before
-                                    && !dlg.filename.to_ascii_lowercase().ends_with(&dlg.ext)
-                                {
-                                    dlg.filename.clear();
-                                }
+                        ui.horizontal(|ui| {
+                            ui.label(match dlg.mode {
+                                FileDialogMode::Open => "Type  ",
+                                FileDialogMode::ImportImage | FileDialogMode::ImportRaster => "Type  ",
+                                FileDialogMode::Save => "Format",
                             });
-                        }
+                            let before = dlg.ext.clone();
+                            ui.selectable_value(&mut dlg.ext, ".dxf".to_string(), "DXF (*.dxf)");
+                            ui.selectable_value(&mut dlg.ext, ".rsm".to_string(), "Native (*.rsm)");
+                            if dlg.mode == FileDialogMode::Open && dlg.ext != before
+                                && !dlg.filename.to_ascii_lowercase().ends_with(&dlg.ext)
+                            {
+                                dlg.filename.clear();
+                            }
+                        });
                         ui.horizontal(|ui| {
                             ui.label("File");
                             ui.add(egui::TextEdit::singleline(&mut dlg.filename)
                                 .desired_width(260.0)
                                 .hint_text(match dlg.mode {
                                     FileDialogMode::Open => "pick a file above",
+                                    FileDialogMode::ImportImage | FileDialogMode::ImportRaster => "pick an image above",
                                     FileDialogMode::Save => "drawing name",
-                                    FileDialogMode::ImportImage
-                                    | FileDialogMode::ImportRaster => "pick an image above",
                                 }));
                         });
                         if let Some(err) = &dlg.error {
@@ -13579,10 +12433,9 @@ impl CadApp {
                                 egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 if ui.button("Cancel").clicked() { do_cancel = true; }
                                 let label = match dlg.mode {
-                                    FileDialogMode::Open         => "Open",
-                                    FileDialogMode::Save         => "Save",
-                                    FileDialogMode::ImportImage  => "Open",
-                                    FileDialogMode::ImportRaster => "Place",
+                                    FileDialogMode::Open => "Open",
+                                    FileDialogMode::ImportImage | FileDialogMode::ImportRaster => "Open",
+                                    FileDialogMode::Save => "Save",
                                 };
                                 if ui.button(label).clicked() { do_confirm = true; }
                             });
@@ -14966,7 +13819,8 @@ impl CadApp {
         }
         self.selection.clear();
         let geom = Geom::BlockRef(cad_kernel::BlockRef {
-            block: id, insert: base, scale: 1.0, scale_y: 1.0, rotation: 0.0, mirror_x: false,
+            block: id, insert: base, scale: 1.0, scale_y: 1.0, rotation: 0.0,
+            mirror_x: false,
             param_values: [0.0; cad_kernel::MAX_BLOCK_PARAMS],
         });
         let mut d = match inst_style {
@@ -16096,7 +14950,8 @@ impl CadApp {
             // Plain block — place now, then cut the host opening (if any).
             self.snapshot_doc();
             let br = cad_kernel::BlockRef {
-                block, insert, scale: 1.0, scale_y: 1.0, rotation, mirror_x: false,
+                block, insert, scale: 1.0, scale_y: 1.0, rotation,
+                mirror_x: false,
                 param_values: [0.0; cad_kernel::MAX_BLOCK_PARAMS],
             };
             self.add_dobject(Geom::BlockRef(br), "insert");
@@ -16120,8 +14975,8 @@ impl CadApp {
             if k < cad_kernel::MAX_BLOCK_PARAMS { param_values[k] = *v; }
         }
         let br = cad_kernel::BlockRef {
-            block: p.block, insert: p.insert, scale: 1.0, scale_y: 1.0, rotation: p.rotation,
-            mirror_x: false, param_values,
+            block: p.block, insert: p.insert, scale: 1.0, scale_y: 1.0,
+            rotation: p.rotation, mirror_x: false, param_values,
         };
         self.add_dobject(Geom::BlockRef(br), "insert");
         self.apply_block_cut(br);
@@ -16214,9 +15069,7 @@ impl CadApp {
     /// its contents (ONE level — nested blockrefs stay instances, like
     /// AutoCAD). `Color::ByBlock` contents take the instance's color.
     /// Fresh handles via `DObject::with_style` (clones must not reuse the
-    /// definition's handles). A selected WALL explodes into its boundary
-    /// particles (two faces + two end caps); a POLYLINE / rectangle explodes
-    /// into its individual Line + Arc segments.
+    /// definition's handles).
     // ---- PEDIT (polyline edit) -----------------------------------------
 
     /// Find a dobject's current index by handle.
@@ -16261,12 +15114,22 @@ impl CadApp {
                         skipped += 1;   // dangling reference
                     }
                 }
+                // Polyline / rectangle → individual Line + Arc segments.
+                Geom::Polyline(p) => {
+                    let segs = explode_polyline(p);
+                    if segs.is_empty() {
+                        skipped += 1;
+                    } else {
+                        for g in segs {
+                            to_add.push(DObject::with_style(g, dstyle));
+                        }
+                        to_remove.push(i);
+                    }
+                }
                 // Wall → its boundary "particles": the two faces (lines for a
                 // straight wall, arc-sampled polylines for a curved one) plus
-                // the two end caps — a closed outline. New dobjects inherit the
-                // wall's style (layer / colour / lineweight).
+                // the two end caps — a closed outline inheriting the wall style.
                 Geom::Wall(w) => {
-                    let style = dstyle;
                     let mk_face = |pts: &Vec<Vec2>| -> Geom {
                         if pts.len() == 2 {
                             Geom::Line(Line { a: pts[0], b: pts[1] })
@@ -16279,29 +15142,17 @@ impl CadApp {
                         }
                     };
                     if let Some((left, right)) = w.face_polylines(48) {
-                        to_add.push(DObject::with_style(mk_face(&left), style));
-                        to_add.push(DObject::with_style(mk_face(&right), style));
+                        to_add.push(DObject::with_style(mk_face(&left), dstyle));
+                        to_add.push(DObject::with_style(mk_face(&right), dstyle));
                         if let (Some(&l0), Some(&r0), Some(&l1), Some(&r1)) =
                             (left.first(), right.first(), left.last(), right.last())
                         {
-                            to_add.push(DObject::with_style(Geom::Line(Line { a: l0, b: r0 }), style)); // start cap
-                            to_add.push(DObject::with_style(Geom::Line(Line { a: l1, b: r1 }), style)); // end cap
+                            to_add.push(DObject::with_style(Geom::Line(Line { a: l0, b: r0 }), dstyle)); // start cap
+                            to_add.push(DObject::with_style(Geom::Line(Line { a: l1, b: r1 }), dstyle)); // end cap
                         }
                         to_remove.push(i);
                     } else {
                         skipped += 1;   // degenerate wall (start ≈ end)
-                    }
-                }
-                // Polyline / rectangle → individual Line + Arc segments.
-                Geom::Polyline(p) => {
-                    let segs = explode_polyline(p);
-                    if segs.is_empty() {
-                        skipped += 1;
-                    } else {
-                        for g in segs {
-                            to_add.push(DObject::with_style(g, dstyle));
-                        }
-                        to_remove.push(i);
                     }
                 }
                 _ => skipped += 1,   // not explodable (line/circle/arc/…)
@@ -17964,10 +16815,15 @@ impl CadApp {
     fn apply_copy(&mut self, v: Vec2) {
         if v.x.abs() < EPS && v.y.abs() < EPS { return; }
         self.snapshot_doc();
-        let sources: Vec<DObject> = self.selection.iter()
-            .filter_map(|&i| self.doc.dobjects.get(i).cloned())
+        let copies: Vec<DObject> = self.selection.iter()
+            .filter_map(|&i| self.doc.dobjects.get(i))
+            .map(|d| {
+                let g = d.geom.translated(v);
+                let mut new = DObject::new(g);
+                new.style = d.style;
+                new
+            })
             .collect();
-        let copies = duplicate_dobjects(&sources, |g| g.translated(v));
         let n = copies.len();
         for c in copies { self.doc.push(c); }
         self.selection_prev = self.selection.clone();
@@ -18007,10 +16863,14 @@ impl CadApp {
             return;
         }
         self.snapshot_doc();
-        let sources: Vec<DObject> = self.selection.iter()
-            .filter_map(|&i| self.doc.dobjects.get(i).cloned())
-            .collect();
-        let copies = duplicate_dobjects(&sources, |g| g.rotated(pivot, angle));
+        let copies: Vec<DObject> = self.selection.iter().filter_map(|&i| {
+            self.doc.dobjects.get(i).map(|d| {
+                let mut copy = d.clone();
+                copy.geom = copy.geom.rotated(pivot, angle);
+                copy.handle = cad_kernel::next_handle();
+                copy
+            })
+        }).collect();
         let n = copies.len();
         for c in copies { self.doc.push(c); }
         self.history.push(format!(
@@ -18049,10 +16909,14 @@ impl CadApp {
             return;
         }
         self.snapshot_doc();
-        let sources: Vec<DObject> = self.selection.iter()
-            .filter_map(|&i| self.doc.dobjects.get(i).cloned())
-            .collect();
-        let copies = duplicate_dobjects(&sources, |g| g.scaled(pivot, factor));
+        let copies: Vec<DObject> = self.selection.iter().filter_map(|&i| {
+            self.doc.dobjects.get(i).map(|d| {
+                let mut copy = d.clone();
+                copy.geom = copy.geom.scaled(pivot, factor);
+                copy.handle = cad_kernel::next_handle();
+                copy
+            })
+        }).collect();
         let n = copies.len();
         for c in copies { self.doc.push(c); }
         self.history.push(format!(
@@ -18072,10 +16936,14 @@ impl CadApp {
         self.snapshot_doc();
         let n = self.selection.len();
         if keep_original {
-            let sources: Vec<DObject> = self.selection.iter()
-                .filter_map(|&i| self.doc.dobjects.get(i).cloned())
+            let copies: Vec<DObject> = self.selection.iter()
+                .filter_map(|&i| self.doc.dobjects.get(i))
+                .map(|d| {
+                    let mut new = DObject::new(d.geom.mirrored(a, b));
+                    new.style = d.style;
+                    new
+                })
                 .collect();
-            let copies = duplicate_dobjects(&sources, |g| g.mirrored(a, b));
             for c in copies { self.doc.push(c); }
             self.selection_prev = self.selection.clone();
             self.selection.clear();
@@ -19072,45 +17940,16 @@ impl CadApp {
         let rows = self.array_rows.max(1);
         let dx   = self.array_dx;
         let dy   = self.array_dy;
-        let cells = cols.saturating_mul(rows);
-        let new_dobjects = cells.saturating_sub(1).saturating_mul(sources.len());
-
-        // Memory guard — DROP the task rather than risk an OOM crash. APX
-        // makes even a huge array RENDER fast, but it can't shrink STORAGE:
-        // N dobjects cost N × size_of::<DObject>() of RAM regardless of the
-        // render mode, so past the memory budget we refuse (document
-        // untouched) instead of allocating into an out-of-memory abort.
-        let per = std::mem::size_of::<DObject>().max(1);
-        let mem_ceiling = ARRAY_MEM_BUDGET_BYTES / per;
-        if new_dobjects > mem_ceiling {
-            self.history.push(format!(
-                "  ! array DROPPED — {}×{} × {} src = {} new dobjects ≈ {} MB exceeds the {} MB memory budget. Reduce the grid (APX speeds rendering, not storage).",
-                cols, rows, sources.len(), new_dobjects,
-                new_dobjects.saturating_mul(per) / (1024 * 1024),
-                ARRAY_MEM_BUDGET_BYTES / (1024 * 1024)));
-            return;
-        }
-        // Heavy but memory-safe → switch render to APX so the result draws
-        // fast (one dot per dobject) instead of bogging the CPU/GPU paths.
-        // (The FPS watchdog would do this anyway on the next slow frame;
-        // doing it up-front avoids even one stalled frame.)
-        if new_dobjects > ARRAY_APX_THRESHOLD && self.render_mode != RenderMode::Apx {
-            self.set_render_mode(RenderMode::Apx);
-            self.history.push(format!(
-                "  ⚡ large array ({} new dobjects) — render switched to APX for speed",
-                new_dobjects));
-        }
+        let cells = cols * rows;
+        let new_dobjects = cells.saturating_sub(1) * sources.len();
 
         self.doc.dobjects.reserve(new_dobjects);
         for r in 0..rows {
             for c in 0..cols {
                 if r == 0 && c == 0 { continue; }   // skip the source cell
                 let off = Vec2::new(c as f64 * dx, r as f64 * dy);
-                // Fresh handles + per-cell hatch boundary remap, so each
-                // cell's hatch resolves to ITS OWN copied boundary (not the
-                // source) and copies never collide handles.
-                for d in duplicate_dobjects(&sources, |g| g.translated(off)) {
-                    self.doc.dobjects.push(d);
+                for s in &sources {
+                    self.doc.dobjects.push(s.translated(off));
                 }
             }
         }
@@ -19124,74 +17963,6 @@ impl CadApp {
         ));
         self.ensure_index();
     }
-}
-
-/// Hard ceiling on how many NEW dobjects one Array operation may create.
-/// Above this the op is DROPPED (document untouched) rather than allowed
-/// to allocate millions of dobjects and freeze the app until the OS
-/// force-closes it. The dialog also disables Generate above this. The
-/// grid inputs allow up to 3000×3000 cells, so this cap is the real guard.
-/// Memory budget for one Array operation's NEW dobjects. Above this the op
-/// is DROPPED — APX makes a huge array RENDER fast, but it can't shrink
-/// STORAGE (N dobjects cost N × size_of::<DObject>() of RAM regardless of
-/// render mode), so allocating past this risks an OOM crash, which is worse
-/// than a graceful refusal. The real ceiling is this budget ÷ the struct
-/// size at call time, so it tracks DObject's actual size.
-const ARRAY_MEM_BUDGET_BYTES: usize = 1_500_000_000;   // ~1.5 GB
-
-/// Above this many NEW dobjects, generating an array auto-switches the
-/// render to APX (one dot per dobject) so the result stays fast instead of
-/// bogging the CPU/GPU paths. Below it the current mode is kept.
-const ARRAY_APX_THRESHOLD: usize = 50_000;
-
-/// Per-frame cap on how many dobjects the CPU (egui painter) render path
-/// will draw. egui tessellates every primitive on the CPU each frame, so a
-/// heavy drawing (tens/hundreds of thousands of dobjects in the viewport)
-/// makes each frame take seconds — the app looks DEAD and you can't even
-/// click to switch modes. Above this budget CPU stops drawing the rest and
-/// shows a banner telling the user to switch to GPU/APX. The frame stays
-/// bounded, so the UI stays responsive and the mode badges remain clickable.
-const CPU_DRAW_BUDGET: usize = 20_000;
-
-/// Max GENERATED primitives (segments + circles + fill/hole triangles) the
-/// hatch cache builds in ONE frame. A big paste/array of hatches builds over
-/// a few frames instead of freezing one; the left-corner note shows how many
-/// hatches remain. Budgeting by primitives (not hatch count) bounds per-frame
-/// work even when individual hatches are very dense.
-const HATCH_GEN_WORK_BUDGET: usize = 200_000;
-
-/// Duplicate a group of source dobjects with FRESH handles, applying
-/// `xform` to each geometry, and remap every copied Hatch's
-/// `boundary_handles` to the copies of its boundaries WITHIN THIS GROUP.
-/// A boundary handle not present in the group is left untouched (the hatch
-/// was drawn onto a boundary outside the selection — copies share it).
-///
-/// This is the single duplication primitive for copy / array / rotate-copy
-/// / scale-copy / mirror-copy. Without the remap a copied hatch keeps
-/// pointing at the ORIGINAL boundary and piles up on the source cell (and
-/// because `DObject::translated` PRESERVES the handle — correct for a move,
-/// wrong for a copy — array copies would even collide handles, so
-/// `find_by_handle` always resolved back to the first/original object).
-fn duplicate_dobjects(
-    sources: &[DObject],
-    xform: impl Fn(&Geom) -> Geom,
-) -> Vec<DObject> {
-    let mut hmap: HashMap<cad_kernel::Handle, cad_kernel::Handle> =
-        HashMap::with_capacity(sources.len());
-    let mut out: Vec<DObject> = Vec::with_capacity(sources.len());
-    for s in sources {
-        let nh = cad_kernel::next_handle();
-        hmap.insert(s.handle, nh);
-        out.push(DObject { geom: xform(&s.geom), style: s.style, handle: nh });
-    }
-    for d in &mut out {
-        if let Geom::Hatch(h) = &mut d.geom {
-            for bh in &mut h.boundary_handles {
-                if let Some(&nh) = hmap.get(bh) { *bh = nh; }
-            }
-        }
-    }
-    out
 }
 
 /// Short one-letter badge string for the active osnap kinds, shown on the
@@ -19756,131 +18527,6 @@ fn polar_angle_picker(ui: &mut egui::Ui, angle_deg: &mut f64, size: f32) -> egui
         crate::theme::typ::data_value(),
         egui::Color32::from_rgb(220, 230, 240));
     response
-}
-
-/// Cached, COLOUR-LESS render geometry for ONE hatch (world space). Built by
-/// `CadApp::build_hatch_cache_entry`, reused every frame until the doc
-/// mutates. Pattern hatches populate `segs`/`circs`; solid hatches populate
-/// `fills`/`holes` (even boundary loops fill, odd loops over-draw the bg —
-/// poor-man's even-odd). Colour is applied at draw time so highlights work.
-#[derive(Default, Clone)]
-struct HatchCacheEntry {
-    segs:  Vec<(Vec2, Vec2)>,
-    circs: Vec<(Vec2, f64)>,
-    fills: Vec<[Vec2; 3]>,
-    holes: Vec<[Vec2; 3]>,
-}
-
-/// Walk a WORLD-space polyline emitting dash segments per a WORLD-unit
-/// pattern (even index = dash, odd = gap). The GPU equivalent of
-/// `paint_pattern_polyline`; `rem` carries across vertices so dashes flow
-/// through corners. Zero-length dash elements (dots) emit a tiny segment
-/// (the line shader renders it as a ~1px dot). All-zero patterns no-op.
-fn dash_world_segments(pl: &[Vec2], pat: &[f32], out: &mut Vec<(Vec2, Vec2)>) {
-    let m = pat.len();
-    if pl.len() < 2 || m == 0 { return; }
-    let total: f64 = pat.iter().map(|p| (*p as f64).max(0.0)).sum();
-    if total < 1e-9 { return; }
-    let mut pi = 0usize;
-    let mut rem = (pat[0] as f64).max(0.0);
-    for seg in pl.windows(2) {
-        let (a, b) = (seg[0], seg[1]);
-        let d = b - a;
-        let seglen = d.len();
-        if seglen < 1e-12 { continue; }
-        let dir = d / seglen;
-        let mut pos = 0.0_f64;
-        while pos < seglen - 1e-12 {
-            // Skip exhausted elements; a zero-length pen-down element = a dot.
-            let mut guard = 0;
-            while rem <= 1e-12 && guard < 2 * m {
-                if pi % 2 == 0 {
-                    let p = a + dir * pos;
-                    out.push((p, p));
-                }
-                pi = (pi + 1) % m;
-                rem = (pat[pi] as f64).max(0.0);
-                guard += 1;
-            }
-            if rem <= 1e-12 { break; }   // all-zero safety
-            let step = rem.min(seglen - pos);
-            if pi % 2 == 0 {
-                out.push((a + dir * pos, a + dir * (pos + step)));
-            }
-            pos += step;
-            rem -= step;
-        }
-    }
-}
-
-/// Pack an egui color into the u32 RGBA layout the GPU shaders unpack
-/// (R high byte … A low byte). Alpha is preserved (translucent poché).
-fn pack_rgba(c: egui::Color32) -> u32 {
-    ((c.r() as u32) << 24) | ((c.g() as u32) << 16)
-        | ((c.b() as u32) << 8) | (c.a() as u32)
-}
-
-/// Point-in-triangle (barycentric sign test), inclusive of edges.
-fn point_in_tri(p: Vec2, a: Vec2, b: Vec2, c: Vec2) -> bool {
-    let d1 = (p.x - b.x) * (a.y - b.y) - (a.x - b.x) * (p.y - b.y);
-    let d2 = (p.x - c.x) * (b.y - c.y) - (b.x - c.x) * (p.y - c.y);
-    let d3 = (p.x - a.x) * (c.y - a.y) - (c.x - a.x) * (p.y - a.y);
-    let neg = d1 < 0.0 || d2 < 0.0 || d3 < 0.0;
-    let pos = d1 > 0.0 || d2 > 0.0 || d3 > 0.0;
-    !(neg && pos)
-}
-
-/// Ear-clipping triangulation of ONE simple polygon (no holes; the caller
-/// handles holes via even-odd over-draw). Concave polygons are fine.
-/// Orientation-agnostic (normalises to CCW). Degenerate input (< 3 pts)
-/// yields nothing; a stuck clip (self-intersecting polygon) bails out with
-/// whatever it produced rather than looping forever. Returns a flat list of
-/// world-space triangles.
-fn ear_clip(poly: &[Vec2]) -> Vec<[Vec2; 3]> {
-    let n = poly.len();
-    if n < 3 { return Vec::new(); }
-    // Signed area → orientation; work on an index ring normalised to CCW.
-    let mut area = 0.0;
-    for i in 0..n {
-        let a = poly[i];
-        let b = poly[(i + 1) % n];
-        area += a.x * b.y - b.x * a.y;
-    }
-    let mut idx: Vec<usize> = (0..n).collect();
-    if area < 0.0 { idx.reverse(); }
-    let mut tris: Vec<[Vec2; 3]> = Vec::with_capacity(n.saturating_sub(2));
-    let mut guard = 0usize;
-    while idx.len() > 3 && guard < n * n + 16 {
-        guard += 1;
-        let m = idx.len();
-        let mut clipped = false;
-        for k in 0..m {
-            let i0 = idx[(k + m - 1) % m];
-            let i1 = idx[k];
-            let i2 = idx[(k + 1) % m];
-            let (a, b, c) = (poly[i0], poly[i1], poly[i2]);
-            // Convex corner? (CCW cross > 0). Reflex corners can't be ears.
-            let cross = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
-            if cross <= 0.0 { continue; }
-            // Ear only if no OTHER vertex lies inside triangle a-b-c.
-            let mut is_ear = true;
-            for &j in &idx {
-                if j == i0 || j == i1 || j == i2 { continue; }
-                if point_in_tri(poly[j], a, b, c) { is_ear = false; break; }
-            }
-            if is_ear {
-                tris.push([a, b, c]);
-                idx.remove(k);
-                clipped = true;
-                break;
-            }
-        }
-        if !clipped { break; }   // self-intersecting → stop (rare)
-    }
-    if idx.len() == 3 {
-        tris.push([poly[idx[0]], poly[idx[1]], poly[idx[2]]]);
-    }
-    tris
 }
 
 fn point_in_polygon<I: IntoIterator<Item = Vec2>>(p: Vec2, verts: I) -> bool {
@@ -20942,6 +19588,22 @@ struct RailDnd { is_draw: bool, pos: usize }
 /// `short` is the compact code shown next to the glyph (e.g. "3P", "TTR"),
 /// `full` is the hover tooltip, `key` is interpreted by `rail_flyout_dispatch`.
 /// Empty = the command has no methods (no ▼ shown).
+/// Command-palette fuzzy match: `true` if every char of `q` (already lowercased)
+/// appears IN ORDER (subsequence) within `hay` (lowercased `title` + `keywords`).
+/// Substring typing is a subset, so plain queries work too. Empty query matches
+/// all. UI metadata search ONLY — never the parser or parser aliases (D6).
+fn palette_fuzzy(q: &str, hay: &str) -> bool {
+    if q.is_empty() { return true; }
+    let mut hc = hay.chars();
+    'next: for qc in q.chars() {
+        for c in hc.by_ref() {
+            if c == qc { continue 'next; }
+        }
+        return false;   // ran out of haystack before matching qc
+    }
+    true
+}
+
 fn rail_flyout_items(cmd: &str) -> Vec<(String, String, String)> {
     match cmd {
         "arc" => ALL_ARC_METHODS.iter().enumerate()
@@ -21955,11 +20617,6 @@ impl eframe::App for CadApp {
             };
         }
 
-        // NOTE: the render mode is NEVER force-switched. Auto-yanking to APX
-        // was disturbing, so heaviness is only ADVISED via a small left-corner
-        // notice drawn in the canvas pass (the user stays in control; the CPU
-        // per-frame budget already keeps the app responsive so they can click
-        // a mode badge). See the left-corner "perf note" in the render loop.
 
         // global drafting-mode toggles (AutoCAD F-keys). Fire on key-press
         // anywhere — they're modeless and don't interfere with text input
@@ -22651,26 +21308,17 @@ impl eframe::App for CadApp {
                     ui.add_space(1.0);
                     // --- line 2: fixed menu categories ---
                     egui::menu::bar(ui, |ui| {
+                // Phase 6b: one read-only Ctx snapshot per frame; the registry-
+                // driven Draw/Modify items filter/grey against it (all-default now).
+                let cmd_ctx = self.build_ctx();
                 ui.menu_button("File", |ui| {
-                    if ui.button("New (non-parametric)").clicked() {
+                    if ui.button("New").clicked() {
                         self.run_command("clear");
                         ui.close_menu();
                     }
-                    if ui.button("New parametric sketch").clicked() {
-                        // Parametric MODE: clear, then draw with the NORMAL tools;
-                        // the Parametric panel adds constraints + Solve.
-                        self.run_command("clear");
-                        self.parametric = crate::param_editor::ParamSession::new();
-                        self.parametric.active = true;
-                        self.parametric.status =
-                            "parametric mode: draw lines with the Line tool, select them, \
-                             add constraints, then Solve".into();
-                        crate::dbg_event!(self, crate::dbg_recorder::DbgEvent::Note {
-                            message: "param: entered parametric mode".into() });
-                        ui.close_menu();
-                    }
-                    if ui.button("Open .dxf / .rsm / .dwg…").clicked() {
-                        self.open_file_dialog(FileDialogMode::Open, ".dxf");
+                    if ui.button("Open .rsm / .dxf…").clicked() {
+                        // Default the Open type filter to the native format.
+                        self.open_file_dialog(FileDialogMode::Open, ".rsm");
                         ui.close_menu();
                     }
                     // Save to the current file (Save As if none yet). The label
@@ -22685,6 +21333,15 @@ impl eframe::App for CadApp {
                         self.do_save_current();
                         ui.close_menu();
                     }
+                    if ui.button("Save As .dxf…").clicked() {
+                        self.open_file_dialog(FileDialogMode::Save, ".dxf");
+                        ui.close_menu();
+                    }
+                    if ui.button("Save As .rsm…").clicked() {
+                        self.open_file_dialog(FileDialogMode::Save, ".rsm");
+                        ui.close_menu();
+                    }
+                    ui.separator();
                     ui.menu_button("Import", |ui| {
                         if ui.button("Image as raster (underlay)…").clicked() {
                             self.open_file_dialog(FileDialogMode::ImportRaster, "");
@@ -22694,24 +21351,17 @@ impl eframe::App for CadApp {
                             self.open_file_dialog(FileDialogMode::ImportImage, "");
                             ui.close_menu();
                         }
-                        if !self.doc.raster_images.is_empty()
-                            && ui.button(format!("Detach raster underlay(s) ({})",
-                                                 self.doc.raster_images.len())).clicked() {
-                            let n = self.doc.raster_images.len();
-                            self.snapshot_doc();
-                            self.doc.raster_images.clear();
-                            self.history.push(format!("  detached {} raster underlay(s)", n));
-                            ui.close_menu();
-                        }
-                        // Future imports land here (PDF, SVG, point-cloud…).
                     });
                     ui.separator();
-                    if ui.button("Save As .dxf…").clicked() {
-                        self.open_file_dialog(FileDialogMode::Save, ".dxf");
-                        ui.close_menu();
-                    }
-                    if ui.button("Save As .rsm…").clicked() {
-                        self.open_file_dialog(FileDialogMode::Save, ".rsm");
+                    if ui.button("New parametric sketch").clicked() {
+                        // Parametric MODE: clear, then draw with the NORMAL tools;
+                        // the Parametric panel adds constraints + Solve.
+                        self.run_command("clear");
+                        self.parametric = crate::param_editor::ParamSession::new();
+                        self.parametric.active = true;
+                        self.parametric.status =
+                            "parametric mode: draw lines with the Line tool, select them, \
+                             add constraints, then Solve".into();
                         ui.close_menu();
                     }
                     ui.separator();
@@ -22784,22 +21434,28 @@ impl eframe::App for CadApp {
                     menu_autoclose(ui, bar_rect);
                 });
                 ui.menu_button("Draw", |ui| {
-                    for (label, cmd) in [
-                        ("Line",        "line"),
-                        ("Rectangle",   "rec"),
-                        ("Circle",      "circle"),
-                        ("Arc (3pt)",   "arc"),
-                        ("Ellipse",     "ellipse"),
-                        ("Ellipse Arc", "ellipsearc"),
-                        ("Polyline",    "polyline"),
-                        ("Spline",      "spline"),
-                        ("Point",       "point"),
-                        ("Hatch…",      "hatch"),
-                    ] {
-                        if ui.button(label).clicked() {
-                            self.run_command(cmd);
-                            ui.close_menu();
-                        }
+                    // Plain command items — curated id-list (COMMAND_SYSTEM §4),
+                    // labels verbatim, dispatch via execute(id). Order/membership
+                    // preserved exactly; `block`/`insert` (Modify-category) still
+                    // live below via the hand-authored Block…/Insert Block ▸.
+                    self.menu_cmd_items(ui, &cmd_ctx, &[
+                        ("Line",      "draw.line"),
+                        ("Rectangle", "draw.rectangle"),
+                    ]);
+                    // Circle / Arc — dynamic label reflecting the current method.
+                    self.menu_cmd_item_method(ui, &cmd_ctx, "Circle", "draw.circle", "circle");
+                    self.menu_cmd_item_method(ui, &cmd_ctx, "Arc", "draw.arc", "arc");
+                    self.menu_cmd_items(ui, &cmd_ctx, &[
+                        ("Ellipse",     "draw.ellipse"),
+                        ("Ellipse Arc", "draw.ellipsearc"),
+                        ("Polyline",    "draw.pline"),
+                        ("Spline",      "draw.spline"),
+                        ("Point",       "draw.point"),
+                    ]);
+                    // Hatch… — dialog special, hand-authored (unchanged).
+                    if ui.button("Hatch…").clicked() {
+                        self.run_command("hatch");
+                        ui.close_menu();
                     }
                     if ui.button("Wall  (chained run — t = thickness)")
                         .on_hover_text("Click points for a connected run; corners auto-join. Enter ends the run")
@@ -22841,41 +21497,36 @@ impl eframe::App for CadApp {
                     pp_cap_ui(ui, "menu: Draw");
                 });
                 ui.menu_button("Modify", |ui| {
-                    // Transform group
-                    for (label, cmd) in [
-                        ("Move",     "move"),
-                        ("Copy",     "copy"),
-                        ("Rotate",   "rotate"),
-                        ("Scale",    "scale"),
-                        ("Mirror",   "mirror"),
-                        ("Stretch",  "stretch"),
-                        ("Align",    "align"),
-                    ] {
-                        if ui.button(label).clicked() {
-                            self.run_command(cmd);
-                            ui.close_menu();
-                        }
-                    }
+                    // Transform group — plain items via execute(id).
+                    self.menu_cmd_items(ui, &cmd_ctx, &[
+                        ("Move",     "modify.move"),
+                        ("Copy",     "modify.copy"),
+                        ("Rotate",   "modify.rotate"),
+                        ("Scale",    "modify.scale"),
+                        ("Mirror",   "modify.mirror"),
+                        ("Stretch",  "modify.stretch"),
+                        ("Align",    "modify.align"),
+                    ]);
                     ui.separator();
-                    // Edit-geometry group
-                    for (label, cmd) in [
-                        ("Trim",         "trim"),
-                        ("Extend",       "extend"),
-                        ("Fillet",       "fillet"),
-                        ("Chamfer",      "chamfer"),
-                        ("Offset",       "offset"),
-                        ("Join",         "join"),
-                        ("Break",        "break"),
-                        ("Lengthen",     "lengthen 1"),
-                        ("Reverse",      "reverse"),
-                    ] {
-                        if ui.button(label).clicked() {
-                            self.run_command(cmd);
-                            ui.close_menu();
-                        }
-                    }
+                    // Edit-geometry group — plain items via execute(id).
+                    self.menu_cmd_items(ui, &cmd_ctx, &[
+                        ("Trim",   "modify.trim"),
+                        ("Extend", "modify.extend"),
+                    ]);
+                    // Fillet — dynamic label reflecting the current method.
+                    self.menu_cmd_item_method(ui, &cmd_ctx, "Fillet", "modify.fillet", "fillet");
+                    self.menu_cmd_items(ui, &cmd_ctx, &[
+                        ("Chamfer",  "modify.chamfer"),
+                        ("Offset",   "modify.offset"),
+                        ("Join",     "modify.join"),
+                        ("Break",    "modify.break"),
+                        ("Lengthen", "modify.lengthen 1"),
+                        ("Reverse",  "modify.reverse"),
+                    ]);
                     ui.separator();
-                    // Multi-instance / properties group
+                    // Multi-instance / properties group. Array… (dialog),
+                    // Explode (custom tooltip), Inspector… (`props` — not a
+                    // registry command) stay hand-authored, interleaved.
                     if ui.button("Array…").clicked() {
                         self.array_open = true;
                         ui.close_menu();
@@ -22897,20 +21548,12 @@ impl eframe::App for CadApp {
                         self.run_command("props");
                         ui.close_menu();
                     }
-                    for (label, cmd) in [
-                        ("Match Properties", "matchprop"),
-                        ("Change Layer to Current", "chlayer"),
-                    ] {
-                        if ui.button(label).clicked() {
-                            self.run_command(cmd);
-                            ui.close_menu();
-                        }
-                    }
+                    self.menu_cmd_items(ui, &cmd_ctx, &[
+                        ("Match Properties", "modify.matchprop"),
+                        ("Change Layer to Current", "modify.chlayer"),
+                    ]);
                     ui.separator();
-                    if ui.button("Erase").clicked() {
-                        self.run_command("erase");
-                        ui.close_menu();
-                    }
+                    self.menu_cmd_items(ui, &cmd_ctx, &[("Erase", "modify.erase")]);
                     pp_cap_ui(ui, "menu: Modify");
                     menu_autoclose(ui, bar_rect);
                 });
@@ -23073,7 +21716,19 @@ impl eframe::App for CadApp {
                 ui.menu_button("Tools", |ui| {
                     ui.label(egui::RichText::new("Palettes").small().color(
                         egui::Color32::from_rgb(150, 165, 185)));
-                    ui.checkbox(&mut self.cmd_window_open,      "Command palette");
+                    // NOTE: this toggles the command-LINE dock (`cmd_window_open`),
+                    // not a palette — the old "Command palette" label was wrong.
+                    ui.checkbox(&mut self.cmd_window_open,      "Command line");
+                    if ui.button("Command palette…   (Ctrl+Shift+P)")
+                        .on_hover_text("Search all commands by name or keyword; ↑/↓ to move, Enter to run")
+                        .clicked()
+                    {
+                        self.palette_open = true;
+                        self.palette_focus = true;
+                        self.palette_query.clear();
+                        self.palette_sel = 0;
+                        ui.close_menu();
+                    }
                     ui.checkbox(&mut self.layers_window_open,   "Layers");
                     ui.checkbox(&mut self.pens_window_open,     "Pens");
                     ui.checkbox(&mut self.info_window_open,     "Inspector");
@@ -23245,13 +21900,13 @@ impl eframe::App for CadApp {
             let resp = win.show(ctx, |ui| {
                     ui.label(egui::RichText::new("Render mode")
                         .monospace().strong());
-                    // Three MUTUALLY-EXCLUSIVE render modes (radio = pick one):
-                    //   CPU — all shapes via egui painter (full fidelity).
-                    //   GPU — geometry on our OpenGL pipelines (circles instanced
-                    //         today; more primitives migrating — CPU fallback for
-                    //         any type not yet ported to a GPU pipeline).
-                    //   APX — every dobject a single dot, one instanced draw call
-                    //         (fastest; approximate). Selection/snap use real geom.
+                    // CPU / GPU / APX are one mutually-exclusive axis of
+                    // fidelity-vs-speed:
+                    //   CPU — egui painter (exact; slow on huge scenes).
+                    //   GPU — OpenGL instanced pipelines (all geom types).
+                    //   APX — every dobject a single dot, one instanced draw
+                    //         call (fastest; approximate). Selection/snap
+                    //         still use real geometry.
                     ui.horizontal(|ui| {
                         ui.radio_value(&mut self.render_mode,
                             RenderMode::Cpu, "CPU (egui painter)");
@@ -23272,9 +21927,9 @@ impl eframe::App for CadApp {
                         dobject_count.saturating_sub(circle_count)));
                     ui.separator();
                     ui.label(egui::RichText::new("Notes").small());
-                    ui.small("• GPU path: one PaintCallback, one glDrawArraysInstanced");
-                    ui.small("• GPU renders Circles only this slice; Lines/Arcs stay CPU");
-                    ui.small("• APX: ALL types render as dots — works even in CPU mode");
+                    ui.small("• GPU: instanced pipelines — circles/arcs/ellipses (analytic),");
+                    ui.small("  lines/splines/polylines (batched), wall poché + hatch fills");
+                    ui.small("• APX: every dobject renders as a single instanced dot");
                     ui.small("• Selection / snap / hit-test always use real geometry");
                 });
             self.process_dock_after_show("DEBUG — render mode", ctx, resp);
@@ -23395,18 +22050,12 @@ impl eframe::App for CadApp {
                             ui.label("    dy");
                             ui.add(egui::DragValue::new(&mut self.array_dy).speed(1.0));
                         });
-                        let cells = self.array_cols.saturating_mul(self.array_rows);
-                        let new_dobjects =
-                            cells.saturating_sub(1).saturating_mul(sources.len().max(1));
+                        let cells = self.array_cols * self.array_rows;
+                        let new_dobjects = cells.saturating_sub(1) * sources.len().max(1);
                         let total_after = self.doc.dobjects.len() + new_dobjects;
-                        let per = std::mem::size_of::<DObject>().max(1);
-                        let mem_ceiling = ARRAY_MEM_BUDGET_BYTES / per;
-                        let est_mb = new_dobjects.saturating_mul(per) / (1024 * 1024);
-                        let over_cap = new_dobjects > mem_ceiling;   // MEMORY limit, not render
-                        let will_apx = new_dobjects > ARRAY_APX_THRESHOLD;
                         ui.label(format!(
-                            "{} cell(s) × {} source(s) = {} new dobjects → {} total  (≈{} MB)",
-                            cells, sources.len(), new_dobjects, total_after, est_mb
+                            "{} cell(s) × {} source(s) = {} new dobjects → {} total",
+                            cells, sources.len(), new_dobjects, total_after
                         ));
                         if total_after > 1500 {
                             ui.colored_label(
@@ -23414,23 +22063,15 @@ impl eframe::App for CadApp {
                                 "• intersection recompute will be skipped above ~1500 (O(N²))",
                             );
                         }
-                        if will_apx && !over_cap {
+                        if total_after > 50_000 {
                             ui.colored_label(
-                                egui::Color32::from_rgb(120, 240, 255),
-                                "↯ large — render switches to APX (fast dots) on Generate",
-                            );
-                        }
-                        if over_cap {
-                            ui.colored_label(
-                                egui::Color32::from_rgb(255, 90, 90),
-                                format!("✗ ≈{} MB exceeds the {} MB memory budget — reduce the grid \
-                                         (APX speeds rendering, but can't shrink storage)",
-                                        est_mb, ARRAY_MEM_BUDGET_BYTES / (1024 * 1024)),
+                                egui::Color32::from_rgb(255, 140, 140),
+                                "• rendering above ~50k dobjects may lag (CPU painter)",
                             );
                         }
                         ui.separator();
                         ui.horizontal(|ui| {
-                            if ui.add_enabled(!sources.is_empty() && !over_cap,
+                            if ui.add_enabled(!sources.is_empty(),
                                               egui::Button::new("Generate")).clicked() {
                                 do_generate = true;
                             }
@@ -23491,9 +22132,9 @@ impl eframe::App for CadApp {
         self.render_block_dialog(ctx);
         self.render_param_name_dialog(ctx);
         self.render_block_editor(ctx);
-        self.render_param_panel(ctx);   // parametric MODE constraint panel
         self.render_file_dialog(ctx);
         self.render_raster_editor(ctx);
+        self.render_param_panel(ctx);   // parametric MODE constraint panel
         self.render_dim_style_dialog(ctx);
         self.render_text_input_dialog(ctx);
         self.render_dbg_recorder_window(ctx);
@@ -23647,13 +22288,7 @@ impl eframe::App for CadApp {
                                 self.scale, self.scale)
                         ).monospace().small().color(egui::Color32::from_rgb(150, 165, 185)));
                         ui.separator();
-                        // ---- Render-perf badges: [APX] [GPU/CPU] -----
-                        // Both are user-toggled, no auto-switch. APX
-                        // collapses every visible dobject to a single
-                        // dot (one instanced GPU draw call — fast even
-                        // at 3M+ dobjects). GPU swaps the renderer to
-                        // the instanced-circle path (circles fast,
-                        // other primitives still CPU).
+                        // ---- Render-mode badges: [CPU] [GPU] [APX] ----
                         // Three INDEPENDENT, directly-selectable render-mode
                         // badges (NOT a cycling toggle): click CPU / GPU / APX
                         // to jump straight to that mode. Direct-select matters
@@ -23816,6 +22451,8 @@ impl eframe::App for CadApp {
         if self.info_panel_open {
             self.render_info_panel(ctx);
         }
+        // Command palette (Phase 7) — registry-driven; also handles Ctrl+Shift+P.
+        self.render_command_palette(ctx);
 
         // ---- Command bar — rendered through the UNIFIED dock host (dock.rs),
         // the same swappable engine the Inspector uses. Floats by default
@@ -23841,9 +22478,6 @@ impl eframe::App for CadApp {
         }
 
         // ---- central panel: canvas --------------------------------------
-        // Keep the underlay texture cache in step with the document (covers
-        // import / detach / open / undo-redo) before the canvas draws.
-        self.sync_underlay_textures(ctx);
         egui::CentralPanel::default().show(ctx, |ui| {
             let avail = ui.available_size();
             let (resp, painter) =
@@ -23938,6 +22572,7 @@ impl eframe::App for CadApp {
             painter.rect_filled(rect, 0.0, egui::Color32::from_rgb(18, 22, 28));
 
             // ---- Reference raster underlays (behind everything) -----------
+            self.sync_underlay_textures(ctx);
             self.draw_raster_underlays(&painter, rect);
 
             // ---- Background grid (GrdEnb) ---------------------------------
@@ -24554,7 +23189,9 @@ impl eframe::App for CadApp {
                         self.window_first = None;
                     }
                     // Reclaim the command line so the NEXT typed command (e.g.
-                    // `e` to erase the just-selected items) lands.
+                    // `e` to erase the just-selected items) lands — the click-
+                    // select paths all do this; the drag path used to omit it,
+                    // dropping the first keystroke after a window selection.
                     self.refocus_cmd = true;
                     window_drag_consumed_click = true;
                 }
@@ -25335,12 +23972,12 @@ impl eframe::App for CadApp {
                         // typing anything). Shift-click on empty preserves
                         // the basket so missing the dobject by a few pixels
                         // mid-shift-multi-select doesn't wipe it.
-                        // Click = replace, Shift = add, Alt = remove.
+                        // See `feedback_rust_cad_pointer_is_selector` memo.
                         let shift = ctx.input(|i| i.modifiers.shift);
                         let alt   = ctx.input(|i| i.modifiers.alt);
                         let tol_world = 10.0 / self.scale as f64;
                         if let Some(i) = self.nearest_entity_under(world, tol_world) {
-                            // Pointer-mode pick: plain = fresh selection (replace).
+                            // Pointer-mode pick: plain = fresh selection.
                             self.click_select(i, shift, alt, true);
                             // Picking a group member selects the whole group.
                             if !alt { self.expand_selection_to_groups(); }
@@ -26255,6 +24892,13 @@ impl eframe::App for CadApp {
                 }
                 RenderMode::Apx => {}   // handled by the APX branch above (keeps the match exhaustive)
             } } // close `match self.render_mode` and outer `else` from APX branch
+            // Parametric DOF overlay: tint under-defined geometry blue and
+            // fully-defined geometry black-ish, SolidWorks style. Reads the
+            // per-handle map cached by render_param_panel earlier this frame.
+            if self.parametric.active && self.parametric.show_dof {
+                draw_param_overlay(&painter, rect, self);
+            }
+
             // Grip handles on the selected dobject (drawn on top of the
             // geometry, under the snap marker / rubber band).
             if self.env.GrpEnb {
@@ -26458,13 +25102,6 @@ impl eframe::App for CadApp {
                                     egui::Color32::from_rgb(120, 240, 255));
                     }
                 }
-            }
-
-            // Parametric DOF overlay: tint under-defined geometry blue and
-            // fully-defined geometry black-ish, SolidWorks style. Reads the
-            // per-handle map cached by render_param_panel earlier this frame.
-            if self.parametric.active && self.parametric.show_dof {
-                draw_param_overlay(&painter, rect, self);
             }
 
             // OSNAP marker: glyph at the snap point + the dashed extension
@@ -27977,15 +26614,16 @@ impl eframe::App for CadApp {
             entries.sort_by(|a, b|
                 (a.category as u8, &a.id).cmp(&(b.category as u8, &b.id)));
             let mut text = format!("Command registry — {} entries\n\n", entries.len());
-            text.push_str(&format!("{:<16} {:<14} {:<18} {:<7} icon\n",
-                "id", "dispatch", "title", "cat"));
+            text.push_str(&format!("{:<16} {:<14} {:<18} {:<7} {:<22} {:<8} keywords\n",
+                "id", "dispatch", "title", "cat", "icon", "section"));
             for e in &entries {
                 let cat = match e.category {
                     crate::command::CommandCategory::Draw => "Draw",
                     crate::command::CommandCategory::Modify => "Modify",
                 };
-                text.push_str(&format!("{:<16} {:<14} {:<18} {:<7} {:?}\n",
-                    e.id, e.dispatch, e.title, cat, e.icon));
+                text.push_str(&format!("{:<16} {:<14} {:<18} {:<7} {:<22} {:<8} [{}]\n",
+                    e.id, e.dispatch, e.title, cat, format!("{:?}", e.icon),
+                    e.section.unwrap_or("—"), e.keywords.join(", ")));
             }
             let mut open = true;
             egui::Window::new("Command registry dump")
@@ -28545,44 +27183,6 @@ fn distance_world_to_geom(g: &Geom, p: Vec2) -> f64 {
     }
 }
 
-/// Parametric DOF overlay — tints each constrainable entity by whether the
-/// solver considers it fully defined (green, all params locked) or still free
-/// (blue), the way SolidWorks turns sketch geometry black vs. blue. Reads the
-/// per-handle map cached in `app.parametric.defined`. Drawn on top of the normal
-/// geometry as a translucent halo.
-fn draw_param_overlay(painter: &egui::Painter, rect: egui::Rect, app: &CadApp) {
-    let blue = egui::Color32::from_rgb(80, 160, 255).gamma_multiply(0.6);
-    let green = egui::Color32::from_rgb(110, 220, 140).gamma_multiply(0.55);
-    for d in &app.doc.dobjects {
-        let col = match app.parametric.defined.get(&d.handle).copied() {
-            Some(true) => green,
-            Some(false) => blue,
-            None => continue, // not part of the parametric sketch
-        };
-        match &d.geom {
-            Geom::Line(l) => {
-                let a = app.w2s(l.a, rect);
-                let b = app.w2s(l.b, rect);
-                painter.line_segment([a, b], egui::Stroke::new(3.0, col));
-            }
-            Geom::Circle(c) => {
-                let center = app.w2s(c.center, rect);
-                let r = (c.radius * app.scale as f64) as f32;
-                if r.is_finite() && r > 0.0 {
-                    painter.circle_stroke(center, r, egui::Stroke::new(3.0, col));
-                }
-            }
-            // straight wall: tint its centerline (the constrained geometry)
-            Geom::Wall(w) if w.bulge.abs() < 1e-9 => {
-                let a = app.w2s(w.start, rect);
-                let b = app.w2s(w.end, rect);
-                painter.line_segment([a, b], egui::Stroke::new(3.0, col));
-            }
-            _ => {}
-        }
-    }
-}
-
 fn draw_dobject(
     painter: &egui::Painter,
     rect: egui::Rect,
@@ -28961,15 +27561,11 @@ fn wall_insulation_wave(w: &cad_kernel::Wall) -> Vec<Vec2> {
 /// straight wall is normally one piece per side, but an X-crossing splits a
 /// face into several disjoint segments (the opening at the junction). Curved
 /// walls return one sampled polyline per side.
-/// WORLD-space wall faces — left + right, each a LIST of pieces (a junction
-/// crossing splits a face into separate pieces). Shared by the CPU/egui
-/// path (`wall_face_screen_pts` maps these to screen) and the GPU path
-/// (which needs world coords for camera-relative instances), so the two can
-/// never disagree on wall geometry.
-fn wall_face_world_pts(
-    app: &CadApp,
-    w:   &cad_kernel::Wall,
-) -> (Vec<Vec<Vec2>>, Vec<Vec<Vec2>>) {
+fn wall_face_screen_pts(
+    app:  &CadApp,
+    rect: egui::Rect,
+    w:    &cad_kernel::Wall,
+) -> (Vec<Vec<egui::Pos2>>, Vec<Vec<egui::Pos2>>) {
     if w.is_curved() {
         let n = match cad_kernel::bulge_arc(w.start, w.end, w.bulge) {
             Some((_c, r, _a0, sweep)) => {
@@ -28979,7 +27575,10 @@ fn wall_face_world_pts(
             None => 28,
         };
         match w.face_polylines(n) {
-            Some((l, r)) => (vec![l], vec![r]),
+            Some((l, r)) => (
+                vec![l.iter().map(|p| app.w2s(*p, rect)).collect()],
+                vec![r.iter().map(|p| app.w2s(*p, rect)).collect()],
+            ),
             None => (Vec::new(), Vec::new()),
         }
     } else {
@@ -28987,32 +27586,20 @@ fn wall_face_world_pts(
             .filter_map(|d| if let Geom::Wall(x) = &d.geom {
                 Some(x.clone()) } else { None })
             .collect();
+        let to_screen = |segs: Vec<(Vec2, Vec2)>| -> Vec<Vec<egui::Pos2>> {
+            segs.iter().map(|(a, b)| vec![app.w2s(*a, rect), app.w2s(*b, rect)]).collect()
+        };
         match cad_wall::solve_face_segments(w, &walls) {
-            Some((ls, rs)) => (
-                ls.iter().map(|(a, b)| vec![*a, *b]).collect(),
-                rs.iter().map(|(a, b)| vec![*a, *b]).collect(),
-            ),
+            Some((ls, rs)) => (to_screen(ls), to_screen(rs)),
             None => match (w.left_line(), w.right_line()) {
-                (Some(l), Some(r)) =>
-                    (vec![vec![l.a, l.b]], vec![vec![r.a, r.b]]),
+                (Some(l), Some(r)) => (
+                    vec![vec![app.w2s(l.a, rect), app.w2s(l.b, rect)]],
+                    vec![vec![app.w2s(r.a, rect), app.w2s(r.b, rect)]],
+                ),
                 _ => (Vec::new(), Vec::new()),
             },
         }
     }
-}
-
-fn wall_face_screen_pts(
-    app:  &CadApp,
-    rect: egui::Rect,
-    w:    &cad_kernel::Wall,
-) -> (Vec<Vec<egui::Pos2>>, Vec<Vec<egui::Pos2>>) {
-    let (lw, rw) = wall_face_world_pts(app, w);
-    let map = |pieces: Vec<Vec<Vec2>>| -> Vec<Vec<egui::Pos2>> {
-        pieces.into_iter()
-            .map(|piece| piece.iter().map(|p| app.w2s(*p, rect)).collect())
-            .collect()
-    };
-    (map(lw), map(rw))
 }
 
 /// Same as `draw_dobject` with a parameterised stroke width. Used for the
@@ -29994,4 +28581,1656 @@ fn draw_dobject_dashed(
             }
         }
     }
+}
+
+// ============ GPU render merge (from dokkandar/Auto_RASM): ported items ============
+
+/// Per-frame cap on how many dobjects the CPU (egui painter) render path
+/// will draw. egui tessellates every primitive on the CPU each frame, so a
+/// heavy drawing (tens/hundreds of thousands of dobjects in the viewport)
+/// makes each frame take seconds — the app looks DEAD and you can't even
+/// click to switch modes. Above this budget CPU stops drawing the rest and
+/// shows a banner telling the user to switch to GPU/APX. The frame stays
+/// bounded, so the UI stays responsive and the mode badges remain clickable.
+const CPU_DRAW_BUDGET: usize = 20_000;
+
+/// Max GENERATED primitives (segments + circles + fill/hole triangles) the
+/// hatch cache builds in ONE frame. A big paste/array of hatches builds over
+/// a few frames instead of freezing one; the left-corner note shows how many
+/// hatches remain. Budgeting by primitives (not hatch count) bounds per-frame
+/// work even when individual hatches are very dense.
+const HATCH_GEN_WORK_BUDGET: usize = 200_000;
+
+/// Cached, COLOUR-LESS render geometry for ONE hatch (world space). Built by
+/// `CadApp::build_hatch_cache_entry`, reused every frame until the doc
+/// mutates. Pattern hatches populate `segs`/`circs`; solid hatches populate
+/// `fills`/`holes` (even boundary loops fill, odd loops over-draw the bg —
+/// poor-man's even-odd). Colour is applied at draw time so highlights work.
+#[derive(Default, Clone)]
+struct HatchCacheEntry {
+    segs:  Vec<(Vec2, Vec2)>,
+    circs: Vec<(Vec2, f64)>,
+    fills: Vec<[Vec2; 3]>,
+    holes: Vec<[Vec2; 3]>,
+}
+
+fn gpu_push_seg(lines: &mut Vec<LineInstance>, a: Vec2, b: Vec2,
+                ox: f64, oy: f64, half_w: f32, color: u32) {
+    lines.push(LineInstance {
+        ax: (a.x + ox) as f32, ay: (a.y + oy) as f32,
+        bx: (b.x + ox) as f32, by: (b.y + oy) as f32,
+        half_w, color,
+    });
+}
+
+fn dash_world_segments(pl: &[Vec2], pat: &[f32], out: &mut Vec<(Vec2, Vec2)>) {
+    let m = pat.len();
+    if pl.len() < 2 || m == 0 { return; }
+    let total: f64 = pat.iter().map(|p| (*p as f64).max(0.0)).sum();
+    if total < 1e-9 { return; }
+    let mut pi = 0usize;
+    let mut rem = (pat[0] as f64).max(0.0);
+    for seg in pl.windows(2) {
+        let (a, b) = (seg[0], seg[1]);
+        let d = b - a;
+        let seglen = d.len();
+        if seglen < 1e-12 { continue; }
+        let dir = d / seglen;
+        let mut pos = 0.0_f64;
+        while pos < seglen - 1e-12 {
+            // Skip exhausted elements; a zero-length pen-down element = a dot.
+            let mut guard = 0;
+            while rem <= 1e-12 && guard < 2 * m {
+                if pi % 2 == 0 {
+                    let p = a + dir * pos;
+                    out.push((p, p));
+                }
+                pi = (pi + 1) % m;
+                rem = (pat[pi] as f64).max(0.0);
+                guard += 1;
+            }
+            if rem <= 1e-12 { break; }   // all-zero safety
+            let step = rem.min(seglen - pos);
+            if pi % 2 == 0 {
+                out.push((a + dir * pos, a + dir * (pos + step)));
+            }
+            pos += step;
+            rem -= step;
+        }
+    }
+}
+
+fn pack_rgba(c: egui::Color32) -> u32 {
+    ((c.r() as u32) << 24) | ((c.g() as u32) << 16)
+        | ((c.b() as u32) << 8) | (c.a() as u32)
+}
+
+fn point_in_tri(p: Vec2, a: Vec2, b: Vec2, c: Vec2) -> bool {
+    let d1 = (p.x - b.x) * (a.y - b.y) - (a.x - b.x) * (p.y - b.y);
+    let d2 = (p.x - c.x) * (b.y - c.y) - (b.x - c.x) * (p.y - c.y);
+    let d3 = (p.x - a.x) * (c.y - a.y) - (c.x - a.x) * (p.y - a.y);
+    let neg = d1 < 0.0 || d2 < 0.0 || d3 < 0.0;
+    let pos = d1 > 0.0 || d2 > 0.0 || d3 > 0.0;
+    !(neg && pos)
+}
+
+fn ear_clip(poly: &[Vec2]) -> Vec<[Vec2; 3]> {
+    let n = poly.len();
+    if n < 3 { return Vec::new(); }
+    // Signed area → orientation; work on an index ring normalised to CCW.
+    let mut area = 0.0;
+    for i in 0..n {
+        let a = poly[i];
+        let b = poly[(i + 1) % n];
+        area += a.x * b.y - b.x * a.y;
+    }
+    let mut idx: Vec<usize> = (0..n).collect();
+    if area < 0.0 { idx.reverse(); }
+    let mut tris: Vec<[Vec2; 3]> = Vec::with_capacity(n.saturating_sub(2));
+    let mut guard = 0usize;
+    while idx.len() > 3 && guard < n * n + 16 {
+        guard += 1;
+        let m = idx.len();
+        let mut clipped = false;
+        for k in 0..m {
+            let i0 = idx[(k + m - 1) % m];
+            let i1 = idx[k];
+            let i2 = idx[(k + 1) % m];
+            let (a, b, c) = (poly[i0], poly[i1], poly[i2]);
+            // Convex corner? (CCW cross > 0). Reflex corners can't be ears.
+            let cross = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
+            if cross <= 0.0 { continue; }
+            // Ear only if no OTHER vertex lies inside triangle a-b-c.
+            let mut is_ear = true;
+            for &j in &idx {
+                if j == i0 || j == i1 || j == i2 { continue; }
+                if point_in_tri(poly[j], a, b, c) { is_ear = false; break; }
+            }
+            if is_ear {
+                tris.push([a, b, c]);
+                idx.remove(k);
+                clipped = true;
+                break;
+            }
+        }
+        if !clipped { break; }   // self-intersecting → stop (rare)
+    }
+    if idx.len() == 3 {
+        tris.push([poly[idx[0]], poly[idx[1]], poly[idx[2]]]);
+    }
+    tris
+}
+
+/// WORLD-space wall faces (left, right), each a LIST of pieces. World-space
+/// analog of `wall_face_screen_pts` (uses `cad_wall::solve_faces`), so GPU
+/// walls render identically to the CPU path. X-junction face splitting is a
+/// separate ext feature not ported here.
+fn wall_face_world_pts(
+    app: &CadApp,
+    w:   &cad_kernel::Wall,
+) -> (Vec<Vec<Vec2>>, Vec<Vec<Vec2>>) {
+    if w.is_curved() {
+        let n = match cad_kernel::bulge_arc(w.start, w.end, w.bulge) {
+            Some((_c, r, _a0, sweep)) => {
+                let arc_px = ((r + w.thickness * 0.5) * sweep.abs()) as f32 * app.scale;
+                (arc_px * 0.25).clamp(12.0, 256.0) as usize
+            }
+            None => 28,
+        };
+        match w.face_polylines(n) {
+            Some((l, r)) => (vec![l], vec![r]),
+            None => (Vec::new(), Vec::new()),
+        }
+    } else {
+        let walls: Vec<cad_kernel::Wall> = app.doc.dobjects.iter()
+            .filter_map(|d| if let Geom::Wall(x) = &d.geom {
+                Some(x.clone()) } else { None })
+            .collect();
+        // dokkandar exception (per MERGE_HANDOFF): use the X-junction
+        // solve_face_segments (world-space, shared CPU/GPU) — more complete
+        // than HSI's solve_faces, so GPU walls miter at junctions too.
+        match cad_wall::solve_face_segments(w, &walls) {
+            Some((ls, rs)) => (
+                ls.iter().map(|(a, b)| vec![*a, *b]).collect(),
+                rs.iter().map(|(a, b)| vec![*a, *b]).collect(),
+            ),
+            None => match (w.left_line(), w.right_line()) {
+                (Some(l), Some(r)) =>
+                    (vec![vec![l.a, l.b]], vec![vec![r.a, r.b]]),
+                _ => (Vec::new(), Vec::new()),
+            },
+        }
+    }
+}
+
+impl CadApp {
+    /// Floating Recorder window. Controls + live counters + buttons
+    /// for Note / Snap-now / Clear / Copy. Inspector / replay UI ships
+    /// in Slice C.
+    /// Switch the render mode directly (CPU / GPU / APX are mutually
+    /// exclusive). No-op if already in that mode. Marks the GPU batch dirty
+    /// so the next frame rebuilds for the new path.
+    fn set_render_mode(&mut self, m: RenderMode) {
+        if self.render_mode == m { return; }
+        self.render_mode = m;
+        self.gpu_dirty = true;
+        self.history.push(format!("  render mode → {:?}", m));
+    }
+
+    /// If the dobject is a STROKED geom with a non-continuous linetype
+    /// (its own, else ByLayer), return the WORLD-unit dash pattern (already
+    /// multiplied by the per-dobject linetype scale) so the GPU path can walk
+    /// dashes. `None` = solid (continuous, or a non-stroked geom). Mirrors the
+    /// resolution in `paint_dobject_with_style`.
+    fn effective_dash_pattern(&self, e: &DObject) -> Option<Vec<f32>> {
+        use cad_kernel::LinetypeTable;
+        if !matches!(e.geom,
+            Geom::Line(_) | Geom::Polyline(_) | Geom::Circle(_) | Geom::Arc(_)
+            | Geom::Ellipse(_) | Geom::EllipseArc(_) | Geom::Spline(_)) {
+            return None;
+        }
+        let lt_id = if e.style.linetype == LinetypeTable::CONTINUOUS {
+            self.doc.layers.get(e.style.layer)
+                .map(|l| l.linetype).unwrap_or(LinetypeTable::CONTINUOUS)
+        } else {
+            e.style.linetype
+        };
+        let lt = self.doc.linetypes.get(lt_id)?;
+        if lt.is_continuous() { return None; }
+        let lt_scale = if e.style.linetype_scale > 1e-6 { e.style.linetype_scale } else { 1.0 };
+        Some(lt.pattern.iter().map(|p| *p * lt_scale).collect())
+    }
+
+    /// Generate the (expensive) COLOUR-LESS render geometry for the hatch at
+    /// dobject index `i`. World space. Pattern → clipped lines/circles; solid
+    /// → ear-clipped fill/hole triangles per boundary loop. Non-hatch or a
+    /// missing index yields an empty entry. Cached by `hatch_cache`.
+    fn build_hatch_cache_entry(&self, i: usize) -> HatchCacheEntry {
+        let mut out = HatchCacheEntry::default();
+        let Some(d) = self.doc.dobjects.get(i) else { return out; };
+        let Geom::Hatch(h) = &d.geom else { return out; };
+        match &h.pattern {
+            cad_kernel::HatchPattern::Pattern { .. } => {
+                let (segs, circs) = self.hatch_pattern_world_geometry(h);
+                out.segs = segs;
+                out.circs = circs;
+            }
+            cad_kernel::HatchPattern::Solid => {
+                for (li, lp) in self.resolve_hatch_loops(h).iter().enumerate() {
+                    let tris = ear_clip(lp);
+                    if li % 2 == 0 { out.fills.extend(tris); }
+                    else           { out.holes.extend(tris); }
+                }
+            }
+        }
+        out
+    }
+
+    /// GPU-mode helper: resolve a hatch's PATTERN geometry (loops + named
+    /// pattern) to world-space segments + circles. Empty for Solid hatches
+    /// (those stay on the egui fill path). Mirrors the loop resolution the
+    /// egui `render_hatch_fill` does for patterns.
+    fn hatch_pattern_world_geometry(
+        &self,
+        h: &cad_kernel::Hatch,
+    ) -> (Vec<(Vec2, Vec2)>, Vec<(Vec2, f64)>) {
+        if let cad_kernel::HatchPattern::Pattern { name, scale, angle_deg } = &h.pattern {
+            let loops = self.resolve_hatch_loops(h);
+            if loops.is_empty() { return (Vec::new(), Vec::new()); }
+            self.hatch_pattern_geometry(&loops, name, *scale, *angle_deg)
+        } else {
+            (Vec::new(), Vec::new())
+        }
+    }
+
+    /// Resolve a named PATTERN hatch to WORLD-space line segments +
+    /// (centre, world_radius) circles. Single source of truth for pattern
+    /// geometry: the egui painter path (CPU mode) and the GPU line/circle
+    /// pipelines (GPU mode) both consume it, so they can never drift.
+    /// Solid fills are NOT handled here (see `render_hatch_solid`). Returns
+    /// empties for an unknown pattern name or a degenerate bbox.
+    fn hatch_pattern_geometry(
+        &self,
+        loops: &[Vec<Vec2>],
+        name: &str,
+        user_scale: f64,
+        user_angle_deg: f64,
+    ) -> (Vec<(Vec2, Vec2)>, Vec<(Vec2, f64)>) {
+        let mut segs: Vec<(Vec2, Vec2)> = Vec::new();
+        let mut circs: Vec<(Vec2, f64)> = Vec::new();
+        let pat = cad_kernel::patterns::lookup(name);
+        if pat.is_empty() { return (segs, circs); }
+        // Union bbox of all loops in world coords.
+        let mut min = Vec2::new(f64::INFINITY, f64::INFINITY);
+        let mut max = Vec2::new(f64::NEG_INFINITY, f64::NEG_INFINITY);
+        for l in loops {
+            for v in l {
+                if v.x < min.x { min.x = v.x; }
+                if v.y < min.y { min.y = v.y; }
+                if v.x > max.x { max.x = v.x; }
+                if v.y > max.y { max.y = v.y; }
+            }
+        }
+        if !min.x.is_finite() || !max.x.is_finite() { return (segs, circs); }
+        let user_angle = user_angle_deg.to_radians();
+        let families = match &pat {
+            cad_kernel::patterns::Pattern::Families(fs) => fs.as_slice(),
+            cad_kernel::patterns::Pattern::Tile { period_x, period_y, segments, circles } => {
+                self.hatch_tile_geometry(
+                    loops, *period_x, *period_y, segments, circles,
+                    user_scale, user_angle, min, max, &mut segs, &mut circs);
+                return (segs, circs);
+            }
+        };
+        for fam in families {
+            // Effective angle + spacing after user transform.
+            let theta = fam.angle + user_angle;
+            let spacing = fam.spacing * user_scale.abs().max(1e-9);
+            // Line direction u, normal n (CCW perp of u).
+            let cos = theta.cos();
+            let sin = theta.sin();
+            let u = Vec2::new(cos, sin);
+            let n = Vec2::new(-sin, cos);
+            // Project bbox corners onto n to find the range of
+            // s-values (offset along n) that the pattern needs to
+            // cover. The bbox of a rotated axis-aligned rect is
+            // bounded by the projection of its 4 corners.
+            let corners = [
+                Vec2::new(min.x, min.y), Vec2::new(max.x, min.y),
+                Vec2::new(min.x, max.y), Vec2::new(max.x, max.y),
+            ];
+            let base = Vec2::new(fam.base_x, fam.base_y);
+            let mut s_min = f64::INFINITY;
+            let mut s_max = f64::NEG_INFINITY;
+            for c in &corners {
+                let s = (*c - base).dot(n);
+                if s < s_min { s_min = s; }
+                if s > s_max { s_max = s; }
+            }
+            // First line at s = ceil(s_min / spacing) * spacing.
+            let mut s = (s_min / spacing).ceil() * spacing;
+            // Safety cap: spacing too small for the world bbox would
+            // generate millions of lines and freeze. Bail out if the
+            // family would produce > 10 000 lines for this hatch.
+            let line_count_estimate = ((s_max - s_min) / spacing).ceil();
+            if line_count_estimate > 10_000.0 { continue; }
+            while s <= s_max + 1e-9 {
+                let line_origin = base + n * s;
+                // Clip this infinite line against the loops — gather
+                // every (t-value, edge-orientation) intersection, sort,
+                // emit segments via even-odd.
+                let mut hits: Vec<f64> = Vec::new();
+                for l in loops {
+                    let m = l.len();
+                    if m < 2 { continue; }
+                    for i in 0..m {
+                        let a = l[i];
+                        let b = l[(i + 1) % m];
+                        if let Some(t) = line_segment_intersect_t(line_origin, u, a, b) {
+                            hits.push(t);
+                        }
+                    }
+                }
+                if hits.len() >= 2 {
+                    hits.sort_by(|x, y| x.partial_cmp(y).unwrap_or(std::cmp::Ordering::Equal));
+                    // Pair consecutive hits — even-odd inside/outside.
+                    let mut i = 0;
+                    while i + 1 < hits.len() {
+                        let t0 = hits[i];
+                        let t1 = hits[i + 1];
+                        if (t1 - t0).abs() > 1e-6 {
+                            let p0 = line_origin + u * t0;
+                            let p1 = line_origin + u * t1;
+                            segs.push((p0, p1));
+                        }
+                        i += 2;
+                    }
+                }
+                s += spacing;
+            }
+        }
+        (segs, circs)
+    }
+
+    /// Tile-pattern GEOMETRY — tiles a finite-segment cell across the
+    /// boundary bbox and clips each segment against the loops using the
+    /// same infinite-line + even-odd machinery as families, then clamps
+    /// the resulting visible intervals to the segment's own length so
+    /// only its in-cell portion is emitted. Appends world-space segments
+    /// to `segs` and (centre, world_radius) circles to `circs` — the egui
+    /// painter path and the GPU pipelines both consume the same output.
+    ///
+    /// `user_scale` multiplies the period AND the segment coords; the
+    /// user_angle rotates the whole pattern about the origin.
+    #[allow(clippy::too_many_arguments)]
+    fn hatch_tile_geometry(
+        &self,
+        loops:      &[Vec<Vec2>],
+        period_x:   f64,
+        period_y:   f64,
+        segments:   &[cad_kernel::patterns::PatternSegment],
+        circles:    &[cad_kernel::patterns::PatternCircle],
+        user_scale: f64,
+        user_angle: f64,
+        min:        Vec2,
+        max:        Vec2,
+        segs:       &mut Vec<(Vec2, Vec2)>,
+        circs:      &mut Vec<(Vec2, f64)>,
+    ) {
+        let s = user_scale.abs().max(1e-9);
+        let px = period_x * s;
+        let py = period_y * s;
+        if px < 1e-9 || py < 1e-9 { return; }
+        let cos = user_angle.cos();
+        let sin = user_angle.sin();
+        // Cells in the AXIS-ALIGNED pattern frame that need rendering.
+        // After user_angle rotation the cell axes no longer align with
+        // the world bbox — invert the rotation on each world-bbox corner
+        // to find the bbox in pattern frame, then iterate cells.
+        let corners_world = [
+            Vec2::new(min.x, min.y), Vec2::new(max.x, min.y),
+            Vec2::new(max.x, max.y), Vec2::new(min.x, max.y),
+        ];
+        let mut pmin = Vec2::new(f64::INFINITY, f64::INFINITY);
+        let mut pmax = Vec2::new(f64::NEG_INFINITY, f64::NEG_INFINITY);
+        for c in &corners_world {
+            // inverse rotation: (cos, sin) → (cos, -sin)
+            let px_w = c.x * cos + c.y * sin;
+            let py_w = -c.x * sin + c.y * cos;
+            if px_w < pmin.x { pmin.x = px_w; }
+            if py_w < pmin.y { pmin.y = py_w; }
+            if px_w > pmax.x { pmax.x = px_w; }
+            if py_w > pmax.y { pmax.y = py_w; }
+        }
+        let i0 = (pmin.x / px).floor() as i64 - 1;
+        let i1 = (pmax.x / px).ceil()  as i64 + 1;
+        let j0 = (pmin.y / py).floor() as i64 - 1;
+        let j1 = (pmax.y / py).ceil()  as i64 + 1;
+        // Safety cap — millions of cells would freeze the UI.
+        let tile_count = (i1 - i0).max(0) * (j1 - j0).max(0);
+        if tile_count > 200_000 { return; }
+        for j in j0..=j1 {
+            for i in i0..=i1 {
+                let ox = (i as f64) * px;
+                let oy = (j as f64) * py;
+                for seg in segments {
+                    // Segment endpoints in PATTERN frame (with user scale).
+                    let ax_p = ox + seg.x1 * s;
+                    let ay_p = oy + seg.y1 * s;
+                    let bx_p = ox + seg.x2 * s;
+                    let by_p = oy + seg.y2 * s;
+                    // Rotate to WORLD frame by user_angle.
+                    let ax = ax_p * cos - ay_p * sin;
+                    let ay = ax_p * sin + ay_p * cos;
+                    let bx = bx_p * cos - by_p * sin;
+                    let by = bx_p * sin + by_p * cos;
+                    let a = Vec2::new(ax, ay);
+                    let b = Vec2::new(bx, by);
+                    let dvec = b - a;
+                    let seg_len2 = dvec.x * dvec.x + dvec.y * dvec.y;
+                    if seg_len2 < 1e-18 { continue; }
+                    // Use the segment itself as the parametric line:
+                    //   line(t) = a + t * (b - a), so t ∈ [0,1] is the
+                    //   drawable portion of THIS tile-segment. Clip
+                    //   against all loop edges with even-odd, intersect
+                    //   the resulting intervals with [0, 1].
+                    let mut hits: Vec<f64> = Vec::new();
+                    for l in loops {
+                        let m = l.len();
+                        if m < 2 { continue; }
+                        for k in 0..m {
+                            let p0 = l[k];
+                            let p1 = l[(k + 1) % m];
+                            if let Some(t) = line_segment_intersect_t(a, dvec, p0, p1) {
+                                // Filter to the segment's own parameter
+                                // range. `line_segment_intersect_t`
+                                // returns t for an INFINITE line through
+                                // a in direction dvec; hits at t<0 or
+                                // t>1 are intersections of that infinite
+                                // extension with boundary edges that lie
+                                // BEYOND our segment endpoints, and they
+                                // would corrupt the even-odd interval
+                                // walk if mixed in. Parity at the seg
+                                // endpoints is recovered separately via
+                                // point_in_polygon.
+                                if t > -1e-9 && t < 1.0 + 1e-9 {
+                                    hits.push(t.clamp(0.0, 1.0));
+                                }
+                            }
+                        }
+                    }
+                    // Even-odd parity at the segment START. Each in-range
+                    // crossing flips it; tail interval up to t=1 closes
+                    // the walk if we end inside.
+                    let a_in = loops.iter().fold(false,
+                        |acc, l| acc ^ point_in_polygon(a, l.iter().copied()));
+                    if hits.is_empty() {
+                        if !a_in { continue; }
+                        segs.push((a, b));
+                        continue;
+                    }
+                    hits.sort_by(|x, y| x.partial_cmp(y).unwrap_or(std::cmp::Ordering::Equal));
+                    let mut inside = a_in;
+                    let mut t_prev = 0.0_f64;
+                    let mut intervals: Vec<(f64, f64)> = Vec::new();
+                    for &t in &hits {
+                        if inside { intervals.push((t_prev, t)); }
+                        inside = !inside;
+                        t_prev = t;
+                    }
+                    if inside { intervals.push((t_prev, 1.0)); }
+                    for (t0, t1) in intervals {
+                        if t1 - t0 > 1e-6 {
+                            let p0 = a + dvec * t0;
+                            let p1 = a + dvec * t1;
+                            segs.push((p0, p1));
+                        }
+                    }
+                }
+                // Circles in the cell — paint each, but only when its
+                // CENTRE lies inside the resolved hatch boundary loops
+                // (even-odd). v1 simplification: a circle is "in or out"
+                // as a whole. Boundary-intersecting circles render with
+                // their full ring beyond the boundary; refine later by
+                // arc-clipping when a circle straddles the boundary.
+                for c in circles {
+                    let cx_p = ox + c.cx * s;
+                    let cy_p = oy + c.cy * s;
+                    let cx = cx_p * cos - cy_p * sin;
+                    let cy = cx_p * sin + cy_p * cos;
+                    let centre = Vec2::new(cx, cy);
+                    let r_world = c.radius * s;
+                    if r_world < 1e-9 { continue; }
+                    let inside = loops.iter().fold(false,
+                        |acc, l| acc ^ point_in_polygon(centre, l.iter().copied()));
+                    if !inside { continue; }
+                    circs.push((centre, r_world));
+                }
+            }
+        }
+    }
+
+}
+
+// ================= DWG open (from dokkandar/Auto_RASM, cross-platform) =================
+
+/// Locate a DWG→DXF converter. Order: `RUSTCAD_DWGCONV` env override, the repo
+/// `tools/dwgconv` wrapper (`.cmd` on Windows, `.sh` elsewhere), `~/.local/bin`,
+/// then PATH. Returns None if none found (DWG open then reports a clear error).
+fn dwg_converter() -> Option<String> {
+    if let Ok(c) = std::env::var("RUSTCAD_DWGCONV") {
+        let c = c.trim().to_string();
+        if !c.is_empty() { return Some(c); }
+    }
+    let wrapper = if cfg!(windows) { "dwgconv.cmd" } else { "dwgconv.sh" };
+    if let Ok(exe) = std::env::current_exe() {
+        for anc in exe.ancestors() {
+            let w = anc.join("tools/dwgconv").join(wrapper);
+            if w.is_file() { return Some(w.to_string_lossy().to_string()); }
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        let w = std::path::Path::new(&home).join(".local/bin/dwgconv");
+        if w.is_file() { return Some(w.to_string_lossy().to_string()); }
+    }
+    for name in ["dwgconv", wrapper] {
+        if std::process::Command::new(name).output().is_ok() {
+            return Some(name.to_string());
+        }
+    }
+    None
+}
+
+/// Run the converter `conv` to turn `dwg` into `out` (a .dxf). A `{in}/{out}`
+/// template runs via the shell; a bare path is spawned directly. `.cmd`/`.bat`
+/// wrappers on Windows are launched through `cmd /c` (they are not PE exes).
+fn run_dwg_conversion(conv: &str, dwg: &str, out: &std::path::Path) -> Result<(), String> {
+    let _ = std::fs::remove_file(out);
+    let out_s = out.to_string_lossy().to_string();
+    let status = if conv.contains("{in}") {
+        let cmd = conv.replace("{in}", dwg).replace("{out}", &out_s);
+        if cfg!(windows) {
+            std::process::Command::new("cmd").arg("/c").arg(&cmd).status()
+        } else {
+            let q = |s: &str| format!("'{}'", s.replace('\'', "'\''"));
+            let shcmd = conv.replace("{in}", &q(dwg)).replace("{out}", &q(&out_s));
+            std::process::Command::new("sh").arg("-c").arg(&shcmd).status()
+        }
+    } else if cfg!(windows)
+        && (conv.to_ascii_lowercase().ends_with(".cmd")
+            || conv.to_ascii_lowercase().ends_with(".bat"))
+    {
+        std::process::Command::new("cmd").arg("/c").arg(conv).arg(dwg).arg(&out_s).status()
+    } else {
+        std::process::Command::new(conv).arg(dwg).arg(&out_s).status()
+    };
+    match status {
+        Ok(_) if out.exists() => Ok(()),
+        Ok(s) => Err(format!("converter exited {s} (no DXF produced)")),
+        Err(e) => Err(format!("could not run converter '{conv}': {e}")),
+    }
+}
+
+impl CadApp {
+    /// Convert a `.dwg` to a temp `.dxf` via the external converter (ACadSharp),
+    /// then the normal DXF reader parses it. Shared by do_open.
+    fn convert_dwg_to_dxf(&self, dwg: &str) -> Result<std::path::PathBuf, String> {
+        let conv = dwg_converter().ok_or_else(|| {
+            "no DWG converter found — set RUSTCAD_DWGCONV to \"cmd {in} {out}\" \
+             or build tools/dwgconv (see its README)".to_string()
+        })?;
+        let out = std::env::temp_dir().join("rustcad_dwg_open.dxf");
+        run_dwg_conversion(&conv, dwg, &out)?;
+        Ok(out)
+    }
+}
+
+// ============ raster editor (from dokkandar/Auto_RASM) ============
+
+/// Output geometry a buffer layer converts its marked line-work into.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum BufferGeom { Lines, Arcs, Nurbs }
+
+impl BufferGeom {
+    pub fn label(self) -> &'static str {
+        match self { BufferGeom::Lines => "Straight lines",
+                     BufferGeom::Arcs => "Arcs", BufferGeom::Nurbs => "NURBS" }
+    }
+}
+
+/// A BUFFER LAYER — one conversion job AND a destructive raster carve. Marking
+/// an area with the brush *moves ownership* of those pixels (at their original
+/// positions) from the source into this layer's `mask` — exclusively, so a
+/// pixel belongs to exactly one layer. The source image thus splits apart layer
+/// by layer (Photoshop-style). On Convert the owned pixels are traced as `geom`
+/// and emitted as DObjects of `dobject_aci` on CAD layer `cad_layer`.
+pub struct BufferLayer {
+    pub id:          u64,
+    pub name:        String,
+    pub geom:        BufferGeom,
+    pub cad_layer:   String,
+    pub dobject_aci: u8,
+    /// Identity colour — also the tint shown over this layer's carved pixels.
+    pub marker:      egui::Color32,
+    /// 255 = this pixel was carved (moved) into THIS layer. Same size as the
+    /// editor preview base; positions follow the original image exactly.
+    pub mask:        image::GrayImage,
+    /// Show this layer's carved pixels in the composite. Hide it → the hole it
+    /// left in the source shows through, so you can watch the image peel apart.
+    pub visible:     bool,
+    /// Tint carved pixels with `marker` (see which layer owns them); off = show
+    /// the original pixels in place.
+    pub tint:        bool,
+}
+
+impl BufferLayer {
+    pub fn new(id: u64, name: String, w: u32, h: u32, marker: egui::Color32) -> Self {
+        Self { id, name, geom: BufferGeom::Lines, cad_layer: "0".into(),
+               dobject_aci: 7, marker, mask: image::GrayImage::new(w, h),
+               visible: true, tint: true }
+    }
+    /// Number of pixels carved into this layer.
+    pub fn marked(&self) -> usize {
+        self.mask.pixels().filter(|p| p.0[0] > 0).count()
+    }
+}
+
+pub struct RasterEditor {
+    /// Filename (for the title).
+    pub name:        String,
+    /// Downscaled preview base (fast adjust loop); full-res lives in raster_doc.
+    pub base:        image::DynamicImage,
+    pub grayscale:   bool,
+    pub brightness:  i32,
+    pub contrast:    f32,
+    pub invert:      bool,
+    pub threshold_on: bool,
+    pub threshold:   u8,
+    /// Re-derive the working source + report next frame (adjustment changed).
+    pub dirty:       bool,
+    /// Re-composite the display next frame (a carve / visibility / tint change).
+    pub composite_dirty: bool,
+    pub tex:         Option<egui::TextureHandle>,
+    pub report:      Option<cad_raster::Report>,
+    /// Buffer (conversion) layers + which one the brush paints into.
+    pub buffers:     Vec<BufferLayer>,
+    pub active_buf:  Option<usize>,
+    pub next_buf_id: u64,
+    /// Brush radius in screen pixels.
+    pub brush:       f32,
+}
+
+impl RasterEditor {
+    pub fn new(name: String, base: image::DynamicImage) -> Self {
+        Self { name, base, grayscale: false, brightness: 0, contrast: 1.0,
+               invert: false, threshold_on: false, threshold: 128,
+               dirty: true, composite_dirty: false, tex: None, report: None,
+               buffers: Vec::new(), active_buf: None, next_buf_id: 1, brush: 14.0 }
+    }
+    /// Add a buffer layer (sized to the preview base) with a fresh marker colour.
+    pub fn add_buffer(&mut self) {
+        use image::GenericImageView;
+        let (w, h) = self.base.dimensions();
+        let id = self.next_buf_id; self.next_buf_id += 1;
+        let marker = editor_param_color((id as usize).wrapping_sub(1));
+        self.buffers.push(BufferLayer::new(id, format!("buffer {}", id), w, h, marker));
+        self.active_buf = Some(self.buffers.len() - 1);
+    }
+    /// CARVE: move a filled disc (radius `r` px, centre image pixel cx,cy) into
+    /// buffer layer `ai`. Ownership is EXCLUSIVE — every pixel touched is set in
+    /// `ai`'s mask and cleared from every other layer, so the source splits into
+    /// disjoint layers. Positions are preserved (the layer mask is base-sized).
+    pub fn carve(&mut self, ai: usize, cx: i32, cy: i32, r: i32) {
+        use image::GenericImageView;
+        let (w, h) = self.base.dimensions();
+        let (w, h) = (w as i32, h as i32);
+        let r2 = r * r;
+        for dy in -r..=r {
+            for dx in -r..=r {
+                if dx * dx + dy * dy > r2 { continue; }
+                let (x, y) = (cx + dx, cy + dy);
+                if x < 0 || y < 0 || x >= w || y >= h { continue; }
+                let (ux, uy) = (x as u32, y as u32);
+                for (i, b) in self.buffers.iter_mut().enumerate() {
+                    if i == ai {
+                        b.mask.put_pixel(ux, uy, image::Luma([255]));
+                    } else if b.mask.get_pixel(ux, uy).0[0] > 0 {
+                        b.mask.put_pixel(ux, uy, image::Luma([0]));
+                    }
+                }
+            }
+        }
+        self.composite_dirty = true;
+    }
+    /// Build the display composite from the adjusted source `work`: source pixels
+    /// stay in place; each carved pixel is tinted by its layer's marker (if
+    /// `tint`), shown as-is (if visible & not tinted), or punched transparent
+    /// (if the layer is hidden — revealing the peel). Transparent holes show the
+    /// dark canvas behind, so hiding a layer reads as "those pixels left here".
+    pub fn composite_image(&self, work: &image::DynamicImage) -> image::RgbaImage {
+        let mut out = work.to_rgba8();
+        let (w, h) = (out.width(), out.height());
+        for b in &self.buffers {
+            if b.mask.width() != w || b.mask.height() != h { continue; }
+            let (mr, mg, mb) = (b.marker.r() as u32, b.marker.g() as u32, b.marker.b() as u32);
+            for y in 0..h {
+                for x in 0..w {
+                    if b.mask.get_pixel(x, y).0[0] == 0 { continue; }
+                    if !b.visible {
+                        out.put_pixel(x, y, image::Rgba([0, 0, 0, 0]));   // hole
+                    } else if b.tint {
+                        let o = out.get_pixel(x, y).0;
+                        // 55% marker over the original pixel
+                        let mix = |c: u32, m: u32| ((c * 45 + m * 55) / 100) as u8;
+                        out.put_pixel(x, y, image::Rgba([
+                            mix(o[0] as u32, mr), mix(o[1] as u32, mg),
+                            mix(o[2] as u32, mb), 255]));
+                    }
+                    // visible & not tinted → leave the original pixel in place
+                }
+            }
+        }
+        out
+    }
+    /// Apply the current adjustments to the preview base.
+    pub fn working(&self) -> image::DynamicImage {
+        use cad_raster::AdjustKind;
+        let mut img = self.base.clone();
+        if self.grayscale { img = AdjustKind::Grayscale.apply(&img); }
+        if self.brightness != 0 || (self.contrast - 1.0).abs() > 1e-3 {
+            img = AdjustKind::BrightnessContrast {
+                brightness: self.brightness, contrast: self.contrast }.apply(&img);
+        }
+        if self.invert { img = AdjustKind::Invert.apply(&img); }
+        if self.threshold_on { img = AdjustKind::Threshold(self.threshold).apply(&img); }
+        img
+    }
+    pub fn reset(&mut self) {
+        self.grayscale = false; self.brightness = 0; self.contrast = 1.0;
+        self.invert = false; self.threshold_on = false; self.threshold = 128;
+        self.dirty = true;
+    }
+}
+
+
+impl CadApp {
+    /// File ▸ Import ▸ Image — load a raster into a `RasterDoc` and run the
+    /// convertibility analyzer. The interactive raster→vector editor is a
+    /// later slice; for now the doc is held in memory and the report logged.
+    fn do_import_image(&mut self, path: &str) {
+        match cad_raster::RasterDoc::load(path) {
+            Ok(doc) => {
+                let name = std::path::Path::new(path).file_name()
+                    .map(|s| s.to_string_lossy().to_string())
+                    .unwrap_or_else(|| path.to_string());
+                self.history.push(format!(
+                    "  ✔ imported '{}'  {}×{} — opening raster editor", name,
+                    doc.width(), doc.height()));
+                // Downscaled preview base for a fast adjust loop; the analyzer
+                // verdict is ADVISORY — the editor opens regardless of class.
+                let preview_base = doc.base.thumbnail(900, 900);
+                self.raster_editor = Some(RasterEditor::new(name, preview_base));
+                self.raster_doc = Some(doc);
+            }
+            Err(e) => self.history.push(format!("  ! import image '{}': {}", path, e)),
+        }
+    }
+
+    /// File ▸ Import ▸ Image as raster — embed the image in the DOCUMENT as a
+    /// reference UNDERLAY (no vectorization; persisted in RSM). Stores the raw
+    /// encoded bytes + placement at 1 unit/px with its bottom-left corner at the
+    /// world origin, then fits the view to it. The GPU texture is built lazily
+    /// by `sync_underlay_textures`.
+    fn import_raster_underlay(&mut self, path: &str) {
+        let bytes = match std::fs::read(path) {
+            Ok(b) => b,
+            Err(e) => { self.history.push(format!("  ! import raster '{}': {}", path, e)); return; }
+        };
+        // Decode once just to learn the pixel dimensions for placement.
+        let (w, h) = match image::load_from_memory(&bytes) {
+            Ok(im) => (im.width(), im.height()),
+            Err(e) => { self.history.push(format!("  ! import raster '{}': {}", path, e)); return; }
+        };
+        let name = std::path::Path::new(path).file_name()
+            .map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| path.to_string());
+        let (world_w, world_h) = (w as f64, h as f64);
+        self.snapshot_doc();
+        self.doc.raster_images.push(cad_kernel::RasterImage {
+            name: name.clone(), data: std::sync::Arc::new(bytes),
+            insert: Vec2::new(0.0, world_h), world_w, world_h,
+        });
+        // Fit the view to the freshly placed image (centre + scale to canvas).
+        if let Some(rect) = self.canvas_screen_rect {
+            self.world_offset = egui::vec2(-(world_w as f32) / 2.0, -(world_h as f32) / 2.0);
+            let s = ((rect.width() / world_w as f32).min(rect.height() / world_h as f32)) * 0.9;
+            if s.is_finite() && s > 0.0 { self.scale = s; }
+        }
+        self.gpu_dirty = true;
+        self.history.push(format!(
+            "  ✔ embedded raster underlay '{}'  {}×{}  (saved in RSM; drafted over, not vectorized)",
+            name, w, h));
+    }
+
+    /// Rebuild the underlay texture cache from `doc.raster_images` when the set
+    /// changes (import / detach / file-open / undo / redo). A cheap signature
+    /// (count + each Arc identity + insert) detects the change without flags.
+    fn sync_underlay_textures(&mut self, ctx: &egui::Context) {
+        let mut sig = self.doc.raster_images.len() as u64;
+        for img in &self.doc.raster_images {
+            sig = sig.wrapping_mul(1099511628211)
+                     .wrapping_add(std::sync::Arc::as_ptr(&img.data) as u64);
+            sig = sig.wrapping_add(img.insert.x.to_bits());
+        }
+        if sig == self.underlay_sig && self.underlay_tex.len() == self.doc.raster_images.len() {
+            return;
+        }
+        self.underlay_tex.clear();
+        for (i, img) in self.doc.raster_images.iter().enumerate() {
+            let tex = match image::load_from_memory(&img.data) {
+                Ok(im) => {
+                    // Cap the texture so huge scans don't blow the GPU budget.
+                    let im = if im.width().max(im.height()) > 4000 { im.thumbnail(4000, 4000) } else { im };
+                    let rgba = im.to_rgba8();
+                    let ci = egui::ColorImage::from_rgba_unmultiplied(
+                        [rgba.width() as usize, rgba.height() as usize], rgba.as_raw());
+                    ctx.load_texture(format!("underlay_{}", i), ci, egui::TextureOptions::LINEAR)
+                }
+                Err(_) => {
+                    // Keep index alignment with a 1×1 transparent placeholder.
+                    let ci = egui::ColorImage::new([1, 1], egui::Color32::TRANSPARENT);
+                    ctx.load_texture(format!("underlay_bad_{}", i), ci, egui::TextureOptions::NEAREST)
+                }
+            };
+            self.underlay_tex.push(tex);
+        }
+        self.underlay_sig = sig;
+    }
+
+    /// Draw the reference raster underlays behind the geometry.
+    fn draw_raster_underlays(&self, painter: &egui::Painter, rect: egui::Rect) {
+        let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+        for (img, tex) in self.doc.raster_images.iter().zip(&self.underlay_tex) {
+            let tl = self.w2s(img.insert, rect);                                  // top-left
+            let br = self.w2s(Vec2::new(img.insert.x + img.world_w,
+                                        img.insert.y - img.world_h), rect);       // bottom-right
+            painter.image(tex.id(), egui::Rect::from_two_pos(tl, br), uv, egui::Color32::WHITE);
+        }
+    }
+
+    /// Render the file browser window. Pure `std::fs` — lists sub-dirs and
+    /// .dxf/.rsm files, supports navigation (`..`, click a folder), name
+    /// entry, and a format toggle for Save. Confirm routes to do_open /
+    /// do_save.
+    /// Raster→vector EDITOR window (Slice 4 v1): examine + adjust an imported
+    /// scan. Analyzer verdict is advisory; the app never refuses an image.
+    fn render_raster_editor(&mut self, ctx: &egui::Context) {
+        let Some(mut ed) = self.raster_editor.take() else { return; };
+        let mut open = true;
+        let mut do_convert = false;
+
+        // Rebuild the display when an adjustment (dirty) OR a carve / layer
+        // visibility change (composite_dirty) happened. The displayed texture is
+        // the COMPOSITE: adjusted source with each layer's carved pixels tinted /
+        // shown / hidden in place.
+        if ed.dirty || ed.composite_dirty {
+            let work = ed.working();
+            if ed.dirty { ed.report = Some(cad_raster::analyze(&work)); }
+            let comp = ed.composite_image(&work);
+            let size = [comp.width() as usize, comp.height() as usize];
+            let ci = egui::ColorImage::from_rgba_unmultiplied(size, comp.as_raw());
+            ed.tex = Some(ctx.load_texture("raster_editor", ci, egui::TextureOptions::LINEAR));
+            ed.dirty = false;
+            ed.composite_dirty = false;
+        }
+
+        egui::Window::new(format!("Raster → Vector — {}", ed.name))
+            .id(egui::Id::new("raster_editor"))
+            .open(&mut open)
+            .resizable(true)
+            .default_size(egui::vec2(900.0, 640.0))
+            .default_pos(egui::pos2(120.0, 60.0))
+            .show(ctx, |ui| {
+                let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+                ui.horizontal_top(|ui| {
+                    // LEFT — adjustments + buffer layers (scroll, fixed width).
+                    ui.allocate_ui_with_layout(egui::vec2(268.0, 580.0),
+                        egui::Layout::top_down(egui::Align::Min), |ui| {
+                      egui::ScrollArea::vertical().id_salt("rast_left").show(ui, |ui| {
+                        ui.label(egui::RichText::new("Adjustments").strong());
+                        let mut changed = false;
+                        changed |= ui.checkbox(&mut ed.grayscale, "Grayscale").changed();
+                        changed |= ui.add(egui::Slider::new(&mut ed.brightness, -128..=128)
+                            .text("brightness")).changed();
+                        changed |= ui.add(egui::Slider::new(&mut ed.contrast, 0.0..=4.0)
+                            .text("contrast")).changed();
+                        changed |= ui.checkbox(&mut ed.invert, "Invert").changed();
+                        changed |= ui.checkbox(&mut ed.threshold_on, "Threshold (B/W)").changed();
+                        if ed.threshold_on {
+                            changed |= ui.add(egui::Slider::new(&mut ed.threshold, 0..=255)
+                                .text("level")).changed();
+                        }
+                        if ui.button("Reset").clicked() { ed.reset(); }
+                        if changed { ed.dirty = true; }
+
+                        ui.add_space(6.0);
+                        if let Some(r) = &ed.report {
+                            ui.small(format!("Looks like: {:?} · ~{} colours · edge {:.3}",
+                                r.class, r.approx_colors, r.edge_density));
+                        }
+                        ui.add_space(6.0);
+                        ui.separator();
+
+                        // ---- Buffer layers ----------------------------------
+                        ui.label(egui::RichText::new("Buffer layers").strong());
+                        ui.small("Brush-mark line-work → those pixels MOVE into the \
+                                  active layer (👁 hide a layer to watch the source \
+                                  peel apart; 🎨 toggles the colour tint).");
+                        ui.add(egui::Slider::new(&mut ed.brush, 2.0..=60.0).text("brush"));
+                        if ui.button("➕ New buffer layer").clicked() { ed.add_buffer(); }
+                        ui.add_space(2.0);
+
+                        let mut del: Option<usize> = None;
+                        let mut recomposite = false;
+                        for i in 0..ed.buffers.len() {
+                            let active = ed.active_buf == Some(i);
+                            ui.horizontal(|ui| {
+                                // marker swatch = active selector.
+                                let (rect, sresp) = ui.allocate_exact_size(
+                                    egui::vec2(16.0, 16.0), egui::Sense::click());
+                                ui.painter().rect_filled(rect, 2.0, ed.buffers[i].marker);
+                                if active {
+                                    ui.painter().rect_stroke(rect, 2.0,
+                                        egui::Stroke::new(2.0, egui::Color32::WHITE));
+                                }
+                                if sresp.clicked() { ed.active_buf = Some(i); }
+                                let b = &mut ed.buffers[i];
+                                ui.add(egui::TextEdit::singleline(&mut b.name)
+                                    .desired_width(56.0));
+                                if ui.color_edit_button_srgba(&mut b.marker).changed() {
+                                    recomposite = true;
+                                }
+                                if ui.selectable_label(b.visible, "👁")
+                                    .on_hover_text("show / hide this layer").clicked() {
+                                    b.visible = !b.visible; recomposite = true;
+                                }
+                                if ui.selectable_label(b.tint, "🎨")
+                                    .on_hover_text("tint carved pixels by marker").clicked() {
+                                    b.tint = !b.tint; recomposite = true;
+                                }
+                                if ui.small_button("✕").clicked() { del = Some(i); }
+                            });
+                            let b = &mut ed.buffers[i];
+                            ui.horizontal(|ui| {
+                                egui::ComboBox::from_id_salt(("geom", b.id))
+                                    .selected_text(b.geom.label())
+                                    .show_ui(ui, |ui| {
+                                        ui.selectable_value(&mut b.geom, BufferGeom::Lines, "Straight lines");
+                                        ui.selectable_value(&mut b.geom, BufferGeom::Arcs, "Arcs");
+                                        ui.selectable_value(&mut b.geom, BufferGeom::Nurbs, "NURBS");
+                                    });
+                                ui.label("ACI");
+                                ui.add(egui::DragValue::new(&mut b.dobject_aci).range(0..=255));
+                            });
+                            ui.horizontal(|ui| {
+                                ui.label("CAD layer");
+                                ui.add(egui::TextEdit::singleline(&mut b.cad_layer)
+                                    .desired_width(90.0));
+                            });
+                            ui.separator();
+                        }
+                        if let Some(i) = del {
+                            ed.buffers.remove(i);
+                            ed.active_buf = match ed.active_buf {
+                                Some(a) if a == i => None,
+                                Some(a) if a > i => Some(a - 1),
+                                other => other,
+                            };
+                            recomposite = true;
+                        }
+                        if recomposite { ed.composite_dirty = true; }
+                        if ui.add(egui::Button::new(
+                            egui::RichText::new("Convert to DObjects ▶").strong())).clicked() {
+                            do_convert = true;
+                        }
+                        ui.small("Trace engines (line/arc/NURBS fit) land next slice; \
+                                  strokes + settings are captured now.");
+                      });
+                    });
+
+                    ui.separator();
+                    // RIGHT — the composite image; the brush CARVES into the
+                    // active layer (the displayed texture already reflects each
+                    // layer's tint / visibility, so there are no overlays to draw).
+                    let avail = ui.available_size();
+                    let (resp, painter) = ui.allocate_painter(avail, egui::Sense::click_and_drag());
+                    let pr = resp.rect;
+                    painter.rect_filled(pr, 0.0, egui::Color32::from_rgb(16, 20, 26));
+                    // Fit the image into the canvas; capture its rect + pixel size.
+                    let img_rect = ed.tex.as_ref().map(|tex| {
+                        let ts = tex.size_vec2();
+                        let s = ((pr.width() - 8.0) / ts.x)
+                            .min((pr.height() - 8.0) / ts.y).max(0.01);
+                        let r = egui::Rect::from_center_size(pr.center(), egui::vec2(ts.x * s, ts.y * s));
+                        painter.image(tex.id(), r, uv, egui::Color32::WHITE);
+                        (r, ts)
+                    });
+                    if let Some((r, ts)) = img_rect {
+                        if let Some(ai) = ed.active_buf {
+                            // CARVE the active layer where the brush drags.
+                            if resp.dragged() || resp.clicked() {
+                                if let Some(cur) = resp.interact_pointer_pos() {
+                                    if r.contains(cur) {
+                                        let u = (cur.x - r.min.x) / r.width();
+                                        let v = (cur.y - r.min.y) / r.height();
+                                        let px = (u * ts.x) as i32;
+                                        let py = (v * ts.y) as i32;
+                                        let rad = (ed.brush * ts.x / r.width()).max(1.0) as i32;
+                                        ed.carve(ai, px, py, rad);
+                                    }
+                                }
+                            }
+                            // Brush cursor (marker colour) for feedback.
+                            if let Some(cur) = resp.hover_pos().or(resp.interact_pointer_pos()) {
+                                if r.contains(cur) {
+                                    let col = ed.buffers.get(ai).map(|b| b.marker)
+                                        .unwrap_or(egui::Color32::WHITE);
+                                    painter.circle_stroke(cur, ed.brush,
+                                        egui::Stroke::new(1.5, col));
+                                }
+                            }
+                        }
+                    }
+                });
+            });
+        // A carve / toggle done this frame needs one more frame to re-composite.
+        if ed.composite_dirty { ctx.request_repaint(); }
+
+        if do_convert {
+            if !ed.buffers.iter().any(|b| b.marked() > 0) {
+                self.history.push(
+                    "  raster→vector: paint line-work into a buffer layer first".into());
+            } else {
+                self.snapshot_doc();
+                let work = ed.working();
+                let img_h = work.height();
+                let mut grand = 0usize;
+                self.history.push(format!(
+                    "  raster→vector: converting {} buffer layer(s) —", ed.buffers.len()));
+                for b in &ed.buffers {
+                    if b.marked() == 0 { continue; }
+                    // Ensure the target CAD layer exists — if the drawing has no
+                    // such layer, CREATE it from this buffer layer (name + ACI).
+                    let lname = {
+                        let t = b.cad_layer.trim();
+                        if t.is_empty() { format!("RASTER_{}", b.id) } else { t.to_string() }
+                    };
+                    let lid = match self.doc.layers.find(&lname) {
+                        Some(id) => id,
+                        None => {
+                            let id = self.doc.layers.add(Layer {
+                                name: lname.clone(), color: Color::Aci(b.dobject_aci),
+                                ..Layer::layer_zero()
+                            });
+                            self.history.push(format!(
+                                "    + new CAD layer '{}' (ACI {})", lname, b.dobject_aci));
+                            id
+                        }
+                    };
+                    let fit = match b.geom {
+                        BufferGeom::Lines => cad_raster::FitKind::Lines,
+                        BufferGeom::Arcs  => cad_raster::FitKind::Arcs,
+                        BufferGeom::Nurbs => cad_raster::FitKind::Nurbs,
+                    };
+                    let params = cad_raster::TraceParams { img_height: img_h, ..Default::default() };
+                    let geoms = cad_raster::trace_layer(&b.mask, &work, fit, &params);
+                    // DObjects inherit the layer colour (ByLayer) so the CAD layer
+                    // drives their appearance.
+                    let style = Style { layer: lid, color: Color::ByLayer, ..Style::default() };
+                    let n = geoms.len();
+                    for g in geoms { self.doc.push(DObject::with_style(g, style)); }
+                    grand += n;
+                    self.history.push(format!(
+                        "    • {} → {} {} on '{}'  ({} px)",
+                        b.name, n, b.geom.label(), lname, b.marked()));
+                }
+                self.index_dirty = true;
+                self.history.push(format!(
+                    "  raster→vector: added {} DObject(s) — close this window to see them \
+                     (geometry is at ~1 unit/px near the origin).", grand));
+            }
+        }
+        if !open {
+            self.history.push("  raster editor closed".into());
+            return;
+        }
+        self.raster_editor = Some(ed);
+    }
+
+}
+
+// ============ parametric mode (from dokkandar/Auto_RASM) ============
+
+/// Parametric DOF overlay — tints each constrainable entity by whether the
+/// solver considers it fully defined (green, all params locked) or still free
+/// (blue), the way SolidWorks turns sketch geometry black vs. blue. Reads the
+/// per-handle map cached in `app.parametric.defined`. Drawn on top of the normal
+/// geometry as a translucent halo.
+fn draw_param_overlay(painter: &egui::Painter, rect: egui::Rect, app: &CadApp) {
+    let blue = egui::Color32::from_rgb(80, 160, 255).gamma_multiply(0.6);
+    let green = egui::Color32::from_rgb(110, 220, 140).gamma_multiply(0.55);
+    for d in &app.doc.dobjects {
+        let col = match app.parametric.defined.get(&d.handle).copied() {
+            Some(true) => green,
+            Some(false) => blue,
+            None => continue, // not part of the parametric sketch
+        };
+        match &d.geom {
+            Geom::Line(l) => {
+                let a = app.w2s(l.a, rect);
+                let b = app.w2s(l.b, rect);
+                painter.line_segment([a, b], egui::Stroke::new(3.0, col));
+            }
+            Geom::Circle(c) => {
+                let center = app.w2s(c.center, rect);
+                let r = (c.radius * app.scale as f64) as f32;
+                if r.is_finite() && r > 0.0 {
+                    painter.circle_stroke(center, r, egui::Stroke::new(3.0, col));
+                }
+            }
+            // straight wall: tint its centerline (the constrained geometry)
+            Geom::Wall(w) if w.bulge.abs() < 1e-9 => {
+                let a = app.w2s(w.start, rect);
+                let b = app.w2s(w.end, rect);
+                painter.line_segment([a, b], egui::Stroke::new(3.0, col));
+            }
+            _ => {}
+        }
+    }
+}
+
+
+impl CadApp {
+    /// Keep the constraint LINK live: if the drawing's geometry changed since the
+    /// last solve (the user moved/rotated/stretched/grip-edited something), re-run
+    /// the solver with the current SELECTION pinned as the driver — so the edited
+    /// entity stays where the user put it and every linked entity follows. Runs
+    /// each frame while parametric mode is active (skipped while a drawing tool is
+    /// mid-stroke, to not perturb new geometry being placed).
+    fn param_auto_resolve(&mut self) {
+        if !self.parametric.active || !self.parametric.keep_link { return; }
+        if self.parametric.constraints.is_empty() { return; }
+        if self.tool != Tool::None { return; } // don't tug geometry while drawing
+        let sig = crate::param_editor::geom_signature(&self.doc);
+        if sig == self.parametric.last_solved_sig { return; } // nothing edited
+        let drivers: std::collections::HashSet<Handle> = self.selection.iter()
+            .filter_map(|&i| self.doc.dobjects.get(i).map(|d| d.handle))
+            .collect();
+        let out = crate::param_editor::solve_doc_driven(&mut self.doc, &self.parametric, &drivers);
+        self.parametric.last_trace = out.trace;
+        self.parametric.last_solved_sig = crate::param_editor::geom_signature(&self.doc);
+        self.index_dirty = true;
+        self.gpu_dirty = true;
+    }
+
+    /// Parametric MODE panel — add geometric/dimensional/variable constraints to
+    /// the selected geometry, see the degrees-of-freedom diagnosis, and Solve.
+    /// The drawing is built with the NORMAL tools; this only adds the constraint
+    /// layer (the cad_param solver moves the geometry on Solve).
+    fn render_param_panel(&mut self, ctx: &egui::Context) {
+        if !self.parametric.active { return; }
+        use crate::param_editor::{CRef, PendingKind};
+
+        // Keep the link live: re-solve if the user edited geometry this frame.
+        self.param_auto_resolve();
+
+        // Drop constraints whose geometry has been deleted (handles gone) so old
+        // edits don't linger and make every solve "apply to everything".
+        crate::param_editor::prune_constraints(&self.doc, &mut self.parametric.constraints);
+
+        // ---- recompute the DOF diagnosis for this frame (drives the readout +
+        //      the blue/green canvas overlay). Cheap for small sketches. ----
+        let (rep, defined) = crate::param_editor::analyze_doc(&self.doc, &self.parametric);
+        self.parametric.defined = defined;
+        self.parametric.dof = rep.dof;
+        self.parametric.fully_defined = rep.fully_defined;
+        self.parametric.redundant = rep.redundant;
+
+        let lines = self.selected_linear_handles();
+        let circles = self.selected_circle_handles();
+        // resolve variables once for value display + field evaluation
+        let var_env = self.parametric.vars.resolve();
+
+        let mut to_add: Vec<CRef> = Vec::new();
+        let mut arm: Option<(PendingKind, Handle)> = None;
+        let mut cancel_pending = false;
+        let mut remove_var: Option<String> = None;
+        let mut remove_constraint: Option<usize> = None;
+        let mut add_var = false;
+        let (mut do_solve, mut clear_c, mut close) = (false, false, false);
+
+        // ---- reference→target: if a constraint was armed with a first entity,
+        //      and the user has now picked a different target, complete it. ----
+        if let Some((kind, first)) = self.parametric.pending {
+            let target = if kind.target_is_circle() {
+                circles.iter().copied().find(|&h| h != first)
+            } else if kind == PendingKind::Tangent {
+                lines.iter().chain(circles.iter()).copied().find(|&h| h != first)
+            } else {
+                lines.iter().copied().find(|&h| h != first)
+            };
+            if let Some(t) = target {
+                to_add.push(kind.to_cref(first, t));
+                self.parametric.pending = None;
+            }
+        }
+
+        let blue = egui::Color32::from_rgb(90, 160, 255);
+        let green = egui::Color32::from_rgb(120, 220, 140);
+
+        egui::Window::new("Parametric  ·  constraints")
+            .id(egui::Id::new("param_panel"))
+            .resizable(true)
+            .default_width(300.0)
+            .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-8.0, 64.0))
+            .show(ctx, |ui| {
+                // ---- DOF status banner ("fully defined" / "N DOF") ----
+                if self.parametric.fully_defined {
+                    ui.colored_label(green, egui::RichText::new("✔ Fully defined").strong());
+                } else {
+                    ui.colored_label(blue, egui::RichText::new(
+                        format!("◇ Under-defined — {} DOF", self.parametric.dof)).strong());
+                }
+                if self.parametric.redundant {
+                    ui.colored_label(egui::Color32::from_rgb(240, 180, 80),
+                        "⚠ redundant / conflicting constraints");
+                }
+                // pending reference→target prompt
+                if let Some((kind, _)) = self.parametric.pending {
+                    ui.horizontal(|ui| {
+                        ui.colored_label(egui::Color32::from_rgb(255, 210, 120),
+                            format!("⏳ {} — now pick the target", kind.label()));
+                        if ui.small_button("cancel").clicked() { cancel_pending = true; }
+                    });
+                }
+                ui.checkbox(&mut self.parametric.show_dof, "colour geometry by DOF (blue=free, green=locked)");
+                ui.checkbox(&mut self.parametric.keep_link,
+                    "keep link live (move one → linked geometry follows)");
+                ui.separator();
+                ui.small("Draw with the normal tools (Line, Circle, snaps…), select \
+                          geometry, then add constraints. Adding auto-solves.");
+
+                egui::ScrollArea::vertical().max_height(440.0).id_salt("param_scroll").show(ui, |ui| {
+                    ui.label(format!("selected: {} line/wall(s), {} circle(s)", lines.len(), circles.len()));
+
+                    // ===== Per-entity math inspector =====
+                    ui.horizontal(|ui| {
+                        let hdr = if self.parametric.show_inspect { "🔍 Inspect selected ▼" } else { "🔍 Inspect selected ▶" };
+                        if ui.selectable_label(false, hdr).clicked() {
+                            self.parametric.show_inspect = !self.parametric.show_inspect;
+                        }
+                    });
+                    if self.parametric.show_inspect {
+                        let target = if lines.len() == 1 && circles.is_empty() {
+                            Some(lines[0])
+                        } else if circles.len() == 1 && lines.is_empty() {
+                            Some(circles[0])
+                        } else {
+                            None
+                        };
+                        match target {
+                            Some(h) => match crate::param_editor::inspect_handle(&self.doc, &self.parametric, h) {
+                                Some(ls) => for ln in &ls { ui.small(egui::RichText::new(ln).monospace()); },
+                                None => { ui.small("(selected entity is not a constrainable line/wall/circle)"); }
+                            },
+                            None => { ui.small("select exactly ONE line/wall or circle to inspect its math"); }
+                        }
+                    }
+
+                    // ===== Geometric relations (lines & straight walls) =====
+                    // Binary relations work two ways: select BOTH then click, OR
+                    // select ONE, click, then pick the target ("reference→target").
+                    ui.add_space(2.0);
+                    ui.strong("Lines & walls");
+                    ui.horizontal_wrapped(|ui| {
+                        // Horizontal/Vertical apply to EVERY selected line.
+                        if ui.add_enabled(!lines.is_empty(), egui::Button::new("Horizontal")).clicked() {
+                            for &h in &lines { to_add.push(CRef::Horizontal(h)); }
+                        }
+                        if ui.add_enabled(!lines.is_empty(), egui::Button::new("Vertical")).clicked() {
+                            for &h in &lines { to_add.push(CRef::Vertical(h)); }
+                        }
+                        // Binary relations: select 2 then click, OR select 1 then
+                        // pick a target. Parallel/Collinear/Equal CHAIN across the
+                        // whole selection (all become equal/parallel/collinear);
+                        // Perpendicular is pairwise (>2 has no meaning in 2D).
+                        for (kind, lbl, chain) in [
+                            (PendingKind::Parallel, "Parallel", true),
+                            (PendingKind::Perpendicular, "Perpendicular", false),
+                            (PendingKind::Collinear, "Collinear", true),
+                            (PendingKind::Equal, "Equal len", true),
+                        ] {
+                            if ui.add_enabled(!lines.is_empty(), egui::Button::new(lbl)).clicked() {
+                                if lines.len() == 1 {
+                                    arm = Some((kind, lines[0]));
+                                } else if chain {
+                                    for i in 1..lines.len() { to_add.push(kind.to_cref(lines[0], lines[i])); }
+                                } else {
+                                    to_add.push(kind.to_cref(lines[0], lines[1]));
+                                }
+                            }
+                        }
+                    });
+                    // length dimension (driving) on one line
+                    ui.horizontal(|ui| {
+                        ui.label("Length");
+                        ui.add(egui::TextEdit::singleline(&mut self.parametric.length_input)
+                            .desired_width(70.0).hint_text("100 or =W/2"));
+                        let ok = lines.len() == 1;
+                        if ui.add_enabled(ok, egui::Button::new("set")).clicked() {
+                            if let Ok(d) = self.parametric.eval_field(&self.parametric.length_input) {
+                                to_add.push(CRef::Length(lines[0], d));
+                            }
+                        }
+                    });
+                    // angle dimension between two lines
+                    ui.horizontal(|ui| {
+                        ui.label("Angle°");
+                        ui.add(egui::TextEdit::singleline(&mut self.parametric.angle_input)
+                            .desired_width(70.0).hint_text("90 or =A"));
+                        let ok = lines.len() == 2;
+                        if ui.add_enabled(ok, egui::Button::new("set")).clicked() {
+                            if let Ok(deg) = self.parametric.eval_field(&self.parametric.angle_input) {
+                                to_add.push(CRef::Angle(lines[0], lines[1], deg.to_radians()));
+                            }
+                        }
+                    });
+
+                    // ===== Circles =====
+                    ui.add_space(4.0);
+                    ui.strong("Circles");
+                    ui.horizontal_wrapped(|ui| {
+                        // Concentric / Equal radius CHAIN across all selected circles.
+                        for (kind, lbl) in [
+                            (PendingKind::Concentric, "Concentric"),
+                            (PendingKind::EqualRadius, "Equal radius"),
+                        ] {
+                            if ui.add_enabled(!circles.is_empty(), egui::Button::new(lbl)).clicked() {
+                                if circles.len() == 1 {
+                                    arm = Some((kind, circles[0]));
+                                } else {
+                                    for i in 1..circles.len() { to_add.push(kind.to_cref(circles[0], circles[i])); }
+                                }
+                            }
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Value");
+                        ui.add(egui::TextEdit::singleline(&mut self.parametric.value_input)
+                            .desired_width(70.0).hint_text("50 or =R"));
+                        // Radius/Diameter apply to EVERY selected circle.
+                        let ok = !circles.is_empty();
+                        if ui.add_enabled(ok, egui::Button::new("Radius")).clicked() {
+                            if let Ok(r) = self.parametric.eval_field(&self.parametric.value_input) {
+                                for &h in &circles { to_add.push(CRef::Radius(h, r)); }
+                            }
+                        }
+                        if ui.add_enabled(ok, egui::Button::new("Diameter")).clicked() {
+                            if let Ok(d) = self.parametric.eval_field(&self.parametric.value_input) {
+                                for &h in &circles { to_add.push(CRef::Radius(h, d * 0.5)); }
+                            }
+                        }
+                    });
+
+                    // ===== Tangent (line+circle or circle+circle) =====
+                    ui.add_space(4.0);
+                    ui.strong("Tangent");
+                    let tan_lc = lines.len() == 1 && circles.len() == 1;
+                    let tan_cc = lines.is_empty() && circles.len() == 2;
+                    // also armable from a single entity (line OR circle) → pick target
+                    let tan_one = (lines.len() == 1 && circles.is_empty())
+                        || (circles.len() == 1 && lines.is_empty());
+                    if ui.add_enabled(tan_lc || tan_cc || tan_one, egui::Button::new("Tangent")).clicked() {
+                        if tan_lc {
+                            to_add.push(CRef::Tangent(lines[0], circles[0]));
+                        } else if tan_cc {
+                            to_add.push(CRef::Tangent(circles[0], circles[1]));
+                        } else if tan_one {
+                            let first = if lines.len() == 1 { lines[0] } else { circles[0] };
+                            arm = Some((PendingKind::Tangent, first));
+                        }
+                    }
+
+                    // ===== Reference (driven) measurement =====
+                    ui.add_space(4.0);
+                    ui.strong("Reference (read-only)");
+                    if lines.len() == 1 {
+                        let ends = self.doc.dobjects.iter().find(|d| d.handle == lines[0])
+                            .and_then(|d| match &d.geom {
+                                Geom::Line(l) => Some((l.a, l.b)),
+                                Geom::Wall(w) => Some((w.start, w.end)),
+                                _ => None,
+                            });
+                        if let Some((a, b)) = ends {
+                            ui.small(format!("length = ({:.4})", (b - a).len()));
+                        }
+                    } else if circles.len() == 1 {
+                        if let Some(Geom::Circle(c)) =
+                            self.doc.dobjects.iter().find(|d| d.handle == circles[0]).map(|d| &d.geom) {
+                            ui.small(format!("radius = ({:.4})   diameter = ({:.4})", c.radius, c.radius * 2.0));
+                        }
+                    } else {
+                        ui.small("select 1 line or 1 circle to measure");
+                    }
+
+                    // ===== Global variables / equations =====
+                    ui.add_space(6.0);
+                    ui.separator();
+                    ui.strong("Global variables  (use as  =name  in fields)");
+                    let mut idx_to_remove = None;
+                    for (i, v) in self.parametric.vars.vars.iter_mut().enumerate() {
+                        ui.horizontal(|ui| {
+                            ui.add(egui::TextEdit::singleline(&mut v.name).desired_width(70.0).hint_text("name"));
+                            ui.label("=");
+                            ui.add(egui::TextEdit::singleline(&mut v.expr).desired_width(90.0).hint_text("expr"));
+                            match &var_env {
+                                Ok(env) => match env.get(&v.name) {
+                                    Some(val) => { ui.small(format!("= {val:.4}")); }
+                                    None => { ui.small(""); }
+                                },
+                                Err(_) => { ui.colored_label(egui::Color32::from_rgb(240,120,120), "err"); }
+                            }
+                            if ui.small_button("✖").clicked() { idx_to_remove = Some(i); }
+                        });
+                    }
+                    if let Some(i) = idx_to_remove {
+                        if let Some(v) = self.parametric.vars.vars.get(i) { remove_var = Some(v.name.clone()); }
+                    }
+                    ui.horizontal(|ui| {
+                        ui.add(egui::TextEdit::singleline(&mut self.parametric.new_var_name)
+                            .desired_width(70.0).hint_text("name"));
+                        ui.label("=");
+                        ui.add(egui::TextEdit::singleline(&mut self.parametric.new_var_expr)
+                            .desired_width(90.0).hint_text("expr"));
+                        if ui.button("＋ add").clicked() { add_var = true; }
+                    });
+                    if let Err(e) = &var_env {
+                        ui.colored_label(egui::Color32::from_rgb(240,120,120), e);
+                    }
+
+                    // ===== constraint list =====
+                    ui.add_space(6.0);
+                    ui.separator();
+                    ui.label(format!("constraints ({}) — only these are applied", self.parametric.constraints.len()));
+                    for (i, c) in self.parametric.constraints.iter().enumerate() {
+                        ui.horizontal(|ui| {
+                            if ui.small_button("✖").clicked() { remove_constraint = Some(i); }
+                            ui.small(format!("{}. {}", i + 1, c.label()));
+                        });
+                    }
+
+                    // ===== Solver diagnostics (the math recorder) =====
+                    ui.add_space(6.0);
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        let hdr = if self.parametric.show_trace { "🔬 Solver diagnostics ▼" } else { "🔬 Solver diagnostics ▶" };
+                        if ui.selectable_label(false, hdr).clicked() {
+                            self.parametric.show_trace = !self.parametric.show_trace;
+                        }
+                        if !self.parametric.last_trace.lines.is_empty()
+                            && ui.small_button("📋 copy log").clicked() {
+                            ui.ctx().copy_text(self.parametric.last_trace.lines.join("\n"));
+                            self.parametric.status = "solve log copied to clipboard".into();
+                        }
+                    });
+                    if self.parametric.show_trace {
+                        if self.parametric.last_trace.lines.is_empty() {
+                            ui.small("(apply or re-solve a constraint to record a trace)");
+                        } else {
+                            for ln in &self.parametric.last_trace.lines {
+                                ui.small(egui::RichText::new(ln).monospace());
+                            }
+                        }
+                    }
+                });
+
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if ui.add(egui::Button::new(egui::RichText::new("Solve").strong())).clicked() {
+                        do_solve = true;
+                    }
+                    if ui.button("Clear constraints").clicked() { clear_c = true; }
+                    if ui.button("Exit").clicked() { close = true; }
+                });
+                ui.label(egui::RichText::new(&self.parametric.status).weak());
+            });
+
+        // ---- arm / cancel a reference→target pick ----
+        if cancel_pending {
+            self.parametric.pending = None;
+            self.parametric.status = "pick cancelled".into();
+        }
+        if let Some((kind, first)) = arm {
+            self.parametric.pending = Some((kind, first));
+            self.parametric.status =
+                format!("⏳ {}: now select the target entity", kind.label());
+            crate::dbg_event!(self, crate::dbg_recorder::DbgEvent::Note {
+                message: format!("param: armed {} (ref handle picked)", kind.label()) });
+        }
+
+        // ---- apply variable edits ----
+        if add_var {
+            let name = self.parametric.new_var_name.trim().to_string();
+            if !name.is_empty() {
+                let expr = self.parametric.new_var_expr.clone();
+                self.parametric.vars.set(&name, &expr);
+                self.parametric.new_var_name.clear();
+                self.parametric.new_var_expr.clear();
+            }
+        }
+        if let Some(name) = remove_var {
+            self.parametric.vars.remove(&name);
+        }
+
+        // Removing a single constraint re-solves with the rest.
+        if let Some(i) = remove_constraint {
+            if i < self.parametric.constraints.len() {
+                let lbl = self.parametric.constraints[i].label();
+                self.parametric.constraints.remove(i);
+                self.parametric.status = format!("removed: {lbl}");
+                do_solve = true;
+            }
+        }
+
+        // `just_added` tracks how many constraints THIS frame added — only those
+        // get rolled back on non-convergence (a fresh constraint that conflicts).
+        let mut just_added: usize = 0;
+        let mut just_added_label: Option<String> = None;
+        if !to_add.is_empty() {
+            just_added = to_add.len();
+            just_added_label = Some(if to_add.len() == 1 {
+                to_add[0].label()
+            } else {
+                format!("{} ×{}", to_add[0].label(), to_add.len())
+            });
+            for c in to_add {
+                crate::dbg_event!(self, crate::dbg_recorder::DbgEvent::Note {
+                    message: format!("param: + {} (lines={}, circles={})", c.label(), lines.len(), circles.len()) });
+                self.parametric.constraints.push(c);
+            }
+            self.parametric.pending = None; // the pair is complete
+            do_solve = true;   // auto-solve so the constraint takes effect immediately
+        }
+        if clear_c {
+            self.parametric.constraints.clear();
+            self.parametric.pending = None;
+            self.parametric.status = "constraints cleared".into();
+        }
+        if do_solve {
+            // keep a clean copy so a conflicting constraint can be rolled back
+            // WITHOUT leaving the geometry half-solved ("half is gone").
+            let before = self.doc.clone();
+            self.snapshot_doc();
+            let out = crate::param_editor::solve_doc(&mut self.doc, &self.parametric);
+            let full_trace = out.trace.lines.join("\n");
+            let converged = out.converged;
+            let msg = out.msg;
+            let trace = out.trace;
+
+            if let (Some(lbl), false) = (just_added_label.as_ref(), converged) {
+                if just_added > 0 {
+                    // The just-added constraint(s) conflict / over-define the
+                    // sketch. Restore geometry, drop them, and undo the snapshot
+                    // (SolidWorks: "would over-define the sketch").
+                    self.doc = before;
+                    self.undo_stack.pop();
+                    let keep = self.parametric.constraints.len().saturating_sub(just_added);
+                    self.parametric.constraints.truncate(keep);
+                }
+                self.parametric.status =
+                    format!("⚠ '{lbl}' conflicts / over-defines — NOT applied (use ✖ to free up constraints first)");
+            } else {
+                self.history.push(format!("  parametric: {}", msg));
+                self.parametric.status = msg;
+            }
+            self.parametric.last_trace = trace;
+            // Record the FULL math trace (geometry + sketch + residuals in/out)
+            // into the session recorder so a Start/Stop dump captures everything.
+            crate::dbg_event!(self, crate::dbg_recorder::DbgEvent::Note { message: full_trace });
+            self.index_dirty = true;
+            self.gpu_dirty = true;
+            // record the post-solve geometry so keep-link doesn't re-fire on it
+            self.parametric.last_solved_sig = crate::param_editor::geom_signature(&self.doc);
+        }
+        if close {
+            self.parametric.active = false;
+            self.parametric.pending = None;
+            self.parametric.status = "exited parametric mode".into();
+        }
+    }
+
+}
+
+impl CadApp {
+    /// Handles of the currently-selected LINEAR dobjects — lines and straight
+    /// wall centerlines, which the solver treats identically. (Curved walls have
+    /// an arc centerline and aren't constrainable yet.)
+    fn selected_linear_handles(&self) -> Vec<Handle> {
+        self.selection.iter().filter_map(|&i| {
+            self.doc.dobjects.get(i)
+                .filter(|d| matches!(&d.geom, Geom::Line(_))
+                    || matches!(&d.geom, Geom::Wall(w) if w.bulge.abs() < 1e-9))
+                .map(|d| d.handle)
+        }).collect()
+    }
+
+    /// Handles of the currently-selected CIRCLE dobjects (for radius / concentric
+    /// / tangent constraints).
+    fn selected_circle_handles(&self) -> Vec<Handle> {
+        self.selection.iter().filter_map(|&i| {
+            self.doc.dobjects.get(i)
+                .filter(|d| matches!(d.geom, Geom::Circle(_)))
+                .map(|d| d.handle)
+        }).collect()
+    }
+
 }
