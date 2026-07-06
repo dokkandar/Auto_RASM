@@ -1031,6 +1031,13 @@ pub struct CadApp {
     /// keep a hover-opened category menu open while the pointer is still over
     /// its button, and close it once the pointer leaves both bar and popup.
     menubar_rect:        egui::Rect,
+    /// SPECS RAIL (SPEC_RAIL_MENTOR) — the current-spec boxes after Help.
+    /// `specs_rail_open` = whole-rail visibility (Tools toggle); `specs_box_order`
+    /// = the reorderable box order (§6); `specs_box_shown[SpecsBox::idx]` = per-box
+    /// show/hide (§5 right-click). Session state.
+    specs_rail_open:     bool,
+    specs_box_order:     Vec<SpecsBox>,
+    specs_box_shown:     [bool; 4],
     /// Command-bar docking state (docked region vs floating), driven by the
     /// unified dock host (see dock.rs) — the same engine the Inspector uses.
     /// Defaults to floating lower-left; drag its header to an edge to dock
@@ -2653,6 +2660,9 @@ pub enum AciPickRequest {
     WallStyleForm(WallColorSlot),
     /// Picker is editing the Block dialog's instance color.
     BlockForm,
+    /// Picker is setting the Specs-rail CURRENT color for new dobjects
+    /// (`doc.current_color`) — SPEC_RAIL_MENTOR §11, no-selection mode.
+    CurrentColor,
 }
 
 impl Default for CadApp {
@@ -2687,6 +2697,10 @@ impl Default for CadApp {
             press_pos:           None,
             cmd_window_open:     true,
             menubar_rect:        egui::Rect::NOTHING,
+            specs_rail_open:     true,
+            specs_box_order:     vec![SpecsBox::Layer, SpecsBox::Linetype,
+                                      SpecsBox::Color, SpecsBox::Pen],
+            specs_box_shown:     [true; 4],
             cmd_dock_state:      crate::dock::DockState::Floating(egui::pos2(360.0, 560.0)),
             layers_window_open:  false,
             pens_window_open:    false,
@@ -7221,6 +7235,358 @@ impl CadApp {
         }
     }
 
+    /// SPECS RAIL (SPEC_RAIL_MENTOR) — the current-spec tray after Help, on the
+    /// category row. ONE unified tray (border-tone fill, SQUARE, flush to the row)
+    /// holding the shown boxes + a 5-line grip. **Selection-aware (§0):**
+    ///   • WITH a selection — the boxes show the selected dobjects' Layer / Linetype /
+    ///     Color / Pen (mixed → `Various`, muted); picking applies to the selection
+    ///     via the Inspector edit path (`props_apply` / ACI wheel). The Layer toggles
+    ///     act on the selection's shared layer (dimmed when the layers vary).
+    ///   • NO selection — the Layer box picks the active layer + its toggles are live;
+    ///     Color/Linetype/Pen show the ByLayer value read-only (inert ▼ — the Phase-2
+    ///     "current defaults for new objects" seam, deferred).
+    /// Boxes drag-reorder (§6); right-click a box closes it; right-click the grip →
+    /// show/hide boxes + Close rail (§5). No header band.
+    fn specs_rail(&mut self, ui: &mut egui::Ui) {
+        use crate::theme::color as tc;
+        use cad_kernel::Color;
+        const PREVIEW_LEN: f32 = 28.0;   // §3 ONE matched preview length (linetype == pen)
+
+        // --- selection targets (SAME computation as the Inspector) ---
+        let mut targets: Vec<usize> = if !self.selection.is_empty() { self.selection.clone() }
+            else if let Some(i) = self.selected { vec![i] } else { Vec::new() };
+        targets.retain(|&i| i < self.doc.dobjects.len());
+        targets.sort_unstable(); targets.dedup();
+        let has_sel = !targets.is_empty();
+        let active = self.doc.layers.active;
+
+        let trunc8 = |s: &str| -> String {
+            if s.chars().count() > 8 { s.chars().take(8).collect::<String>() + "…" } else { s.to_string() }
+        };
+
+        // --- shown layer: Some(one layer) or None(Various across the selection) ---
+        let shown_layer: Option<u32> = if has_sel { self.shared_style(&targets, |s| s.layer) }
+                                       else { Some(active) };
+        let (lname, lcolor) = match shown_layer {
+            Some(lid) => (trunc8(&self.doc.layers.get(lid).map(|l| l.name.clone()).unwrap_or_else(|| "0".into())),
+                          self.resolve_color32(Color::ByLayer, lid)),
+            None => ("Various".to_string(), tc::TEXT_MUTED),
+        };
+        let (lvis, lfrz, llck) = match shown_layer.and_then(|lid| self.doc.layers.get(lid)) {
+            Some(l) => (l.visible, l.frozen, l.locked),
+            None => (true, false, false),
+        };
+        let toggles_on = shown_layer.is_some();   // Various → dim + disabled (§4)
+
+        // --- Color / Linetype / Pen display values (mode-aware) ---
+        let (color_label, color_sw, color_edit) = if has_sel {
+            match self.shared_style(&targets, |s| s.color) {
+                Some(Color::ByLayer) => ("By Layer".to_string(),
+                    self.resolve_color32(Color::ByLayer, shown_layer.unwrap_or(active)), true),
+                Some(Color::ByBlock) => ("By Block".to_string(), egui::Color32::from_rgb(140,140,160), true),
+                Some(Color::Aci(i))  => (format!("ACI {}", i), self.resolve_color32(Color::Aci(i), active), true),
+                Some(c @ Color::TrueColorRef(_)) => { let cc = self.resolve_color32(c, active);
+                    (format!("#{:02X}{:02X}{:02X}", cc.r(), cc.g(), cc.b()), cc, true) }
+                None => ("Various".to_string(), tc::TEXT_MUTED, true),
+            }
+        } else {
+            // §11 no-selection: the CURRENT color for new dobjects (live).
+            match self.doc.current_color {
+                Color::ByLayer => ("By Layer".to_string(), self.resolve_color32(Color::ByLayer, active), true),
+                Color::ByBlock => ("By Block".to_string(), egui::Color32::from_rgb(140,140,160), true),
+                Color::Aci(i)  => (format!("ACI {}", i), self.resolve_color32(Color::Aci(i), active), true),
+                c @ Color::TrueColorRef(_) => { let cc = self.resolve_color32(c, active);
+                    (format!("#{:02X}{:02X}{:02X}", cc.r(), cc.g(), cc.b()), cc, true) }
+            }
+        };
+
+        let (lt_label, lt_pattern, lt_edit) = if has_sel {
+            match self.shared_style(&targets, |s| s.linetype) {
+                Some(id) => (self.doc.linetypes.get(id).map(|l| trunc8(&l.name)).unwrap_or_else(|| "Continuous".into()),
+                             self.doc.linetypes.get(id).map(|l| l.pattern.clone()).unwrap_or_default(), true),
+                None => ("Various".to_string(), Vec::new(), true),
+            }
+        } else {
+            // §11 no-selection: the CURRENT linetype (id 0 = default → "By Layer").
+            let id = self.doc.current_linetype;
+            let label = if id == 0 { "By Layer".to_string() }
+                        else { self.doc.linetypes.get(id).map(|l| trunc8(&l.name)).unwrap_or_else(|| "?".into()) };
+            (label, self.doc.linetypes.get(id).map(|l| l.pattern.clone()).unwrap_or_default(), true)
+        };
+
+        let (pen_label, pen_mm, pen_edit) = if has_sel {
+            match self.shared_style(&targets, |s| s.lineweight) {
+                Some(Lineweight::ByLayer)    => ("By Layer".to_string(), 0.25, true),
+                Some(Lineweight::ByBlock)    => ("By Block".to_string(), 0.25, true),
+                Some(Lineweight::Default)    => ("Default".to_string(), 0.25, true),
+                Some(Lineweight::Custom(mm)) => (format!("{:.2} mm", mm), mm, true),
+                None => ("Various".to_string(), 0.25, true),
+            }
+        } else {
+            // §11 no-selection: the CURRENT pen (lineweight) for new dobjects.
+            match self.doc.current_lineweight {
+                Lineweight::ByLayer    => ("By Layer".to_string(), 0.25, true),
+                Lineweight::ByBlock    => ("By Block".to_string(), 0.25, true),
+                Lineweight::Default    => ("Default".to_string(), 0.25, true),
+                Lineweight::Custom(mm) => (format!("{:.2} mm", mm), mm, true),
+            }
+        };
+
+        // snapshots for popups
+        let layer_names: Vec<(u32, String)> = self.doc.layers.layers.iter().enumerate()
+            .map(|(i, l)| (i as u32, l.name.clone())).collect();
+        let lt_list: Vec<(u32, String)> = self.doc.linetypes.linetypes.iter().enumerate()
+            .map(|(i, l)| (i as u32, l.name.clone())).collect();
+        let lw_presets: [f32; 10] = [0.05, 0.13, 0.18, 0.25, 0.35, 0.5, 0.7, 1.0, 1.4, 2.0];
+
+        let order: Vec<SpecsBox> = self.specs_box_order.iter().copied()
+            .filter(|b| self.specs_box_shown[b.idx()]).collect();
+
+        // --- tray geometry (§2/§5/§6): square, fills the category-row height ---
+        let (tray_h, box_h, gap, grip_w, pad) = (30.0_f32, 26.0_f32, 4.0_f32, 14.0_f32, 5.0_f32);
+        let boxes_w: f32 = order.iter().map(|b| b.width()).sum::<f32>()
+            + gap * order.len().saturating_sub(1) as f32;
+        let grip_edge = 2.0_f32;   // §5: grip sits 2px from the tray's right edge
+        let tray_w = pad + boxes_w + gap + grip_w + grip_edge;
+        ui.add_space(6.0);
+        let (tray, _) = ui.allocate_exact_size(egui::vec2(tray_w, tray_h), egui::Sense::hover());
+        ui.painter().rect_filled(tray, egui::Rounding::ZERO, tc::BORDER);   // §5 square, no radius
+
+        // deferred mutations (closures capture locals, not self)
+        let mut set_active:  Option<u32> = None;
+        let mut apply_layer: Option<u32> = None;
+        let mut open_wheel = false;
+        let mut set_color_bylayer = false;
+        let mut apply_lt: Option<u32> = None;
+        let mut apply_lw: Option<Lineweight> = None;
+        let (mut tog_vis, mut tog_frz, mut tog_lck) = (false, false, false);
+        let mut close_box:  Option<SpecsBox> = None;
+        let mut reset_rail = false;
+        let mut reorder:    Option<(usize, usize)> = None;
+        let mut close_rail = false;
+
+        let cy = tray.center().y;
+        let mut x = tray.left() + pad;
+        for &b in &order {
+            let bw = b.width();
+            let brect = egui::Rect::from_min_size(egui::pos2(x, cy - box_h / 2.0), egui::vec2(bw, box_h));
+            let resp = ui.interact(brect, ui.id().with(("specsbox", b.idx())), egui::Sense::click_and_drag());
+            let p = ui.painter_at(brect.expand(2.0));
+            p.rect(brect, egui::Rounding::same(crate::theme::radius::SM), tc::SURFACE_0,
+                if resp.hovered() { egui::Stroke::new(1.0, tc::ACCENT) } else { egui::Stroke::NONE });
+            let arrow_rect = pp_arrow(&p, brect);   // unified solid ▼ (§3)
+            let inner_l = brect.left() + 8.0;
+            match b {
+                SpecsBox::Layer => {
+                    // round swatch (§3)
+                    let sw = egui::pos2(inner_l + 6.5, cy);
+                    p.circle_filled(sw, 6.5, lcolor);
+                    p.circle_stroke(sw, 6.5, egui::Stroke::new(1.0, tc::BORDER));
+                    // 3 state toggles — doubled spacing (§4), 8px before them (fix 3)
+                    let t_gap = 28.0;
+                    let lck_c = egui::pos2(arrow_rect.left() - 8.0 - 8.0, cy);
+                    let frz_c = egui::pos2(lck_c.x - t_gap, cy);
+                    let vis_c = egui::pos2(frz_c.x - t_gap, cy);
+                    if toggles_on {
+                        paint_bulb(&p, vis_c, lvis);
+                        paint_snowflake(&p, frz_c, lfrz);
+                        paint_lock(&p, lck_c, llck);
+                    } else {
+                        // Various → dim + disabled: faint outlines only
+                        let dim = egui::Stroke::new(1.0, tc::BORDER);
+                        p.circle_stroke(vis_c + egui::vec2(0.0, -1.5), 3.6, dim);
+                        for k in 0..3 { let a = std::f32::consts::PI * (k as f32) / 3.0;
+                            let d = egui::vec2(a.cos(), a.sin());
+                            p.line_segment([frz_c - d * 5.0, frz_c + d * 5.0], dim); }
+                        p.rect_stroke(egui::Rect::from_min_max(lck_c + egui::vec2(-4.0, -1.0),
+                            lck_c + egui::vec2(4.0, 5.5)), 1.0, dim);
+                    }
+                    // truncated name (≤8 letters, fix 3), 8px before the toggles
+                    let name_col = if toggles_on { tc::TEXT_PRIMARY } else { tc::TEXT_MUTED };
+                    let (nl, nr) = (inner_l + 20.0, vis_c.x - 15.0);
+                    ui.painter_at(egui::Rect::from_x_y_ranges(nl..=nr, brect.y_range()))
+                        .text(egui::pos2(nl, cy), egui::Align2::LEFT_CENTER, &lname,
+                              crate::theme::typ::body(), name_col);
+                    // click routing (arrow → picker; toggles → flip the shown layer)
+                    if resp.clicked() {
+                        if let Some(pos) = resp.interact_pointer_pos() {
+                            let near = |c: egui::Pos2| (pos - c).length() < 11.0;
+                            if arrow_rect.expand(5.0).contains(pos) {
+                                ui.memory_mut(|m| m.toggle_popup(egui::Id::new("specs_layer_popup")));
+                            } else if toggles_on && near(vis_c) { tog_vis = true; }
+                            else if toggles_on && near(frz_c) { tog_frz = true; }
+                            else if toggles_on && near(lck_c) { tog_lck = true; }
+                        }
+                    }
+                    egui::popup_below_widget(ui, egui::Id::new("specs_layer_popup"), &resp,
+                        egui::PopupCloseBehavior::CloseOnClick, |ui| {
+                            ui.set_min_width(160.0);
+                            for (lid, nm) in &layer_names {
+                                if ui.selectable_label(shown_layer == Some(*lid), nm).clicked() {
+                                    if has_sel { apply_layer = Some(*lid); } else { set_active = Some(*lid); }
+                                }
+                            }
+                        });
+                }
+                SpecsBox::Color => {
+                    let sw = egui::pos2(inner_l + 6.5, cy);
+                    p.circle_filled(sw, 6.5, color_sw);
+                    p.circle_stroke(sw, 6.5, egui::Stroke::new(1.0, tc::BORDER));
+                    let name_col = if color_label == "Various" || !color_edit { tc::TEXT_MUTED } else { tc::TEXT_PRIMARY };
+                    p.text(egui::pos2(inner_l + 20.0, cy), egui::Align2::LEFT_CENTER, &color_label,
+                        crate::theme::typ::body(), name_col);
+                    // interactive only with a selection → open the shared ACI wheel
+                    // swatch/body → ACI wheel; ▼ → popup with a By-Layer reset (§11b)
+                    if color_edit && resp.clicked() {
+                        if let Some(pos) = resp.interact_pointer_pos() {
+                            if arrow_rect.expand(5.0).contains(pos) {
+                                ui.memory_mut(|m| m.toggle_popup(egui::Id::new("specs_color_popup")));
+                            } else { open_wheel = true; }
+                        }
+                    }
+                    if color_edit {
+                        egui::popup_below_widget(ui, egui::Id::new("specs_color_popup"), &resp,
+                            egui::PopupCloseBehavior::CloseOnClick, |ui| {
+                                ui.set_min_width(140.0);
+                                if ui.selectable_label(false, "By Layer").clicked() { set_color_bylayer = true; }
+                                if ui.selectable_label(false, "Pick ACI color…").clicked() { open_wheel = true; }
+                            });
+                    }
+                }
+                SpecsBox::Linetype => {
+                    let name_col = if lt_label == "Various" || !lt_edit { tc::TEXT_MUTED } else { tc::TEXT_PRIMARY };
+                    ui.painter_at(egui::Rect::from_x_y_ranges(inner_l..=(inner_l + 60.0), brect.y_range()))
+                        .text(egui::pos2(inner_l, cy), egui::Align2::LEFT_CENTER, &lt_label,
+                              crate::theme::typ::body(), name_col);
+                    // dash preview — shared PREVIEW_LEN (§3)
+                    let (dl, dr) = (inner_l + 66.0, inner_l + 66.0 + PREVIEW_LEN);
+                    let st = egui::Stroke::new(1.5, tc::TEXT_PRIMARY);
+                    if lt_pattern.is_empty() {
+                        p.line_segment([egui::pos2(dl, cy), egui::pos2(dr, cy)], st);
+                    } else {
+                        let mut dx = dl;
+                        while dx < dr { let e = (dx + 5.0).min(dr);
+                            p.line_segment([egui::pos2(dx, cy), egui::pos2(e, cy)], st); dx += 8.0; }
+                    }
+                    if lt_edit {
+                        if resp.clicked() { ui.memory_mut(|m| m.toggle_popup(egui::Id::new("specs_lt_popup"))); }
+                        egui::popup_below_widget(ui, egui::Id::new("specs_lt_popup"), &resp,
+                            egui::PopupCloseBehavior::CloseOnClick, |ui| {
+                                ui.set_min_width(150.0);
+                                if ui.selectable_label(false, "By Layer").clicked() { apply_lt = Some(0); }
+                                ui.separator();
+                                for (id, nm) in &lt_list {
+                                    if ui.selectable_label(false, nm).clicked() { apply_lt = Some(*id); }
+                                }
+                            });
+                    }
+                }
+                SpecsBox::Pen => {
+                    // thick preview FIRST — shared PREVIEW_LEN (§3) — then value (Mono 11)
+                    let (dl, dr) = (inner_l, inner_l + PREVIEW_LEN);
+                    let th = (pen_mm * 4.0).clamp(1.5, 4.5);
+                    p.line_segment([egui::pos2(dl, cy), egui::pos2(dr, cy)],
+                        egui::Stroke::new(th, tc::TEXT_PRIMARY));
+                    let name_col = if pen_label == "Various" || !pen_edit { tc::TEXT_MUTED } else { tc::TEXT_PRIMARY };
+                    p.text(egui::pos2(dr + 8.0, cy), egui::Align2::LEFT_CENTER, &pen_label,
+                        crate::theme::typ::data_code(), name_col);
+                    if pen_edit {
+                        if resp.clicked() { ui.memory_mut(|m| m.toggle_popup(egui::Id::new("specs_pen_popup"))); }
+                        egui::popup_below_widget(ui, egui::Id::new("specs_pen_popup"), &resp,
+                            egui::PopupCloseBehavior::CloseOnClick, |ui| {
+                                ui.set_min_width(120.0);
+                                if ui.selectable_label(false, "By Layer").clicked() { apply_lw = Some(Lineweight::ByLayer); }
+                                if ui.selectable_label(false, "By Block").clicked() { apply_lw = Some(Lineweight::ByBlock); }
+                                if ui.selectable_label(false, "Default").clicked()  { apply_lw = Some(Lineweight::Default); }
+                                ui.separator();
+                                for mm in lw_presets {
+                                    if ui.selectable_label(false, format!("{:.2} mm", mm)).clicked() {
+                                        apply_lw = Some(Lineweight::Custom(mm));
+                                    }
+                                }
+                            });
+                    }
+                }
+            }
+            // drag-reorder (§6)
+            let slot = self.specs_box_order.iter().position(|&z| z == b).unwrap_or(0);
+            resp.dnd_set_drag_payload(SpecsDnd { pos: slot });
+            if let Some(src) = resp.dnd_release_payload::<SpecsDnd>() {
+                if src.pos != slot { reorder = Some((src.pos, slot)); }
+            }
+            // right-click a box → close it (§5)
+            let bb = b;
+            resp.context_menu(|ui| {
+                if ui.button(format!("Close {}", bb.title())).clicked() {
+                    close_box = Some(bb); ui.close_menu();
+                }
+            });
+            x += bw + gap;
+        }
+
+        // --- grip (§5): 5 short lines, 2px from the right edge; right-click →
+        //     Close specs rail + Reset (restore the default display of all 4 bars) ---
+        let grip = egui::Rect::from_min_size(
+            egui::pos2(tray.right() - grip_edge - grip_w, cy - box_h / 2.0), egui::vec2(grip_w, box_h));
+        let gresp = ui.interact(grip, ui.id().with("specsgrip"), egui::Sense::click());
+        let gp = ui.painter_at(grip);
+        for i in 0..5 {
+            let yy = grip.center().y - 7.0 + i as f32 * 3.5;
+            gp.hline(grip.left() + 3.0..=grip.right(), yy, egui::Stroke::new(1.0, tc::SURFACE_0));
+        }
+        gresp.context_menu(|ui| {
+            if ui.button("Close specs rail").clicked() { close_rail = true; ui.close_menu(); }
+            if ui.button("Reset").clicked() { reset_rail = true; ui.close_menu(); }
+        });
+
+        // --- apply deferred mutations. Color/Linetype/Pen route by MODE: with a
+        //     selection → edit the selection (`props_apply`, one undo step); with none
+        //     → set the CURRENT default for new dobjects (`doc.current_*`, §11). ---
+        if let Some(id) = set_active  { self.doc.layers.active = id; }
+        if let Some(id) = apply_layer { self.props_apply(&targets, true, |d| d.style.layer = id); }
+        if open_wheel {
+            if has_sel {
+                self.aci_pick_many = targets.clone();
+                self.aci_pick_request = Some(AciPickRequest::DobjectMany);
+            } else {
+                self.aci_pick_request = Some(AciPickRequest::CurrentColor);
+            }
+        }
+        if set_color_bylayer {
+            if has_sel { self.props_apply(&targets, true, |d| d.style.color = Color::ByLayer); }
+            else { self.doc.current_color = Color::ByLayer; }
+        }
+        if let Some(id) = apply_lt {
+            if has_sel { self.props_apply(&targets, true, |d| d.style.linetype = id); }
+            else { self.doc.current_linetype = id; }
+        }
+        if let Some(lw) = apply_lw {
+            if has_sel { self.props_apply(&targets, true, |d| d.style.lineweight = lw); }
+            else { self.doc.current_lineweight = lw; }
+        }
+        if tog_vis || tog_frz || tog_lck {
+            if let Some(lid) = shown_layer {
+                if let Some(l) = self.doc.layers.get_mut(lid) {
+                    if tog_vis { l.visible = !l.visible; }
+                    if tog_frz { l.frozen = !l.frozen; }
+                    if tog_lck { l.locked = !l.locked; }
+                }
+            }
+        }
+        if let Some(b) = close_box   { self.specs_box_shown[b.idx()] = false; }
+        if reset_rail {
+            // §5 Reset — restore the default display: all 4 bars shown, default order.
+            self.specs_box_shown = [true; 4];
+            self.specs_box_order = vec![SpecsBox::Layer, SpecsBox::Linetype,
+                                        SpecsBox::Color, SpecsBox::Pen];
+        }
+        if let Some((from, to)) = reorder {
+            let mv = self.specs_box_order.remove(from);
+            self.specs_box_order.insert(to.min(self.specs_box_order.len()), mv);
+        }
+        if close_rail { self.specs_rail_open = false; }
+    }
+
     /// After a Window has been shown, compute whether any of its edges
     /// is within `DOCK_THRESHOLD_PX` of a screen edge. If so, snap it
     /// flush to that edge and store the snapped position. Otherwise
@@ -9863,6 +10229,7 @@ impl CadApp {
                 WallColorSlot::Face => "ACI color — wall faces".to_string(),
             },
             AciPickRequest::BlockForm => "ACI color — block instance".to_string(),
+            AciPickRequest::CurrentColor => "ACI color — current (new dobjects)".to_string(),
         };
 
         let mut open = true;
@@ -10009,6 +10376,10 @@ impl CadApp {
                     if let Some(d) = self.block_dialog.as_mut() {
                         d.color_aci = Some(aci);
                     }
+                }
+                AciPickRequest::CurrentColor => {
+                    // §11 — set the current color for NEW dobjects (sticky).
+                    self.doc.current_color = Color::Aci(aci);
                 }
             }
             self.aci_pick_request = None;
@@ -11386,6 +11757,17 @@ impl CadApp {
             },
         };
         egui::Color32::from_rgb(r, g, b)
+    }
+
+    /// Screen-px stroke width for a dobject's RESOLVED lineweight (§3 "show
+    /// lineweights"). The historical hairline (0.25mm default) maps to ~1.6px so
+    /// existing drawings look unchanged; heavier weights scale up proportionally,
+    /// clamped so a huge pen can't swamp the view. The renderer (CPU + GPU) reads
+    /// this so the Pen value visibly changes stroke width.
+    fn lineweight_px(&self, d: &cad_kernel::DObject) -> f32 {
+        let mm = cad_kernel::lineweight::resolve_lineweight(
+            d.style.lineweight, d.style.layer, &self.doc.layers);
+        (mm / cad_kernel::lineweight::DEFAULT_LINEWEIGHT_MM * 1.6).clamp(1.0, 24.0)
     }
 
     fn render_props_general(&mut self, ui: &mut egui::Ui, targets: &[usize], query: &str) {
@@ -20450,6 +20832,92 @@ fn draw_draw_glyph(
 #[derive(Clone, Copy)]
 struct RailDnd { is_draw: bool, pos: usize }
 
+/// SPECS RAIL (SPEC_RAIL_MENTOR) — the four current-spec boxes in the menu bar,
+/// after Help. Order is reorderable (`specs_box_order`); each can be hidden
+/// (`specs_box_shown`). Phase 1: Layer box is live (picks the active layer + toggles
+/// its visible/freeze/lock); Color/Linetype/Pen render the resolved ByLayer value
+/// read-only (§0).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SpecsBox { Layer, Linetype, Color, Pen }
+impl SpecsBox {
+    fn idx(self) -> usize {
+        match self { SpecsBox::Layer => 0, SpecsBox::Linetype => 1,
+                     SpecsBox::Color => 2, SpecsBox::Pen => 3 }
+    }
+    /// Menu/right-click label.
+    fn title(self) -> &'static str {
+        match self { SpecsBox::Layer => "Layer", SpecsBox::Linetype => "Linetype",
+                     SpecsBox::Color => "Color", SpecsBox::Pen => "Pen" }
+    }
+    /// Recessed-field width on the tray (§3 — Layer is widest: swatch+name+3 toggles).
+    fn width(self) -> f32 {
+        match self { SpecsBox::Layer => 208.0, SpecsBox::Linetype => 156.0,
+                     SpecsBox::Color => 138.0, SpecsBox::Pen => 140.0 }
+    }
+}
+
+/// Drag payload for reordering the Specs-rail boxes (§6) — `pos` = the dragged
+/// box's slot in `specs_box_order` (visible-order agnostic; see `specs_rail`).
+#[derive(Clone, Copy)]
+struct SpecsDnd { pos: usize }
+
+/// §4 visibility toggle glyph — amber **lit bulb + rays** when the layer is
+/// visible, grey **unlit bulb** (outline, no rays) when hidden. Amber `#E0B020` is
+/// the sanctioned colour exception (SPEC_RAIL §4). ~15px, centred at `c`.
+fn paint_bulb(p: &egui::Painter, c: egui::Pos2, on: bool) {
+    let amber = egui::Color32::from_rgb(0xE0, 0xB0, 0x20);
+    let grey  = crate::theme::color::TEXT_MUTED;
+    let bc = c + egui::vec2(0.0, -1.5);
+    if on { p.circle_filled(bc, 3.6, amber); }
+    else  { p.circle_stroke(bc, 3.6, egui::Stroke::new(1.2, grey)); }
+    let pen = egui::Stroke::new(1.2, if on { amber } else { grey });
+    p.line_segment([c + egui::vec2(-2.2, 2.6), c + egui::vec2(2.2, 2.6)], pen);
+    p.line_segment([c + egui::vec2(-1.6, 4.4), c + egui::vec2(1.6, 4.4)], pen);
+    if on {
+        for deg in [-150.0_f32, -110.0, -70.0, -30.0] {
+            let a = deg.to_radians();
+            let d = egui::vec2(a.cos(), a.sin());
+            p.line_segment([bc + d * 5.2, bc + d * 7.4], egui::Stroke::new(1.0, amber));
+        }
+    }
+}
+
+/// §4 freeze toggle glyph — cyan **snowflake** when frozen, grey snowflake **+
+/// diagonal slash** when thawed. ~15px, centred at `c`.
+fn paint_snowflake(p: &egui::Painter, c: egui::Pos2, frozen: bool) {
+    let col = if frozen { crate::theme::color::ACCENT } else { crate::theme::color::TEXT_MUTED };
+    let pen = egui::Stroke::new(1.2, col);
+    for k in 0..3 {
+        let a = std::f32::consts::PI * (k as f32) / 3.0;
+        let d = egui::vec2(a.cos(), a.sin());
+        p.line_segment([c - d * 5.5, c + d * 5.5], pen);
+    }
+    if !frozen {
+        p.line_segment([c + egui::vec2(-6.5, 6.5), c + egui::vec2(6.5, -6.5)],
+            egui::Stroke::new(1.4, crate::theme::color::TEXT_MUTED));
+    }
+}
+
+/// §4 lock toggle glyph — a **padlock** (muted) when locked, grey padlock **+
+/// diagonal slash** when unlocked. ~15px, centred at `c`.
+fn paint_lock(p: &egui::Painter, c: egui::Pos2, locked: bool) {
+    let grey = crate::theme::color::TEXT_MUTED;
+    let pen = egui::Stroke::new(1.2, grey);
+    let body = egui::Rect::from_min_max(c + egui::vec2(-4.0, -1.0), c + egui::vec2(4.0, 5.5));
+    p.rect_stroke(body, 1.0, pen);
+    let n = 8; let mut pts = Vec::with_capacity(n + 1);
+    for i in 0..=n {
+        let t = std::f32::consts::PI * (i as f32 / n as f32);
+        pts.push(c + egui::vec2(-2.6 * t.cos(), -1.0 - 2.6 * t.sin()));
+    }
+    p.add(egui::Shape::line(pts, pen));
+    p.circle_filled(c + egui::vec2(0.0, 2.4), 0.9, grey);
+    if !locked {
+        p.line_segment([c + egui::vec2(-6.5, 6.5), c + egui::vec2(6.5, -6.5)],
+            egui::Stroke::new(1.4, grey));
+    }
+}
+
 /// Method list for a rail command's ▼ flyout, as `(short, full, key)` triples.
 /// `short` is the compact code shown next to the glyph (e.g. "3P", "TTR"),
 /// `full` is the hover tooltip, `key` is interpreted by `dispatch_method`.
@@ -22189,7 +22657,14 @@ impl eframe::App for CadApp {
                                 .color(egui::Color32::from_rgb(176, 192, 208)));
                         });
                     });
-                    ui.add_space(1.0);
+                    // §1/§6: 1px border line between the QAT row and the category row,
+                    // flush to the top of the Specs rail (zero vertical spacing so the
+                    // line touches the category row / tray — no gap).
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    let (lr, _) = ui.allocate_exact_size(
+                        egui::vec2(ui.available_width(), 1.0), egui::Sense::hover());
+                    ui.painter().hline(lr.x_range(), lr.center().y,
+                        egui::Stroke::new(1.0, crate::theme::color::BORDER));
                     // --- line 2: fixed menu categories ---
                     egui::menu::bar(ui, |ui| {
                 // Phase 6b: one read-only Ctx snapshot per frame; the registry-
@@ -22532,6 +23007,7 @@ impl eframe::App for CadApp {
                         ("Inspector", RowT::Plain), ("DObjects list", RowT::Plain),
                         ("Command rails", RowT::Plain),
                         ("Draw rail (left)", RowT::Plain), ("Modify rail (left)", RowT::Plain),
+                        ("Specs rail", RowT::Plain),
                         ("Snap window", RowT::Plain), ("Toggle Grips", RowT::Plain),
                         ("Session Recorder", RowT::Plain),
                         ("Inquiry", RowT::Plain),
@@ -22574,6 +23050,7 @@ impl eframe::App for CadApp {
                     menu_heading_row(ui, w, "Command rails");
                     check_row!("Draw rail (left)", self.draw_rail_open);
                     check_row!("Modify rail (left)", self.modify_rail_open);
+                    check_row!("Specs rail", self.specs_rail_open);
                     menu_divider(ui, w);
                     check_row!("Snap window", self.snap_window_open);
                     if paint_menu_row(ui, w, arrow_x, MenuIcon::None, "Toggle Grips", nc, RowT::Plain).0 {
@@ -22624,6 +23101,8 @@ impl eframe::App for CadApp {
                     }
                     pp_cap_ui(ui, "menu: Help");
                 });
+                // SPECS RAIL (SPEC_RAIL_MENTOR) — after Help, on the same category row.
+                if self.specs_rail_open { self.specs_rail(ui); }
             });
                     });
                 });
@@ -25386,9 +25865,10 @@ impl eframe::App for CadApp {
                     let mut fills:    Vec<FillVertex>      = Vec::new();
                     let ox = self.world_offset.x as f64;
                     let oy = self.world_offset.y as f64;
-                    // Default hairline half-width in WORLD units (~1.6px stroke);
-                    // the shader also enforces a screen minimum.
-                    let half_w = 0.8_f32 / self.scale.max(1e-6);
+                    // Per-dobject half-width now follows the resolved lineweight
+                    // (§3 "show lineweights") — computed inside the loop from
+                    // `lineweight_px`. (0.25mm default → ~0.8 world half = the old
+                    // hairline, so existing drawings are unchanged.)
                     let snap_col = egui::Color32::from_rgb(120, 240, 255);
                     let sel_col  = egui::Color32::from_rgb(255, 200, 80);
                     for i in candidate_iter {
@@ -25423,6 +25903,8 @@ impl eframe::App for CadApp {
                             | ((color.b() as u32) <<  8)
                             |  (color.a() as u32);
                         let sc = self.scale.max(1e-6);
+                        // §3 "show lineweights": world half-width from the resolved pen.
+                        let half_w = self.lineweight_px(e) * 0.5 / sc;
                         // Non-continuous linetype → emit DASHES (world polylines
                         // → dash walk → LINE pipeline), matching the CPU
                         // paint_dobject_with_style path. Covers every stroked
@@ -28264,17 +28746,19 @@ fn paint_dobject_with_style(
     } else {
         d.style.linetype
     };
+    // §3 "show lineweights": stroke width follows the dobject's resolved pen.
+    let width = app.lineweight_px(d);
     let pattern = match app.doc.linetypes.get(lt_id) {
         Some(lt) if !lt.is_continuous() => lt.pattern.clone(),
         _ => {
-            draw_dobject(painter, rect, app, &d.geom, color);
+            draw_dobject_thick(painter, rect, app, &d.geom, color, width);
             return;
         }
     };
     // Effective px scale = camera px/unit × per-dobject linetype scale.
     let lt_scale = if d.style.linetype_scale > 1e-6 { d.style.linetype_scale } else { 1.0 };
     let scale_px = app.scale * lt_scale;
-    let stroke = egui::Stroke::new(1.6, color);
+    let stroke = egui::Stroke::new(width, color);
     match &d.geom {
         // Stroked geometry: tessellate to world polylines (curves sampled),
         // then walk the full pattern. Wall/Hatch/Text/Dimension/BlockRef
@@ -28287,7 +28771,7 @@ fn paint_dobject_with_style(
                 paint_pattern_polyline(painter, &pts, &pattern, scale_px, stroke);
             }
         }
-        _ => draw_dobject(painter, rect, app, &d.geom, color),
+        _ => draw_dobject_thick(painter, rect, app, &d.geom, color, width),
     }
 }
 

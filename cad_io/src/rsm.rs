@@ -620,6 +620,9 @@ pub fn read_rsm(bytes: &[u8]) -> Result<Document, String> {
     Ok(Document {
         dobjects, layers, linetypes, pens, truecolors,
         text_styles, dim_styles, wall_styles, blocks, raster_images,
+        // Specs-rail current defaults are session state, not persisted (SPEC_RAIL
+        // §11) — a loaded doc starts at the ByLayer defaults.
+        ..Document::default()
     })
 }
 

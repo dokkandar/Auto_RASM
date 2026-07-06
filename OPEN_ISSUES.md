@@ -242,6 +242,65 @@ Legend: 🔴 broken / confirmed not working · 🟡 partial / needs follow-up ·
   5. **Parked global hover sliver** (§3) — untouched by design; fixes everywhere at
      once when solved.
 
+### SR1. Specs rail (SPEC_RAIL_MENTOR) — Phase 1 DONE (selection-aware), Phase 2 deferred 🟡
+- **Built (2026-07-13, working tree, builds green):** horizontal current-spec tray
+  after Help. State: `specs_rail_open`, `specs_box_order: Vec<SpecsBox>`,
+  `specs_box_shown: [bool;4]`. Method `specs_rail`; glyphs `paint_bulb`/`paint_snowflake`
+  /`paint_lock`; enum `SpecsBox` + `SpecsDnd`. Unified tray (`border` fill, **square**,
+  fills the row), recessed surface-0 r4 boxes + 5-line grip; 1px border line flush on top.
+- **SELECTION-AWARE (§0, two modes):** targets = same as the Inspector
+  (`selection`/`selected`).
+  - **With a selection** — boxes show the selected dobjects' Layer/Linetype/Color/Pen
+    (mixed → `Various`, muted). Picking **applies to the selection** via the Inspector
+    edit path: Layer/Linetype/Pen → `props_apply` (one undo step); Color → the shared
+    ACI wheel (`aci_pick_many` + `AciPickRequest::DobjectMany`). Layer toggles act on
+    the selection's **shared layer**; mixed layers (`Various`) → toggles **dimmed +
+    disabled**. Live-updates on selection change.
+  - **No selection** — Layer box ▼ sets the active layer + toggles are live;
+    Color/Linetype/Pen show ByLayer **read-only, inert ▼** (Phase-2 seam).
+- **Visual fixes:** names truncate to **8 letters + …** (8px before the toggles);
+  toggle spacing **doubled** (t_gap 28); **square** tray, flush/full-height; linetype
+  dash + pen thick previews share ONE `PREVIEW_LEN=28` const (can't drift).
+- Grip right-click → box show/hide + Close rail; box right-click → close box;
+  drag-reorder (`SpecsDnd`); **Tools "Specs rail"** cyan-check toggle.
+- **Not verified on-screen** (screenshots off) — owner to eyeball box widths
+  (Layer 208 / Linetype 156 / Color 138 / Pen 140), toggle spacing, tray flush.
+- **PHASE 2 DONE (2026-07-14) — current specs for new dobjects (§11):**
+  - **The ONE frozen touch:** `cad_kernel/src/document.rs` — added `current_color`
+    (`Color`), `current_linetype` (`u32`), `current_lineweight` (`Lineweight`) fields
+    (default ByLayer/Continuous/ByLayer), and in `Doc::push` a single gated read: a
+    **fresh default-styled** dobject (`DObject::new` → `Style::default()`: layer 0 +
+    ByLayer/Continuous/1.0/ByLayer/visible) picks up the current specs. Copies /
+    derivatives come via `with_style` carrying an explicit style / non-zero layer →
+    guard is false → untouched (**no leak into mirror/offset/copy**). Parser /
+    run_command / tools NOT touched. Central draw path `add_dobject` uses `DObject::new`.
+  - **Rail no-selection Color/Linetype/Pen now LIVE:** picking sets `doc.current_*`;
+    `By Layer` resets the axis. Color swatch → ACI wheel (`AciPickRequest::CurrentColor`
+    → `doc.current_color`); ▼ → popup with By-Layer reset. Linetype/Pen popups gained a
+    By-Layer row. Writes route by mode (selection → `props_apply`; none → `doc.current_*`).
+  - **Sticky** (persists until redefined); **read-back** works — a dobject stamped with
+    an explicit current_* selects back as that value (Mode A). current_* are **session
+    state** (not persisted to RSM; the reader defaults them via `..Document::default()`).
+  - Undo snapshots clone current_* with the doc (undo also reverts them — minor).
+- **Persistence:** box order/shown + current_* are session-only (not on disk yet).
+- **Four fixes (2026-07-14):**
+  1. **Grip right-click menu** → now exactly **Close specs rail** + **Reset** (Reset
+     restores all 4 bars, default order). Per-box right-click still closes that box.
+  2. **Tools "Specs rail" toggle** — confirmed present all along (`check_row!` at the
+     Command-rails group, bound to `specs_rail_open`); earlier "missing" was a stale
+     build (all Specs-rail work is uncommitted on top of `04d7aa2`).
+  3. **Pen-width render bug FIXED.** Diagnosis: (a) the lineweight IS written to
+     `d.style.lineweight` (props_apply / current_lineweight); (b) the renderer ignored
+     it — CPU `draw_dobject`→`draw_dobject_thick(…, 1.6)` and GPU `half_w = 0.8/scale`
+     were both **fixed constants**. Added `CadApp::lineweight_px(d)` (resolve_lineweight
+     → px; 0.25mm=1.6px baseline, scales up, clamp [1,24]); CPU `paint_dobject_with_style`
+     now threads it (dash stroke + `draw_dobject_thick`), GPU uses per-dobject
+     `half_w = lineweight_px*0.5/sc`. Default mode is **CPU** → lines/polylines/circles/
+     arcs all reflect the pen now. **Known gap:** GPU-mode circles/arcs/ellipses use
+     their own shader pipelines (fixed hairline, not `half_w`) → they won't reflect
+     lineweight in GPU mode until the shaders take a width (separate pass).
+  4. **Grip spacing** → grip sits **2px** from the tray's right edge (`grip_edge`).
+
 ### M2. Dialog header conformance (HEADER_STANDARD_MENTOR §4) 🔵
 - The ~25 `egui::Window` dialogs (Hatch, Block, Insert Block, DWG, raster,
   parametric, + managers) still use egui's default title bar. Adopt the shared

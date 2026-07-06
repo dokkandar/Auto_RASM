@@ -6,9 +6,10 @@
 // named_views) slot in as new fields without touching call sites that
 // already work with the current ones.
 
-use crate::color::TrueColorTable;
+use crate::color::{Color, TrueColorTable};
 use crate::dobject::DObject;
 use crate::layer::LayerTable;
+use crate::lineweight::Lineweight;
 use crate::linetype::LinetypeTable;
 use crate::pen::PenTable;
 use crate::text::TextStyleTable;
@@ -58,6 +59,14 @@ pub struct Document {
     /// Embedded reference raster underlays. Drafted over, not vectorized;
     /// persisted in RSM (v4+). Empty by default.
     pub raster_images: Vec<RasterImage>,
+    /// SPECS-RAIL current defaults for NEW dobjects (SPEC_RAIL_MENTOR §11). Each is
+    /// the ByLayer sentinel (default — inherit from the active layer, as before) OR
+    /// an explicit value the user set from the Specs rail with nothing selected. A
+    /// FRESH default-styled dobject (`DObject::new`) picks these up in `push`; copies
+    /// / derivatives (which carry an explicit style via `with_style`) do not. Sticky.
+    pub current_color:      Color,
+    pub current_linetype:   u32,
+    pub current_lineweight: Lineweight,
     // Reserved for future slices — leave the field list extensible:
     // pub ucs_list:    UcsList,
     // pub named_views: NamedViewList,
@@ -77,6 +86,9 @@ impl Default for Document {
             wall_styles: WallStyleTable::with_defaults(),
             blocks:      BlockTable::default(),
             raster_images: Vec::new(),
+            current_color:      Color::ByLayer,
+            current_linetype:   LinetypeTable::CONTINUOUS,
+            current_lineweight: Lineweight::ByLayer,
         }
     }
 }
@@ -84,8 +96,24 @@ impl Default for Document {
 impl Document {
     /// Append a Dobject. Returns its new index in `dobjects`.
     pub fn push(&mut self, mut d: DObject) -> usize {
-        // If the Dobject is being added with the default Style, pull the
-        // active layer in so it inherits the user's current layer choice.
+        // SPEC_RAIL_MENTOR §11c — the ONE current-specs read. A FRESH default-styled
+        // dobject (`DObject::new` → `Style::default()`: layer 0 + ByLayer/Continuous/
+        // ByLayer) inherits the user's current Specs-rail defaults. The full-default
+        // signature is what distinguishes a brand-new draw from a copy/derivative:
+        // those come through `with_style` carrying the source's layer/style, so any
+        // explicit axis (or a non-zero layer) makes this false and leaves them intact.
+        let fresh_default = d.style.layer == LayerTable::LAYER_ZERO
+            && d.style.color == Color::ByLayer
+            && d.style.linetype == LinetypeTable::CONTINUOUS
+            && d.style.linetype_scale == 1.0
+            && d.style.lineweight == Lineweight::ByLayer
+            && d.style.visible;
+        if fresh_default {
+            d.style.color      = self.current_color;
+            d.style.linetype   = self.current_linetype;
+            d.style.lineweight = self.current_lineweight;
+        }
+        // Inherit the active layer when the layer is still the default (unchanged).
         if d.style.layer == LayerTable::LAYER_ZERO && self.layers.active != LayerTable::LAYER_ZERO {
             d.style.layer = self.layers.active;
         }
