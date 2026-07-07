@@ -1127,6 +1127,10 @@ pub struct CadApp {
     /// `ctx.input().time` when the pointer left both the arrow and the flyout —
     /// the flyout closes `MENU_FLYOUT_CLOSE_DELAY` seconds later (travel tolerance).
     menu_flyout_leave_t: Option<f64>,
+    /// A right-click-spawned flyout (e.g. the command-bar grip menu) is STICKY —
+    /// it ignores the hover-leave close and stays until an item is clicked, a
+    /// click lands outside it, or Esc.
+    menu_flyout_sticky:  bool,
     /// Per-command **preferred method** (dispatch token → method key), session
     /// level. Set by a command's ▼ flyout; APPLIED by `execute(id)` so every
     /// surface (menu, rail, palette, shortcut) runs the remembered method. The
@@ -2770,7 +2774,7 @@ impl Default for CadApp {
             specs_box_order:     vec![SpecsBox::Layer, SpecsBox::Linetype,
                                       SpecsBox::Color, SpecsBox::Pen],
             specs_box_shown:     [true; 4],
-            cmd_dock_state:      crate::dock::DockState::Floating(egui::pos2(360.0, 560.0)),
+            cmd_dock_state:      crate::dock::DockState::Docked(crate::dock::DockRegion::Bottom),
             layers_window_open:  false,
             pens_window_open:    false,
             info_window_open:    false,
@@ -2797,6 +2801,7 @@ impl Default for CadApp {
             menu_flyouts:         Vec::new(),
             menu_flyout_hot:      false,
             menu_flyout_leave_t:  None,
+            menu_flyout_sticky:   false,
             command_method:    std::collections::HashMap::new(),
             dobjects_window_open: false,
             aci_picker:          {
@@ -10889,6 +10894,7 @@ impl CadApp {
             // flush_body: the Inspector paints its own padding (panel-edge 16,
             // panel-header→content 24) per INSPECTOR_DESIGN §2.
             resizable: true, flush_body: true, float_w: 264.0, float_max_h_frac: 0.5,
+            grip_left: false,
         };
         let mut state = self.inspector_dock_state;
         let mut open = self.info_window_open;
@@ -11747,75 +11753,136 @@ impl CadApp {
     /// dock host so the two can't drift. `scroll_cap`: `Some` when floating
     /// (the Area imposes no height, so cap the history to ≤50% of the screen);
     /// `None` when docked (fill the panel).
+    /// COMMAND_BAR_MENTOR §4–§6. The output/history stays unchanged (mono), inset
+    /// 32px; the running command renders INLINE inside the full-round input pill
+    /// (`[icon] NAME  prompt  [ options ]:` + cursor); idle shows `> placeholder`.
+    /// Pill + history share the same 32px-inset column. (The left grip + docking
+    /// live in the dock host; this is only the body content.)
     fn command_bar_body(&mut self, ui: &mut egui::Ui, scroll_cap: Option<f32>) {
-        // Reserve space at the bottom for: prompt line (always shown) +
-        // the input row.
-        let bottom_reserve = 32.0 + 18.0;
+        use crate::theme::color as tc;
+        let inset  = 32.0_f32;                 // §6 shared column inset
+        let pill_h = 30.0_f32;
+        let pad    = 8.0_f32;                  // §6 symmetric gap around the pill
+        // Reserve = 8 (above pill) + pill + 8 (below); 6 = the history top margin.
+        let reserve = pad + pill_h + pad;
         let avail_h = scroll_cap.unwrap_or_else(|| ui.available_height());
-        egui::ScrollArea::vertical()
-            .id_salt("hist_scroll")
-            .stick_to_bottom(true)
-            .max_height((avail_h - bottom_reserve).max(24.0))
+        let mono = egui::FontId::monospace(13.0);
+
+        // --- §4 history/results (unchanged content + mono), inset 32 both sides.
+        //     auto_shrink=false fills the height so the pill pins to the bottom;
+        //     the height caps at ~4 lines (§7 fixed CMD_BAR_H), scrolling if more. ---
+        egui::Frame::none()
+            .inner_margin(egui::Margin { left: inset, right: inset, top: 6.0, bottom: 0.0 })
             .show(ui, |ui| {
-                for h in &self.history {
-                    ui.monospace(h);
-                }
+                egui::ScrollArea::vertical()
+                    .id_salt("hist_scroll")
+                    .stick_to_bottom(true)
+                    .auto_shrink([false, false])
+                    .max_height((avail_h - 6.0 - reserve).max(24.0))
+                    .show(ui, |ui| {
+                        for h in &self.history { ui.monospace(h); }
+                    });
             });
-        // The line directly above the input is the CURRENT prompt for the
-        // active command — or the idle "command:" ready prompt when nothing
-        // is active. It always shows, so the user always knows what's expected.
-        if self.current_prompt.is_empty() {
-            ui.colored_label(egui::Color32::from_rgb(150, 200, 235), "command:");
+        ui.add_space(pad);   // §6 8px above the pill
+
+        // --- §5 input pill: the running command renders inline; idle = "> …" ---
+        let row_w = ui.available_width();
+        let (row, _) = ui.allocate_exact_size(egui::vec2(row_w, pill_h), egui::Sense::hover());
+        let pill = egui::Rect::from_min_max(
+            egui::pos2(row.left() + inset, row.top()),
+            egui::pos2(row.right() - inset, row.bottom()));
+        let painter = ui.painter_at(pill.expand(2.0));
+        let radius = pill.height() * 0.5;
+        painter.rect_filled(pill, egui::Rounding::same(radius), tc::SURFACE_0);
+
+        let pad = 12.0_f32;
+        let cy  = pill.center().y;
+        let mut x = pill.left() + pad;
+
+        let chip = tool_chip(self.tool);
+        let running = !self.current_prompt.is_empty();
+
+        if let Some((gkey, name)) = chip {
+            // [icon] — the command's glyph, optical-sized (§5 / THEME §5.12), muted.
+            let ibox = 16.0_f32;
+            let gc = egui::pos2(x + ibox * 0.5, cy);
+            let pen = egui::Stroke::new(1.3, tc::TEXT_MUTED);
+            let dot = |q: egui::Pos2| { painter.circle_filled(q, 1.3, tc::TEXT_MUTED); };
+            draw_draw_glyph(&painter, gc, gkey, pen, dot, tc::TEXT_MUTED, ibox / GLYPH_BOX_DRAW);
+            x += ibox + 8.0;
+            // NAME (bold-ish via text-primary) + prompt + options.
+            let mut job = egui::text::LayoutJob::default();
+            job.append(&format!("{}  ", name), 0.0, egui::text::TextFormat {
+                font_id: mono.clone(), color: tc::TEXT_PRIMARY, ..Default::default() });
+            // Strip the leading "name: " from the prompt so it isn't duplicated.
+            let rest = self.current_prompt.split_once(": ")
+                .map(|(_, r)| r).unwrap_or(self.current_prompt.as_str());
+            append_prompt_runs(&mut job, rest, &mono);
+            let galley = ui.fonts(|f| f.layout_job(job));
+            let gs = galley.size();
+            painter.galley(egui::pos2(x, cy - gs.y * 0.5), galley, tc::TEXT_MUTED);
+            x += gs.x + 6.0;
+        } else if running {
+            // Active state without a Tool (trim/fillet/etc.): raw prompt, no chip.
+            let mut job = egui::text::LayoutJob::default();
+            append_prompt_runs(&mut job, self.current_prompt.as_str(), &mono);
+            let galley = ui.fonts(|f| f.layout_job(job));
+            let gs = galley.size();
+            painter.galley(egui::pos2(x, cy - gs.y * 0.5), galley, tc::TEXT_MUTED);
+            x += gs.x + 6.0;
         } else {
-            ui.colored_label(
-                egui::Color32::from_rgb(0x18, 0x4c, 0x04), &self.current_prompt);
+            // Idle: "> " prompt marker.
+            let g = ui.fonts(|f| f.layout_no_wrap(">".to_owned(), mono.clone(), tc::TEXT_MUTED));
+            let gs = g.size();
+            painter.galley(egui::pos2(x, cy - gs.y * 0.5), g, tc::TEXT_MUTED);
+            x += gs.x + 8.0;
         }
-        ui.horizontal(|ui| {
-            ui.label(">");
-            let btn_w = 56.0_f32;
-            let row_h = ui.spacing().interact_size.y;
-            let text_resp = ui.add_sized(
-                [(ui.available_width() - btn_w - 8.0).max(40.0), row_h],
-                egui::TextEdit::singleline(&mut self.cmd),
-            );
-            let run_clicked = ui.button("run").clicked();
-            let enter_pressed = (text_resp.lost_focus()
-                && ui.input(|i| i.key_pressed(egui::Key::Enter)))
-                || (text_resp.has_focus()
-                    && ui.input(|i| i.key_pressed(egui::Key::Enter)));
-            let space_pressed = text_resp.has_focus()
-                && ui.input(|i| i.key_pressed(egui::Key::Space));
-            let in_text_body = matches!(self.text_draft,
-                TextDraftState::WaitingForString(_))
-                || self.text_waiting_height;
-            let submit_via_space = space_pressed
-                && !self.cmd.trim_end_matches(' ').is_empty()
-                && !in_text_body;
-            if submit_via_space {
-                self.cmd = self.cmd.trim_end_matches(' ').to_string();
+
+        // Inline editable input — frameless/transparent, mono, fills the rest.
+        let text_rect = egui::Rect::from_min_max(
+            egui::pos2(x, pill.top() + 3.0), egui::pos2(pill.right() - pad, pill.bottom() - 3.0));
+        let mut te = egui::TextEdit::singleline(&mut self.cmd)
+            .frame(false)
+            .font(mono.clone())
+            .desired_width(text_rect.width());
+        if chip.is_none() && !running {
+            te = te.hint_text("type a command");
+        }
+        let text_resp = ui.put(text_rect, te);
+
+        // Pill border — cyan on focus (§5), muted otherwise.
+        let bcol = if text_resp.has_focus() { tc::ACCENT } else { tc::BORDER };
+        painter.rect_stroke(pill, egui::Rounding::same(radius), egui::Stroke::new(1.0, bcol));
+
+        // --- submit + refocus (behaviour UNCHANGED; run button removed §1) ---
+        let enter_pressed = (text_resp.lost_focus()
+            && ui.input(|i| i.key_pressed(egui::Key::Enter)))
+            || (text_resp.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)));
+        let space_pressed = text_resp.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Space));
+        let in_text_body = matches!(self.text_draft, TextDraftState::WaitingForString(_))
+            || self.text_waiting_height;
+        let submit_via_space = space_pressed
+            && !self.cmd.trim_end_matches(' ').is_empty() && !in_text_body;
+        if submit_via_space { self.cmd = self.cmd.trim_end_matches(' ').to_string(); }
+        if enter_pressed || submit_via_space {
+            if !self.cmd.trim().is_empty() {
+                let c = std::mem::take(&mut self.cmd);
+                self.run_command(&c);
             }
-            if enter_pressed || run_clicked || submit_via_space {
-                if !self.cmd.trim().is_empty() {
-                    let c = std::mem::take(&mut self.cmd);
-                    self.run_command(&c);
-                }
-                self.refocus_cmd = true;
-            }
-            let other_focused = ui.ctx().memory(|m| {
-                m.focused().is_some_and(|id| id != text_resp.id)
-            });
-            let modal_textedit_active = self.layer_rename.is_some();
-            if modal_textedit_active {
-                self.refocus_cmd = false;
-            } else if self.refocus_cmd && !other_focused {
-                text_resp.request_focus();
-                self.refocus_cmd = false;
-                ui.ctx().request_repaint();
-            } else if !other_focused && !text_resp.has_focus() {
-                text_resp.request_focus();
-                ui.ctx().request_repaint();
-            }
-        });
+            self.refocus_cmd = true;
+        }
+        let other_focused = ui.ctx().memory(|m| m.focused().is_some_and(|id| id != text_resp.id));
+        let modal_textedit_active = self.layer_rename.is_some();
+        if modal_textedit_active {
+            self.refocus_cmd = false;
+        } else if self.refocus_cmd && !other_focused {
+            text_resp.request_focus();
+            self.refocus_cmd = false;
+            ui.ctx().request_repaint();
+        } else if !other_focused && !text_resp.has_focus() {
+            text_resp.request_focus();
+            ui.ctx().request_repaint();
+        }
     }
 
     /// Left command rails (Draw + Modify), rendered through the UNIFIED dock host
@@ -11839,7 +11906,7 @@ impl CadApp {
                 id: "rail_draw", title: "", badge: None,
                 dock_region: crate::dock::DockRegion::Left,
                 size: w, min: w, max: w, resizable: false,
-                flush_body: true, float_w: w, float_max_h_frac: 0.92,
+                flush_body: true, float_w: w, float_max_h_frac: 0.92, grip_left: false,
             };
             let mut state = self.draw_rail_dock_state;
             let mut open = self.draw_rail_open;
@@ -11863,7 +11930,7 @@ impl CadApp {
                 id: "rail_modify", title: "", badge: None,
                 dock_region: crate::dock::DockRegion::Left,
                 size: w, min: w, max: w, resizable: false,
-                flush_body: true, float_w: w, float_max_h_frac: 0.92,
+                flush_body: true, float_w: w, float_max_h_frac: 0.92, grip_left: false,
             };
             let mut state = self.modify_rail_dock_state;
             let mut open = self.modify_rail_open;
@@ -20577,6 +20644,7 @@ enum FlyMenu {
     WallStylePick,    // Styles → current wall-style picker
     Debug,            // Tools → Debug tools
     SpecsRail,        // Tools → Specs rail (whole rail + per-bar show/hide)
+    CommandBar,       // command-bar grip right-click (Close / Float·Dock)
 }
 
 /// One open flyout in the stack (`menu_flyouts`): which menu + the row rect it hangs
@@ -20662,6 +20730,8 @@ enum FlyAct {
     ClearAll,
     SpecsRailAll,        // toggle the whole Specs rail (specs_rail_open)
     SpecsBox(usize),     // toggle one Specs-rail bar (specs_box_shown[idx])
+    CloseCommandBar,     // command-bar grip → hide the bar (reopen via Tools)
+    CommandBarFloat,     // command-bar grip → toggle docked ⇄ floating
 }
 
 /// A `&mut self` bool a flyout toggle flips (Tools→Debug), named so `FlyAct` stays
@@ -20946,6 +21016,15 @@ impl CadApp {
             _ => { self.menu_flyouts = vec![FlyFrame { menu, anchor }]; }
         }
         self.menu_flyout_hot = true;
+        self.menu_flyout_sticky = false;
+    }
+
+    /// Open a STICKY flyout (right-click context menu): stays until an item is
+    /// clicked, a click lands outside, or Esc — no hover-leave close.
+    fn open_flyout_sticky(&mut self, menu: FlyMenu, anchor: egui::Rect) {
+        self.menu_flyouts = vec![FlyFrame { menu, anchor }];
+        self.menu_flyout_hot = true;
+        self.menu_flyout_sticky = true;
     }
 
     /// The rows a flyout shows — BUILT FRESH from `&self` each frame (§9) so dynamic
@@ -21052,6 +21131,16 @@ impl CadApp {
                     FlyItem::toggle("Width bar",  on && self.specs_box_shown[3], FlyAct::SpecsBox(3)),
                 ]
             }
+            FlyMenu::CommandBar => {
+                // Grip right-click (COMMAND_BAR §2): close, and toggle float/dock.
+                let floating = matches!(self.cmd_dock_state, crate::dock::DockState::Floating(_));
+                vec![
+                    FlyItem::act(FlyIcon::None, "Close command bar", FlyAct::CloseCommandBar),
+                    FlyItem::Divider,
+                    FlyItem::act(FlyIcon::None,
+                        if floating { "Dock" } else { "Float" }, FlyAct::CommandBarFloat),
+                ]
+            }
         }
     }
 
@@ -21098,6 +21187,19 @@ impl CadApp {
             FlyAct::IntersectArm  => self.intersect_pending_click = !self.intersect_pending_click,
             FlyAct::IntersectClear=> { self.intersections.clear(); self.last_intersect_label.clear(); }
             FlyAct::ClearAll      => { self.clear_all(); self.history.push("  cleared".into()); }
+            FlyAct::CloseCommandBar => self.cmd_window_open = false,
+            FlyAct::CommandBarFloat => {
+                self.cmd_dock_state = match self.cmd_dock_state {
+                    crate::dock::DockState::Docked(_) => {
+                        let sr = self.canvas_screen_rect.unwrap_or(egui::Rect::from_min_size(
+                            egui::pos2(0.0, 0.0), egui::vec2(1200.0, 800.0)));
+                        crate::dock::DockState::Floating(egui::pos2(
+                            sr.center().x - 360.0, (sr.bottom() - 240.0).max(sr.top() + 56.0)))
+                    }
+                    crate::dock::DockState::Floating(_) =>
+                        crate::dock::DockState::Docked(crate::dock::DockRegion::Bottom),
+                };
+            }
             FlyAct::SpecsRailAll  => self.specs_rail_open = !self.specs_rail_open,
             FlyAct::SpecsBox(i)   => if i < 4 { self.specs_box_shown[i] = !self.specs_box_shown[i]; },
         }
@@ -21193,7 +21295,14 @@ impl CadApp {
 
         // Global close: pointer off everything, no top-arrow / submenu-arrow hovered.
         let mut close_all = false;
-        if self.menu_flyout_hot || over_any || arrow_any {
+        if self.menu_flyout_sticky {
+            // Sticky (right-click) flyout: no hover-leave close. Dismiss on a click
+            // that lands OUTSIDE the flyout, or on Esc.
+            self.menu_flyout_leave_t = None;
+            let clicked_outside = ctx.input(|i| i.pointer.any_click()) && !over_any;
+            let esc = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+            if clicked_outside || esc { close_all = true; }
+        } else if self.menu_flyout_hot || over_any || arrow_any {
             self.menu_flyout_leave_t = None;
         } else {
             let now = ctx.input(|i| i.time);
@@ -21208,8 +21317,13 @@ impl CadApp {
         self.menu_flyout_hot = false;   // re-armed by the menubar each frame
 
         if let Some(a) = action { self.flyout_activate(a); close_all = true; }
-        if close_all { self.menu_flyouts.clear(); self.menu_flyout_leave_t = None; }
-        else { self.menu_flyouts = new_stack; }
+        if close_all {
+            self.menu_flyouts.clear();
+            self.menu_flyout_leave_t = None;
+            self.menu_flyout_sticky = false;
+        } else if !self.menu_flyout_sticky {
+            self.menu_flyouts = new_stack;
+        }
     }
 }
 
@@ -21283,6 +21397,10 @@ const RAIL_ICON_STROKE: f32 = 0.75;
 
 /// 1px border tone shared by the canvas rails (CANVAS_RAIL §1). `#46525E`.
 const RAIL_BORDER: egui::Color32 = egui::Color32::from_rgb(0x46, 0x52, 0x5E);
+
+/// COMMAND_BAR §7 — the command bar's FIXED height: 4 history lines + 8px + the
+/// input pill (30) + 8px + a 6px top margin. Not resizable.
+const CMD_BAR_H: f32 = 116.0;
 
 /// SPECS RAIL (SPEC_RAIL_MENTOR) — the four current-spec boxes in the menu bar,
 /// after Help. Order is reorderable (`specs_box_order`); each can be hidden
@@ -21694,6 +21812,53 @@ fn paint_dim_icon(p: &egui::Painter, r: egui::Rect, ic: DimIcon, tone: egui::Col
             p.circle_stroke(gc, gr_in, st);
             p.circle_filled(gc, gr_in * 0.35, tone);
         }
+    }
+}
+
+/// COMMAND_BAR §5: the running command's (glyph-key, display NAME) for the pill
+/// chip, or None when idle (Tool::None). The glyph key feeds `draw_draw_glyph`.
+fn tool_chip(t: Tool) -> Option<(&'static str, &'static str)> {
+    Some(match t {
+        Tool::None       => return None,
+        Tool::Line       => ("line", "LINE"),
+        Tool::Circle     => ("circle", "CIRCLE"),
+        Tool::Arc        => ("arc", "ARC"),
+        Tool::Ellipse    => ("ellipse", "ELLIPSE"),
+        Tool::EllipseArc => ("ellipse", "ELLIPSE ARC"),
+        Tool::Point      => ("point", "POINT"),
+        Tool::Polyline   => ("pline", "PLINE"),
+        Tool::Spline     => ("spline", "SPLINE"),
+        Tool::Wall       => ("wall", "WALL"),
+        Tool::Text       => ("text", "TEXT"),
+        Tool::Dim        => ("dim", "DIM"),
+        Tool::Rectangle  => ("rect", "RECTANGLE"),
+    })
+}
+
+/// Append a live prompt to a mono `LayoutJob` with COMMAND_BAR §5 styling: plain
+/// prompt text muted, `[...]` bracket chars muted, and the keywords inside them in
+/// `#C5CDD5`. One shared parser for the chip and no-chip cases.
+fn append_prompt_runs(job: &mut egui::text::LayoutJob, text: &str, mono: &egui::FontId) {
+    use egui::text::TextFormat;
+    let muted = crate::theme::color::TEXT_MUTED;
+    let key_col = egui::Color32::from_rgb(0xC5, 0xCD, 0xD5);
+    let fmt = |c: egui::Color32| TextFormat { font_id: mono.clone(), color: c, ..Default::default() };
+    let mut seg = String::new();
+    let mut depth = 0i32;
+    for ch in text.chars() {
+        if ch == '[' || ch == ']' {
+            if !seg.is_empty() {
+                job.append(&seg, 0.0, fmt(if depth > 0 { key_col } else { muted }));
+                seg.clear();
+            }
+            job.append(&ch.to_string(), 0.0, fmt(muted));
+            depth += if ch == '[' { 1 } else { -1 };
+        } else {
+            seg.push(ch);
+        }
+    }
+    if !seg.is_empty() {
+        job.append(&seg, 0.0, fmt(if depth > 0 { key_col } else { muted }));
     }
 }
 
@@ -24533,16 +24698,27 @@ impl eframe::App for CadApp {
         // is `command_bar_body` — one implementation for both docking modes.
         {
             let cfg = crate::dock::DockConfig {
-                id: "command", title: "Command", badge: None,
+                id: "command", title: "", badge: None,   // no header (§1)
                 dock_region: crate::dock::DockRegion::Bottom,
-                size: 150.0, min: 96.0, max: 320.0,
-                resizable: true, flush_body: false, float_w: 720.0, float_max_h_frac: 0.5,
+                // §7: FIXED height (no resize) — 4 history lines + pill + padding.
+                size: CMD_BAR_H, min: CMD_BAR_H, max: CMD_BAR_H,
+                resizable: false, flush_body: true, float_w: 720.0, float_max_h_frac: 0.5,
+                grip_left: true,   // COMMAND_BAR §2 — full-height left move-grip
             };
             let mut state = self.cmd_dock_state;
             let mut open = self.cmd_window_open;
-            crate::dock::HOST.show(ctx, &cfg, &mut state, &mut open, |ui, cap| {
+            let rect = crate::dock::HOST.show(ctx, &cfg, &mut state, &mut open, |ui, cap| {
                 self.command_bar_body(ui, cap);
             });
+            // §2 grip right-click → the shared flyout (Close / Float·Dock). The grip
+            // is the left 16px strip of the returned panel/float rect; detecting the
+            // right-click here keeps the flyout in the app's FlyMenu system.
+            if open && rect.is_finite() {
+                let grip_rect = egui::Rect::from_min_size(rect.min, egui::vec2(16.0, rect.height()));
+                let rc = ctx.input(|i| i.pointer.secondary_clicked()
+                    && i.pointer.interact_pos().is_some_and(|p| grip_rect.contains(p)));
+                if rc { self.open_flyout_sticky(FlyMenu::CommandBar, grip_rect); }
+            }
             self.raise_dock_after_show("Command line", "command",
                 matches!(state, crate::dock::DockState::Floating(_)), ctx);
             self.cmd_dock_state = state;

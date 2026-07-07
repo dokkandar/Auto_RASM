@@ -23,6 +23,35 @@ Last updated: 2026-07-01
 
 All three share the "content drives the panel size" root cause — fix as one pass.
 
+## ✅ Command bar rebuild (COMMAND_BAR_MENTOR, 2026-07-18, app-layer, LOCAL commit)
+Edits to the existing command bar — chrome/grip/running-command re-render only; no
+parser/run_command/tool-state edits. `cad_app/src/{app.rs,dock.rs,settings.rs}`.
+- **§1 remove:** dropped the HEADER_STANDARD band (title + ×) and the run button.
+  (HEADER_STANDARD §4 updated — command bar no longer a header surface.)
+- **§2 left grip:** dock host gained `grip_left` (gated; only the command bar). A
+  full-height 16px `#34414B` strip carries the standardized 5-line grip (`#1A2430`,
+  5×1.5px) pinned to TOP; grab cursor on hover; it's the move handle. `grip_body`
+  takes `known_height` — docked passes panel height so the body keeps its full
+  `available_height` (was the "pill hidden behind status bar" bug).
+- **§3 docking:** defaults **Docked(Bottom)** (`cmd_dock_state` init). Floating is a
+  FREE window (grip drag moves it anywhere) — the host's auto-redock is gated off for
+  `grip_left`; docking back is via the grip flyout's "Dock".
+- **§5 running command in the pill:** `[icon] NAME  prompt  [ options ]:` + cursor,
+  mono. icon = `draw_draw_glyph(tool_chip(self.tool).key)`; NAME = keyword
+  (text-primary); prompt muted; brackets muted + keywords `#C5CDD5`
+  (`append_prompt_runs`). Chip sticks across the command's prompts; idle = `>` +
+  "type a command". Frameless inline `TextEdit`, cyan focus border.
+- **§6 spacing:** pill + history share a 32px-inset column; 8px symmetric around the
+  pill; 16px grip strip outside the column.
+- **§7 height:** FIXED `CMD_BAR_H = 116` (~4 history lines + pill + pad), NOT
+  resizable; removed the top-edge handle + `env.CmdH` persistence. History scrolls
+  inside; pill pinned bottom.
+- **Grip flyout (§2):** right-click grip → STICKY shared flyout (`FlyMenu::CommandBar`,
+  new `open_flyout_sticky` + `menu_flyout_sticky` — no hover-leave close; dismiss on
+  outside-click / Esc / item): "Close command bar" (reopen via Tools → Command line)
+  + Float/Dock.
+- **Follow-up:** owner to eyeball `CMD_BAR_H` (my 4-line estimate) + pill spacing.
+
 ## ✅ Canvas rails — Zoom rail (CANVAS_RAIL_MENTOR, 2026-07-16, app-layer)
 First floating→docked icon-rail over the canvas. All in `cad_app/src/app.rs`
 (+ `settings.rs` for the `ZmRail` open flag).

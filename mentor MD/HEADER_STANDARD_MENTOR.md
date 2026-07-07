@@ -72,7 +72,10 @@ a third header ad hoc.
 ## 4. Applies to (audit list)
 
 - Inspector — conforms (`INSPECTOR_DESIGN_MENTOR.md`). → Panel variant.
-- Command bar, Draw/Modify rails — docked, share the band. → Panel variant.
+- Draw/Modify rails — docked, share the band. → Panel variant.
+- **Command bar — DROPPED the band** (`COMMAND_BAR_MENTOR.md §1/§2`): no header/title/×;
+  it uses a full-height left grip strip as the move handle instead. Not a Panel-variant
+  header surface anymore.
 - **Command palette** — adopt the band. → Floating variant.
 - **All merged dialogs** (Hatch, Block, Insert Block, DWG import/export, raster,
   parametric) — do **not** yet conform (arrived with the dokkandar merge). → Floating

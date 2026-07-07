@@ -43,6 +43,10 @@ pub struct DockConfig<'a> {
     /// can paint full-width, flush chrome of its own (the rails' bottom footer
     /// band). Content panels leave this false and get the standard inset.
     pub flush_body: bool,
+    /// COMMAND_BAR §1/§2: drop the HEADER_STANDARD band entirely and instead use a
+    /// full-height LEFT grip strip as the move handle (drag to float / re-dock).
+    /// Only the command bar sets this; every other panel keeps the top header.
+    pub grip_left: bool,
     /// Content width when floating. For an L/R panel this usually equals
     /// `size`; a Bottom-docking panel (whose `size` is a height) floats wider.
     pub float_w: f32,
@@ -170,6 +174,60 @@ fn float_header(ui: &mut Ui, cfg: &DockConfig) -> (bool, Vec2, bool) {
     (h.close_clicked, delta, h.band.drag_stopped())
 }
 
+/// COMMAND_BAR §2 chrome: render `body` with a full-height LEFT move-grip instead
+/// of the top header band. Reserves a 16px left column, renders the body to its
+/// right, then paints + senses the grip over the MEASURED body height (so it works
+/// both docked — panel height — and floating — content height). The grip carries
+/// the standardized 5-line rail grip (5×1.5px, 1.5px gap, `#1A2430`) on a `#34414B`
+/// strip, pinned to the TOP. Returns the grip's click_and_drag response (the move
+/// handle).
+fn paint_command_grip(ui: &Ui, grip_rect: Rect) {
+    let p = ui.painter_at(grip_rect);
+    p.rect_filled(grip_rect, 0.0, border());       // #34414B strip
+    let ppp = ui.ctx().pixels_per_point();
+    let snap = |v: f32| (v * ppp).round() / ppp;
+    let col = crate::theme::color::SURFACE_1;      // #1A2430 grip lines (SPEC_RAIL §5)
+    let (ln_w, ln_h, pitch) = (5.0_f32, 1.5_f32, 3.0_f32);
+    let left_x = snap(grip_rect.center().x - ln_w * 0.5);
+    let top_y  = snap(grip_rect.top() + 6.0);      // pinned to the TOP
+    for i in 0..5 {
+        let y = snap(top_y + i as f32 * pitch);
+        p.rect_filled(
+            Rect::from_min_size(egui::pos2(left_x, y), egui::vec2(ln_w, ln_h)), 0.0, col);
+    }
+}
+
+/// `known_height = Some(h)` (docked): allocate the grip at the panel height and
+/// render the body beside it so the body keeps the FULL height context (its
+/// history/pill layout depends on `available_height`). `None` (floating): measure
+/// the content-sized body, then overlay the grip over its measured height.
+fn grip_body(ui: &mut Ui, id: &str, cap: Option<f32>, known_height: Option<f32>,
+             body: impl FnOnce(&mut Ui, Option<f32>)) -> egui::Response {
+    let resp;
+    if let Some(h) = known_height {
+        let mut grip_resp = None;
+        ui.horizontal(|ui| {
+            let (grip_rect, r) = ui.allocate_exact_size(
+                egui::vec2(16.0, h), Sense::click_and_drag());
+            paint_command_grip(ui, grip_rect);
+            grip_resp = Some(r);
+            ui.vertical(|ui| body(ui, cap));       // gets the row's full height
+        });
+        resp = grip_resp.unwrap();
+    } else {
+        let row = ui.horizontal_top(|ui| {
+            ui.add_space(16.0);
+            ui.vertical(|ui| body(ui, cap));
+        });
+        let outer = row.response.rect;
+        let grip_rect = Rect::from_min_size(outer.min, egui::vec2(16.0, outer.height()));
+        resp = ui.interact(grip_rect, Id::new((id, "cmdgrip")), Sense::click_and_drag());
+        paint_command_grip(ui, grip_rect);
+    }
+    // Grab hand on hover (§2 move handle).
+    resp.on_hover_cursor(CursorIcon::Grab)
+}
+
 /// The hand-rolled egui docking engine.
 pub struct EguiDockHost;
 
@@ -215,6 +273,18 @@ impl DockHost for EguiDockHost {
                             .default_height(cfg.size).min_height(cfg.min).max_height(cfg.max)
                             .frame(frame)
                             .show(ctx, |ui| {
+                                if cfg.grip_left {
+                                    // No header (§1); the left grip is the move handle.
+                                    // Docked → pass the known panel height so the body
+                                    // keeps its full available_height (pill stays inside).
+                                    let h = ui.available_height();
+                                    let g = grip_body(ui, cfg.id, None, Some(h), body);
+                                    if g.drag_started() {
+                                        undock = g.interact_pointer_pos().map(|p|
+                                            egui::pos2((p.x - 130.0).max(0.0), (p.y - 12.0).max(48.0)));
+                                    }
+                                    return;
+                                }
                                 let (c, u) = docked_header(ui, cfg);
                                 close = c; undock = u;
                                 if cfg.flush_body {
@@ -274,6 +344,14 @@ impl DockHost for EguiDockHost {
                             .show(ui, |ui| {
                                 ui.set_width(cfg.float_w);
                                 ui.set_max_width(cfg.float_w);
+                                if cfg.grip_left {
+                                    // No header (§1); the left grip drags the window.
+                                    // Floating → content-sized, so measure the body.
+                                    let g = grip_body(ui, cfg.id, Some(cap), None, body);
+                                    if g.dragged() { delta = g.drag_delta(); }
+                                    if g.drag_stopped() { released = true; }
+                                    return;
+                                }
                                 let (c, d, r) = float_header(ui, cfg);
                                 close = c; delta = d; released = r;
                                 if cfg.flush_body {
@@ -298,7 +376,10 @@ impl DockHost for EguiDockHost {
                     DockRegion::Left   => wr.left()   <= sr.left()   + 48.0,
                     DockRegion::Bottom => wr.bottom() >= sr.bottom() - 48.0,
                 };
-                *state = if released && near_edge {
+                // The command bar (grip_left) is a FREE window (§3): it never
+                // auto-docks on release — docking is explicit (the grip flyout's
+                // "Dock"). Other panels still snap-dock near their edge.
+                *state = if released && near_edge && !cfg.grip_left {
                     DockState::Docked(cfg.dock_region)
                 } else {
                     DockState::Floating(np)
