@@ -300,6 +300,24 @@ Legend: 🔴 broken / confirmed not working · 🟡 partial / needs follow-up ·
      their own shader pipelines (fixed hairline, not `half_w`) → they won't reflect
      lineweight in GPU mode until the shaders take a width (separate pass).
   4. **Grip spacing** → grip sits **2px** from the tray's right edge (`grip_edge`).
+- **More fixes (2026-07-15):**
+  - **Tools "Specs rail" → submenu** (`FlyMenu::SpecsRail`): **All** (whole rail) +
+    **Layers/Ltype/Color/Width bar** checkboxes. Bars read checked only when All is on
+    (`on && specs_box_shown[i]`) — All=off shows every bar unchecked. Grip menu still
+    Close+Reset; per-box right-click still closes that box.
+  - **Category-name alignment:** category row height pinned to `SPECS_TRAY_H` (30) via
+    `interact_size.y` in `menu::bar` (always, not just when the rail's up), so the
+    File/Edit/… text vertically centres — aligned with the rail box text, and centred
+    (not top-stuck) even when the rail is hidden.
+  - **Pen-width / thick-line corners:** wide separate `Line` dobjects can't miter per
+    segment (butt=gap, round=rounded, square=overshoot — each tried + rejected). Root
+    cause: a polyline is ONE `Shape::line` egui-miters; separate lines are separate
+    paths. Fix = `paint_line_corner_fills` (CPU post-pass): bevel-fill each shared
+    vertex with the convex hull (`convex_hull_px`) of the meeting wide lines' cap
+    corners (`V ± perp·half_w`), grouped per vertex+colour — bounded (no overshoot),
+    straight (no round), bridges the gap (sharp). Only wide (>2px) lines. **Owner
+    verifying**; if acute corners read as a flat bevel, extend toward a true miter apex
+    (with a limit). GPU-mode line/circle/arc lineweight still a separate shader pass.
 
 ### M2. Dialog header conformance (HEADER_STANDARD_MENTOR §4) 🔵
 - The ~25 `egui::Window` dialogs (Hatch, Block, Insert Block, DWG, raster,

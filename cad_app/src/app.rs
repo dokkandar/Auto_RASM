@@ -7343,7 +7343,7 @@ impl CadApp {
             .filter(|b| self.specs_box_shown[b.idx()]).collect();
 
         // --- tray geometry (§2/§5/§6): square, fills the category-row height ---
-        let (tray_h, box_h, gap, grip_w, pad) = (30.0_f32, 26.0_f32, 4.0_f32, 14.0_f32, 5.0_f32);
+        let (tray_h, box_h, gap, grip_w, pad) = (SPECS_TRAY_H, 26.0_f32, 4.0_f32, 14.0_f32, 5.0_f32);
         let boxes_w: f32 = order.iter().map(|b| b.width()).sum::<f32>()
             + gap * order.len().saturating_sub(1) as f32;
         let grip_edge = 2.0_f32;   // §5: grip sits 2px from the tray's right edge
@@ -11768,6 +11768,59 @@ impl CadApp {
         let mm = cad_kernel::lineweight::resolve_lineweight(
             d.style.lineweight, d.style.layer, &self.doc.layers);
         (mm / cad_kernel::lineweight::DEFAULT_LINEWEIGHT_MM * 1.6).clamp(1.0, 24.0)
+    }
+
+    /// Sharp corner fills for WIDE separate `Line` dobjects that share a vertex
+    /// (CPU path). Separate lines can't miter per-segment (butt caps notch, round
+    /// rounds, square overshoots) because each is its own path — only a connected
+    /// polyline miters. So AFTER the strokes we fill each shared vertex with a
+    /// **bevel** = the filled convex hull of the meeting lines' cap corners
+    /// (`V ± perp·half_w`): bounded by the half-width (no overshoot), straight-edged
+    /// (no rounding), and it bridges the butt-cap gap → clean sharp corners like a
+    /// polyline. Grouped per vertex + resolved colour; only wide lines participate.
+    fn paint_line_corner_fills(&self, painter: &egui::Painter, rect: egui::Rect) {
+        use std::collections::HashMap;
+        // Quantize a world point to ~1/16 unit so shared endpoints bucket together.
+        let q = |p: Vec2| ((p.x * 16.0).round() as i64, (p.y * 16.0).round() as i64);
+        // vertex → (screen pos, perpendicular half-width offset, packed colour)
+        let mut map: HashMap<(i64, i64), Vec<(egui::Pos2, egui::Vec2, [u8; 4])>> = HashMap::new();
+        for e in &self.doc.dobjects {
+            if !e.style.visible || !self.doc.layers.renders(e.style.layer) { continue; }
+            let Geom::Line(l) = &e.geom else { continue; };
+            let w = self.lineweight_px(e);
+            if w <= 2.0 { continue; }               // thin lines don't notch
+            let a_s = self.w2s(l.a, rect);
+            let b_s = self.w2s(l.b, rect);
+            let dir = b_s - a_s;
+            let len = dir.length();
+            if len < 1e-3 { continue; }
+            let u = dir / len;
+            let perp = egui::vec2(-u.y, u.x) * (w * 0.5);
+            let (r, g, b) = resolve_color(e.style.color, e.style.layer,
+                &self.doc.layers, &self.doc.truecolors);
+            let col = [r, g, b, 255];
+            map.entry(q(l.a)).or_default().push((a_s, perp, col));
+            map.entry(q(l.b)).or_default().push((b_s, perp, col));
+        }
+        for ends in map.values() {
+            if ends.len() < 2 { continue; }
+            // Group cap corners by colour; fill each colour with ≥2 lines.
+            let mut by_col: HashMap<[u8; 4], Vec<egui::Pos2>> = HashMap::new();
+            for &(s, perp, col) in ends {
+                let v = by_col.entry(col).or_default();
+                v.push(s + perp);
+                v.push(s - perp);
+            }
+            for (col, pts) in by_col {
+                if pts.len() < 4 { continue; }      // needs ≥2 lines of this colour
+                let hull = convex_hull_px(&pts);
+                if hull.len() >= 3 {
+                    painter.add(egui::Shape::convex_polygon(hull,
+                        egui::Color32::from_rgba_unmultiplied(col[0], col[1], col[2], col[3]),
+                        egui::Stroke::NONE));
+                }
+            }
+        }
     }
 
     fn render_props_general(&mut self, ui: &mut egui::Ui, targets: &[usize], query: &str) {
@@ -20155,6 +20208,7 @@ enum FlyMenu {
     DimStylePick,     // Styles → current dim-style picker
     WallStylePick,    // Styles → current wall-style picker
     Debug,            // Tools → Debug tools
+    SpecsRail,        // Tools → Specs rail (whole rail + per-bar show/hide)
 }
 
 /// One open flyout in the stack (`menu_flyouts`): which menu + the row rect it hangs
@@ -20238,6 +20292,8 @@ enum FlyAct {
     IntersectArm,
     IntersectClear,
     ClearAll,
+    SpecsRailAll,        // toggle the whole Specs rail (specs_rail_open)
+    SpecsBox(usize),     // toggle one Specs-rail bar (specs_box_shown[idx])
 }
 
 /// A `&mut self` bool a flyout toggle flips (Tools→Debug), named so `FlyAct` stays
@@ -20615,6 +20671,19 @@ impl CadApp {
                     FlyItem::act(FlyIcon::None, "Clear all dobjects (DESTRUCTIVE)", FlyAct::ClearAll),
                 ]
             }
+            FlyMenu::SpecsRail => {
+                // Bars read as checked only when the whole rail is on ("All") AND that
+                // bar is shown — so All=off shows every bar unchecked.
+                let on = self.specs_rail_open;
+                vec![
+                    FlyItem::toggle("All", on, FlyAct::SpecsRailAll),
+                    FlyItem::Divider,
+                    FlyItem::toggle("Layers bar", on && self.specs_box_shown[0], FlyAct::SpecsBox(0)),
+                    FlyItem::toggle("Ltype Bar",  on && self.specs_box_shown[1], FlyAct::SpecsBox(1)),
+                    FlyItem::toggle("Color Bar",  on && self.specs_box_shown[2], FlyAct::SpecsBox(2)),
+                    FlyItem::toggle("Width bar",  on && self.specs_box_shown[3], FlyAct::SpecsBox(3)),
+                ]
+            }
         }
     }
 
@@ -20661,6 +20730,8 @@ impl CadApp {
             FlyAct::IntersectArm  => self.intersect_pending_click = !self.intersect_pending_click,
             FlyAct::IntersectClear=> { self.intersections.clear(); self.last_intersect_label.clear(); }
             FlyAct::ClearAll      => { self.clear_all(); self.history.push("  cleared".into()); }
+            FlyAct::SpecsRailAll  => self.specs_rail_open = !self.specs_rail_open,
+            FlyAct::SpecsBox(i)   => if i < 4 { self.specs_box_shown[i] = !self.specs_box_shown[i]; },
         }
     }
 
@@ -20831,6 +20902,11 @@ fn draw_draw_glyph(
 /// can move it. The rail tag stops a Draw icon from dropping onto Modify.
 #[derive(Clone, Copy)]
 struct RailDnd { is_draw: bool, pos: usize }
+
+/// Specs-rail tray height = the category-row height. Shared so the menu-bar category
+/// buttons can be sized to match (their text then vertically centres, aligning with
+/// the rail box text) — SPEC_RAIL §1/§2.
+const SPECS_TRAY_H: f32 = 30.0;
 
 /// SPECS RAIL (SPEC_RAIL_MENTOR) — the four current-spec boxes in the menu bar,
 /// after Help. Order is reorderable (`specs_box_order`); each can be hidden
@@ -22667,6 +22743,11 @@ impl eframe::App for CadApp {
                         egui::Stroke::new(1.0, crate::theme::color::BORDER));
                     // --- line 2: fixed menu categories ---
                     egui::menu::bar(ui, |ui| {
+                // Category row height = the rail height (whether or not the rail is
+                // shown), so the category button text vertically CENTRES in the row —
+                // aligned with the rail box text, and centred (not top-stuck against
+                // the separation line) even when the rail is hidden. SPEC_RAIL §1.
+                ui.spacing_mut().interact_size.y = SPECS_TRAY_H;
                 // Phase 6b: one read-only Ctx snapshot per frame; the registry-
                 // driven Draw/Modify items filter/grey against it (all-default now).
                 let cmd_ctx = self.build_ctx();
@@ -23007,7 +23088,7 @@ impl eframe::App for CadApp {
                         ("Inspector", RowT::Plain), ("DObjects list", RowT::Plain),
                         ("Command rails", RowT::Plain),
                         ("Draw rail (left)", RowT::Plain), ("Modify rail (left)", RowT::Plain),
-                        ("Specs rail", RowT::Plain),
+                        ("Specs rail", RowT::Arrow),
                         ("Snap window", RowT::Plain), ("Toggle Grips", RowT::Plain),
                         ("Session Recorder", RowT::Plain),
                         ("Inquiry", RowT::Plain),
@@ -23050,7 +23131,9 @@ impl eframe::App for CadApp {
                     menu_heading_row(ui, w, "Command rails");
                     check_row!("Draw rail (left)", self.draw_rail_open);
                     check_row!("Modify rail (left)", self.modify_rail_open);
-                    check_row!("Specs rail", self.specs_rail_open);
+                    // Specs rail ▸ — submenu: All (whole rail) + per-bar show/hide (§9 flyout).
+                    let (_srb, sra, srrect) = paint_menu_row(ui, w, arrow_x, MenuIcon::None, "Specs rail", nc, RowT::Arrow);
+                    if sra { self.open_flyout(FlyMenu::SpecsRail, srrect); }
                     menu_divider(ui, w);
                     check_row!("Snap window", self.snap_window_open);
                     if paint_menu_row(ui, w, arrow_x, MenuIcon::None, "Toggle Grips", nc, RowT::Plain).0 {
@@ -25841,6 +25924,9 @@ impl eframe::App for CadApp {
                         paint_dobject_with_style(&painter, rect, self, e, color);
                         drawn += 1;
                     }
+                    // Sharp corners for chains of WIDE separate Lines (bevel-fill the
+                    // shared vertices, since separate lines can't miter per-segment).
+                    self.paint_line_corner_fills(&painter, rect);
                 }
                 RenderMode::Gpu => {
                     // GPU path. Pipelines: CIRCLE / ARC / ELLIPSE (analytic ring
@@ -28727,6 +28813,36 @@ fn graphical_linetype_combo(
             }
         });
     picked
+}
+
+/// Convex hull (Andrew's monotone chain) of SCREEN points, CCW — used by
+/// `paint_line_corner_fills` to bevel-fill a shared line vertex.
+fn convex_hull_px(pts: &[egui::Pos2]) -> Vec<egui::Pos2> {
+    let mut p: Vec<egui::Pos2> = pts.to_vec();
+    p.sort_by(|a, b| a.x.partial_cmp(&b.x).unwrap_or(std::cmp::Ordering::Equal)
+        .then(a.y.partial_cmp(&b.y).unwrap_or(std::cmp::Ordering::Equal)));
+    p.dedup_by(|a, b| (a.x - b.x).abs() < 1e-3 && (a.y - b.y).abs() < 1e-3);
+    if p.len() < 3 { return p; }
+    let cross = |o: egui::Pos2, a: egui::Pos2, b: egui::Pos2|
+        (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x);
+    let mut lower: Vec<egui::Pos2> = Vec::new();
+    for &pt in &p {
+        while lower.len() >= 2 && cross(lower[lower.len() - 2], lower[lower.len() - 1], pt) <= 0.0 {
+            lower.pop();
+        }
+        lower.push(pt);
+    }
+    let mut upper: Vec<egui::Pos2> = Vec::new();
+    for &pt in p.iter().rev() {
+        while upper.len() >= 2 && cross(upper[upper.len() - 2], upper[upper.len() - 1], pt) <= 0.0 {
+            upper.pop();
+        }
+        upper.push(pt);
+    }
+    lower.pop();
+    upper.pop();
+    lower.extend(upper);
+    lower
 }
 
 fn paint_dobject_with_style(
