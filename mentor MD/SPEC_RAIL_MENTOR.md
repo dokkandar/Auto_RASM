@@ -137,10 +137,13 @@ click-toggle:
 
 ## 5. Grip & close behaviour
 
-- **Grip:** at the **far right of the tray**, **part of the tray** (same fill), full tray
-  height. **5 horizontal lines, each 3px wide × 1px tall, 1px vertical gap** (stack ≈ 9px,
-  centered), **darker tone** (chrome `#223040` on the `#34414B` tray). The grip sits
-  **2px from the tray's right edge** (not floating in a wide gap).
+- **Grip (shared with the canvas rails):** at the **far right of the tray**, **part of the
+  tray** (same fill), full tray height. **5 horizontal lines, each 5px wide × 1.5px tall,
+  1.5px vertical gap** (stack ≈ 13.5px, centered), **dark tone `#1A2430`** (surface-1, on
+  the `#34414B` tray — a step darker than the old `#223040`). The grip sits **`grip_edge` =
+  5px from the tray's right edge**. *(Updated
+  2026-07-14 — the earlier 3×1/2px read too tiny; this is now the one shared grip for the
+  Specs rail and all canvas rails.)*
 - **Right-click the grip → a 2-item menu ONLY:**
   - **"Close specs rail"** → closes the **entire rail** (reopen via the Tools toggle).
   - **"Reset"** → restores the **default display of all 4 bars** (brings back any

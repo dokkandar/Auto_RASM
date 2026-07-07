@@ -23,6 +23,33 @@ Last updated: 2026-07-01
 
 All three share the "content drives the panel size" root cause — fix as one pass.
 
+## ✅ Canvas rails — Zoom rail (CANVAS_RAIL_MENTOR, 2026-07-16, app-layer)
+First floating→docked icon-rail over the canvas. All in `cad_app/src/app.rs`
+(+ `settings.rs` for the `ZmRail` open flag).
+- **Top dock (§1):** reserved `TopBottomPanel::top("canvas_rails")`, added AFTER the
+  left rails + Inspector so it spans only the centre column and pushes the canvas
+  down — the horizontal analog of the left Draw rail. Height = EXACTLY `SPECS_TRAY_H`
+  (no padded band), flush-left (zero inner margin), band filled with the canvas
+  colour `rgb(18,22,28)`.
+- **Rails model:** `enum CanvasRail { Zoom }` + `canvas_rail_order: Vec<CanvasRail>`;
+  open rails render side-by-side left→right; whole-rail **drag-reorder** wired
+  (`CanvasRailDnd`) — only visible with 2+ rails.
+- **Border + shadow:** 1px `#46525E` border; drop shadow on **bottom + right** (the
+  canvas-facing edges) painted on a **Middle-order layer** so it falls into the
+  canvas below the rail-height strip.
+- **Icons (§2/§6):** 5 thin monochrome glyphs (Extents/Window/Previous/Selected/
+  Reset) at a shared `RAIL_ICON_STROKE = 0.75`, tone `#C2CAD2`, hover tint. Wired to
+  EXISTING entry points only: `zoom_extents()`, `zoom_start("w")`, `zoom_previous()`,
+  `zoom_start("o")`, and the View-menu Reset View action. Click runs; right-click
+  icon → Close (that icon); right-click grip → Close Zoom rail / Reset.
+- **Unified grip (§5):** one `paint_rail_grip` used by BOTH the Specs rail and the
+  canvas rails — five **5×1.5px** lines, 1.5px gap, **`#1A2430`** (surface-1), **5px**
+  inset. (Replaced the Specs rail's old 3×1/2px `#223040` grip.)
+- **Tools toggle (§4):** "Zoom rail" cyan-check row, persisted to `env.ZmRail`.
+- **Follow-ups:** owner to eyeball icon-stroke crispness (bump 0.75→≤1.0 if soft) +
+  shadow strength; per-icon-close set + rail order are session-only (open flag
+  persists); order persistence + a 2nd rail land when another rail exists.
+
 ## ✅ DIM + draw command-flow fixes (2026-07-15, app-layer, all in `cad_app/src/app.rs`)
 - **`dim` keeps running** — after committing a dimension it loops back to
   first-point (`WaitingForP1`, tool stays `Tool::Dim`) instead of exiting; Esc

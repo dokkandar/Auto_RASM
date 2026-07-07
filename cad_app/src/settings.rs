@@ -190,6 +190,15 @@ pub struct UserEnv {
     pub XrLdMd: u8,
     /// Path for temporary xref copies (empty → system temp dir).
     pub XrTmpP: String,
+
+    // ---- canvas rails (floating icon-rails, CANVAS_RAIL_MENTOR) ----
+    /// Zoom rail visible (Tools → "Zoom rail"). The first floating
+    /// icon-rail over the canvas.
+    pub ZmRail: bool,
+    /// Remembered Zoom-rail screen position (logical px). `-1` on either
+    /// axis = "unset" → fall back to the default canvas anchor.
+    pub ZmRlX: f32,
+    pub ZmRlY: f32,
 }
 
 impl Default for UserEnv {
@@ -235,6 +244,9 @@ impl Default for UserEnv {
             LodAnc: 0,
             XrLdMd: 2,
             XrTmpP: String::new(),
+            ZmRail: true,        // first rail — default on so it's visible
+            ZmRlX: -1.0,         // unset → default anchor
+            ZmRlY: -1.0,
         }
     }
 }
@@ -319,6 +331,10 @@ impl UserEnv {
         push_u8(&mut s, "LodAnc", self.LodAnc);
         push_u8(&mut s, "XrLdMd", self.XrLdMd);
         push_str(&mut s, "XrTmpP", &self.XrTmpP);
+        let push_f32 = |s: &mut String, k: &str, v: f32| s.push_str(&format!("{} = {}\n", k, v));
+        push_bool(&mut s, "ZmRail", self.ZmRail);
+        push_f32(&mut s, "ZmRlX", self.ZmRlX);
+        push_f32(&mut s, "ZmRlY", self.ZmRlY);
         fs::write(&path, s)
     }
 
@@ -383,6 +399,9 @@ impl UserEnv {
             "LodAnc" => if let Ok(v) = val.parse() { self.LodAnc = v; }
             "XrLdMd" => if let Ok(v) = val.parse() { self.XrLdMd = v; }
             "XrTmpP" => self.XrTmpP = val.to_string(),
+            "ZmRail" => if let Some(v) = parse_bool(val) { self.ZmRail = v; }
+            "ZmRlX"  => if let Ok(v) = val.parse() { self.ZmRlX = v; }
+            "ZmRlY"  => if let Ok(v) = val.parse() { self.ZmRlY = v; }
             _ => {}     // unknown — forward-compatible
         }
     }
