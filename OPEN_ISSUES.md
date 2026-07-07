@@ -23,6 +23,29 @@ Last updated: 2026-07-01
 
 All three share the "content drives the panel size" root cause — fix as one pass.
 
+## ✅ DIM + draw command-flow fixes (2026-07-15, app-layer, all in `cad_app/src/app.rs`)
+- **`dim` keeps running** — after committing a dimension it loops back to
+  first-point (`WaitingForP1`, tool stays `Tool::Dim`) instead of exiting; Esc
+  exits. (`place_dim_point` commit arm.)
+- **`dim` subcommands now work** — type `horizontal`/`vertical`/`aligned`/
+  `radius`/`diameter` (or `h`/`v`/`a`/`r`/`d`, plus `auto`) to force the next
+  dim's TYPE. New `DimForce` enum + `dim_force` field, honoured in
+  `place_dim_point` (`WaitingForP1`/`WaitingForP2`). Intercepted at the TOP of
+  `run_command` (pre-parser) — the OLD post-parser flip was dead because the cmd
+  line does `mem::take(self.cmd)` on submit, so `self.cmd` was already empty.
+  Sticky across the loop; reset to `Auto` on a fresh `dim`.
+- **Esc = exit for pline/spline** — a single Esc now exits the command (commits
+  the drawn run via `commit_active_draw`, matching LINE + Enter), instead of
+  popping ONE vertex per press. (Owner rule: inside a command Esc = exit.)
+  Note: Esc no longer removes just the last vertex — add a separate `U`/Backspace
+  handler later if per-vertex undo mid-draw is wanted.
+- **Radius/diameter no doubled leader** — `dim_render_geometry` drew TWO leader
+  segments (`center→on_circle` AND `on_circle→leader_end`); the 2nd tracked the
+  cursor and overlapped the radius line as a doubled "dragging line". Removed it —
+  `leader_end` now positions the TEXT only. (If text is dragged outside the
+  circle it floats with no connector; add an AutoCAD leader-shoulder later if
+  wanted.)
+
 ## ▶ RESUME HERE (next session)
 UI redesign of the top bar is in progress and looking good. Done so far: two-line
 top bar (customizable Quick Access row + menu categories), tall logo column with

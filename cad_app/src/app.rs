@@ -1515,6 +1515,11 @@ pub struct CadApp {
     /// Smart-dim drafting state. Drives the 2/3-click flow for the
     /// `dim` command; sub-kind auto-decided at the first click.
     dim_draft:      DimDraftState,
+    /// Dimension-type override for the running `dim` command. `Auto` =
+    /// click-decides (historic); a typed keyword (horizontal/vertical/
+    /// aligned/radius/diameter) forces the next dim's type. Sticky across
+    /// the looping command; reset to `Auto` when `dim` (re)starts.
+    dim_force:      DimForce,
     /// When `text "Hello"` is run inline, the string is captured here so
     /// the next click commits Text without re-prompting for the body.
     pending_text:   Option<String>,
@@ -2282,6 +2287,50 @@ pub enum DimDraftKind {
     Diameter { center: Vec2, on_circle: Vec2 },
 }
 
+/// Dimension-TYPE override for the running `dim` command (AutoCAD DIM
+/// sub-options). `Auto` = the historic behaviour: the kind is decided by
+/// what the first click hits (circle/arc → radius, else aligned). Typing a
+/// keyword while `dim` is active forces the next dimension's type instead;
+/// the choice is sticky across the looping command until changed or Esc.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum DimForce { Auto, Horizontal, Vertical, Aligned, Radius, Diameter }
+
+impl DimForce {
+    /// Parse a typed dim sub-command keyword (short or long form).
+    /// Returns `None` when the token isn't a dim mode keyword so the
+    /// caller falls through to the normal parser.
+    fn from_keyword(t: &str) -> Option<DimForce> {
+        match t.trim().to_ascii_lowercase().as_str() {
+            "auto"                      => Some(DimForce::Auto),
+            "h" | "hor" | "horizontal"  => Some(DimForce::Horizontal),
+            "v" | "ver" | "vertical"    => Some(DimForce::Vertical),
+            "a" | "ali" | "aligned"     => Some(DimForce::Aligned),
+            "r" | "rad" | "radius"      => Some(DimForce::Radius),
+            "d" | "dia" | "diameter"    => Some(DimForce::Diameter),
+            _ => None,
+        }
+    }
+    fn label(self) -> &'static str {
+        match self {
+            DimForce::Auto       => "auto",
+            DimForce::Horizontal => "horizontal",
+            DimForce::Vertical   => "vertical",
+            DimForce::Aligned    => "aligned",
+            DimForce::Radius     => "radius",
+            DimForce::Diameter   => "diameter",
+        }
+    }
+    /// The LinearOrtho this force implies for a two-point linear dim
+    /// (`Aligned`/`Auto`/circle modes fall back to Aligned).
+    fn ortho(self) -> cad_kernel::LinearOrtho {
+        match self {
+            DimForce::Horizontal => cad_kernel::LinearOrtho::Horizontal,
+            DimForce::Vertical   => cad_kernel::LinearOrtho::Vertical,
+            _                    => cad_kernel::LinearOrtho::Aligned,
+        }
+    }
+}
+
 /// Captured-at-release scratch data used by the canvas update block to
 /// emit a single `GestureClassification` event AFTER the click handlers
 /// have had their chance to mutate selection/state. Promoted to the
@@ -2863,6 +2912,7 @@ impl Default for CadApp {
             draft_preview:  true,
             text_draft:     TextDraftState::Off,
             dim_draft:      DimDraftState::Off,
+            dim_force:      DimForce::Auto,
             pending_text:   None,
             text_waiting_height: false,
             wall_waiting_thickness: false,
@@ -3241,6 +3291,51 @@ impl CadApp {
                 }
             }
             return;
+        }
+
+        // ---- Dim sub-command: force the next dimension's TYPE ------------
+        // While the `dim` command is running, a typed keyword sets the
+        // dimension type instead of letting the first click decide:
+        //   horizontal/vertical/aligned/radius/diameter  (or h/v/a/r/d),
+        //   and `auto` to restore click-decides.
+        // Intercepted HERE — before the parser — because the cmd line does
+        // `mem::take(self.cmd)` on submit, so a later key-handler never sees
+        // the text (that's why the old post-parser flip was unreliable).
+        if self.tool == Tool::Dim {
+            if let Some(force) = DimForce::from_keyword(trimmed) {
+                self.dim_force = force;
+                // If we're already sitting on a picked circle/arc, flip the
+                // live draft to Radius/Diameter so the ghost updates at once.
+                if let DimDraftState::WaitingForDimLinePos { kind } = self.dim_draft.clone() {
+                    let flipped = match (&kind, force) {
+                        (DimDraftKind::Radius { center, on_circle }, DimForce::Diameter)
+                        | (DimDraftKind::Diameter { center, on_circle }, DimForce::Diameter) =>
+                            Some(DimDraftKind::Diameter { center: *center, on_circle: *on_circle }),
+                        (DimDraftKind::Radius { center, on_circle }, DimForce::Radius)
+                        | (DimDraftKind::Diameter { center, on_circle }, DimForce::Radius) =>
+                            Some(DimDraftKind::Radius { center: *center, on_circle: *on_circle }),
+                        _ => None,
+                    };
+                    if let Some(k) = flipped {
+                        self.dim_draft = DimDraftState::WaitingForDimLinePos { kind: k };
+                    }
+                }
+                self.history.push(format!("  dim: mode → {}", force.label()));
+                // Only rewrite the first-point prompt when we're waiting for
+                // the first click; leave mid-draft prompts alone.
+                if matches!(self.dim_draft, DimDraftState::WaitingForP1 | DimDraftState::Off) {
+                    self.set_prompt(match force {
+                        DimForce::Radius | DimForce::Diameter =>
+                            format!("dim [{}]: click a circle or arc  [Esc exits]", force.label()),
+                        DimForce::Horizontal | DimForce::Vertical | DimForce::Aligned =>
+                            format!("dim [{}]: click first point  [Esc exits]", force.label()),
+                        DimForce::Auto =>
+                            "dim: click first point (or a circle/arc for radius/diameter)  [Esc exits]"
+                            .to_string(),
+                    });
+                }
+                return;
+            }
         }
 
         // ---- Command-internal UNDO ("U" keyword) -------------------------
@@ -4834,8 +4929,9 @@ impl CadApp {
                 self.tool = Tool::Dim;
                 self.pending.clear();
                 self.dim_draft = DimDraftState::WaitingForP1;
+                self.dim_force = DimForce::Auto;   // fresh command → click-decides
                 self.set_prompt(
-                    "dim: click first point (or click a circle/arc for radius/diameter)  [Esc cancels]"
+                    "dim: click first point, or a circle/arc  (type hor/ver/ali/rad/dia to set type)  [Esc exits]"
                     .to_string());
             }
             Ok(Command::DimStyle(name_opt)) => {
@@ -17634,7 +17730,7 @@ impl CadApp {
     /// sits closer to the chord-perp than to either axis. v1: just
     /// always use Aligned and let the user re-pick via grips later.
     fn handle_dim_click(&mut self, click: Vec2) {
-        use cad_kernel::{Dim, DimKind, LinearOrtho};
+        use cad_kernel::{Dim, DimKind};
         let tol = (self.env.PkBxSz.max(8) as f64) / (self.scale as f64).max(1e-6);
         match self.dim_draft.clone() {
             DimDraftState::Off => {
@@ -17643,10 +17739,8 @@ impl CadApp {
                 self.tool = Tool::None;
             }
             DimDraftState::WaitingForP1 => {
-                // Check the click against existing dobjects. If it
-                // hits a Circle or Arc, jump straight to Radius
-                // drafting; otherwise treat the click as P1 of a
-                // linear dim.
+                // Check the click against existing dobjects: does it hit a
+                // Circle or Arc? (center, point-on-circle) if so.
                 let hit_circ = self.nearest_entity_under(click, tol)
                     .and_then(|i| self.doc.dobjects.get(i))
                     .and_then(|d| match &d.geom {
@@ -17656,27 +17750,58 @@ impl CadApp {
                             a.center + (click - a.center).normalized() * a.radius)),
                         _ => None,
                     });
-                if let Some((center, on_circle)) = hit_circ {
-                    self.dim_draft = DimDraftState::WaitingForDimLinePos {
-                        kind: DimDraftKind::Radius { center, on_circle },
-                    };
-                    self.set_prompt(
-                        "dim: click leader position  (D toggles to Diameter, Esc cancels)"
-                        .to_string());
-                } else {
-                    self.dim_draft = DimDraftState::WaitingForP2 { p1: click };
-                    self.set_prompt(
-                        "dim: click second point  [Esc cancels]".to_string());
+                match self.dim_force {
+                    // Forced radius/diameter: the first click MUST land on a
+                    // circle or arc; an empty click just re-prompts.
+                    DimForce::Radius | DimForce::Diameter => {
+                        if let Some((center, on_circle)) = hit_circ {
+                            let kind = if self.dim_force == DimForce::Diameter {
+                                DimDraftKind::Diameter { center, on_circle }
+                            } else {
+                                DimDraftKind::Radius { center, on_circle }
+                            };
+                            self.dim_draft = DimDraftState::WaitingForDimLinePos { kind };
+                            self.set_prompt(
+                                "dim: click leader position  [Esc exits]".to_string());
+                        } else {
+                            self.history.push(format!(
+                                "  ! dim [{}]: click a circle or arc", self.dim_force.label()));
+                        }
+                    }
+                    // Forced linear (horizontal / vertical / aligned): the
+                    // click is P1 — ignore circles so the user gets a linear.
+                    DimForce::Horizontal | DimForce::Vertical | DimForce::Aligned => {
+                        self.dim_draft = DimDraftState::WaitingForP2 { p1: click };
+                        self.set_prompt(
+                            "dim: click second point  [Esc exits]".to_string());
+                    }
+                    // Auto (historic): circle/arc → radius; otherwise linear P1.
+                    DimForce::Auto => {
+                        if let Some((center, on_circle)) = hit_circ {
+                            self.dim_draft = DimDraftState::WaitingForDimLinePos {
+                                kind: DimDraftKind::Radius { center, on_circle },
+                            };
+                            self.set_prompt(
+                                "dim: click leader position  (type D for Diameter, Esc exits)"
+                                .to_string());
+                        } else {
+                            self.dim_draft = DimDraftState::WaitingForP2 { p1: click };
+                            self.set_prompt(
+                                "dim: click second point  [Esc exits]".to_string());
+                        }
+                    }
                 }
             }
             DimDraftState::WaitingForP2 { p1 } => {
+                // Ortho comes from the forced mode (horizontal/vertical), else
+                // Aligned (the historic default and the Auto/aligned choice).
                 self.dim_draft = DimDraftState::WaitingForDimLinePos {
                     kind: DimDraftKind::Linear {
-                        p1, p2: click, ortho: LinearOrtho::Aligned,
+                        p1, p2: click, ortho: self.dim_force.ortho(),
                     },
                 };
                 self.set_prompt(
-                    "dim: click dim line position  [Esc cancels]".to_string());
+                    "dim: click dim line position  [Esc exits]".to_string());
             }
             DimDraftState::WaitingForDimLinePos { kind } => {
                 let dim_kind = match kind {
@@ -17697,9 +17822,15 @@ impl CadApp {
                         text_override: None,
                     }),
                     "canvas");
-                self.dim_draft = DimDraftState::Off;
-                self.tool = Tool::None;
-                self.clear_prompt();
+                // Keep the dim command running (like AutoCAD's DIM): after
+                // committing one dimension, return to the first-point state
+                // so the user can place another — or switch sub-kind (D/R)
+                // mid-flow — without re-invoking `dim`. Esc exits the command.
+                self.dim_draft = DimDraftState::WaitingForP1;
+                // self.tool stays Tool::Dim
+                self.set_prompt(
+                    "dim: click first point (or click a circle/arc for radius/diameter)  [Esc exits]"
+                    .to_string());
             }
         }
     }
@@ -22066,35 +22197,17 @@ impl eframe::App for CadApp {
 
         // global Esc: cancel any in-progress draw or pick / intersect / select mode
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-            // PLINE/SPLINE: Esc removes ONLY the last placed vertex (the last
-            // segment), never the whole run. Whatever is already drawn stays
-            // live and commits when the command ends/interrupts (see
-            // `commit_active_draw`). Esc leaves the tool only once no vertices
-            // remain. This is the one gesture that does NOT commit.
-            if matches!(self.tool, Tool::Polyline | Tool::Spline)
-                && !self.pending.is_empty()
-            {
-                self.pending.pop();
-                if self.tool == Tool::Polyline {
-                    self.pending_bulges.pop();
-                    if !self.pending_widths.is_empty() { self.pending_widths.pop(); }
-                    self.pline_arc_sub = PlineArcSub::Normal;
-                    self.pline_dir_override = None;
-                }
-                if self.pending.is_empty() {
-                    self.pline_mode = PlineMode::Line;
-                    self.pline_width_cap = PlineWidthCap::None;
-                    self.tool = Tool::None;
-                    self.clear_prompt();
-                    self.history.push("  draw ended (no vertices left)".into());
-                } else if self.tool == Tool::Polyline {
-                    self.update_pline_prompt();
-                    self.history.push("  ⎌ removed last vertex".into());
-                } else {
-                    self.set_prompt(current_hint(self.tool, self.arc_method, self.pending.len()));
-                    self.history.push("  ⎌ removed last control point".into());
-                }
-                return;
+            // PLINE/SPLINE: Esc EXITS the command in a SINGLE press (owner rule:
+            // "inside a command, Esc = exit the command"). Whatever is already
+            // drawn (>=2 pline / >=3 spline vertices) is committed as an open
+            // dobject first — the same commit used by Enter/interrupt
+            // (`commit_active_draw`) — so the drawn work is kept, matching the
+            // LINE tool's "Esc ends the chain + exits". Then it falls through to
+            // the normal cancel path below (clears pending, tool → None).
+            // (Previously Esc popped one vertex per press, so leaving an N-vertex
+            // run took N Esc presses.)
+            if matches!(self.tool, Tool::Polyline | Tool::Spline) {
+                self.commit_active_draw();
             }
             self.pending.clear();
             self.pending_bulges.clear();
@@ -22615,30 +22728,10 @@ impl eframe::App for CadApp {
             // box stays empty.
             if space_now { self.cmd.clear(); }
         }
-        // Dim sub-option: typing `D` (or `dia`/`diameter`) during a
-        // Radius draft flips the kind to Diameter (and vice versa with
-        // `R`/`rad`/`radius`). Lets the user switch sub-kind on the
-        // fly without restarting the command. Eaten before the main
-        // parser so it doesn't collide with the global `dim` keyword.
-        if self.tool == Tool::Dim && enter_now && !cmd_is_empty {
-            if let DimDraftState::WaitingForDimLinePos { kind } = self.dim_draft.clone() {
-                let t = self.cmd.trim().to_ascii_lowercase();
-                let flip_to_dia = matches!(t.as_str(), "d" | "dia" | "diameter");
-                let flip_to_rad = matches!(t.as_str(), "r" | "rad" | "radius");
-                let new_kind = match (&kind, flip_to_dia, flip_to_rad) {
-                    (DimDraftKind::Radius { center, on_circle }, true, _) =>
-                        Some(DimDraftKind::Diameter { center: *center, on_circle: *on_circle }),
-                    (DimDraftKind::Diameter { center, on_circle }, _, true) =>
-                        Some(DimDraftKind::Radius { center: *center, on_circle: *on_circle }),
-                    _ => None,
-                };
-                if let Some(k) = new_kind {
-                    self.dim_draft = DimDraftState::WaitingForDimLinePos { kind: k };
-                    self.cmd.clear();
-                    self.history.push("  dim: kind toggled".into());
-                }
-            }
-        }
+        // (Dim sub-command switching now lives at the top of `run_command`
+        //  as a pre-parser intercept — see `DimForce::from_keyword`. The old
+        //  post-parser flip here could never fire because the cmd line does
+        //  `mem::take(self.cmd)` on submit, so `self.cmd` was already empty.)
 
         // Polyline `c`/`close` then Enter — handled separately because
         // it consumes a non-empty cmd line, so it doesn't collide with
@@ -29361,8 +29454,12 @@ fn dim_render_geometry(d: &cad_kernel::Dim, style: &cad_kernel::DimStyle) -> Dim
             g
         }
         DimKind::Radius { center, on_circle, leader_end } => {
+            // ONE radius line, centre → arc edge, arrow at the edge. The pick
+            // point (`leader_end`) only positions the TEXT — it must NOT add a
+            // second leader segment (that segment tracked the cursor and, when
+            // the text sat along the radius line, overlapped it as a doubled
+            // "dragging line").
             g.leaders.push((*center, *on_circle));
-            g.leaders.push((*on_circle, *leader_end));
             let radial = (*on_circle - *center).normalized();
             g.arrows.push((*on_circle, -radial));
             let outward = (*leader_end - *center).normalized();
@@ -29370,9 +29467,11 @@ fn dim_render_geometry(d: &cad_kernel::Dim, style: &cad_kernel::DimStyle) -> Dim
             g
         }
         DimKind::Diameter { center, on_circle, leader_end } => {
+            // ONE diameter line through the centre, arrows at both ends. As
+            // with radius, `leader_end` positions the text only — no extra
+            // leader segment to the text.
             let opp = *center * 2.0 - *on_circle;
             g.leaders.push((*on_circle, opp));
-            g.leaders.push((*on_circle, *leader_end));
             let radial = (*on_circle - *center).normalized();
             g.arrows.push((*on_circle, -radial));
             g.arrows.push((opp,         radial));
