@@ -192,13 +192,17 @@ pub struct UserEnv {
     pub XrTmpP: String,
 
     // ---- canvas rails (floating icon-rails, CANVAS_RAIL_MENTOR) ----
-    /// Zoom rail visible (Tools → "Zoom rail"). The first floating
-    /// icon-rail over the canvas.
+    /// Zoom rail visible (Tools → "Zoom rail"). The first canvas icon-rail.
     pub ZmRail: bool,
     /// Remembered Zoom-rail screen position (logical px). `-1` on either
-    /// axis = "unset" → fall back to the default canvas anchor.
+    /// axis = "unset". (Legacy — the rails now dock, position is derived.)
     pub ZmRlX: f32,
     pub ZmRlY: f32,
+    /// Dimension rail visible (Tools → "Dimension rail"). Second canvas rail.
+    pub DmRail: bool,
+    /// Canvas-rail dock order (comma-separated rail keys, e.g. "dim,zoom").
+    /// Empty → canonical default order. Reordered by dragging rails in the dock.
+    pub CnvRlO: String,
 }
 
 impl Default for UserEnv {
@@ -247,6 +251,8 @@ impl Default for UserEnv {
             ZmRail: true,        // first rail — default on so it's visible
             ZmRlX: -1.0,         // unset → default anchor
             ZmRlY: -1.0,
+            DmRail: true,        // second rail — default on so it's visible
+            CnvRlO: String::new(),   // empty → canonical default order
         }
     }
 }
@@ -335,6 +341,8 @@ impl UserEnv {
         push_bool(&mut s, "ZmRail", self.ZmRail);
         push_f32(&mut s, "ZmRlX", self.ZmRlX);
         push_f32(&mut s, "ZmRlY", self.ZmRlY);
+        push_bool(&mut s, "DmRail", self.DmRail);
+        push_str(&mut s, "CnvRlO", &self.CnvRlO);
         fs::write(&path, s)
     }
 
@@ -402,6 +410,8 @@ impl UserEnv {
             "ZmRail" => if let Some(v) = parse_bool(val) { self.ZmRail = v; }
             "ZmRlX"  => if let Ok(v) = val.parse() { self.ZmRlX = v; }
             "ZmRlY"  => if let Ok(v) = val.parse() { self.ZmRlY = v; }
+            "DmRail" => if let Some(v) = parse_bool(val) { self.DmRail = v; }
+            "CnvRlO" => self.CnvRlO = val.to_string(),
             _ => {}     // unknown — forward-compatible
         }
     }

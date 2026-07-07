@@ -176,6 +176,15 @@ rounded caps/joins, monochrome (inherits colour). Sizes **16** (inline/menu) ·
 text-disabled · destructive = danger. Two families read as one: hand-drawn CAD
 glyphs (need true geometry) + Lucide UI icons. Replace all legacy emoji glyphs.
 
+**Optical sizing — applies to EVERY icon, everywhere (menus, palette, rails, toolbar,
+Inspector, dialogs).** The size above is the **display box**; each glyph is **fitted to
+fill it uniformly** — its visual bounding box occupies the same fraction (**~85–90%**) of
+the box, **centered** — NOT dropped in at its own natural scale. **Scale compact glyphs UP
+to match spanning ones** (e.g. a Radius/Diameter circle must be as large as a linear-dim
+or Extents glyph) so every icon in a row reads **one size**. Small optical allowance:
+round glyphs may need a hair more fill than square ones to look equal. *(Added 2026-07-14;
+`CANVAS_RAIL_MENTOR.md §2` is the worked example.)*
+
 ### 5.13 Global states
 - **Loading — non-blocking.** Indeterminate spinner or determinate progress bar
   in the status bar / panel header; the canvas never blocks. See

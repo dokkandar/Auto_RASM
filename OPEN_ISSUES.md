@@ -46,9 +46,33 @@ First floating→docked icon-rail over the canvas. All in `cad_app/src/app.rs`
   canvas rails — five **5×1.5px** lines, 1.5px gap, **`#1A2430`** (surface-1), **5px**
   inset. (Replaced the Specs rail's old 3×1/2px `#223040` grip.)
 - **Tools toggle (§4):** "Zoom rail" cyan-check row, persisted to `env.ZmRail`.
-- **Follow-ups:** owner to eyeball icon-stroke crispness (bump 0.75→≤1.0 if soft) +
-  shadow strength; per-icon-close set + rail order are session-only (open flag
-  persists); order persistence + a 2nd rail land when another rail exists.
+- **Follow-ups:** owner to eyeball icon-stroke crispness (bump 0.75→≤1.0 if soft).
+
+## ✅ Dimension rail + rail polish (CANVAS_RAIL §6b/§1/§2, 2026-07-17, app-layer)
+Second canvas rail + a batch of shared-rail refinements. `cad_app/src/app.rs`
+(+ `settings.rs`: `DmRail`, `CnvRlO`).
+- **Dimension rail (§6b):** 7 flat icons, no flyouts — Dimension(auto, cyan spark),
+  Horizontal/Vertical/Aligned/Radius/Diameter, Dim Style. Wired to EXISTING entry
+  points only: type icons `run_command("dim")` then the matching keyword (the
+  DimForce intercept); Dim Style `run_command("dimstyle")`. Tools "Dimension rail"
+  toggle (`env.DmRail`).
+- **Unified `RailIcon`** enum (`Zoom(ZoomIcon)`|`Dim(DimIcon)`) so both rails share
+  the whole renderer (dock/grip/shadow/close/reset/reorder) — no per-rail fork.
+- **Flush dock (§1):** rails butt with 0 gap (`item_spacing.x=0`); the 1px `#46525E`
+  border + a per-rail RIGHT shadow are the seam separator.
+- **Shadow (§1/§2):** `paint_rail_shadow(tray, steps)` — soft ~46%→5% gradient on
+  bottom + right, Middle-order layer so it lands on the canvas. Bottom tiles
+  continuously; right on EVERY rail. Specs rail got the SAME shadow (§2) but its
+  tray is inset within the 30px row (currently 29px, 1px margin, 1-step reach) so
+  the shadow stays on the menu-bar chrome, not the dock below. (Height owner-tuned
+  27→28→29; a taller *row* is the alt if a fuller specs shadow is wanted.)
+- **Uniform icon sizing (§2):** every glyph fit to a shared `inner = r.shrink(7%)`
+  (~86%); circles use r*0.45 (~90%, round allowance). Radius/Diameter/Previous
+  enlarged to match.
+- **Drag-reorder (§1) restored:** regressed when the rail became a reserved panel
+  (icon cells ate the drag). Now icon cells + grip are `click_and_drag` drag
+  SOURCES (click still runs; drag reorders), tray is the drop TARGET; SWAP in
+  `canvas_rail_order`; order persists via `env.CnvRlO`.
 
 ## ✅ DIM + draw command-flow fixes (2026-07-15, app-layer, all in `cad_app/src/app.rs`)
 - **`dim` keeps running** — after committing a dimension it loops back to

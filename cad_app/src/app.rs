@@ -1045,6 +1045,10 @@ pub struct CadApp {
     /// `ZoomIcon::default_set()`). Position is derived from the dock, not stored.
     zoom_rail_open:      bool,
     zoom_icons:          Vec<ZoomIcon>,
+    /// Dimension rail (§6b) — open flag (persisted `env.DmRail`) + its icon
+    /// set/order (session; Reset restores `DimIcon::default_set()`).
+    dim_rail_open:       bool,
+    dim_icons:           Vec<DimIcon>,
     canvas_rail_order:   Vec<CanvasRail>,
     /// Command-bar docking state (docked region vs floating), driven by the
     /// unified dock host (see dock.rs) — the same engine the Inspector uses.
@@ -2759,7 +2763,9 @@ impl Default for CadApp {
             menubar_rect:        egui::Rect::NOTHING,
             zoom_rail_open:      env.ZmRail,
             zoom_icons:          ZoomIcon::default_set(),
-            canvas_rail_order:   vec![CanvasRail::Zoom],
+            dim_rail_open:       env.DmRail,
+            dim_icons:           DimIcon::default_set(),
+            canvas_rail_order:   canvas_rail_order_decode(&env.CnvRlO),
             specs_rail_open:     true,
             specs_box_order:     vec![SpecsBox::Layer, SpecsBox::Linetype,
                                       SpecsBox::Color, SpecsBox::Pen],
@@ -7373,6 +7379,23 @@ impl CadApp {
         }
     }
 
+    /// Dispatch a Dimension-rail icon to EXISTING app-layer entry points (§6b —
+    /// no invented commands, no frozen edits). Each type icon starts the smart
+    /// `dim` command, then applies its DimForce via the same typed-keyword path
+    /// the command line uses (`run_command` intercept). Dim Style opens the
+    /// Manager — the same `"dimstyle"` command the Formative menu runs.
+    fn run_dim_icon(&mut self, ic: DimIcon) {
+        match ic {
+            DimIcon::Auto       => { self.run_command("dim"); }   // starts in Auto
+            DimIcon::Horizontal => { self.run_command("dim"); self.run_command("horizontal"); }
+            DimIcon::Vertical   => { self.run_command("dim"); self.run_command("vertical"); }
+            DimIcon::Aligned    => { self.run_command("dim"); self.run_command("aligned"); }
+            DimIcon::Radius     => { self.run_command("dim"); self.run_command("radius"); }
+            DimIcon::Diameter   => { self.run_command("dim"); self.run_command("diameter"); }
+            DimIcon::DimStyle   => { self.run_command("dimstyle"); }
+        }
+    }
+
     /// CANVAS RAILS (CANVAS_RAIL_MENTOR §1) — icon-rails LOCKED into a reserved
     /// top dock (a `TopBottomPanel`) at the canvas top, just below the menu bar;
     /// it reserves space and pushes the canvas down. Open rails render
@@ -7384,8 +7407,8 @@ impl CadApp {
             .filter(|r| r.is_open(self)).collect();
         if open.is_empty() { return; }
 
-        let mut run:        Option<ZoomIcon>   = None;
-        let mut close_icon: Option<ZoomIcon>   = None;
+        let mut run:        Option<RailIcon>   = None;
+        let mut close_icon: Option<RailIcon>   = None;
         let mut close_rail: Option<CanvasRail> = None;
         let mut reset_rail: Option<CanvasRail> = None;
         let mut reorder:    Option<(usize, usize)> = None;
@@ -7401,35 +7424,52 @@ impl CadApp {
             .exact_height(SPECS_TRAY_H)
             .frame(egui::Frame::none().fill(canvas_bg))
             .show(ctx, |ui| {
+                // §1 flush: adjacent rails butt together with NO gap; the per-rail
+                // 1px #46525E border is the divider. Zero item spacing so the trays
+                // touch edge-to-edge.
+                ui.spacing_mut().item_spacing.x = 0.0;
                 ui.horizontal(|ui| {
-                    let last = open.len().saturating_sub(1);
                     for (slot, rail) in open.iter().copied().enumerate() {
                         self.render_canvas_rail(ui, rail, slot, &mut run, &mut close_icon,
                             &mut close_rail, &mut reset_rail, &mut reorder);
-                        if slot != last { ui.add_space(8.0); }
                     }
                 });
             });
 
         // Deferred mutations (after the closure releases the &self borrow).
-        if let Some(ic) = run        { self.run_zoom_icon(ic); }
-        if let Some(ic) = close_icon { self.zoom_icons.retain(|&z| z != ic); }
-        if let Some(CanvasRail::Zoom) = reset_rail { self.zoom_icons = ZoomIcon::default_set(); }
-        if let Some(CanvasRail::Zoom) = close_rail {
-            self.zoom_rail_open = false;
-            self.env.ZmRail = false;
-            let _ = self.env.save();
+        if let Some(ic) = run { ic.run(self); }
+        if let Some(ic) = close_icon {
+            match ic {
+                RailIcon::Zoom(z) => self.zoom_icons.retain(|&x| x != z),
+                RailIcon::Dim(d)  => self.dim_icons.retain(|&x| x != d),
+            }
         }
-        // Reorder whole rails within canvas_rail_order (§1). `open` slots →
-        // rail identities → positions in the full order.
+        match reset_rail {
+            Some(CanvasRail::Zoom)      => self.zoom_icons = ZoomIcon::default_set(),
+            Some(CanvasRail::Dimension) => self.dim_icons  = DimIcon::default_set(),
+            None => {}
+        }
+        match close_rail {
+            Some(CanvasRail::Zoom) => {
+                self.zoom_rail_open = false; self.env.ZmRail = false; let _ = self.env.save();
+            }
+            Some(CanvasRail::Dimension) => {
+                self.dim_rail_open = false; self.env.DmRail = false; let _ = self.env.save();
+            }
+            None => {}
+        }
+        // Reorder whole rails (§1): SWAP the dragged rail with its drop target in
+        // canvas_rail_order (`open` slots → rail identities → full-order indices),
+        // then persist the new order so it survives restart.
         if let Some((from, to)) = reorder {
             if let (Some(&fr), Some(&tr)) = (open.get(from), open.get(to)) {
                 if fr != tr {
-                    if let Some(fi) = self.canvas_rail_order.iter().position(|&x| x == fr) {
-                        let r = self.canvas_rail_order.remove(fi);
-                        let ti = self.canvas_rail_order.iter().position(|&x| x == tr)
-                            .unwrap_or(self.canvas_rail_order.len());
-                        self.canvas_rail_order.insert(ti, r);
+                    let fi = self.canvas_rail_order.iter().position(|&x| x == fr);
+                    let ti = self.canvas_rail_order.iter().position(|&x| x == tr);
+                    if let (Some(fi), Some(ti)) = (fi, ti) {
+                        self.canvas_rail_order.swap(fi, ti);
+                        self.env.CnvRlO = canvas_rail_order_encode(&self.canvas_rail_order);
+                        let _ = self.env.save();
                     }
                 }
             }
@@ -7443,7 +7483,7 @@ impl CadApp {
     #[allow(clippy::too_many_arguments)]
     fn render_canvas_rail(
         &mut self, ui: &mut egui::Ui, rail: CanvasRail, slot: usize,
-        run: &mut Option<ZoomIcon>, close_icon: &mut Option<ZoomIcon>,
+        run: &mut Option<RailIcon>, close_icon: &mut Option<RailIcon>,
         close_rail: &mut Option<CanvasRail>, reset_rail: &mut Option<CanvasRail>,
         reorder: &mut Option<(usize, usize)>,
     ) {
@@ -7454,7 +7494,7 @@ impl CadApp {
         let grip_edge = 5.0_f32;    // §5 shared inset
         let pad       = 5.0_f32;
         let gap       = 4.0_f32;    // last icon → grip
-        let icons: Vec<ZoomIcon> = match rail { CanvasRail::Zoom => self.zoom_icons.clone() };
+        let icons: Vec<RailIcon> = rail.icons(self);
         let n = icons.len();
         let tray_w = pad + n as f32 * icon_w + gap + grip_w + grip_edge;
 
@@ -7469,7 +7509,7 @@ impl CadApp {
         // — the panel painter clips to the exact rail height and would swallow it.
         let shadow_p = ui.ctx().layer_painter(
             egui::LayerId::new(egui::Order::Middle, egui::Id::new("canvas_rail_shadow")));
-        paint_rail_shadow(&shadow_p, tray);
+        paint_rail_shadow(&shadow_p, tray, 6);   // bottom + right on every rail (§1 seam separator)
         p.rect_filled(tray, egui::Rounding::ZERO, tc::BORDER);
         p.rect_stroke(tray, egui::Rounding::ZERO, egui::Stroke::new(1.0, RAIL_BORDER));
 
@@ -7480,16 +7520,20 @@ impl CadApp {
         for &ic in &icons {
             let cell = egui::Rect::from_min_size(
                 egui::pos2(x, tray.top()), egui::vec2(icon_w, tray_h));
-            let ir = ui.interact(cell, ui.id().with(("cr_icon", slot, ic.label())),
-                egui::Sense::click());
+            // click_and_drag: a click runs the icon; a DRAG carries the whole-rail
+            // reorder payload (the icons cover the tray, so they must be the drag
+            // surface — otherwise only the tiny padding would be draggable).
+            let ir = ui.interact(cell, ui.id().with(("cr_icon", slot, ic.key())),
+                egui::Sense::click_and_drag());
             if ir.hovered() {
                 p.rect_filled(cell.shrink(3.0), egui::Rounding::same(crate::theme::radius::SM), hover_bg);
             }
             let tone = if ir.hovered() { tc::TEXT_PRIMARY } else { icon_tone };
             let gr = egui::Rect::from_center_size(
                 egui::pos2(cell.center().x, cy), egui::vec2(20.0, 20.0));
-            paint_zoom_icon(&p, gr, ic, tone);
+            ic.paint(&p, gr, tone);
             if ir.clicked() { *run = Some(ic); }
+            ir.dnd_set_drag_payload(CanvasRailDnd { from: slot });
             let icc = ic;
             ir.context_menu(|ui| {
                 if ui.button("Close").clicked() { *close_icon = Some(icc); ui.close_menu(); }
@@ -7502,8 +7546,9 @@ impl CadApp {
         let grip = egui::Rect::from_min_size(
             egui::pos2(tray.right() - grip_edge - grip_w, tray.top()),
             egui::vec2(grip_w, tray_h));
-        let gresp = ui.interact(grip, ui.id().with(("cr_grip", slot)), egui::Sense::click());
+        let gresp = ui.interact(grip, ui.id().with(("cr_grip", slot)), egui::Sense::click_and_drag());
         paint_rail_grip(&p, tray, grip_edge, ui.ctx().pixels_per_point());
+        gresp.dnd_set_drag_payload(CanvasRailDnd { from: slot });
         let railc = rail;
         gresp.context_menu(|ui| {
             if ui.button(format!("Close {} rail", railc.label())).clicked() {
@@ -7512,7 +7557,9 @@ impl CadApp {
             if ui.button("Reset").clicked() { *reset_rail = Some(railc); ui.close_menu(); }
         });
 
-        // Drag a whole rail to reorder (§1). Payload = source slot in `open`.
+        // Drag a whole rail to reorder (§1): every surface (icons, grip, padding)
+        // is a drag SOURCE carrying this rail's slot; the tray is the drop TARGET —
+        // releasing over another rail swaps the two.
         tray_resp.dnd_set_drag_payload(CanvasRailDnd { from: slot });
         if let Some(src) = tray_resp.dnd_release_payload::<CanvasRailDnd>() {
             if src.from != slot { *reorder = Some((src.from, slot)); }
@@ -7614,14 +7661,28 @@ impl CadApp {
         let order: Vec<SpecsBox> = self.specs_box_order.iter().copied()
             .filter(|b| self.specs_box_shown[b.idx()]).collect();
 
-        // --- tray geometry (§2/§5/§6): square, fills the category-row height ---
-        let (tray_h, box_h, gap, grip_w, pad) = (SPECS_TRAY_H, 26.0_f32, 4.0_f32, 14.0_f32, 5.0_f32);
+        // --- tray geometry (§2/§5/§6): square. Inset a few px WITHIN the category
+        //     row (top near the separation line, ~7px margin below) so the drop
+        //     shadow lands on the menu-bar chrome and doesn't reach the canvas-rail
+        //     dock on the next line (§2 — trades exact-flush height to contain it). ---
+        let (tray_h, box_h, gap, grip_w, pad) = (SPECS_TRAY_H, 25.0_f32, 4.0_f32, 14.0_f32, 5.0_f32);
         let boxes_w: f32 = order.iter().map(|b| b.width()).sum::<f32>()
             + gap * order.len().saturating_sub(1) as f32;
         let grip_edge = 5.0_f32;   // §5 shared grip inset (5px from the tray's right edge)
         let tray_w = pad + boxes_w + gap + grip_w + grip_edge;
         ui.add_space(6.0);
         let (tray, _) = ui.allocate_exact_size(egui::vec2(tray_w, tray_h), egui::Sense::hover());
+        // Shorten from the bottom (top stays near the separation line) so the
+        // shadow stays inside the row: tray = 30 − 1 = 29px, leaving a 1px margin
+        // below that the 1-step shadow fills. All downstream visuals use this `tray`.
+        let tray = egui::Rect::from_min_max(tray.min, egui::pos2(tray.max.x, tray.max.y - 1.0));
+        // §2 raised: the same bottom/right drop shadow the canvas rails use, so the
+        // Specs rail lifts off the menu-bar chrome. Painted on a Middle-order layer
+        // so it falls below/right of the tray (the menu-bar painter would clip it).
+        // 1px reach = the margin below, so it doesn't reach the canvas-rail dock.
+        let specs_shadow_p = ui.ctx().layer_painter(
+            egui::LayerId::new(egui::Order::Middle, egui::Id::new("specs_rail_shadow")));
+        paint_rail_shadow(&specs_shadow_p, tray, 1);
         ui.painter().rect_filled(tray, egui::Rounding::ZERO, tc::BORDER);   // §5 square, no radius
 
         // deferred mutations (closures capture locals, not self)
@@ -21275,19 +21336,104 @@ impl ZoomIcon {
     }
 }
 
-/// A canvas icon-rail kind (CANVAS_RAIL §1). Rails lock into the top dock
-/// side-by-side in `canvas_rail_order`; each is toggled from Tools. Only the
-/// Zoom rail exists today — the enum + order machinery is here so more rails
-/// (and drag-reorder among them) drop in without rework.
+/// DIMENSION RAIL (CANVAS_RAIL_MENTOR §6b) — the second canvas rail. Seven flat
+/// icons, no flyouts. The six type icons start the smart `dim` command in the
+/// matching `DimForce` mode; `DimStyle` opens the Dim Style Manager. All wired to
+/// EXISTING app-layer entry points (no frozen edits).
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum CanvasRail { Zoom }
-impl CanvasRail {
-    fn is_open(self, app: &CadApp) -> bool {
-        match self { CanvasRail::Zoom => app.zoom_rail_open }
+enum DimIcon { Auto, Horizontal, Vertical, Aligned, Radius, Diameter, DimStyle }
+impl DimIcon {
+    fn default_set() -> Vec<DimIcon> {
+        vec![DimIcon::Auto, DimIcon::Horizontal, DimIcon::Vertical, DimIcon::Aligned,
+             DimIcon::Radius, DimIcon::Diameter, DimIcon::DimStyle]
     }
     fn label(self) -> &'static str {
-        match self { CanvasRail::Zoom => "Zoom" }
+        match self {
+            DimIcon::Auto       => "Dimension (auto)",
+            DimIcon::Horizontal => "Horizontal",
+            DimIcon::Vertical   => "Vertical",
+            DimIcon::Aligned    => "Aligned",
+            DimIcon::Radius     => "Radius",
+            DimIcon::Diameter   => "Diameter",
+            DimIcon::DimStyle   => "Dim Style",
+        }
     }
+}
+
+/// One icon on a canvas rail — the union of every rail's icon set so the shared
+/// `render_canvas_rail` can paint / label / run / close any of them uniformly.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RailIcon { Zoom(ZoomIcon), Dim(DimIcon) }
+impl RailIcon {
+    fn label(self) -> &'static str {
+        match self { RailIcon::Zoom(z) => z.label(), RailIcon::Dim(d) => d.label() }
+    }
+    /// A stable key for egui ids (label is unique per icon within a rail).
+    fn key(self) -> &'static str { self.label() }
+    fn paint(self, p: &egui::Painter, r: egui::Rect, tone: egui::Color32) {
+        match self {
+            RailIcon::Zoom(z) => paint_zoom_icon(p, r, z, tone),
+            RailIcon::Dim(d)  => paint_dim_icon(p, r, d, tone),
+        }
+    }
+    fn run(self, app: &mut CadApp) {
+        match self {
+            RailIcon::Zoom(z) => app.run_zoom_icon(z),
+            RailIcon::Dim(d)  => app.run_dim_icon(d),
+        }
+    }
+}
+
+/// A canvas icon-rail kind (CANVAS_RAIL §1). Rails lock into the top dock
+/// side-by-side in `canvas_rail_order`; each is toggled from Tools and drag-
+/// reorderable among the others.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CanvasRail { Zoom, Dimension }
+impl CanvasRail {
+    fn is_open(self, app: &CadApp) -> bool {
+        match self {
+            CanvasRail::Zoom      => app.zoom_rail_open,
+            CanvasRail::Dimension => app.dim_rail_open,
+        }
+    }
+    fn label(self) -> &'static str {
+        match self { CanvasRail::Zoom => "Zoom", CanvasRail::Dimension => "Dimension" }
+    }
+    /// Stable persistence key (env.CnvRlO order string).
+    fn key(self) -> &'static str {
+        match self { CanvasRail::Zoom => "zoom", CanvasRail::Dimension => "dim" }
+    }
+    fn from_key(s: &str) -> Option<CanvasRail> {
+        match s { "zoom" => Some(CanvasRail::Zoom), "dim" => Some(CanvasRail::Dimension), _ => None }
+    }
+    /// Every rail kind, in canonical default order.
+    fn all() -> [CanvasRail; 2] { [CanvasRail::Zoom, CanvasRail::Dimension] }
+    /// This rail's current icon list, wrapped as `RailIcon` for the shared renderer.
+    fn icons(self, app: &CadApp) -> Vec<RailIcon> {
+        match self {
+            CanvasRail::Zoom      => app.zoom_icons.iter().map(|&z| RailIcon::Zoom(z)).collect(),
+            CanvasRail::Dimension => app.dim_icons.iter().map(|&d| RailIcon::Dim(d)).collect(),
+        }
+    }
+}
+
+/// Serialize the canvas-rail order for persistence (`env.CnvRlO`), e.g. "dim,zoom".
+fn canvas_rail_order_encode(order: &[CanvasRail]) -> String {
+    order.iter().map(|r| r.key()).collect::<Vec<_>>().join(",")
+}
+/// Parse a persisted order string, back-filling any rails it omits (so a new rail
+/// kind or a stale/partial string never drops a rail).
+fn canvas_rail_order_decode(s: &str) -> Vec<CanvasRail> {
+    let mut out: Vec<CanvasRail> = Vec::new();
+    for tok in s.split(',') {
+        if let Some(r) = CanvasRail::from_key(tok.trim()) {
+            if !out.contains(&r) { out.push(r); }
+        }
+    }
+    for r in CanvasRail::all() {
+        if !out.contains(&r) { out.push(r); }
+    }
+    out
 }
 
 /// Drag payload for reordering whole canvas rails within the top dock (§1) —
@@ -21318,29 +21464,31 @@ fn paint_rail_grip(p: &egui::Painter, tray: egui::Rect, grip_edge: f32, ppp: f32
     }
 }
 
-/// Drop shadow on the BOTTOM + RIGHT edges only (CANVAS_RAIL §1) — the
-/// canvas-facing sides, so a top-docked rail reads as raised over the canvas
-/// (the top edge is flush under the menu bar, so no top shadow). Drawn as
-/// fading 1px bands hugging just outside the bottom and right edges. `p` should
-/// be a screen-clipped / Middle-layer painter so the bottom band can fall into
-/// the canvas below the (rail-height) strip.
-fn paint_rail_shadow(p: &egui::Painter, tray: egui::Rect) {
-    let steps = 5;
-    for i in 1..=steps {
-        let d = i as f32;                                   // 1..=5 px out
-        let a = ((1.0 - (i - 1) as f32 / steps as f32) * 40.0).max(5.0) as u8;
+/// Drop shadow on the BOTTOM + RIGHT edges only (CANVAS_RAIL §1 / SPEC_RAIL §2)
+/// — the canvas-facing sides, so a rail reads as raised (the top edge is flush
+/// against the chrome above, so no top shadow). A soft ~6px gradient of
+/// translucent bands stacked just outside the bottom and right edges, darkest
+/// (~46%) at the edge and fading out. `p` MUST be a screen-clipped / Middle-order
+/// painter so the bands fall onto the canvas rather than being clipped.
+fn paint_rail_shadow(p: &egui::Painter, tray: egui::Rect, steps: i32) {
+    for i in 0..steps {
+        let t = 1.0 - i as f32 / steps as f32;       // 1.0 (edge) → ~0.17 (outer)
+        let a = (118.0 * t).max(14.0) as u8;         // ~46% → ~5%
         let col = egui::Color32::from_black_alpha(a);
-        // bottom band (spans the width, reaching into the bottom-right corner)
+        let d = i as f32;
+        // bottom band — straight down; tiles flush along the whole dock.
         p.rect_filled(
             egui::Rect::from_min_max(
-                egui::pos2(tray.left() + d, tray.bottom() + d - 1.0),
-                egui::pos2(tray.right() + d, tray.bottom() + d)),
+                egui::pos2(tray.left(),  tray.bottom() + d),
+                egui::pos2(tray.right(), tray.bottom() + d + 1.0)),
             egui::Rounding::ZERO, col);
-        // right band (spans the height)
+        // right band — on EVERY rail (§1): the seam between two flush rails gets a
+        // vertical shadow (a stronger separator than the 1px border); on the
+        // outermost rail it's the dock's right edge. Reaches into the corner.
         p.rect_filled(
             egui::Rect::from_min_max(
-                egui::pos2(tray.right() + d - 1.0, tray.top() + d),
-                egui::pos2(tray.right() + d, tray.bottom() + d)),
+                egui::pos2(tray.right() + d,       tray.top() + 1.0),
+                egui::pos2(tray.right() + d + 1.0, tray.bottom() + d + 1.0)),
             egui::Rounding::ZERO, col);
     }
 }
@@ -21368,13 +21516,14 @@ fn dashed_rect(p: &egui::Painter, r: egui::Rect, st: egui::Stroke) {
     v(r.left()); v(r.right());
 }
 
-/// Paint one Zoom-rail glyph (CANVAS_RAIL §2/§6): thin ~1px monochrome line art
-/// fit to `r` (~20px). `tone` already accounts for hover.
+/// Paint one Zoom-rail glyph (CANVAS_RAIL §2/§6): thin monochrome line art. Every
+/// glyph is fit to the SAME optical box `inner` (~86% of `r`) so all rail icons
+/// read the same size; round glyphs use a slightly larger radius (§2 allowance).
 fn paint_zoom_icon(p: &egui::Painter, r: egui::Rect, ic: ZoomIcon, tone: egui::Color32) {
     let st = egui::Stroke::new(RAIL_ICON_STROKE, tone);   // §2 shared thin stroke
     let c = r.center();
+    let inner = r.shrink(r.width() * 0.07);               // ~86% uniform optical box
     let seg = |a: egui::Pos2, b: egui::Pos2| p.line_segment([a, b], st);
-    // Arrowhead at `tip` pointing along unit `dir`, wings length `s`.
     let head = |tip: egui::Pos2, dir: egui::Vec2, s: f32| {
         let nrm = egui::vec2(-dir.y, dir.x);
         p.line_segment([tip, tip - dir * s + nrm * s * 0.6], st);
@@ -21382,13 +21531,10 @@ fn paint_zoom_icon(p: &egui::Painter, r: egui::Rect, ic: ZoomIcon, tone: egui::C
     };
     match ic {
         ZoomIcon::Extents => {
-            // Four outward corner arrows (fit-to-view).
-            let m = 1.5;
-            let g = 3.0;
-            let tl = r.left_top()    + egui::vec2( m,  m);
-            let tr = r.right_top()   + egui::vec2(-m,  m);
-            let bl = r.left_bottom() + egui::vec2( m, -m);
-            let br = r.right_bottom()+ egui::vec2(-m, -m);
+            // Four outward corner arrows (fit-to-view) filling `inner`.
+            let g = inner.width() * 0.18;
+            let (tl, tr) = (inner.left_top(), inner.right_top());
+            let (bl, br) = (inner.left_bottom(), inner.right_bottom());
             let d = 0.70710677_f32;   // 1/√2
             seg(c + egui::vec2(-g, -g), tl); head(tl, egui::vec2(-d, -d), 4.0);
             seg(c + egui::vec2( g, -g), tr); head(tr, egui::vec2( d, -d), 4.0);
@@ -21396,11 +21542,11 @@ fn paint_zoom_icon(p: &egui::Painter, r: egui::Rect, ic: ZoomIcon, tone: egui::C
             seg(c + egui::vec2( g,  g), br); head(br, egui::vec2( d,  d), 4.0);
         }
         ZoomIcon::Window => {
-            dashed_rect(p, r.shrink(2.0), st);
+            dashed_rect(p, inner, st);
         }
         ZoomIcon::Previous => {
-            // Counter-clockwise back-arc + arrowhead.
-            let rad = r.width() * 0.32;
+            // Counter-clockwise back-arc + arrowhead — sized to fill `inner`.
+            let rad = r.width() * 0.42;
             let start = -0.5_f32;
             let end = start + std::f32::consts::PI * 1.55;
             let steps = 22;
@@ -21413,37 +21559,140 @@ fn paint_zoom_icon(p: &egui::Painter, r: egui::Rect, ic: ZoomIcon, tone: egui::C
             }
             let a = end;
             let tip = c + egui::vec2(a.cos() * rad, a.sin() * rad);
-            let tang = egui::vec2(-a.sin(), a.cos());   // CCW tangent
+            let tang = egui::vec2(-a.sin(), a.cos());
             head(tip, tang, 4.0);
         }
         ZoomIcon::Selected => {
-            dashed_rect(p, r.shrink(1.5), st);
-            let s = r.width() * 0.32;
+            dashed_rect(p, inner, st);
+            let s = inner.width() * 0.40;
             p.rect_filled(egui::Rect::from_center_size(c, egui::vec2(s, s)),
                 egui::Rounding::ZERO, tone);
         }
         ZoomIcon::Reset => {
-            // House / home.
-            let w = r.width() * 0.60;
-            let lx = c.x - w * 0.5;
-            let rx = c.x + w * 0.5;
-            let roof_y  = r.top() + r.height() * 0.16;
-            let eaves_y = c.y - r.height() * 0.06;
-            let base_y  = r.bottom() - r.height() * 0.14;
-            // roof
-            seg(egui::pos2(lx - 2.0, eaves_y), egui::pos2(c.x, roof_y));
-            seg(egui::pos2(rx + 2.0, eaves_y), egui::pos2(c.x, roof_y));
-            // body
+            // House / home filling `inner` (apex at top, base at bottom).
+            let bw = inner.width() * 0.34;   // body half-width
+            let ov = inner.width() * 0.16;   // roof overhang
+            let lx = c.x - bw;
+            let rx = c.x + bw;
+            let apex_y  = inner.top();
+            let eaves_y = inner.top() + inner.height() * 0.42;
+            let base_y  = inner.bottom();
+            seg(egui::pos2(lx - ov, eaves_y), egui::pos2(c.x, apex_y));
+            seg(egui::pos2(rx + ov, eaves_y), egui::pos2(c.x, apex_y));
             seg(egui::pos2(lx, eaves_y), egui::pos2(lx, base_y));
             seg(egui::pos2(rx, eaves_y), egui::pos2(rx, base_y));
             seg(egui::pos2(lx, base_y),  egui::pos2(rx, base_y));
             seg(egui::pos2(lx, eaves_y), egui::pos2(rx, eaves_y));
-            // door
-            let dw = w * 0.20;
+            let dw = bw * 0.5;
             let dtop = base_y - (base_y - eaves_y) * 0.55;
             seg(egui::pos2(c.x - dw, base_y), egui::pos2(c.x - dw, dtop));
             seg(egui::pos2(c.x + dw, base_y), egui::pos2(c.x + dw, dtop));
             seg(egui::pos2(c.x - dw, dtop),   egui::pos2(c.x + dw, dtop));
+        }
+    }
+}
+
+/// Paint one Dimension-rail glyph (CANVAS_RAIL §6b): thin monochrome line art fit
+/// to `r`. Type icons are little dimension figures (linear H/V/aligned, circle +
+/// radius/diameter arrows); `Auto` carries a small cyan spark to read as the
+/// smart/auto one; `DimStyle` adds a gear.
+fn paint_dim_icon(p: &egui::Painter, r: egui::Rect, ic: DimIcon, tone: egui::Color32) {
+    let st = egui::Stroke::new(RAIL_ICON_STROKE, tone);
+    let c = r.center();
+    let inner = r.shrink(r.width() * 0.07);   // ~86% uniform optical box (matches Zoom)
+    let seg = |a: egui::Pos2, b: egui::Pos2| p.line_segment([a, b], st);
+    let head = |tip: egui::Pos2, dir: egui::Vec2, s: f32| {
+        let nrm = egui::vec2(-dir.y, dir.x);
+        p.line_segment([tip, tip - dir * s + nrm * s * 0.6], st);
+        p.line_segment([tip, tip - dir * s - nrm * s * 0.6], st);
+    };
+    match ic {
+        DimIcon::Auto => {
+            // A full-width linear dim (lower band) + a cyan spark top-right.
+            let y = c.y + inner.height() * 0.14;
+            let lx = inner.left();
+            let rx = inner.right();
+            seg(egui::pos2(lx, inner.bottom()), egui::pos2(lx, y - inner.height() * 0.10));
+            seg(egui::pos2(rx, inner.bottom()), egui::pos2(rx, y - inner.height() * 0.10));
+            seg(egui::pos2(lx, y), egui::pos2(rx, y));
+            head(egui::pos2(lx, y), egui::vec2(-1.0, 0.0), 4.0);
+            head(egui::pos2(rx, y), egui::vec2( 1.0, 0.0), 4.0);
+            let sp = egui::pos2(inner.right() - inner.width() * 0.14, inner.top() + inner.height() * 0.14);
+            let sr = inner.width() * 0.16;
+            let sst = egui::Stroke::new(RAIL_ICON_STROKE, crate::theme::color::ACCENT);
+            p.line_segment([sp + egui::vec2(0.0, -sr), sp + egui::vec2(0.0, sr)], sst);
+            p.line_segment([sp + egui::vec2(-sr, 0.0), sp + egui::vec2(sr, 0.0)], sst);
+            let sr2 = sr * 0.5;
+            p.line_segment([sp + egui::vec2(-sr2, -sr2), sp + egui::vec2(sr2, sr2)], sst);
+            p.line_segment([sp + egui::vec2(-sr2, sr2), sp + egui::vec2(sr2, -sr2)], sst);
+        }
+        DimIcon::Horizontal => {
+            // Dim line across the centre, full-height extension lines at each end.
+            let y = c.y;
+            seg(egui::pos2(inner.left(),  inner.top()), egui::pos2(inner.left(),  inner.bottom()));
+            seg(egui::pos2(inner.right(), inner.top()), egui::pos2(inner.right(), inner.bottom()));
+            seg(egui::pos2(inner.left(), y), egui::pos2(inner.right(), y));
+            head(egui::pos2(inner.left(),  y), egui::vec2(-1.0, 0.0), 4.0);
+            head(egui::pos2(inner.right(), y), egui::vec2( 1.0, 0.0), 4.0);
+        }
+        DimIcon::Vertical => {
+            let x = c.x;
+            seg(egui::pos2(inner.left(), inner.top()),    egui::pos2(inner.right(), inner.top()));
+            seg(egui::pos2(inner.left(), inner.bottom()), egui::pos2(inner.right(), inner.bottom()));
+            seg(egui::pos2(x, inner.top()), egui::pos2(x, inner.bottom()));
+            head(egui::pos2(x, inner.top()),    egui::vec2(0.0, -1.0), 4.0);
+            head(egui::pos2(x, inner.bottom()), egui::vec2(0.0,  1.0), 4.0);
+        }
+        DimIcon::Aligned => {
+            // Diagonal dim corner→corner of `inner`, with short perpendicular ticks.
+            let a = inner.left_bottom();
+            let b = inner.right_top();
+            let dir = (b - a).normalized();
+            seg(a, b);
+            head(a, -dir, 4.0);
+            head(b,  dir, 4.0);
+            let n = egui::vec2(-dir.y, dir.x) * (inner.width() * 0.16);
+            seg(a, a - n);
+            seg(b, b - n);
+        }
+        DimIcon::Radius => {
+            // Bigger circle (§2 round allowance) + radial arrow to the edge.
+            let rad = r.width() * 0.45;
+            p.circle_stroke(c, rad, st);
+            let dir = egui::vec2(0.70710677, -0.70710677);
+            let edge = c + dir * rad;
+            seg(c, edge);
+            head(edge, dir, 4.0);
+        }
+        DimIcon::Diameter => {
+            let rad = r.width() * 0.45;
+            p.circle_stroke(c, rad, st);
+            let dir = egui::vec2(0.70710677, -0.70710677);
+            let (e1, e2) = (c + dir * rad, c - dir * rad);
+            seg(e1, e2);
+            head(e1,  dir, 4.0);
+            head(e2, -dir, 4.0);
+        }
+        DimIcon::DimStyle => {
+            // Full-width dim across the top + a gear below — together filling `inner`.
+            let y = inner.top() + inner.height() * 0.14;
+            let lx = inner.left();
+            let rx = inner.right();
+            seg(egui::pos2(lx, y + inner.height() * 0.14), egui::pos2(lx, y));
+            seg(egui::pos2(rx, y + inner.height() * 0.14), egui::pos2(rx, y));
+            seg(egui::pos2(lx, y), egui::pos2(rx, y));
+            head(egui::pos2(lx, y), egui::vec2(-1.0, 0.0), 3.0);
+            head(egui::pos2(rx, y), egui::vec2( 1.0, 0.0), 3.0);
+            let gc = egui::pos2(c.x, inner.bottom() - inner.height() * 0.26);
+            let gr_out = inner.width() * 0.30;
+            let gr_in  = gr_out * 0.58;
+            for k in 0..8 {
+                let a = k as f32 / 8.0 * std::f32::consts::TAU;
+                let d = egui::vec2(a.cos(), a.sin());
+                seg(gc + d * gr_in, gc + d * gr_out);
+            }
+            p.circle_stroke(gc, gr_in, st);
+            p.circle_filled(gc, gr_in * 0.35, tone);
         }
     }
 }
@@ -23563,6 +23812,7 @@ impl eframe::App for CadApp {
                         ("Draw rail (left)", RowT::Plain), ("Modify rail (left)", RowT::Plain),
                         ("Specs rail", RowT::Arrow),
                         ("Zoom rail", RowT::Plain),
+                        ("Dimension rail", RowT::Plain),
                         ("Snap window", RowT::Plain), ("Toggle Grips", RowT::Plain),
                         ("Session Recorder", RowT::Plain),
                         ("Inquiry", RowT::Plain),
@@ -23608,11 +23858,17 @@ impl eframe::App for CadApp {
                     // Specs rail ▸ — submenu: All (whole rail) + per-bar show/hide (§9 flyout).
                     let (_srb, sra, srrect) = paint_menu_row(ui, w, arrow_x, MenuIcon::None, "Specs rail", nc, RowT::Arrow);
                     if sra { self.open_flyout(FlyMenu::SpecsRail, srrect); }
-                    // Zoom rail (CANVAS_RAIL §4) — floating canvas icon-rail; cyan-check
-                    // toggle, persisted to env.ZmRail.
+                    // Zoom rail (CANVAS_RAIL §4) — canvas icon-rail; cyan-check toggle,
+                    // persisted to env.ZmRail.
                     if paint_menu_row(ui, w, arrow_x, MenuIcon::Check(self.zoom_rail_open), "Zoom rail", nc, RowT::Plain).0 {
                         self.zoom_rail_open = !self.zoom_rail_open;
                         self.env.ZmRail = self.zoom_rail_open;
+                        let _ = self.env.save();
+                    }
+                    // Dimension rail (CANVAS_RAIL §6b) — second canvas icon-rail.
+                    if paint_menu_row(ui, w, arrow_x, MenuIcon::Check(self.dim_rail_open), "Dimension rail", nc, RowT::Plain).0 {
+                        self.dim_rail_open = !self.dim_rail_open;
+                        self.env.DmRail = self.dim_rail_open;
                         let _ = self.env.save();
                     }
                     menu_divider(ui, w);

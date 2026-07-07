@@ -67,13 +67,23 @@ object, clearly distinct from the category text.
 
 - **Tray fill = the separation-line tone (`border` #34414B).** (Same colour as the line
   above it — deliberate, for cohesion.)
-- **Square corners — NO radius on the tray.** Its height is **exactly the category-row
-  background height** (fills it top-to-bottom, flush — the separation line sits on its
-  top edge). It reads as a continuous **segment of the menu bar**, not a floating pill.
+- **Square corners — NO radius on the tray.** Height is **near the category-row height but
+  inset a few px** (top near the separation line; small margin **below** for the shadow —
+  see the shadow bullets). Still reads as a **segment of the menu bar**, not a floating
+  pill — just not touching the row's bottom edge, so its shadow stays inside the bar.
 - Boxes are **recessed dark fields** on the tray: fill `surface-0 #141C25`, radius
   **sm (4)**, height ~26 (centred in the tray). The tray tone shows in the gaps between
   boxes and around the grip → the "one object" read.
 - No per-box outer border needed (dark box on lighter tray is enough separation).
+- **Shadow (added 2026-07-14):** the tray casts a **visible drop shadow** (bottom + right,
+  soft ~4–6px, dark ~40–50%) to lift it off the menu-bar chrome — same treatment as the
+  canvas rails (`CANVAS_RAIL §1`).
+- **Shadow must stay INSIDE the menu bar (revised 2026-07-14):** because the tray was exact
+  category-row height, its bottom shadow **spilled down onto the canvas-rail dock** below.
+  Fix: **shorten the tray** — inset it a few px within the category row (margin below,
+  keep the top near the separation line) so the drop shadow lands on the **chrome within
+  the bar** and does **not** reach the canvas rails on the next line. *(This trades the
+  earlier exact-flush height to contain the shadow — the shadow containment wins.)*
 
 ---
 
