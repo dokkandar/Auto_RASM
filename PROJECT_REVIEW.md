@@ -55,6 +55,21 @@ branch `windows-ui-session-2026-06-20`.
 > constants: 2px h / 1px v pad, 6px gap, trimmed+centred labels; single-word-only
 > chips so Esc/Enter hints stay plain). **Deferred:** align LINE Close to exit like
 > PLINE (currently keeps its tool active, #005); PLINE open-finish (Enter) exit.
+>
+> **Command switching + draw preview — pushed through `d1a92fe` (KERNEL_EDITS #010).**
+> A command from a UI affordance (rail icon / command palette) now cancels the
+> active drawing tool FIRST (supersede in `execute()`), so e.g. clicking the Arc
+> glyph while PLINE is active starts the ARC command instead of PLINE's arc
+> sub-mode. Supersede also resets PLINE sub-mode state and now COMMITS an
+> in-progress PLINE/SPLINE draft as an open dobject (like Esc) — switching
+> commands keeps what was drawn. Plus a live-preview render fix: the in-progress
+> PLINE/SPLINE preview was gated on the cursor being over the canvas, so drawn
+> segments vanished when the cursor left (e.g. over a rail); added off-canvas
+> renderers (`draw_pline_committed_preview` / `draw_spline_committed_preview`)
+> that keep the committed geometry + dots visible, hiding only the rubber-band.
+> **Note:** menus still call `run_command` directly (not `execute`), so
+> Draw-menu ▸ Arc while pline is active would still switch sub-mode — menu parity
+> is a deferred follow-up.
 
 For deep detail, follow the links into the topic docs (indexed in §12). This doc
 is the map, not the territory.
