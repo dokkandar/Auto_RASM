@@ -3,7 +3,7 @@
 Read this first. It is a status + orientation brief so another agent can pick up
 the project without re-discovering everything. It states **what the project is,
 how it's built, what's done, what's in flight, what's parked, and the rules that
-must not be broken.** Written 2026-07-01, last updated 2026-07-04, against
+must not be broken.** Written 2026-07-01, last updated 2026-07-08, against
 branch `windows-ui-session-2026-06-20`.
 
 > **Since 2026-07-02 two large tracks landed:** (1) the **Command Registry**
@@ -22,10 +22,27 @@ branch `windows-ui-session-2026-06-20`.
 > running command in the pill (all commands, clickable `[options]`), zoom-in-pill,
 > **F1 Command history** dialog, fixed 3-line height (`7502bd9`, `fe98725`).
 > Reconciliation deltas the implementation settled are in each `mentor MD/` file's
-> latest revision. **Open non-UI bug (NOT a mentor-MD item):** starting a new
-> command doesn't cancel the prior mode (`tool`/`dim_draft`/`zoom_state`) → stale
-> pill chip + concurrent modes; fix is a `run_command`/tool-state change awaiting
-> owner go-ahead. Local `fe98725` unpushed pending owner review.
+> latest revision.
+>
+> **Command-line / live-prompt pass — status 2026-07-08 (pushed through `72d21de`).**
+> The owner granted a **standing exception**: the coding agent may edit the
+> command engine (`run_command` / tool-state) **for command-line work**, provided
+> every such edit is logged in **`KERNEL_EDITS.md`** (new file at repo root — read
+> it for the running list). Landed (`72d21de`): (1) **one-command-at-a-time
+> dispatch** — `supersede_active_command()` makes a new command cancel ANY running
+> command (draw/dim/text tool + every modify `*_state` + active select session),
+> so modes no longer co-arm (dim lingering under offset, stale pill chip); a bare
+> pickfirst selection is preserved (`select`→`move` still works). Covers CIRCLE
+> (early-return flow) and a command verb typed/clicked mid-flow (cancels an
+> armed-but-undrawn circle). (2) **LINE**: advancing prompt (first→next point),
+> working **Close** (new `line_chain_start` + `line_close_chain`) and **Undo**.
+> (3) **Sub-command chips** — live-prompt options render as light-gray
+> button-chips (hover/press), centralized as `CHIP_*` rule constants applied by
+> the shared `render_prompt_inline`; only single command words chip, multi-word
+> hints (Esc/Enter, descriptions) stay plain text. **In progress:** a
+> command-by-command live-prompt pass — each command's clickable options get
+> phrased as `[Verb/Verb]` so they chip (LINE done). **Open:** `pedit` is the last
+> early-return command not yet wired for supersede/label.
 
 For deep detail, follow the links into the topic docs (indexed in §12). This doc
 is the map, not the territory.
