@@ -1,3 +1,5 @@
+> ⚠️ **Superseded for UI design by `mentor MD/MENU_DROPDOWN_MENTOR.md`.** Historical / functional reference only — do NOT use this file for UI-design rules. See `mentor MD/_INDEX.md`.
+
 # RUST_CAD — Ribbon / Toolbar (build-one-like-ours guide)
 
 > Instruction doc for another coding agent. Explains how the RUST_CAD ribbon is
