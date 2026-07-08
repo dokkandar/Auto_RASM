@@ -70,6 +70,18 @@ branch `windows-ui-session-2026-06-20`.
 > **Note:** menus still call `run_command` directly (not `execute`), so
 > Draw-menu ▸ Arc while pline is active would still switch sub-mode — menu parity
 > is a deferred follow-up.
+>
+> **CIRCLE live-prompt pass + FIRST regression tests — pushed through `5085e85`
+> (KERNEL_EDITS #011).** Fixed the circle prompt "blink" (the per-frame
+> `any_edit_active` guard didn't count `cmd_flow`/`zoom`/`var_set`, so it wiped
+> flow prompts every frame). Circle pill now shows glyph + step + `[CR/3P/2P/TTR]`
+> on every step with the current method in accent. Last-used method persists via
+> the typed/chip paths (not just the flyout) and `circle` starts in it; last
+> radius saved with `<r=…>` Enter-default. **Notable:** added the project's first
+> `#[cfg(test)]` regression tests (`circle_flow_tests`, 3 tests via
+> `CadApp::default()`) that lock these behaviours — the answer to "how do we
+> trust confirmed changes persist": `cargo test` now fails if they regress.
+> Extend this pattern as more behaviours are confirmed.
 
 For deep detail, follow the links into the topic docs (indexed in §12). This doc
 is the map, not the territory.
