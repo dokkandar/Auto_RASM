@@ -41,8 +41,20 @@ branch `windows-ui-session-2026-06-20`.
 > the shared `render_prompt_inline`; only single command words chip, multi-word
 > hints (Esc/Enter, descriptions) stay plain text. **In progress:** a
 > command-by-command live-prompt pass — each command's clickable options get
-> phrased as `[Verb/Verb]` so they chip (LINE done). **Open:** `pedit` is the last
-> early-return command not yet wired for supersede/label.
+> phrased as `[Verb/Verb]` so they chip (LINE done; PLINE done). **Open:** `pedit`
+> is the last early-return command not yet wired for supersede/label.
+>
+> **PLINE live-prompt pass — pushed through `d726255` (KERNEL_EDITS #006–#009).**
+> Prompt cleaned (dropped Esc / vertex-count / Enter=finish noise; `Close` + `Width`
+> now chips). Fixes: Close/keywords no longer swallowed by a pending width entry
+> (#006); a closed polyline WITH a width draws its closing edge — closing segment
+> inherits the sticky width, not 0 (#007); width-strip render mitres the
+> close-corner and floors half-width at ~1px so a 0-width segment shows as a
+> hairline (#008); Close (typed + click-first-vertex auto-close) ends the command
+> → tool exits to idle (#009). Sub-command **chip rule** also finalized (`CHIP_*`
+> constants: 2px h / 1px v pad, 6px gap, trimmed+centred labels; single-word-only
+> chips so Esc/Enter hints stay plain). **Deferred:** align LINE Close to exit like
+> PLINE (currently keeps its tool active, #005); PLINE open-finish (Enter) exit.
 
 For deep detail, follow the links into the topic docs (indexed in §12). This doc
 is the map, not the territory.
