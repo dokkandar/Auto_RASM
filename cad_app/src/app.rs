@@ -871,7 +871,7 @@ fn current_hint(tool: Tool, arc_method: ArcMethod, n: usize) -> &'static str {
     match (tool, n) {
         (Tool::None,   _) => "select a tool above, or type a command below",
         (Tool::Line,   0) => "line: click first point",
-        (Tool::Line,   _) => "line: click next point — connected segments    [Esc ends]",
+        (Tool::Line,   _) => "line: click next point  or [Close/Undo]",
         (Tool::Wall,   0) => "wall: click first point of the run   (t = thickness)  [Esc exits]",
         (Tool::Wall,   _) => "wall: click next point; corners auto-join.  t = thickness · Enter ends run  [Esc cancels]",
         (Tool::Text,   _) => "text: click anchor position    [Esc cancels]",
@@ -1224,6 +1224,11 @@ pub struct CadApp {
     /// where the previous command ended.
     last_point:    Option<Vec2>,
     pending:       Vec<Vec2>,
+    /// First point of the active LINE chain, kept so the `Close` sub-command
+    /// can connect the last endpoint back to it. `None` when no chain is open
+    /// (LINE commits each segment as its own dobject, so `pending` only ever
+    /// holds the current anchor — the start point would otherwise be lost).
+    line_chain_start: Option<Vec2>,
     /// Per-segment bulge for the polyline tool. `pending_bulges[i]` is the
     /// AutoCAD bulge (tan(theta/4)) of the segment from `pending[i]` to
     /// `pending[i+1]`, so it's always one shorter than `pending` while
@@ -2821,6 +2826,7 @@ impl Default for CadApp {
             arc_method:    ArcMethod::ThreePoints,
             arc_picker_open: false,
             pending:       Vec::new(),
+            line_chain_start: None,
             pending_bulges: Vec::new(),
             pline_mode:    PlineMode::Line,
             pline_arc_sub: PlineArcSub::Normal,
@@ -3197,11 +3203,14 @@ impl CadApp {
                         self.intersections.clear();
                         self.index_dirty = true;
                         self.gpu_dirty = true;
+                        self.set_prompt(current_hint(
+                            Tool::Line, self.arc_method, self.pending.len()));
                         self.history.push("  line: removed last segment".into());
                     }
                     CmdUndo::Handled
                 } else if self.pending.pop().is_some() {
                     self.last_point = None;
+                    self.line_chain_start = None;
                     self.set_prompt(current_hint(Tool::Line, self.arc_method, 0));
                     self.history.push("  line: removed first point".into());
                     CmdUndo::Handled
@@ -3262,6 +3271,90 @@ impl CadApp {
     }
 
     #[track_caller]
+    /// Cancel whatever interactive command is currently running so a freshly
+    /// dispatched top-level command can supersede it (one command at a time).
+    /// Called from `run_command` right before the parser dispatch — see the
+    /// call site for why reaching that point means a genuinely NEW command.
+    /// Mirrors the Esc reset for these same command-mode fields, minus the
+    /// dialog / hatch / block / file teardown (not command-line state) and the
+    /// per-op history spam. ZOOM is deliberately absent: it is a transparent
+    /// view op that must survive across commands. See KERNEL_EDITS.md #002.
+    fn supersede_active_command(&mut self) {
+        // Nothing running → do nothing. Crucially this leaves a bare pickfirst
+        // selection untouched (no active session), so `select` then `move`
+        // keeps its selection.
+        let active = self.tool != Tool::None
+            || self.dim_draft != DimDraftState::Off
+            || self.text_draft != TextDraftState::Off
+            || self.select_mode != SelectMode::Off
+            || self.move_state != MoveState::Off
+            || self.copy_state != CopyState::Off
+            || self.paste_state != PasteState::Off
+            || self.rotate_state != RotateState::Off
+            || self.scale_state != ScaleState::Off
+            || self.mirror_state != MirrorState::Off
+            || self.matchprops_state != MatchPropsState::Off
+            || self.offset_state != OffsetState::Off
+            || self.dist_state != DistState::Off
+            || self.lengthen_state != LengthenState::Off
+            || self.break_state != BreakState::Off
+            || self.align_state != AlignState::Off
+            || self.fillet_state != FilletState::Off
+            || self.chamfer_state != ChamferState::Off
+            || self.stretch_state != StretchState::Off
+            || !matches!(self.trim_state, TrimState::Off)
+            || !matches!(self.extend_state, ExtendState::Off);
+        if !active { return; }
+
+        // Draw / dim / text tool state (+ draft buffers).
+        self.tool = Tool::None;
+        self.pending.clear();
+        self.pending_bulges.clear();
+        self.pending_widths.clear();
+        self.line_chain_start = None;
+        self.dim_draft = DimDraftState::Off;
+        self.text_draft = TextDraftState::Off;
+        self.pending_text = None;
+        self.text_waiting_height = false;
+        self.picking_source = false;
+        self.snap_override = None;
+
+        // Modify state machines (+ their companion flags).
+        self.move_state = MoveState::Off;
+        self.copy_state = CopyState::Off;
+        self.paste_state = PasteState::Off;
+        self.rotate_state = RotateState::Off; self.rotate_copy = false;
+        self.scale_state  = ScaleState::Off;  self.scale_copy  = false;
+        self.mirror_state = MirrorState::Off;
+        self.matchprops_state = MatchPropsState::Off;
+        self.offset_state = OffsetState::Off;
+        self.offset_erase = false; self.offset_layer_src = false; self.offset_applied_count = 0;
+        self.dist_state = DistState::Off;
+        self.lengthen_state = LengthenState::Off;
+        self.break_state = BreakState::Off;
+        self.align_state = AlignState::Off;
+        self.fillet_state = FilletState::Off;
+        self.fillet_multiple = false; self.fillet_waiting_radius = false; self.fillet_poly_all = false;
+        self.chamfer_state = ChamferState::Off;
+        self.chamfer_multiple = false; self.chamfer_poly_all = false;
+        self.chamfer_dist_wait = ChamferDistWait::Off;
+        self.stretch_state = StretchState::Off;
+        self.stretch_window_box = None;
+
+        // Trim / extend: drop the stashed-selection ghosts (same as Esc — only
+        // on cancel, never on a successful finalise).
+        let te = !matches!(self.trim_state, TrimState::Off)
+            || !matches!(self.extend_state, ExtendState::Off);
+        self.trim_state = TrimState::Off;
+        self.extend_state = ExtendState::Off;
+        if te { self.pre_op_selection.clear(); self.selection.clear(); }
+
+        // An active selection SESSION (a modify op mid-pick) is aborted too —
+        // this clears its basket + queued op. The early return above means a
+        // bare pickfirst selection (no session) never gets here.
+        if self.select_mode != SelectMode::Off { self.cancel_selection(); }
+    }
+
     fn run_command(&mut self, raw: &str) {
         // Echo the line into the history. A TOP-LEVEL command (typed at the
         // idle "command:" prompt) reads "command: circle"; a reply to an
@@ -3361,6 +3454,20 @@ impl CadApp {
             }
         }
 
+        // ---- LINE sub-command: Close --------------------------------------
+        // While a LINE chain is active, `c`/`close` connects the last endpoint
+        // back to the chain's first point and ends the run (the tool stays
+        // active for a fresh line). Intercepted here — before the parser — so
+        // `c` doesn't leak to the global Copy command, mirroring PLINE's Close.
+        // (`u`/`undo` is handled by the command-internal-undo block below.)
+        // See KERNEL_EDITS.md #005.
+        if self.tool == Tool::Line
+            && matches!(trimmed.to_ascii_lowercase().as_str(), "c" | "close")
+        {
+            self.line_close_chain();
+            return;
+        }
+
         // ---- Command-internal UNDO ("U" keyword) -------------------------
         // "u"/"undo" while a command is ACTIVE reverses only the last step of
         // THAT command (segment / vertex / pick / result). With nothing active
@@ -3395,8 +3502,20 @@ impl CadApp {
         // input there. Otherwise `circle`/`ci` STARTS the flow. Each prompt +
         // reply lands in `self.transcript`. See COMMAND_LINE.md.
         if self.cmd_flow.is_some() {
-            self.flow_input_text(trimmed);
-            return;
+            // A recognized command verb arriving mid-flow (typed, or a rail /
+            // menu glyph that calls run_command) means the user is SWITCHING
+            // commands — cancel the flow and let the input dispatch normally
+            // below. Coordinates, bare radius/diameter numbers, snap overrides
+            // and the flow's own sub-option keywords are replies and stay with
+            // the flow. Without this a command glyph clicked while a circle is
+            // armed-but-undrawn was swallowed as an invalid point. See
+            // KERNEL_EDITS.md #004.
+            if self.flow_input_is_command_switch(trimmed) {
+                self.flow_cancel();
+            } else {
+                self.flow_input_text(trimmed);
+                return;
+            }
         }
         if matches!(trimmed.to_ascii_lowercase().as_str(), "circle" | "ci")
             && self.select_mode == SelectMode::Off
@@ -4502,6 +4621,20 @@ impl CadApp {
                 self.history.push(format!("  command: {}", canon));
             }
         }
+        // A newly-typed / rail-clicked top-level command supersedes whatever
+        // command is currently running (one command at a time). Every mode that
+        // owns the command line (flow / zoom / pedit / var + each command's own
+        // sub-keywords) already intercepted this input and returned ABOVE, so a
+        // successful parse here is a genuinely NEW command — cancel the previous
+        // one so no stale state bleeds in (e.g. `dim` left self.tool =
+        // Tool::Dim, which the pill chip reads; or `offset` left offset_state
+        // armed under the new command). Transparent snap overrides (PER/TAN/…)
+        // are mid-pick, not new commands — excluded, matching the pline/spline
+        // commit guard just above. ZOOM is transparent too and never reaches
+        // here (its state intercepts earlier). See KERNEL_EDITS.md #002.
+        if matches!(&parsed, Ok(c) if !matches!(c, Command::SnapOverride(_))) {
+            self.supersede_active_command();
+        }
         match parsed {
             Ok(Command::Add(e))   => self.add_dobject(e, "command"),
             Ok(Command::Delete(i)) => {
@@ -4543,6 +4676,7 @@ impl CadApp {
                     ToolKind::Rectangle  => Tool::Rectangle,
                 };
                 self.pending.clear();
+                self.line_chain_start = None;   // fresh LINE chain
                 self.set_prompt(current_hint(self.tool, self.arc_method, 0));
             }
             Ok(Command::SnapOverride(kind)) => {
@@ -11813,6 +11947,12 @@ impl CadApp {
             let opts = "[ Window All Center Extents Previous Object Realtime ]";
             let rest = if step.is_empty() { opts.to_string() } else { format!("{}  {}", opts, step) };
             Some((MenuIcon::None, "ZOOM".to_string(), rest, true))
+        } else if let Some(fname) = self.cmd_flow.as_ref().map(|f| f.name) {
+            // Flow commands (CIRCLE) own the command line via cmd_flow, not
+            // self.tool — surface their name/glyph so the chip reads CIRCLE, not
+            // the prompt's first word ("Specify").
+            Some((command_icon(fname), fname.to_ascii_uppercase(),
+                strip_leading_token(&self.current_prompt), false))
         } else if let Some((gkey, name)) = tool_chip(self.tool) {
             Some((command_icon(gkey), name.to_string(), strip_leading_token(&self.current_prompt), false))
         } else if running {
@@ -15324,6 +15464,11 @@ impl CadApp {
 
     /// Start the CIRCLE flow at the center step.
     fn circle_flow_start(&mut self) {
+        // A fresh CIRCLE supersedes whatever command was running (e.g. `dim`
+        // left self.tool = Tool::Dim). This is an EARLY-RETURN intercept in
+        // run_command, so it bypasses the supersede at the parser dispatch —
+        // do it here too. See KERNEL_EDITS.md #003.
+        self.supersede_active_command();
         // Ribbon/menu/typed all land here — record it so an empty Enter
         // repeats the command (icon commands ARE app commands).
         self.last_command = Some("circle".into());
@@ -15564,6 +15709,23 @@ impl CadApp {
     }
 
     /// A TYPED answer (keyword / number / coordinate) at the current step.
+    /// True when input arriving during an active flow is a NEW command the user
+    /// is switching to, rather than a reply to the flow. Replies stay with the
+    /// flow: snap overrides, `x,y` coordinates, a bare radius/diameter number,
+    /// and the circle sub-option keywords. Anything else that the parser
+    /// recognizes as a command verb is a switch (cancel the flow, dispatch it).
+    fn flow_input_is_command_switch(&self, raw: &str) -> bool {
+        let low = raw.trim().to_ascii_lowercase();
+        if low.is_empty() { return false; }
+        if cad_kernel::SnapKind::parse(&low).is_some() { return false; } // snap override
+        if parse_xy(raw).is_some() { return false; }                     // x,y coordinate
+        if low.parse::<f64>().is_ok() { return false; }                  // radius / diameter
+        if matches!(low.as_str(), "3p" | "2p" | "t" | "ttr" | "d" | "diameter") {
+            return false;                                                // circle sub-options
+        }
+        cad_kernel::parser::parse(&low).is_ok()
+    }
+
     fn flow_input_text(&mut self, raw: &str) {
         let step = match self.cmd_flow.as_ref() { Some(f) => f.circle, None => return };
         let low = raw.trim().to_ascii_lowercase();
@@ -18858,6 +19020,27 @@ impl CadApp {
         }
     }
 
+    /// LINE `Close` — connect the chain's last endpoint back to its first
+    /// point, then end the run (the tool stays active for a fresh line, like
+    /// PLINE Close). Needs at least two committed segments so the result is a
+    /// real closed loop, not a zero-length back-track.
+    fn line_close_chain(&mut self) {
+        let base = self.cmd_base_objs.unwrap_or(0);
+        let segments = self.doc.dobjects.len().saturating_sub(base);
+        match (self.line_chain_start, self.pending.first().copied()) {
+            (Some(start), Some(last)) if segments >= 2 && (last - start).len() > EPS => {
+                self.add_dobject(Geom::Line(Line { a: last, b: start }), "canvas");
+                self.pending.clear();
+                self.line_chain_start = None;
+                self.last_point = None;
+                self.set_prompt(current_hint(Tool::Line, self.arc_method, 0));
+                self.history.push("  ✔ line: closed".into());
+            }
+            _ => self.history.push(
+                "  ! line: need at least 2 segments before Close".into()),
+        }
+    }
+
     // ---- interactive draw: finalise dobject from clicked points ---------
 
     fn try_finalise(&mut self) {
@@ -21411,6 +21594,22 @@ const CMD_PAD_TOP:   f32   = 8.0;    // §6 history top margin + gap above the p
 const CMD_PAD_BELOW: f32   = 16.0;   // §6 gap from the pill bottom to the bar bottom
 const CMD_HIST_LINES: usize = 3;     // §7 fully-visible history lines
 
+// PROMPT SUB-COMMAND CHIP — THE rule for every clickable sub-command shown in
+// the live prompt (LINE's Close/Undo, circle's 3P/2P/Ttr, and any other
+// `[Verb/Verb]` option). One source of truth: change it here and every
+// command's chips update together. Rendered by `render_prompt_inline`.
+// Convention: only a SINGLE command word inside `[...]` becomes a chip;
+// multi-word bracket content (keyboard hints like `Esc cancels`, descriptions)
+// stays plain muted text so it never turns into a dead button.
+const CHIP_PAD_H:  f32 = 2.0;   // padding left/right of the label
+const CHIP_PAD_V:  f32 = 1.0;   // padding top/bottom of the label
+const CHIP_GAP:    f32 = 6.0;   // spacing between adjacent chips
+const CHIP_ROUND:  f32 = 3.0;   // corner radius
+const CHIP_IDLE:   egui::Color32 = egui::Color32::from_rgb(0x4A, 0x54, 0x60); // light-gray fill
+const CHIP_HOVER:  egui::Color32 = egui::Color32::from_rgb(0x5E, 0x6A, 0x78); // hover fill
+const CHIP_PRESS:  egui::Color32 = egui::Color32::from_rgb(0x32, 0x3A, 0x44); // pressed fill
+const CHIP_BORDER: egui::Color32 = egui::Color32::from_rgb(0x60, 0x6C, 0x7A); // 1px outline
+
 /// SPECS RAIL (SPEC_RAIL_MENTOR) — the four current-spec boxes in the menu bar,
 /// after Help. Order is reorderable (`specs_box_order`); each can be hidden
 /// (`specs_box_shown`). Phase 1: Layer box is live (picks the active layer + toggles
@@ -21939,24 +22138,53 @@ fn render_prompt_inline(ui: &mut egui::Ui, p: &egui::Painter, mono: &egui::FontI
     }
     if !buf.is_empty() { segs.push((buf, if depth > 0 { 2 } else { 0 })); }
 
+    // Keyword segments (kind 2) render as light-gray BUTTON-chips (see the
+    // CHIP_* rule constants) with hover + press shading, so sub-commands can be
+    // clicked or typed. A chip is ONLY a SINGLE command word — multi-word
+    // bracket content (keyboard hints like `Esc cancels`, descriptions) and a
+    // bare `Esc`/`Enter` render as plain muted text so they never become dead
+    // buttons. Bracket/slash separators (kind 1) are suppressed in chip style; a
+    // small gap stands in for the opening `[`. Plain text (kind 0) stays muted.
+    let is_chip = |s: &str| {
+        let t = s.trim();
+        !t.is_empty()
+            && !t.contains(char::is_whitespace)
+            && !t.eq_ignore_ascii_case("esc")
+            && !t.eq_ignore_ascii_case("enter")
+    };
     for (s, kind) in &segs {
         if x >= max_x { break; }
-        let base = if *kind == 2 { key_col } else { tc::TEXT_MUTED };
-        let w = ui.fonts(|f| f.layout_no_wrap(s.clone(), mono.clone(), base).size());
-        if *kind == 2 && !s.trim().is_empty() {
-            let rect = egui::Rect::from_min_size(egui::pos2(x, cy - w.y * 0.5), w);
-            let resp = ui.interact(rect, ui.id().with(("cmdkw", x as i32, s.as_str())),
-                egui::Sense::click());
-            let col = if resp.hovered() { tc::ACCENT } else { key_col };
-            let g = ui.fonts(|f| f.layout_no_wrap(s.clone(), mono.clone(), col));
-            p.galley(egui::pos2(x, cy - g.size().y * 0.5), g, col);
+        if *kind == 2 && is_chip(s) {
+            let tw = ui.fonts(|f| f.layout_no_wrap(s.clone(), mono.clone(), key_col).size());
+            let chip_h = tw.y + CHIP_PAD_V * 2.0;
+            let chip_w = tw.x + CHIP_PAD_H * 2.0;
+            let rect = egui::Rect::from_min_size(
+                egui::pos2(x, cy - chip_h * 0.5), egui::vec2(chip_w, chip_h));
+            let resp = ui.interact(rect,
+                ui.id().with(("cmdkw", x as i32, s.as_str())), egui::Sense::click());
+            let down = resp.is_pointer_button_down_on();
+            let (bg, txt) = if down { (CHIP_PRESS, tc::TEXT_PRIMARY) }
+                else if resp.hovered() { (CHIP_HOVER, tc::TEXT_PRIMARY) }
+                else { (CHIP_IDLE, key_col) };
+            p.rect_filled(rect, egui::Rounding::same(CHIP_ROUND), bg);
+            p.rect_stroke(rect, egui::Rounding::same(CHIP_ROUND),
+                egui::Stroke::new(1.0, CHIP_BORDER));
+            let dy = if down { 1.0 } else { 0.0 };  // press: nudge label down 1px
+            let g = ui.fonts(|f| f.layout_no_wrap(s.clone(), mono.clone(), txt));
+            p.galley(egui::pos2(x + CHIP_PAD_H, cy - g.size().y * 0.5 + dy), g, txt);
             if resp.hovered() { ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
             if resp.clicked() { *clicked = Some(s.trim().to_ascii_lowercase()); }
+            x += chip_w + CHIP_GAP;
+        } else if *kind == 1 {
+            // '[' → leading gap; ']' and '/' are suppressed in the chip style.
+            if s.as_str() == "[" { x += CHIP_GAP; }
         } else {
-            let g = ui.fonts(|f| f.layout_no_wrap(s.clone(), mono.clone(), base));
-            p.galley(egui::pos2(x, cy - g.size().y * 0.5), g, base);
+            // Plain text OR a non-chip keyword (multi-word hint / Esc / Enter).
+            let g = ui.fonts(|f| f.layout_no_wrap(s.clone(), mono.clone(), tc::TEXT_MUTED));
+            let gw = g.size().x;
+            p.galley(egui::pos2(x, cy - g.size().y * 0.5), g, tc::TEXT_MUTED);
+            x += gw;
         }
-        x += w.x;
     }
     x
 }
@@ -23111,6 +23339,7 @@ impl eframe::App for CadApp {
             self.pending.clear();
             self.pending_bulges.clear();
             self.pending_widths.clear();
+            self.line_chain_start = None;
             self.pline_mode = PlineMode::Line;
             self.pline_arc_sub = PlineArcSub::Normal;
             self.pline_dir_override = None;
@@ -26506,11 +26735,25 @@ impl eframe::App for CadApp {
                                     true
                                 } else { false };
                                 if !dim_handled {
+                                    // Remember the LINE chain's first point so
+                                    // Close can return to it (pending only keeps
+                                    // the current anchor).
+                                    if self.tool == Tool::Line && self.pending.is_empty() {
+                                        self.line_chain_start = Some(click_world);
+                                    }
                                     self.pending.push(click_world);
                                     if self.tool == Tool::Polyline {
                                         self.update_pline_prompt();
                                     }
                                     self.try_finalise();
+                                    // Advance the live prompt to the new step so
+                                    // the command pill tracks progress (LINE
+                                    // first→next point, etc.). Polyline keeps its
+                                    // own richer prompt; Dim uses dim_draft.
+                                    if self.tool != Tool::Polyline && self.tool != Tool::None {
+                                        self.set_prompt(current_hint(
+                                            self.tool, self.arc_method, self.pending.len()));
+                                    }
                                 }
                             }
                         }
