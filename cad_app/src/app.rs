@@ -1229,6 +1229,10 @@ pub struct CadApp {
     /// (LINE commits each segment as its own dobject, so `pending` only ever
     /// holds the current anchor — the start point would otherwise be lost).
     line_chain_start: Option<Vec2>,
+    /// Last radius used to draw a circle — offered as the default at the CIRCLE
+    /// radius step (`<r=…>`, empty Enter accepts it). Session-scoped, like the
+    /// `command_method` method memory. `None` until the first circle is drawn.
+    last_circle_radius: Option<f64>,
     /// Per-segment bulge for the polyline tool. `pending_bulges[i]` is the
     /// AutoCAD bulge (tan(theta/4)) of the segment from `pending[i]` to
     /// `pending[i+1]`, so it's always one shorter than `pending` while
@@ -2827,6 +2831,7 @@ impl Default for CadApp {
             arc_picker_open: false,
             pending:       Vec::new(),
             line_chain_start: None,
+            last_circle_radius: None,
             pending_bulges: Vec::new(),
             pline_mode:    PlineMode::Line,
             pline_arc_sub: PlineArcSub::Normal,
@@ -11979,6 +11984,9 @@ impl CadApp {
         // "rest" keeps the `[options]` so they render as clickable keywords.
         let running = !self.current_prompt.is_empty();
         let zoom_active = self.zoom_state != ZoomState::Off;
+        // The method chip to render in ACCENT (the command's CURRENT creation
+        // method) — e.g. circle's active CR/3P/2P/TTR. None = no active method.
+        let mut active_method: Option<String> = None;
         let chip: Option<(MenuIcon, String, String, bool)> = if zoom_active {
             let step = self.current_prompt.splitn(2, ": ").nth(1).unwrap_or("").trim();
             let opts = "[ Window All Center Extents Previous Object Realtime ]";
@@ -11987,9 +11995,15 @@ impl CadApp {
         } else if let Some(fname) = self.cmd_flow.as_ref().map(|f| f.name) {
             // Flow commands (CIRCLE) own the command line via cmd_flow, not
             // self.tool — surface their name/glyph so the chip reads CIRCLE, not
-            // the prompt's first word ("Specify").
-            Some((command_icon(fname), fname.to_ascii_uppercase(),
-                strip_leading_token(&self.current_prompt), false))
+            // the prompt's first word ("Specify"). CIRCLE also gets its method
+            // row [CR/3P/2P/TTR] appended on EVERY step, with the current method
+            // accented — clicking one switches + persists it as the default.
+            let mut rest = strip_leading_token(&self.current_prompt);
+            if fname == "circle" {
+                active_method = Some(self.circle_method_key().to_string());
+                rest.push_str("   [CR/3P/2P/TTR]");
+            }
+            Some((command_icon(fname), fname.to_ascii_uppercase(), rest, false))
         } else if let Some((gkey, name)) = tool_chip(self.tool) {
             Some((command_icon(gkey), name.to_string(), strip_leading_token(&self.current_prompt), false))
         } else if running {
@@ -12014,7 +12028,8 @@ impl CadApp {
             let gs = g.size();
             painter.galley(egui::pos2(x, cy - gs.y * 0.5), g, tc::TEXT_PRIMARY);
             x += gs.x;
-            x = render_prompt_inline(ui, &painter, &mono, rest, x, cy, text_right, &mut clicked_kw);
+            x = render_prompt_inline(ui, &painter, &mono, rest, x, cy, text_right,
+                &mut clicked_kw, active_method.as_deref());
         } else {
             let g = ui.fonts(|f| f.layout_no_wrap(">".to_owned(), mono.clone(), tc::TEXT_MUTED));
             let gs = g.size();
@@ -15509,7 +15524,16 @@ impl CadApp {
         // Ribbon/menu/typed all land here — record it so an empty Enter
         // repeats the command (icon commands ARE app commands).
         self.last_command = Some("circle".into());
-        self.cmd_flow = Some(CmdFlow { name: "circle", circle: CircleStep::Center });
+        // Start in the LAST-USED method (command_method) — same memory the rail
+        // glyph reflects — so typing `circle`/`ci` honours the default, not
+        // always CR. The ▼ flyout still overrides the step after this.
+        let start = match self.command_method.get("circle").map(String::as_str) {
+            Some("3p")  => CircleStep::P3a,
+            Some("2p")  => CircleStep::P2a,
+            Some("ttr") => CircleStep::TtrObj1,
+            _           => CircleStep::Center,   // "center" / unset = CR
+        };
+        self.cmd_flow = Some(CmdFlow { name: "circle", circle: start });
         self.history.push("  command: circle".into());
         self.flow_show_prompt();
     }
@@ -15579,17 +15603,35 @@ impl CadApp {
     fn flow_prompt(&self) -> String {
         let Some(f) = &self.cmd_flow else { return String::new(); };
         match f.circle {
-            CircleStep::Center      => "Specify center point for circle or [3P/2P/Ttr (tan tan radius)]:".into(),
-            CircleStep::Radius(_)   => "Specify radius of circle or [Diameter]:".into(),
-            CircleStep::Diameter(_) => "Specify diameter of circle:".into(),
-            CircleStep::P3a         => "Specify first point on circle:".into(),
-            CircleStep::P3b(_)      => "Specify second point on circle:".into(),
-            CircleStep::P3c(_, _)   => "Specify third point on circle:".into(),
-            CircleStep::P2a         => "Specify first endpoint of circle's diameter:".into(),
-            CircleStep::P2b(_)      => "Specify second endpoint of circle's diameter:".into(),
-            CircleStep::TtrObj1     => "Specify point on object for first tangent of circle:".into(),
-            CircleStep::TtrObj2(..) => "Specify point on object for second tangent of circle:".into(),
-            CircleStep::TtrRadius(..) => "Specify radius of circle:".into(),
+            CircleStep::Center      => "circle: click center point".into(),
+            CircleStep::Radius(_)   => match self.last_circle_radius {
+                Some(r) => format!(
+                    "circle: click point on circle  or [Diameter]  <r={:.3}, Enter=default>", r),
+                None => "circle: click point on circle  or [Diameter]".into(),
+            },
+            CircleStep::Diameter(_) => "circle: click point across diameter".into(),
+            CircleStep::P3a         => "circle: click first point on circle".into(),
+            CircleStep::P3b(_)      => "circle: click second point on circle".into(),
+            CircleStep::P3c(_, _)   => "circle: click third point on circle".into(),
+            CircleStep::P2a         => "circle: click first end of diameter".into(),
+            CircleStep::P2b(_)      => "circle: click second end of diameter".into(),
+            CircleStep::TtrObj1     => "circle: pick first tangent object".into(),
+            CircleStep::TtrObj2(..) => "circle: pick second tangent object".into(),
+            CircleStep::TtrRadius(..) => "circle: type the radius value".into(),
+        }
+    }
+
+    /// The circle CREATION METHOD implied by the current flow step — the key the
+    /// rail/flyout use ("center"/"3p"/"2p"/"ttr"). Drives the accented chip in
+    /// the pill's `[CR/3P/2P/TTR]` method row.
+    fn circle_method_key(&self) -> &'static str {
+        // Returns the CHIP-LABEL code (matches [CR/3P/2P/TTR]) so the pill can
+        // accent the current method — NOT the command_method key ("center").
+        match self.cmd_flow.as_ref().map(|f| f.circle) {
+            Some(CircleStep::P3a | CircleStep::P3b(_) | CircleStep::P3c(..)) => "3p",
+            Some(CircleStep::P2a | CircleStep::P2b(_)) => "2p",
+            Some(CircleStep::TtrObj1 | CircleStep::TtrObj2(..) | CircleStep::TtrRadius(..)) => "ttr",
+            _ => "cr",       // Center / Radius / Diameter = CR
         }
     }
 
@@ -15668,6 +15710,7 @@ impl CadApp {
             self.history.push("  ! circle: zero radius — cancelled".into());
             return;
         }
+        self.last_circle_radius = Some(radius);   // remembered as the next default
         self.snapshot_doc();
         self.add_dobject(Geom::Circle(Circle { center, radius }), "circle");
         self.history.push(format!(
@@ -15757,7 +15800,8 @@ impl CadApp {
         if cad_kernel::SnapKind::parse(&low).is_some() { return false; } // snap override
         if parse_xy(raw).is_some() { return false; }                     // x,y coordinate
         if low.parse::<f64>().is_ok() { return false; }                  // radius / diameter
-        if matches!(low.as_str(), "3p" | "2p" | "t" | "ttr" | "d" | "diameter") {
+        if matches!(low.as_str(),
+            "3p" | "2p" | "t" | "ttr" | "d" | "diameter" | "cr" | "center") {
             return false;                                                // circle sub-options
         }
         cad_kernel::parser::parse(&low).is_ok()
@@ -15783,6 +15827,23 @@ impl CadApp {
         }
         // A typed coordinate `x,y` is a POINT answer in every step.
         if let Some(p) = parse_xy(raw) { self.flow_input_point(p); return; }
+        // METHOD SWITCH from ANY step (typed keyword OR a clicked pill/rail
+        // method chip). Also PERSISTS the choice as the command's default
+        // (`command_method`) so the rail glyph + next invocation follow it —
+        // the same memory the ▼ flyout writes. This is what makes "last used
+        // method becomes the default" hold for the typed/chip paths too.
+        if let Some((key, next)) = match low.as_str() {
+            "cr" | "center" => Some(("center", CircleStep::Center)),
+            "3p"            => Some(("3p", CircleStep::P3a)),
+            "2p"            => Some(("2p", CircleStep::P2a)),
+            "t" | "ttr"     => Some(("ttr", CircleStep::TtrObj1)),
+            _               => None,
+        } {
+            self.command_method.insert("circle".into(), key.to_string());
+            self.rail_active = "circle".into();
+            self.flow_to(low.clone(), next);
+            return;
+        }
         match step {
             CircleStep::Center => match low.as_str() {
                 "3p" => self.flow_to("3P", CircleStep::P3a),
@@ -21281,6 +21342,8 @@ fn icon_for(key: &str) -> MenuIcon<'static> {
         "file.saveas"  => MenuIcon::Qat(QatAction::SaveAs),
         // Draw.
         "draw.line"       => MenuIcon::Draw("line"),
+        "draw.circle"     => MenuIcon::Draw("circle"),
+        "draw.arc"        => MenuIcon::Draw("arc"),
         "draw.rectangle"  => MenuIcon::Draw("rect"),
         "draw.ellipse"    => MenuIcon::Draw("ellipse"),
         "draw.ellipsearc" => MenuIcon::Draw("ellarc"),
@@ -22236,7 +22299,8 @@ fn command_icon(token: &str) -> MenuIcon<'static> {
 /// `*clicked` to the lowercased keyword so the caller can inject it. Returns the
 /// new `x`. Uses `p` (clipped to the pill) to paint and `ui` to sense keyword hits.
 fn render_prompt_inline(ui: &mut egui::Ui, p: &egui::Painter, mono: &egui::FontId,
-    text: &str, mut x: f32, cy: f32, max_x: f32, clicked: &mut Option<String>) -> f32 {
+    text: &str, mut x: f32, cy: f32, max_x: f32, clicked: &mut Option<String>,
+    active_kw: Option<&str>) -> f32 {
     use crate::theme::color as tc;
     let key_col = egui::Color32::from_rgb(0xC5, 0xCD, 0xD5);
     // Split into segments: kind 0 = plain (muted), 1 = bracket/slash (muted),
@@ -22287,9 +22351,15 @@ fn render_prompt_inline(ui: &mut egui::Ui, p: &egui::Painter, mono: &egui::FontI
             let resp = ui.interact(rect,
                 ui.id().with(("cmdkw", x as i32, label.as_str())), egui::Sense::click());
             let down = resp.is_pointer_button_down_on();
-            let (bg, txt) = if down { (CHIP_PRESS, tc::TEXT_PRIMARY) }
-                else if resp.hovered() { (CHIP_HOVER, tc::TEXT_PRIMARY) }
-                else { (CHIP_IDLE, key_col) };
+            // The CURRENT method (e.g. circle's active CR/3P/2P/TTR) shows its
+            // label in ACCENT so the user sees which method is selected; the bg
+            // still reacts to hover/press. Non-active chips keep the default.
+            let is_active = active_kw
+                .is_some_and(|a| a.eq_ignore_ascii_case(label.trim()));
+            let bg = if down { CHIP_PRESS } else if resp.hovered() { CHIP_HOVER } else { CHIP_IDLE };
+            let txt = if is_active { tc::ACCENT }
+                else if down || resp.hovered() { tc::TEXT_PRIMARY }
+                else { key_col };
             p.rect_filled(rect, egui::Rounding::same(CHIP_ROUND), bg);
             p.rect_stroke(rect, egui::Rounding::same(CHIP_ROUND),
                 egui::Stroke::new(1.0, CHIP_BORDER));
@@ -22410,6 +22480,59 @@ fn rail_flyout_items(cmd: &str) -> Vec<(String, String, String)> {
             ("×N".into(),  "Multiple".into(),          "multi".into()),
         ],
         _ => Vec::new(),
+    }
+}
+
+#[cfg(test)]
+mod circle_flow_tests {
+    use super::*;
+
+    // REGRESSION LOCK for "last-used method becomes the default" (owner rule).
+    // If a future change stops feeding the typed / pill-chip method switch into
+    // `command_method`, this fails on `cargo test` — so a confirmed behaviour
+    // can't silently regress the way the earlier ones did.
+    #[test]
+    fn circle_method_switch_persists_as_default() {
+        let mut app = CadApp::default();
+        app.cmd_flow = Some(CmdFlow { name: "circle", circle: CircleStep::Center });
+
+        app.flow_input_text("3p");
+        assert_eq!(app.command_method.get("circle").map(String::as_str), Some("3p"));
+        assert!(matches!(app.cmd_flow.as_ref().map(|f| f.circle), Some(CircleStep::P3a)));
+
+        app.flow_input_text("2p");      // switch method from within another method
+        assert_eq!(app.command_method.get("circle").map(String::as_str), Some("2p"));
+
+        app.flow_input_text("cr");      // back to center-radius
+        assert_eq!(app.command_method.get("circle").map(String::as_str), Some("center"));
+        assert!(matches!(app.cmd_flow.as_ref().map(|f| f.circle), Some(CircleStep::Center)));
+    }
+
+    // REGRESSION LOCK for "typing circle starts in the last-used method" (not
+    // always CR). The rail glyph + typed start must agree.
+    #[test]
+    fn typing_circle_starts_in_last_used_method() {
+        let mut app = CadApp::default();
+        app.command_method.insert("circle".into(), "3p".into());
+        app.circle_flow_start();
+        assert!(matches!(app.cmd_flow.as_ref().map(|f| f.circle), Some(CircleStep::P3a)));
+        // circle_method_key must return the chip-label code so the pill accents it.
+        assert_eq!(app.circle_method_key(), "3p");
+
+        app.command_method.insert("circle".into(), "center".into());
+        app.circle_flow_start();
+        assert!(matches!(app.cmd_flow.as_ref().map(|f| f.circle), Some(CircleStep::Center)));
+        assert_eq!(app.circle_method_key(), "cr");   // CR chip code, not "center"
+    }
+
+    // REGRESSION LOCK for "last radius saved as the default".
+    #[test]
+    fn circle_radius_remembered_as_default() {
+        let mut app = CadApp::default();
+        let c = Vec2::new(0.0, 0.0);
+        app.cmd_flow = Some(CmdFlow { name: "circle", circle: CircleStep::Radius(c) });
+        app.flow_finish_circle("5", c, 5.0);
+        assert_eq!(app.last_circle_radius, Some(5.0));
     }
 }
 
@@ -23782,6 +23905,20 @@ impl eframe::App for CadApp {
             if space_now { self.cmd.clear(); }
             self.finish_block_task_recorder();
             return;
+        }
+        // CIRCLE flow — empty Enter at the RADIUS step accepts the saved default
+        // radius (`<r=…>`). MUST run before feed_first_point_from_last: that
+        // helper treats every flow step as wanting a point and would feed the
+        // last point (= the just-clicked centre) as the radius point → r=0 →
+        // "zero radius, cancelled" (the reported "Enter exits the command").
+        if trigger && cmd_is_empty {
+            if let Some(CircleStep::Radius(c)) = self.cmd_flow.as_ref().map(|f| f.circle) {
+                if let Some(r) = self.last_circle_radius {
+                    if space_now { self.cmd.clear(); }
+                    self.flow_finish_circle(format!("{:.3}", r), c, r);
+                    return;
+                }
+            }
         }
         // Draw tool at its FIRST-point prompt: Enter/Space continues from the
         // last picked point (AutoCAD "last point"). Only fires when nothing is
@@ -29463,7 +29600,12 @@ impl eframe::App for CadApp {
             || self.fillet_state     != FilletState::Off
             || self.chamfer_state    != ChamferState::Off
             || self.picking_source
-            || self.intersect_pending_click;
+            || self.intersect_pending_click
+            // Prompt-driven flows run with tool == None, so include them here or
+            // their live prompt gets wiped every frame (CIRCLE "blinked" blank).
+            || self.cmd_flow.is_some()
+            || self.zoom_state != ZoomState::Off
+            || self.var_set_pending.is_some();
         if !any_edit_active && !self.current_prompt.is_empty() {
             self.clear_prompt();
         }

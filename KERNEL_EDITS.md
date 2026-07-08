@@ -14,6 +14,41 @@
 
 ---
 
+## Entry 011 — CIRCLE: live-prompt blink, method persistence + defaults, radius default
+
+- **Date:** 2026-07-08
+- **Area:** `cad_app/src/app.rs` — circle flow (`circle_flow_start`,
+  `flow_input_text`, `flow_prompt`, `flow_finish_circle`), the empty-Enter
+  cascade, the `any_edit_active` prompt guard, and the command-bar pill (UI).
+- **Bugs / requests (owner):**
+  1. Circle live prompt **blinked** blank — the per-frame `any_edit_active`
+     guard listed `self.tool` + modify states but NOT `cmd_flow` (flows run with
+     `tool == None`), so it wiped the prompt every frame. Fixed by adding
+     `cmd_flow` / `zoom_state` / `var_set_pending` to the guard.
+  2. Chip **glyph missing** — `icon_for` had no `draw.circle`/`draw.arc` (UI gap,
+     never present). Added both.
+  3. **Method row on every step + current in accent** — pill now appends
+     `[CR/3P/2P/TTR]` on all circle steps; `circle_method_key` returns the chip
+     code (`cr`/`3p`/`2p`/`ttr`) so the current method renders in accent.
+  4. **Last-used method as default (typed/chip paths):** a general method-switch
+     in `flow_input_text` writes `command_method["circle"]` (the flyout already
+     did) → rail glyph follows; and `circle_flow_start` now STARTS in
+     `command_method`'s method (typing `circle` honours the default, not always
+     CR).
+  5. **Last radius as default:** `last_circle_radius` saved on finish; radius
+     step shows `<r=…, Enter=default>`; empty Enter accepts it — handler placed
+     BEFORE `feed_first_point_from_last` (which otherwise fed the centre as the
+     radius point → r=0 → "Enter exits the command").
+- **Durability:** added `#[cfg(test)] mod circle_flow_tests` (3 tests) locking
+  method persistence, typed-start-in-last-method, and radius-remembered — these
+  fail `cargo test` if the behaviours regress. First regression-locked rules in
+  the app.
+- **Risk:** low–moderate; command-flow logic, covered by the new tests + owner
+  in-app verification (confirmed working).
+- **Status:** implemented, verified by owner, ready to push.
+
+---
+
 ## Entry 010 — rail/palette command cancels the active drawing tool
 
 - **Date:** 2026-07-08
