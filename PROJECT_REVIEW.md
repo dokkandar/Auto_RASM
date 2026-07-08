@@ -6,6 +6,22 @@ how it's built, what's done, what's in flight, what's parked, and the rules that
 must not be broken.** Written 2026-07-01, last updated 2026-07-08, against
 branch `windows-ui-session-2026-06-20`.
 
+> **Rules / conventions set this session (2026-07-08)** — full handoff for the
+> mentor in **`MENTOR_UPDATE_FROM_CODING_AGENT.md`**:
+> 1. **Command-line exception** — coding agent may edit the command engine
+>    (`parser`/`run_command`/tool-state) for command-line work IF logged in
+>    **`KERNEL_EDITS.md`**. UI *design* is still `mentor MD/`-only.
+> 2. **After every push → refresh `PROJECT_REVIEW.md`** (and push the doc).
+> 3. **Sub-command CHIP rule** (`CHIP_*` constants) — single-word clickable chips
+>    in the live prompt; multi-word hints stay plain text.
+> 4. **Live-prompt display rule** — glyph + COMMAND NAME + step + draw-method
+>    buttons; the **current method's chip is accented**; method row shows on
+>    every step.
+> 5. **Defaults persist per command** — last-used method + last value become the
+>    defaults via flyout/chip/typing; typing starts in the last-used method.
+> 6. **Regression tests lock confirmed behaviours** — first `#[cfg(test)]` tests
+>    landed (`circle_flow_tests`); `cargo test` now fails if they regress.
+
 > **Since 2026-07-02 two large tracks landed:** (1) the **Command Registry**
 > (Phases 0–7, complete) and (2) a **merge from the sibling fork
 > `dokkandar/Auto_RASM`** bringing the full GPU renderer, two new crates
