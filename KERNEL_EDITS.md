@@ -14,6 +14,45 @@
 
 ---
 
+## Entry 010 — rail/palette command cancels the active drawing tool
+
+- **Date:** 2026-07-08
+- **Area:** `cad_app/src/app.rs` — `execute` (UI command dispatch for rails +
+  command palette) and `supersede_active_command` (added PLINE sub-mode reset).
+- **Problem (owner):** with PLINE active, clicking the **Arc** glyph on the Draw
+  rail was read as PLINE's `arc` sub-mode (switch to arc segments) instead of
+  cancelling PLINE and starting the standalone ARC command.
+- **Root cause:** the pline tool intercepts its sub-command keywords (`a`/`arc`,
+  `l`/`line`, `c`/`w`/`u`) in `run_command` BEFORE the parser/supersede. A rail
+  glyph dispatches through `execute → dispatch_base → run_command("arc")`, so the
+  keyword collides with the sub-command and is swallowed. Typed vs clicked can't
+  be told apart inside `run_command` (both are just the string "arc").
+- **Fix:** `execute` (the UI entry — rails + palette, NOT typed input) now calls
+  `supersede_active_command()` first, so a clicked command cancels the active
+  drawing tool (tool + pending + pline sub-mode reset) before dispatch — the
+  keyword then reaches the parser as a fresh command. Also extended
+  `supersede_active_command` to reset PLINE `pline_mode/arc_sub/dir_override/
+  width_cap` so a cancelled pline restarts clean.
+- **Follow-up (owner):** the supersede must **keep** an in-progress PLINE/SPLINE
+  draft, not discard it — switching commands should commit what's drawn as an
+  OPEN dobject (like Esc), then start the new command. Added
+  `self.commit_active_draw()` at the top of `supersede_active_command` (before
+  the tool/pending reset). This also improves the TYPED switch path (#002): a
+  new command typed mid-pline now reliably keeps the draft.
+- **Scope:** covers rail icons + command palette. **Menus** invoke
+  `run_command` directly (not `execute`), so a Draw-menu ▸ Arc while pline is
+  active still switches sub-mode — separate follow-up if wanted. Typed sub-
+  commands mid-command are unchanged (still interpreted by the active tool).
+- **Risk:** low. `supersede_active_command` early-returns when nothing is
+  active, so UI commands with no drawing in progress (and pickfirst selections)
+  are unaffected.
+- **Verification:** `cargo build` green; owner to verify (pline active → click
+  Arc glyph = pline cancelled, ARC starts; a rail command with nothing active
+  still works; select→Move from rail still uses the selection).
+- **Status:** implemented, local — awaiting owner in-app verification.
+
+---
+
 ## Entry 009 — PLINE: Close ends the command (exit to idle)
 
 - **Date:** 2026-07-08

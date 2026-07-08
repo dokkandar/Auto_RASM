@@ -3306,12 +3306,24 @@ impl CadApp {
             || !matches!(self.extend_state, ExtendState::Off);
         if !active { return; }
 
+        // KEEP an in-progress PLINE/SPLINE draft — commit it as an OPEN dobject
+        // before cancelling (same as Esc), so switching commands preserves what
+        // was already drawn instead of discarding it. No-op for other tools or a
+        // sub-minimum draft (drains pending on success). Must run BEFORE the
+        // tool/pending reset below (it reads self.tool + self.pending).
+        self.commit_active_draw();
+
         // Draw / dim / text tool state (+ draft buffers).
         self.tool = Tool::None;
         self.pending.clear();
         self.pending_bulges.clear();
         self.pending_widths.clear();
         self.line_chain_start = None;
+        // PLINE sub-mode state (so a cancelled pline restarts clean).
+        self.pline_mode = PlineMode::Line;
+        self.pline_arc_sub = PlineArcSub::Normal;
+        self.pline_dir_override = None;
+        self.pline_width_cap = PlineWidthCap::None;
         self.dim_draft = DimDraftState::Off;
         self.text_draft = TextDraftState::Off;
         self.pending_text = None;
@@ -11181,6 +11193,13 @@ impl CadApp {
     /// menu, rail, palette, shortcut. (The command line is exempt; it stays
     /// base/explicit until the deferred command-methods track.)
     fn execute(&mut self, id: &str) {
+        // A command invoked from a UI affordance (rail icon, command palette) is
+        // an explicit "start this command" gesture — cancel any in-progress
+        // drawing tool FIRST, so e.g. clicking the Arc glyph while PLINE is
+        // active starts the ARC command instead of being read as PLINE's arc
+        // sub-mode. (Typed input still goes straight to run_command, where a tool
+        // may legitimately interpret it as a sub-command.) See KERNEL_EDITS.md #010.
+        self.supersede_active_command();
         if let Some(dispatch) = self.command_registry.get(id).map(|c| c.dispatch) {
             if let Some(key) = self.command_method.get(dispatch).cloned() {
                 self.dispatch_method(dispatch, &key);
@@ -18749,6 +18768,84 @@ impl CadApp {
     /// a single line_segment; non-zero bulge tessellates the arc into
     /// short chords. Used both for committed-segment preview and for
     /// the rubber-band to the cursor while in Arc mode.
+    /// Draw the in-progress POLYLINE's COMMITTED segments + vertex dots (NO
+    /// rubber-band). The main pline preview is gated on the cursor being over
+    /// the canvas (`hover_pos`); this mirrors its committed part so leaving the
+    /// canvas (e.g. hovering a rail) doesn't make the drawn segments vanish —
+    /// only the rubber-band (which needs the cursor) is hidden.
+    fn draw_pline_committed_preview(
+        &self, painter: &egui::Painter, rect: egui::Rect, preview_col: egui::Color32,
+    ) {
+        let verts = self.pending.as_slice();
+        if verts.is_empty() { return; }
+        let any_w = self.pline_next_width.0.abs() > 1e-9
+            || self.pline_next_width.1.abs() > 1e-9
+            || self.pending_widths.iter().any(|&(s, e)| s.abs() > 1e-9 || e.abs() > 1e-9);
+        if any_w {
+            // Committed segments as a filled width strip (no rubber-band).
+            let mut cl: Vec<(Vec2, f64)> = Vec::new();
+            for i in 0..verts.len().saturating_sub(1) {
+                let (sw, ew) = self.pending_widths.get(i).copied().unwrap_or((0.0, 0.0));
+                let bulge = self.pending_bulges.get(i).copied().unwrap_or(0.0);
+                let mut pts = vec![verts[i]];
+                append_arc_world_samples(verts[i], verts[i + 1], bulge, &mut pts);
+                let mm = pts.len().max(1);
+                for (j, pt) in pts.iter().enumerate() {
+                    let t = if mm > 1 { j as f64 / (mm - 1) as f64 } else { 0.0 };
+                    let w = sw + (ew - sw) * t;
+                    if i > 0 && j == 0 {
+                        if let Some(&(_, pw)) = cl.last() {
+                            if (pw - w).abs() > 1e-9 { cl.push((*pt, w)); }
+                        }
+                        continue;
+                    }
+                    cl.push((*pt, w));
+                }
+            }
+            fill_width_strip(painter, rect, self, &cl, false, preview_col.gamma_multiply(0.40));
+        }
+        let solid = egui::Stroke::new(1.0, preview_col.gamma_multiply(0.7));
+        for w in verts.iter() {
+            painter.circle_filled(self.w2s(*w, rect), 3.0, preview_col);
+        }
+        for i in 0..verts.len().saturating_sub(1) {
+            let bulge = self.pending_bulges.get(i).copied().unwrap_or(0.0);
+            self.draw_pline_preview_segment(painter, rect, verts[i], verts[i + 1], bulge, solid);
+        }
+    }
+
+    /// Draw the in-progress SPLINE's captured control-point dots + control
+    /// polygon + the NURBS curve through the CAPTURED control points (no cursor
+    /// point, no rubber-band). Off-canvas counterpart to the hover-gated
+    /// preview, so leaving the canvas doesn't hide the spline being drawn.
+    fn draw_spline_committed_preview(
+        &self, painter: &egui::Painter, rect: egui::Rect, preview_col: egui::Color32,
+    ) {
+        let verts = self.pending.as_slice();
+        if verts.is_empty() { return; }
+        for w in verts.iter() {
+            painter.circle_filled(self.w2s(*w, rect), 3.0, preview_col);
+        }
+        let hint_pen = egui::Stroke::new(0.7, preview_col.gamma_multiply(0.4));
+        for pair in verts.windows(2) {
+            painter.line_segment(
+                [self.w2s(pair[0], rect), self.w2s(pair[1], rect)], hint_pen);
+        }
+        if verts.len() >= 2 {
+            let ctrls: Vec<Vec2> = verts.to_vec();
+            let degree = 3.min(ctrls.len() - 1);
+            let s = cad_kernel::Spline::new_bspline(degree, ctrls);
+            let n = (s.bbox().1 - s.bbox().0).len() as f32 * self.scale;
+            let n = (n * 0.5).clamp(32.0, 256.0) as usize;
+            let samples = s.tessellate(n);
+            if samples.len() >= 2 {
+                let pts: Vec<egui::Pos2> =
+                    samples.iter().map(|w| self.w2s(*w, rect)).collect();
+                painter.add(egui::Shape::line(pts, egui::Stroke::new(1.0, preview_col)));
+            }
+        }
+    }
+
     fn draw_pline_preview_segment(
         &self,
         painter: &egui::Painter,
@@ -28404,6 +28501,19 @@ impl eframe::App for CadApp {
                 }
             }
             if self.tool != Tool::None {
+                // Off-canvas (cursor over a rail / outside the canvas): the
+                // hover-gated preview below won't run, so keep the in-progress
+                // pline/spline's committed geometry + dots visible here (only
+                // the rubber-band, which needs the cursor, is hidden).
+                if resp.hover_pos().is_none() {
+                    match self.tool {
+                        Tool::Polyline =>
+                            self.draw_pline_committed_preview(&painter, rect, preview_col),
+                        Tool::Spline =>
+                            self.draw_spline_committed_preview(&painter, rect, preview_col),
+                        _ => {}
+                    }
+                }
                 if let Some(raw_cursor) = resp.hover_pos() {
                     // The preview must agree with what the click will
                     // actually commit, in the SAME priority the capture
