@@ -12,6 +12,21 @@ branch `windows-ui-session-2026-06-20`.
 > (`cad_param`, `cad_raster`), DWG open, a raster→vector editor, and parametric
 > mode. See §7. Both are pushed; features await the owner's visual verification.
 
+> **UI thread — status 2026-07-08 (mentor-MD driven, app-layer).** `mentor MD/` is
+> now the single source of truth for UI design (`mentor MD/_INDEX.md`; overlapping
+> root docs bannered "superseded", commit `c95566b`). Landed since the last review:
+> **Specs rail** (`26e3dea`, `e108d17`); **canvas icon-rails** — Zoom (`73e4fd9`) +
+> Dimension (`22e59b5`) in a flush top dock (shared grip, bottom/right shadow,
+> uniform icons); **`dim` command** loop + subcommands + Esc-exit + single
+> radius/diameter leader (`d4ce425`); and the **command bar** rebuild — docked-only,
+> running command in the pill (all commands, clickable `[options]`), zoom-in-pill,
+> **F1 Command history** dialog, fixed 3-line height (`7502bd9`, `fe98725`).
+> Reconciliation deltas the implementation settled are in each `mentor MD/` file's
+> latest revision. **Open non-UI bug (NOT a mentor-MD item):** starting a new
+> command doesn't cancel the prior mode (`tool`/`dim_draft`/`zoom_state`) → stale
+> pill chip + concurrent modes; fix is a `run_command`/tool-state change awaiting
+> owner go-ahead. Local `fe98725` unpushed pending owner review.
+
 For deep detail, follow the links into the topic docs (indexed in §12). This doc
 is the map, not the territory.
 
