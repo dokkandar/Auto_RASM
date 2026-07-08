@@ -1027,6 +1027,9 @@ pub struct CadApp {
     /// Open/closed state for each dockable Window panel. Default true
     /// for the most-used panels. Toggled from the Tools menu.
     cmd_window_open:     bool,
+    /// COMMAND_BAR §9 — the F1 "Command history" floating dialog (full scrollable
+    /// log). The pill itself stays a fixed 3 lines; this is where you scroll older.
+    cmd_history_open:    bool,
     /// Screen rect of the top menu-bar panel (updated each frame). Used to
     /// keep a hover-opened category menu open while the pointer is still over
     /// its button, and close it once the pointer leaves both bar and popup.
@@ -1050,11 +1053,6 @@ pub struct CadApp {
     dim_rail_open:       bool,
     dim_icons:           Vec<DimIcon>,
     canvas_rail_order:   Vec<CanvasRail>,
-    /// Command-bar docking state (docked region vs floating), driven by the
-    /// unified dock host (see dock.rs) — the same engine the Inspector uses.
-    /// Defaults to floating lower-left; drag its header to an edge to dock
-    /// (Bottom = the AutoCAD-style command strip), drag out to float again.
-    cmd_dock_state:      crate::dock::DockState,
     layers_window_open:  bool,
     pens_window_open:    bool,
     info_window_open:    bool,
@@ -2764,6 +2762,7 @@ impl Default for CadApp {
             press_time:          None,
             press_pos:           None,
             cmd_window_open:     true,
+            cmd_history_open:    false,
             menubar_rect:        egui::Rect::NOTHING,
             zoom_rail_open:      env.ZmRail,
             zoom_icons:          ZoomIcon::default_set(),
@@ -2774,7 +2773,6 @@ impl Default for CadApp {
             specs_box_order:     vec![SpecsBox::Layer, SpecsBox::Linetype,
                                       SpecsBox::Color, SpecsBox::Pen],
             specs_box_shown:     [true; 4],
-            cmd_dock_state:      crate::dock::DockState::Docked(crate::dock::DockRegion::Bottom),
             layers_window_open:  false,
             pens_window_open:    false,
             info_window_open:    false,
@@ -10894,7 +10892,6 @@ impl CadApp {
             // flush_body: the Inspector paints its own padding (panel-edge 16,
             // panel-header→content 24) per INSPECTOR_DESIGN §2.
             resizable: true, flush_body: true, float_w: 264.0, float_max_h_frac: 0.5,
-            grip_left: false,
         };
         let mut state = self.inspector_dock_state;
         let mut open = self.info_window_open;
@@ -11760,37 +11757,41 @@ impl CadApp {
     /// live in the dock host; this is only the body content.)
     fn command_bar_body(&mut self, ui: &mut egui::Ui, scroll_cap: Option<f32>) {
         use crate::theme::color as tc;
+        let _ = scroll_cap;
         let inset  = 32.0_f32;                 // §6 shared column inset
-        let pill_h = 30.0_f32;
-        let pad    = 8.0_f32;                  // §6 symmetric gap around the pill
-        // Reserve = 8 (above pill) + pill + 8 (below); 6 = the history top margin.
-        let reserve = pad + pill_h + pad;
-        let avail_h = scroll_cap.unwrap_or_else(|| ui.available_height());
+        let pill_h = CMD_PILL_H;               // §5 slimmer pill
         let mono = egui::FontId::monospace(13.0);
+        // Bottom-anchor to the PANEL rect (§3/§6/§7): the pill sits ALWAYS
+        // CMD_PAD_BELOW above the panel bottom (= status-bar top), painted at an
+        // absolute rect so nothing can push it down.
+        let mono_id = ui.style().text_styles
+            .get(&egui::TextStyle::Monospace).cloned()
+            .unwrap_or_else(|| egui::FontId::monospace(13.0));
+        let line_h = ui.fonts(|f| f.row_height(&mono_id)).max(1.0);
+        let full = ui.available_rect_before_wrap();
+        let pill_top = full.bottom() - CMD_PAD_BELOW - pill_h;
 
-        // --- §4 history/results (unchanged content + mono), inset 32 both sides.
-        //     auto_shrink=false fills the height so the pill pins to the bottom;
-        //     the height caps at ~4 lines (§7 fixed CMD_BAR_H), scrolling if more. ---
-        egui::Frame::none()
-            .inner_margin(egui::Margin { left: inset, right: inset, top: 6.0, bottom: 0.0 })
-            .show(ui, |ui| {
-                egui::ScrollArea::vertical()
-                    .id_salt("hist_scroll")
-                    .stick_to_bottom(true)
-                    .auto_shrink([false, false])
-                    .max_height((avail_h - 6.0 - reserve).max(24.0))
-                    .show(ui, |ui| {
-                        for h in &self.history { ui.monospace(h); }
-                    });
-            });
-        ui.add_space(pad);   // §6 8px above the pill
+        // --- §4 history (log = PAST output only; the live prompt lives in the pill).
+        //     The last CMD_HIST_LINES lines, painted DIRECTLY, bottom-anchored, and
+        //     CLIPPED to end CMD_PAD_TOP above the pill so they can never draw under
+        //     it (§1). Direct paint (no flow) keeps the pill fixed + the top line
+        //     whole. Inset 32 (§6). ---
+        let hist_bottom = pill_top - CMD_PAD_TOP;
+        let hp = ui.painter_at(egui::Rect::from_min_max(
+            egui::pos2(full.left(), full.top()), egui::pos2(full.right(), hist_bottom)));
+        let start = self.history.len().saturating_sub(CMD_HIST_LINES);
+        let mut hy = hist_bottom - line_h;              // newest just above the gap
+        for h in self.history[start..].iter().rev() {
+            if hy < full.top() - 0.5 { break; }
+            hp.text(egui::pos2(full.left() + inset, hy), egui::Align2::LEFT_TOP,
+                h, mono_id.clone(), tc::TEXT_MUTED);
+            hy -= line_h;
+        }
 
-        // --- §5 input pill: the running command renders inline; idle = "> …" ---
-        let row_w = ui.available_width();
-        let (row, _) = ui.allocate_exact_size(egui::vec2(row_w, pill_h), egui::Sense::hover());
+        // --- §5 input pill: bottom-anchored above the panel bottom ---
         let pill = egui::Rect::from_min_max(
-            egui::pos2(row.left() + inset, row.top()),
-            egui::pos2(row.right() - inset, row.bottom()));
+            egui::pos2(full.left() + inset, pill_top),
+            egui::pos2(full.right() - inset, pill_top + pill_h));
         let painter = ui.painter_at(pill.expand(2.0));
         let radius = pill.height() * 0.5;
         painter.rect_filled(pill, egui::Rounding::same(radius), tc::SURFACE_0);
@@ -11799,44 +11800,51 @@ impl CadApp {
         let cy  = pill.center().y;
         let mut x = pill.left() + pad;
 
-        let chip = tool_chip(self.tool);
+        // §5/§5.1 chip for ANY running command. Fields: (icon, NAME, rest-to-render,
+        // paint-magnifier). Zoom is special-cased (§5.1): a magnifier + ZOOM + the
+        // sub-command options (Window = default, first) + the live step, shown
+        // through EVERY ZoomState. Draw tools use tool_chip; every other active
+        // command uses the prompt's leading token → registry glyph + NAME. The
+        // "rest" keeps the `[options]` so they render as clickable keywords.
         let running = !self.current_prompt.is_empty();
-
-        if let Some((gkey, name)) = chip {
-            // [icon] — the command's glyph, optical-sized (§5 / THEME §5.12), muted.
-            let ibox = 16.0_f32;
-            let gc = egui::pos2(x + ibox * 0.5, cy);
-            let pen = egui::Stroke::new(1.3, tc::TEXT_MUTED);
-            let dot = |q: egui::Pos2| { painter.circle_filled(q, 1.3, tc::TEXT_MUTED); };
-            draw_draw_glyph(&painter, gc, gkey, pen, dot, tc::TEXT_MUTED, ibox / GLYPH_BOX_DRAW);
-            x += ibox + 8.0;
-            // NAME (bold-ish via text-primary) + prompt + options.
-            let mut job = egui::text::LayoutJob::default();
-            job.append(&format!("{}  ", name), 0.0, egui::text::TextFormat {
-                font_id: mono.clone(), color: tc::TEXT_PRIMARY, ..Default::default() });
-            // Strip the leading "name: " from the prompt so it isn't duplicated.
-            let rest = self.current_prompt.split_once(": ")
-                .map(|(_, r)| r).unwrap_or(self.current_prompt.as_str());
-            append_prompt_runs(&mut job, rest, &mono);
-            let galley = ui.fonts(|f| f.layout_job(job));
-            let gs = galley.size();
-            painter.galley(egui::pos2(x, cy - gs.y * 0.5), galley, tc::TEXT_MUTED);
-            x += gs.x + 6.0;
+        let zoom_active = self.zoom_state != ZoomState::Off;
+        let chip: Option<(MenuIcon, String, String, bool)> = if zoom_active {
+            let step = self.current_prompt.splitn(2, ": ").nth(1).unwrap_or("").trim();
+            let opts = "[ Window All Center Extents Previous Object Realtime ]";
+            let rest = if step.is_empty() { opts.to_string() } else { format!("{}  {}", opts, step) };
+            Some((MenuIcon::None, "ZOOM".to_string(), rest, true))
+        } else if let Some((gkey, name)) = tool_chip(self.tool) {
+            Some((command_icon(gkey), name.to_string(), strip_leading_token(&self.current_prompt), false))
         } else if running {
-            // Active state without a Tool (trim/fillet/etc.): raw prompt, no chip.
-            let mut job = egui::text::LayoutJob::default();
-            append_prompt_runs(&mut job, self.current_prompt.as_str(), &mono);
-            let galley = ui.fonts(|f| f.layout_job(job));
-            let gs = galley.size();
-            painter.galley(egui::pos2(x, cy - gs.y * 0.5), galley, tc::TEXT_MUTED);
-            x += gs.x + 6.0;
+            let token = self.current_prompt
+                .split(|c: char| c == ':' || c.is_whitespace())
+                .find(|s| !s.is_empty()).unwrap_or("");
+            if token.is_empty() { None }
+            else { Some((command_icon(token), token.to_ascii_uppercase(),
+                strip_leading_token(&self.current_prompt), false)) }
+        } else { None };
+
+        let mut clicked_kw: Option<String> = None;
+        let text_right = pill.right() - pad;
+
+        if let Some((icon, name, rest, magnifier)) = &chip {
+            let ibox = 15.0_f32;
+            let gc = egui::pos2(x + ibox * 0.5, cy);
+            if *magnifier { paint_magnifier(&painter, gc, ibox, tc::TEXT_MUTED); }
+            else { paint_menu_icon(&painter, gc, ibox, icon, tc::TEXT_MUTED); }
+            x += ibox + 8.0;
+            let g = ui.fonts(|f| f.layout_no_wrap(format!("{}  ", name), mono.clone(), tc::TEXT_PRIMARY));
+            let gs = g.size();
+            painter.galley(egui::pos2(x, cy - gs.y * 0.5), g, tc::TEXT_PRIMARY);
+            x += gs.x;
+            x = render_prompt_inline(ui, &painter, &mono, rest, x, cy, text_right, &mut clicked_kw);
         } else {
-            // Idle: "> " prompt marker.
             let g = ui.fonts(|f| f.layout_no_wrap(">".to_owned(), mono.clone(), tc::TEXT_MUTED));
             let gs = g.size();
             painter.galley(egui::pos2(x, cy - gs.y * 0.5), g, tc::TEXT_MUTED);
             x += gs.x + 8.0;
         }
+        x += 6.0;
 
         // Inline editable input — frameless/transparent, mono, fills the rest.
         let text_rect = egui::Rect::from_min_max(
@@ -11883,6 +11891,51 @@ impl CadApp {
             text_resp.request_focus();
             ui.ctx().request_repaint();
         }
+
+        // §5 clickable sub-command: clicking a bracketed keyword injects it exactly
+        // as typing it would (the parser already accepts these keywords). Run after
+        // the input borrow is released.
+        if let Some(kw) = clicked_kw {
+            self.run_command(&kw);
+            self.refocus_cmd = true;
+        }
+    }
+
+    /// COMMAND_BAR §9 — the F1 "Command history" dialog: a Floating-variant
+    /// HEADER_STANDARD band (× close) over the FULL scrollable log (mono, newest at
+    /// bottom). This is where older history is browsed; the pill stays 3 fixed
+    /// lines. Dismiss with × / F1 / Esc.
+    fn render_cmd_history(&mut self, ctx: &egui::Context) {
+        if !self.cmd_history_open { return; }
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.cmd_history_open = false;
+            return;
+        }
+        let mut keep = true;
+        egui::Window::new("Command history")
+            .id(egui::Id::new("cmd_history_dialog"))
+            .title_bar(false)
+            .resizable(true)
+            .collapsible(false)
+            .default_size(egui::vec2(560.0, 380.0))
+            .frame(egui::Frame::none()
+                .fill(crate::theme::color::SURFACE_1)
+                .stroke(egui::Stroke::new(1.0, crate::theme::color::BORDER)))
+            .show(ctx, |ui| {
+                let hb = crate::dock::header_band(ui, "Command history", None, true);
+                if hb.close_clicked { keep = false; }
+                egui::Frame::none()
+                    .inner_margin(egui::Margin::symmetric(12.0, 8.0))
+                    .show(ui, |ui| {
+                        egui::ScrollArea::vertical()
+                            .auto_shrink([false, false])
+                            .stick_to_bottom(true)
+                            .show(ui, |ui| {
+                                for h in &self.history { ui.monospace(h); }
+                            });
+                    });
+            });
+        if !keep { self.cmd_history_open = false; }
     }
 
     /// Left command rails (Draw + Modify), rendered through the UNIFIED dock host
@@ -11906,7 +11959,7 @@ impl CadApp {
                 id: "rail_draw", title: "", badge: None,
                 dock_region: crate::dock::DockRegion::Left,
                 size: w, min: w, max: w, resizable: false,
-                flush_body: true, float_w: w, float_max_h_frac: 0.92, grip_left: false,
+                flush_body: true, float_w: w, float_max_h_frac: 0.92,
             };
             let mut state = self.draw_rail_dock_state;
             let mut open = self.draw_rail_open;
@@ -11930,7 +11983,7 @@ impl CadApp {
                 id: "rail_modify", title: "", badge: None,
                 dock_region: crate::dock::DockRegion::Left,
                 size: w, min: w, max: w, resizable: false,
-                flush_body: true, float_w: w, float_max_h_frac: 0.92, grip_left: false,
+                flush_body: true, float_w: w, float_max_h_frac: 0.92,
             };
             let mut state = self.modify_rail_dock_state;
             let mut open = self.modify_rail_open;
@@ -15358,11 +15411,10 @@ impl CadApp {
         }
     }
 
-    /// Echo the current step's prompt into the command line + status line.
+    /// Show the current step's prompt in the pill (current_prompt) ONLY — the log
+    /// holds past output, never the live prompt (COMMAND_BAR §5).
     fn flow_show_prompt(&mut self) {
-        let p = self.flow_prompt();
-        self.history.push(format!("  {}", p));
-        self.set_prompt(p);
+        self.set_prompt(self.flow_prompt());
         self.refocus_cmd = true;
     }
 
@@ -15833,9 +15885,9 @@ impl CadApp {
     /// Transition to a ZOOM sub-state and show its prompt.
     fn zoom_set_state(&mut self, st: ZoomState, prompt: impl Into<String>) {
         self.zoom_state = st;
-        let p = prompt.into();
-        self.history.push(format!("  {}", p));
-        self.set_prompt(p);
+        // Live prompt → the pill ONLY (current_prompt); the log holds past output
+        // only (COMMAND_BAR §5). No history.push of the live prompt.
+        self.set_prompt(prompt);
         self.refocus_cmd = true;
     }
 
@@ -20731,7 +20783,6 @@ enum FlyAct {
     SpecsRailAll,        // toggle the whole Specs rail (specs_rail_open)
     SpecsBox(usize),     // toggle one Specs-rail bar (specs_box_shown[idx])
     CloseCommandBar,     // command-bar grip → hide the bar (reopen via Tools)
-    CommandBarFloat,     // command-bar grip → toggle docked ⇄ floating
 }
 
 /// A `&mut self` bool a flyout toggle flips (Tools→Debug), named so `FlyAct` stays
@@ -20788,39 +20839,9 @@ fn paint_menu_row(ui: &mut egui::Ui, width: f32, arrow_x: f32, icon: MenuIcon,
 
     // Icon — uniform thin muted glyph, box = ROW_H − 6, aligned column.
     let g_ink = crate::theme::color::TEXT_MUTED;
-    let g_pen = egui::Stroke::new(1.0, g_ink);
     let ibox  = MENU_ROW_H - 6.0;
     let gc = egui::pos2(rect.left() + MENU_PAD + MENU_ICON / 2.0, rect.center().y);
-    let dot = |q: egui::Pos2| { p.circle_filled(q, 1.1, g_ink); };
-    match icon {
-        MenuIcon::Draw(s) => draw_draw_glyph(&p, gc, s, g_pen, dot, g_ink, ibox / GLYPH_BOX_DRAW),
-        MenuIcon::Cmd(k)  => draw_cmd_glyph(&p, gc, k, g_pen, dot, g_ink, ibox / GLYPH_BOX_CMD),
-        MenuIcon::Method(cmd, key) =>
-            draw_method_glyph(&p, gc, cmd, key, g_pen, g_ink, ibox / GLYPH_BOX_METHOD),
-        MenuIcon::Qat(act) =>
-            paint_qat_icon(&p, egui::Rect::from_center_size(gc, egui::vec2(ibox, ibox)), act, g_ink),
-        MenuIcon::Check(on) => {
-            // §8 toggle checkbox — the Inspector component (INSPECTOR_DESIGN §5 /
-            // THEME §5.10): a 16×16 r4 box ALWAYS rendered in the icon slot.
-            //   OFF → surface-0 fill + 1px muted `border` (tells the user it's a
-            //         toggle that can receive a check — never a blank slot).
-            //   ON  → same box in cyan `accent` with an on-accent check glyph.
-            let bx = egui::Rect::from_center_size(gc, egui::vec2(16.0, 16.0));
-            let r4 = egui::Rounding::same(crate::theme::radius::SM);
-            if on {
-                p.rect(bx, r4, PP_ACCENT, egui::Stroke::new(1.0, PP_ACCENT));
-                let oa = crate::theme::color::ON_ACCENT;
-                let cy = bx.center().y;
-                p.line_segment([egui::pos2(bx.left() + 3.5, cy + 0.5),
-                                egui::pos2(bx.left() + 6.5, cy + 3.5)], egui::Stroke::new(1.6, oa));
-                p.line_segment([egui::pos2(bx.left() + 6.5, cy + 3.5),
-                                egui::pos2(bx.right() - 3.0, cy - 3.5)], egui::Stroke::new(1.6, oa));
-            } else {
-                p.rect(bx, r4, PP_BG_LO, egui::Stroke::new(1.0, PP_BORDER));
-            }
-        }
-        MenuIcon::None => {}
-    }
+    paint_menu_icon(&p, gc, ibox, &icon, g_ink);
 
     // Name, then any LINE trailing right after it (Code cyan / Hint muted, §1/§5).
     let name_x = rect.left() + MENU_PAD + MENU_ICON + MENU_ICON_GAP;
@@ -21132,13 +21153,9 @@ impl CadApp {
                 ]
             }
             FlyMenu::CommandBar => {
-                // Grip right-click (COMMAND_BAR §2): close, and toggle float/dock.
-                let floating = matches!(self.cmd_dock_state, crate::dock::DockState::Floating(_));
+                // Grip right-click (COMMAND_BAR §2): docked-only, so just Close.
                 vec![
                     FlyItem::act(FlyIcon::None, "Close command bar", FlyAct::CloseCommandBar),
-                    FlyItem::Divider,
-                    FlyItem::act(FlyIcon::None,
-                        if floating { "Dock" } else { "Float" }, FlyAct::CommandBarFloat),
                 ]
             }
         }
@@ -21188,18 +21205,6 @@ impl CadApp {
             FlyAct::IntersectClear=> { self.intersections.clear(); self.last_intersect_label.clear(); }
             FlyAct::ClearAll      => { self.clear_all(); self.history.push("  cleared".into()); }
             FlyAct::CloseCommandBar => self.cmd_window_open = false,
-            FlyAct::CommandBarFloat => {
-                self.cmd_dock_state = match self.cmd_dock_state {
-                    crate::dock::DockState::Docked(_) => {
-                        let sr = self.canvas_screen_rect.unwrap_or(egui::Rect::from_min_size(
-                            egui::pos2(0.0, 0.0), egui::vec2(1200.0, 800.0)));
-                        crate::dock::DockState::Floating(egui::pos2(
-                            sr.center().x - 360.0, (sr.bottom() - 240.0).max(sr.top() + 56.0)))
-                    }
-                    crate::dock::DockState::Floating(_) =>
-                        crate::dock::DockState::Docked(crate::dock::DockRegion::Bottom),
-                };
-            }
             FlyAct::SpecsRailAll  => self.specs_rail_open = !self.specs_rail_open,
             FlyAct::SpecsBox(i)   => if i < 4 { self.specs_box_shown[i] = !self.specs_box_shown[i]; },
         }
@@ -21398,9 +21403,13 @@ const RAIL_ICON_STROKE: f32 = 0.75;
 /// 1px border tone shared by the canvas rails (CANVAS_RAIL §1). `#46525E`.
 const RAIL_BORDER: egui::Color32 = egui::Color32::from_rgb(0x46, 0x52, 0x5E);
 
-/// COMMAND_BAR §7 — the command bar's FIXED height: 4 history lines + 8px + the
-/// input pill (30) + 8px + a 6px top margin. Not resizable.
-const CMD_BAR_H: f32 = 116.0;
+// COMMAND_BAR §5/§6/§7 layout tokens. The panel height is COMPUTED from the real
+// mono line height so exactly `CMD_HIST_LINES` whole lines fit with no crop:
+//   CMD_PAD_TOP + N·line_h + CMD_PAD_TOP + CMD_PILL_H + CMD_PAD_BELOW.
+const CMD_PILL_H:    f32   = 25.0;   // §5 slimmer input pill (was 30)
+const CMD_PAD_TOP:   f32   = 8.0;    // §6 history top margin + gap above the pill
+const CMD_PAD_BELOW: f32   = 16.0;   // §6 gap from the pill bottom to the bar bottom
+const CMD_HIST_LINES: usize = 3;     // §7 fully-visible history lines
 
 /// SPECS RAIL (SPEC_RAIL_MENTOR) — the four current-spec boxes in the menu bar,
 /// after Help. Order is reorderable (`specs_box_order`); each can be hidden
@@ -21835,32 +21844,123 @@ fn tool_chip(t: Tool) -> Option<(&'static str, &'static str)> {
     })
 }
 
-/// Append a live prompt to a mono `LayoutJob` with COMMAND_BAR §5 styling: plain
-/// prompt text muted, `[...]` bracket chars muted, and the keywords inside them in
-/// `#C5CDD5`. One shared parser for the chip and no-chip cases.
-fn append_prompt_runs(job: &mut egui::text::LayoutJob, text: &str, mono: &egui::FontId) {
-    use egui::text::TextFormat;
-    let muted = crate::theme::color::TEXT_MUTED;
-    let key_col = egui::Color32::from_rgb(0xC5, 0xCD, 0xD5);
-    let fmt = |c: egui::Color32| TextFormat { font_id: mono.clone(), color: c, ..Default::default() };
-    let mut seg = String::new();
-    let mut depth = 0i32;
-    for ch in text.chars() {
-        if ch == '[' || ch == ']' {
-            if !seg.is_empty() {
-                job.append(&seg, 0.0, fmt(if depth > 0 { key_col } else { muted }));
-                seg.clear();
+/// Paint a `MenuIcon` at centre `gc` in a `ibox`-sized box, tone `ink`. Extracted
+/// from `paint_menu_row` so the command-bar chip can reuse the exact glyph set.
+fn paint_menu_icon(p: &egui::Painter, gc: egui::Pos2, ibox: f32, icon: &MenuIcon, ink: egui::Color32) {
+    let pen = egui::Stroke::new(1.0, ink);
+    let dot = |q: egui::Pos2| { p.circle_filled(q, 1.1, ink); };
+    match icon {
+        MenuIcon::Draw(s) => draw_draw_glyph(p, gc, s, pen, dot, ink, ibox / GLYPH_BOX_DRAW),
+        MenuIcon::Cmd(k)  => draw_cmd_glyph(p, gc, *k, pen, dot, ink, ibox / GLYPH_BOX_CMD),
+        MenuIcon::Method(cmd, key) =>
+            draw_method_glyph(p, gc, cmd, key, pen, ink, ibox / GLYPH_BOX_METHOD),
+        MenuIcon::Qat(act) =>
+            paint_qat_icon(p, egui::Rect::from_center_size(gc, egui::vec2(ibox, ibox)), *act, ink),
+        MenuIcon::Check(on) => {
+            let bx = egui::Rect::from_center_size(gc, egui::vec2(16.0, 16.0));
+            let r4 = egui::Rounding::same(crate::theme::radius::SM);
+            if *on {
+                p.rect(bx, r4, PP_ACCENT, egui::Stroke::new(1.0, PP_ACCENT));
+                let oa = crate::theme::color::ON_ACCENT;
+                let cy = bx.center().y;
+                p.line_segment([egui::pos2(bx.left() + 3.5, cy + 0.5),
+                                egui::pos2(bx.left() + 6.5, cy + 3.5)], egui::Stroke::new(1.6, oa));
+                p.line_segment([egui::pos2(bx.left() + 6.5, cy + 3.5),
+                                egui::pos2(bx.right() - 3.0, cy - 3.5)], egui::Stroke::new(1.6, oa));
+            } else {
+                p.rect(bx, r4, PP_BG_LO, egui::Stroke::new(1.0, PP_BORDER));
             }
-            job.append(&ch.to_string(), 0.0, fmt(muted));
-            depth += if ch == '[' { 1 } else { -1 };
-        } else {
-            seg.push(ch);
         }
-    }
-    if !seg.is_empty() {
-        job.append(&seg, 0.0, fmt(if depth > 0 { key_col } else { muted }));
+        MenuIcon::None => {}
     }
 }
+
+/// The live prompt with its leading command token (and any following `:`/spaces)
+/// removed — leaves `[options] step text` for the pill's `render_prompt_inline`.
+fn strip_leading_token(prompt: &str) -> String {
+    let p = prompt.trim_start();
+    let end = p.find(|c: char| c == ':' || c.is_whitespace()).unwrap_or(p.len());
+    p[end..].trim_start_matches(|c: char| c == ':' || c.is_whitespace()).to_string()
+}
+
+/// A magnifier glyph (lens + handle) for the ZOOM pill chip (§5.1) — there's no
+/// registry glyph for zoom, so paint it directly.
+fn paint_magnifier(p: &egui::Painter, gc: egui::Pos2, ibox: f32, ink: egui::Color32) {
+    let lr = ibox * 0.30;
+    let lc = gc + egui::vec2(-ibox * 0.10, -ibox * 0.10);
+    p.circle_stroke(lc, lr, egui::Stroke::new(1.3, ink));
+    let d = 0.70710677_f32;
+    let h0 = lc + egui::vec2(lr * d, lr * d);
+    let h1 = h0 + egui::vec2(ibox * 0.30, ibox * 0.30);
+    p.line_segment([h0, h1], egui::Stroke::new(1.6, ink));
+}
+
+/// Map a bare command token (e.g. "trim", "offset", "pline") to its `MenuIcon` by
+/// probing `icon_for`'s category-prefixed keys — so the command-bar chip gets the
+/// registry glyph for ANY command, not just draw. `MenuIcon::None` if unknown.
+fn command_icon(token: &str) -> MenuIcon<'static> {
+    // Aliases whose registry key isn't a plain category-prefix of the token.
+    match token {
+        "dim" | "dimension" => return MenuIcon::Draw("dim"),
+        _ => {}
+    }
+    for pref in ["draw.", "modify.", "edit.", "view.", "file.", ""] {
+        let ic = icon_for(&format!("{}{}", pref, token));
+        if !matches!(ic, MenuIcon::None) { return ic; }
+    }
+    MenuIcon::None
+}
+
+/// Render a live prompt INLINE inside the pill (COMMAND_BAR §5), advancing from
+/// `x` to `max_x`: plain text + `[...]` brackets muted; the keywords inside the
+/// brackets are CLICKABLE inline toggles (`#C5CDD5`, cyan on hover) — a click sets
+/// `*clicked` to the lowercased keyword so the caller can inject it. Returns the
+/// new `x`. Uses `p` (clipped to the pill) to paint and `ui` to sense keyword hits.
+fn render_prompt_inline(ui: &mut egui::Ui, p: &egui::Painter, mono: &egui::FontId,
+    text: &str, mut x: f32, cy: f32, max_x: f32, clicked: &mut Option<String>) -> f32 {
+    use crate::theme::color as tc;
+    let key_col = egui::Color32::from_rgb(0xC5, 0xCD, 0xD5);
+    // Split into segments: kind 0 = plain (muted), 1 = bracket/slash (muted),
+    // 2 = keyword (clickable). Keywords are the `/`-separated tokens inside `[...]`.
+    let mut segs: Vec<(String, u8)> = Vec::new();
+    let mut depth = 0i32;
+    let mut buf = String::new();
+    for ch in text.chars() {
+        let boundary = ch == '[' || ch == ']' || (ch == '/' && depth > 0);
+        if boundary {
+            if !buf.is_empty() {
+                segs.push((std::mem::take(&mut buf), if depth > 0 { 2 } else { 0 }));
+            }
+            segs.push((ch.to_string(), 1));
+            if ch == '[' { depth += 1; } else if ch == ']' { depth -= 1; }
+        } else {
+            buf.push(ch);
+        }
+    }
+    if !buf.is_empty() { segs.push((buf, if depth > 0 { 2 } else { 0 })); }
+
+    for (s, kind) in &segs {
+        if x >= max_x { break; }
+        let base = if *kind == 2 { key_col } else { tc::TEXT_MUTED };
+        let w = ui.fonts(|f| f.layout_no_wrap(s.clone(), mono.clone(), base).size());
+        if *kind == 2 && !s.trim().is_empty() {
+            let rect = egui::Rect::from_min_size(egui::pos2(x, cy - w.y * 0.5), w);
+            let resp = ui.interact(rect, ui.id().with(("cmdkw", x as i32, s.as_str())),
+                egui::Sense::click());
+            let col = if resp.hovered() { tc::ACCENT } else { key_col };
+            let g = ui.fonts(|f| f.layout_no_wrap(s.clone(), mono.clone(), col));
+            p.galley(egui::pos2(x, cy - g.size().y * 0.5), g, col);
+            if resp.hovered() { ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
+            if resp.clicked() { *clicked = Some(s.trim().to_ascii_lowercase()); }
+        } else {
+            let g = ui.fonts(|f| f.layout_no_wrap(s.clone(), mono.clone(), base));
+            p.galley(egui::pos2(x, cy - g.size().y * 0.5), g, base);
+        }
+        x += w.x;
+    }
+    x
+}
+
 
 /// §4 visibility toggle glyph — amber **lit bulb + rays** when the layer is
 /// visible, grey **unlit bulb** (outline, no rays) when hidden. Amber `#E0B020` is
@@ -22959,6 +23059,11 @@ impl eframe::App for CadApp {
             };
         }
 
+
+        // F1 → toggle the Command history dialog (COMMAND_BAR §9).
+        if ctx.input(|i| i.key_pressed(egui::Key::F1)) {
+            self.cmd_history_open = !self.cmd_history_open;
+        }
 
         // global drafting-mode toggles (AutoCAD F-keys). Fire on key-press
         // anywhere — they're modeless and don't interfere with text input
@@ -24689,41 +24794,56 @@ impl eframe::App for CadApp {
         self.render_command_palette(ctx);
         self.render_menu_flyouts(ctx);  // generalized top-level dropdown flyouts (§9)
 
-        // ---- Command bar — rendered through the UNIFIED dock host (dock.rs),
-        // the same swappable engine the Inspector uses. Floats by default
-        // (lower-left); drag its header to the bottom edge to dock it as the
-        // AutoCAD-style command strip above the status bar. Because it renders
-        // after the left rails + right Inspector, the docked strip is confined
-        // to the CENTER column (WORKSPACE_SYSTEM). The history/prompt/input body
-        // is `command_bar_body` — one implementation for both docking modes.
-        {
-            let cfg = crate::dock::DockConfig {
-                id: "command", title: "", badge: None,   // no header (§1)
-                dock_region: crate::dock::DockRegion::Bottom,
-                // §7: FIXED height (no resize) — 4 history lines + pill + padding.
-                size: CMD_BAR_H, min: CMD_BAR_H, max: CMD_BAR_H,
-                resizable: false, flush_body: true, float_w: 720.0, float_max_h_frac: 0.5,
-                grip_left: true,   // COMMAND_BAR §2 — full-height left move-grip
+        // ---- Command bar — DOCKED-ONLY reserved bottom strip (COMMAND_BAR §3,
+        // revised): the bottom analog of the canvas rails' top dock. Added AFTER
+        // the status bar (which is bottommost) so it sits BETWEEN the canvas and
+        // the status bar, pill fully visible. No float / drag / dock host. Fixed
+        // height (§7). A visual left grip (§2, no move handle) whose right-click
+        // opens the sticky "Close command bar" flyout.
+        if self.cmd_window_open {
+            use crate::theme::color as tc;
+            // §7 height COMPUTED from the mono line height so 3 whole lines fit.
+            let line_h = {
+                let fid = ctx.style().text_styles
+                    .get(&egui::TextStyle::Monospace).cloned()
+                    .unwrap_or_else(|| egui::FontId::monospace(13.0));
+                ctx.fonts(|f| f.row_height(&fid))
             };
-            let mut state = self.cmd_dock_state;
-            let mut open = self.cmd_window_open;
-            let rect = crate::dock::HOST.show(ctx, &cfg, &mut state, &mut open, |ui, cap| {
-                self.command_bar_body(ui, cap);
-            });
-            // §2 grip right-click → the shared flyout (Close / Float·Dock). The grip
-            // is the left 16px strip of the returned panel/float rect; detecting the
-            // right-click here keeps the flyout in the app's FlyMenu system.
-            if open && rect.is_finite() {
-                let grip_rect = egui::Rect::from_min_size(rect.min, egui::vec2(16.0, rect.height()));
-                let rc = ctx.input(|i| i.pointer.secondary_clicked()
-                    && i.pointer.interact_pos().is_some_and(|p| grip_rect.contains(p)));
-                if rc { self.open_flyout_sticky(FlyMenu::CommandBar, grip_rect); }
-            }
-            self.raise_dock_after_show("Command line", "command",
-                matches!(state, crate::dock::DockState::Floating(_)), ctx);
-            self.cmd_dock_state = state;
-            self.cmd_window_open = open;
+            let bar_h = CMD_PAD_TOP + CMD_HIST_LINES as f32 * line_h
+                + CMD_PAD_TOP + CMD_PILL_H + CMD_PAD_BELOW;
+            egui::TopBottomPanel::bottom("command")
+                .exact_height(bar_h)
+                .frame(egui::Frame::none().fill(tc::SURFACE_1)
+                    .stroke(egui::Stroke::new(1.0, tc::BORDER)))
+                .show(ctx, |ui| {
+                    let h = ui.available_height();   // known panel height for the body
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 0.0;
+                        // §2 visual grip strip (no drag / no move cursor).
+                        let (grip_rect, gresp) = ui.allocate_exact_size(
+                            egui::vec2(16.0, h), egui::Sense::click());
+                        let p = ui.painter_at(grip_rect);
+                        p.rect_filled(grip_rect, 0.0, tc::BORDER);   // #34414B strip
+                        let ppp = ui.ctx().pixels_per_point();
+                        let snap = |v: f32| (v * ppp).round() / ppp;
+                        let (ln_w, ln_h, pitch) = (5.0_f32, 1.5_f32, 3.0_f32);
+                        let lx = snap(grip_rect.center().x - ln_w * 0.5);
+                        let ty = snap(grip_rect.top() + 6.0);        // pinned to TOP
+                        for i in 0..5 {
+                            let y = snap(ty + i as f32 * pitch);
+                            p.rect_filled(egui::Rect::from_min_size(
+                                egui::pos2(lx, y), egui::vec2(ln_w, ln_h)), 0.0, tc::SURFACE_1);
+                        }
+                        if gresp.secondary_clicked() {
+                            self.open_flyout_sticky(FlyMenu::CommandBar, grip_rect);
+                        }
+                        // Body fills the rest at the full (known) height.
+                        ui.vertical(|ui| self.command_bar_body(ui, None));
+                    });
+                });
         }
+        // F1 Command history dialog (§9) — floating over everything.
+        self.render_cmd_history(ctx);
 
         // ---- central panel: canvas --------------------------------------
         // Canvas rails (CANVAS_RAIL_MENTOR §1) — a RESERVED top dock added just
