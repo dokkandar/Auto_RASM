@@ -14,6 +14,112 @@
 
 ---
 
+## Entry 009 — PLINE: Close ends the command (exit to idle)
+
+- **Date:** 2026-07-08
+- **Area:** `cad_app/src/app.rs` — the PLINE `c`/`close` handler in
+  `run_command`, and the click-on-first-vertex auto-close in the canvas click
+  handler.
+- **Problem (owner):** after Close, the PLINE tool stayed active, so the next
+  clicks began a NEW polyline. Owner wants Close to **end the command** and
+  return to the idle prompt (AutoCAD behaviour).
+- **Fix:** on a successful Close (typed `c`/`close` OR auto-close by clicking
+  the first vertex), after committing the closed polyline set `self.tool =
+  Tool::None` and `clear_prompt()` so the app returns to idle. Previously both
+  paths called `update_pline_prompt()` (kept the tool armed).
+- **Scope:** does NOT change the open-finish (Enter) path — only Close. If the
+  owner wants Enter-finish to exit too, that's a follow-up. LINE's Close still
+  keeps its tool active (its own `line_close_chain`, #005); can be aligned on
+  request.
+- **Risk:** low. Only the two close paths now exit instead of re-prompting.
+- **Verification:** `cargo build` green; owner to verify (pline → vertices →
+  `c` or click first vertex → tool exits, pill idle; a new command starts clean).
+- **Status:** implemented, local — awaiting owner in-app verification.
+
+---
+
+## Entry 008 — PLINE width strip: closed-corner mitre + hairline floor (UI/render)
+
+- **Date:** 2026-07-08
+- **Area:** `cad_app/src/app.rs` — `fill_width_strip` (+ its two callers). This
+  is app-layer RENDER code, not the command engine — logged here only because it
+  finishes the PLINE-width thread from #007.
+- **Problems (owner, after #007):** (1) a closed width-polyline closes but shows
+  a **broken/notched corner at the close point**; (2) with **mixed widths where
+  one segment is 0**, that 0-width segment **disappears** ("close removes it").
+- **Root causes:** `fill_width_strip` treated the centerline as an OPEN path —
+  the shared close vertex `v0` (first == last centerline point) got two
+  butt-caps instead of a mitre. And a 0 width produced a zero-height quad =
+  invisible.
+- **Fix:** (1) pass `closed` through; when closed, mitre/bevel the join at `v0`
+  using the closing segment → first segment, same logic as any interior vertex
+  (the live-preview caller passes `false`, `draw_polyline_widths` passes
+  `p.closed`). (2) Floor the half-width at ~1px (`min_h = 0.5/scale`) so a
+  0-width segment renders as a hairline instead of vanishing.
+- **Risk:** low. Open polylines unchanged; the closed branch only adds a joint
+  at the wrap vertex; the hairline floor only affects sub-pixel widths.
+- **Verification:** `cargo build` green; owner to verify (closed width-polyline
+  has a clean close corner; a 0-width segment in a mixed run shows as a thin
+  line).
+- **Status:** implemented, local — awaiting owner in-app verification.
+
+---
+
+## Entry 007 — PLINE: closed polyline with a width draws its closing edge
+
+- **Date:** 2026-07-08
+- **Area:** `cad_app/src/app.rs` — `drain_pline_pending` (per-segment width
+  construction).
+- **Problem (owner):** a closed polyline drawn WITH a width doesn't render the
+  segment connecting the last vertex back to the first (Close "doesn't close",
+  by click or type) — even though the dobject is stored `closed = true`.
+- **Root cause:** width data, not render logic. `pending_widths` is pushed only
+  for interactively-drawn segments (the click handler guards on a non-empty
+  pending), so an N-vertex polyline captures N-1 widths — the closing segment
+  has none. `drain_pline_pending` builds `seg_count = N` widths for a closed
+  polyline, so the closing segment fell to `unwrap_or((0,0))` → width 0. With a
+  non-zero width elsewhere the polyline renders via the width-strip path
+  (`draw_polyline_widths`), where a zero-width closing strip is invisible.
+  (Thin polylines escaped it: all-zero widths get cleared and they render via
+  the closed-aware `polyline_tessellated_screen_pts`.)
+- **Fix:** the closing segment inherits `self.pline_next_width` (the sticky
+  current width) instead of 0, so its strip matches the rest of the run.
+- **Risk:** low. Only changes the closing segment's width fallback for closed
+  polylines; open polylines and thin closed polylines are unaffected.
+- **Verification:** `cargo build` green; owner to verify (set a pline width,
+  draw ≥3 vertices, Close → the closing edge renders at the same width; thin
+  closed polylines still close).
+- **Status:** implemented, local — awaiting owner in-app verification.
+
+---
+
+## Entry 006 — PLINE: Close (and other keywords) work with a width pending
+
+- **Date:** 2026-07-08
+- **Area:** `cad_app/src/app.rs` — `run_command`, the PLINE `pline_width_cap`
+  state machine (`AwaitingEnd` arm).
+- **Problem (owner):** PLINE `Close` "only works when the width is 0" — i.e. once
+  you set a width, Close stops closing.
+- **Root cause:** the width entry runs BEFORE the pline sub-command match. In
+  `AwaitingStart`, a non-numeric token (like `c`) cancels the entry and falls
+  through to the sub-command match (Close runs). In `AwaitingEnd`, the `else`
+  branch finalised the width and **returned**, swallowing the keyword — so `c`/
+  Close never reached the close handler once a width was mid-entry.
+- **Fix:** in `AwaitingEnd`, split the cases: empty (Enter = same) and a numeric
+  end both finalise and `return` as before; a non-numeric token finalises the
+  width with `end = start` and **falls through** (no return) so the keyword
+  (Close, Arc, …) runs. Now consistent with `AwaitingStart`.
+- **Scope:** display/labels unchanged; purely the swallow-vs-fall-through
+  behaviour of a pending width entry. No geometry math changed.
+- **Risk:** low. Only affects input arriving while a width entry is pending; the
+  normal number/Enter paths are unchanged.
+- **Verification:** `cargo build` green; owner to verify (set a pline width via
+  `w`, then `c`/Close closes the run; typing a number or Enter still sets the
+  end width as before).
+- **Status:** implemented, local — awaiting owner in-app verification.
+
+---
+
 ## Entry 005 — LINE: advancing prompt + working Close / Undo
 
 - **Date:** 2026-07-08

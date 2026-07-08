@@ -889,7 +889,7 @@ fn current_hint(tool: Tool, arc_method: ArcMethod, n: usize) -> &'static str {
         (Tool::Point, _) => "point: click to place    [Esc cancels]",
         (Tool::Rectangle, 0) => "rectangle: click FIRST corner    [Esc cancels]",
         (Tool::Rectangle, _) => "rectangle: click OPPOSITE corner — or type  width height  (e.g. 5 3)    [Esc cancels]",
-        (Tool::Polyline, 0) => "polyline: click first vertex    [Esc cancels]",
+        (Tool::Polyline, 0) => "polyline: click first vertex",
         (Tool::Polyline, 1) => "polyline: click next vertex; Enter finishes (open); 'c' Enter closes",
         (Tool::Polyline, _) => "polyline: keep clicking vertices; Enter finishes (open); 'c' Enter closes",
         (Tool::Spline,   0) => "spline: click first control point    [Esc cancels]",
@@ -4086,24 +4086,40 @@ impl CadApp {
                     self.pline_width_cap = PlineWidthCap::None;
                 }
                 PlineWidthCap::AwaitingEnd { half, start } => {
-                    let end = if trimmed.is_empty() {
-                        start
+                    if trimmed.is_empty() {
+                        // Enter = ending width same as start (uniform).
+                        self.pline_next_width = (start, start);
+                        self.pline_width_cap = PlineWidthCap::None;
+                        self.history.push(format!(
+                            "  pline: width start={:.4} end={:.4}", start, start));
+                        self.update_pline_prompt();
+                        return;
                     } else if let Ok(v) = trimmed.parse::<f64>() {
                         if v < 0.0 {
                             self.history.push("  ! pline width: must be ≥ 0".into());
                             return;
                         }
-                        if half { v * 2.0 } else { v }
-                    } else {
+                        let end = if half { v * 2.0 } else { v };
+                        self.pline_next_width = (start, end);
                         self.pline_width_cap = PlineWidthCap::None;
-                        start
-                    };
-                    self.pline_next_width = (start, end);
-                    self.pline_width_cap = PlineWidthCap::None;
-                    self.history.push(format!(
-                        "  pline: width start={:.4} end={:.4}", start, end));
-                    self.update_pline_prompt();
-                    return;
+                        self.history.push(format!(
+                            "  pline: width start={:.4} end={:.4}", start, end));
+                        self.update_pline_prompt();
+                        return;
+                    } else {
+                        // A command keyword (e.g. `c`/close, `a`/arc) arrived
+                        // before the ending width — finalise the width with
+                        // end = start, then FALL THROUGH so the keyword runs.
+                        // Previously this returned, so Close was swallowed while
+                        // a width entry was pending ("close only works when the
+                        // width is 0"). See KERNEL_EDITS.md #006.
+                        self.pline_next_width = (start, start);
+                        self.pline_width_cap = PlineWidthCap::None;
+                        self.history.push(format!(
+                            "  pline: width start={:.4} end={:.4}", start, start));
+                        self.update_pline_prompt();
+                        // no return — fall through to the sub-command match below
+                    }
                 }
                 PlineWidthCap::None => {}
             }
@@ -4127,17 +4143,19 @@ impl CadApp {
                     self.update_pline_prompt();
                     return;
                 }
-                // Close — commit the run as a CLOSED polyline (AutoCAD's `C`:
-                // closes immediately and ends the run; the tool stays active
-                // for a fresh polyline). Was previously missing, so `c` leaked
-                // to the global Copy command.
+                // Close — commit the run as a CLOSED polyline and END the PLINE
+                // command (AutoCAD's `C`: close + exit → back to the idle
+                // prompt). `c` is intercepted here so it doesn't leak to Copy.
+                // See KERNEL_EDITS.md #009.
                 "c" | "close" => {
                     if self.pending.len() >= 2 {
                         let (verts, widths) = self.drain_pline_pending(true);
                         self.add_dobject(Geom::Polyline(Polyline {
                             vertices: verts, closed: true, widths,
                         }), "canvas");
-                        self.update_pline_prompt();
+                        // Exit the tool — the next command starts from idle.
+                        self.tool = Tool::None;
+                        self.clear_prompt();
                     } else {
                         self.history.push(
                             "  ! pline: need at least 2 vertices before Close".into());
@@ -18586,16 +18604,13 @@ impl CadApp {
         let n = self.pending.len();
         let prompt = match (self.pline_mode, n) {
             (PlineMode::Line, 0) =>
-                "pline: click FIRST vertex  [Esc=cancel]".to_string(),
-            (PlineMode::Line, _) => format!(
-                "pline ({} vert): click next  \
-                [Arc / Halfwidth / Length / Undo / Width  |  Enter=finish, 'c' Enter=close]",
-                n),
+                "pline: click FIRST vertex".to_string(),
+            (PlineMode::Line, _) =>
+                "pline: click next  [Arc / Close / Halfwidth / Length / Width / Undo]".to_string(),
             (PlineMode::Arc,  _) => match self.pline_arc_sub {
-                PlineArcSub::Normal => format!(
-                    "pline·ARC ({} vert): click endpoint  \
-                    [Angle / CEnter / Direction / Halfwidth / Line / Radius / Second / Undo / Width  |  Enter=finish, 'c' Enter=close]",
-                    n),
+                PlineArcSub::Normal =>
+                    "pline·ARC: click endpoint  \
+                    [Angle / CEnter / Close / Direction / Halfwidth / Line / Radius / Second / Width / Undo]".to_string(),
                 PlineArcSub::AwaitingSecondPt =>
                     "pline·ARC·SECOND: click a point ON the arc  [U=cancel sub-flow]".to_string(),
                 PlineArcSub::AwaitingSecondPtEnd(_) =>
@@ -18691,7 +18706,15 @@ impl CadApp {
         // stay width-free.
         let seg_count = if closed { n } else { n.saturating_sub(1) };
         let mut widths: Vec<(f64, f64)> = (0..seg_count)
-            .map(|i| self.pending_widths.get(i).copied().unwrap_or((0.0, 0.0)))
+            .map(|i| self.pending_widths.get(i).copied().unwrap_or_else(|| {
+                // The CLOSING segment of a closed polyline has no captured width
+                // (widths are pushed only for interactively-drawn segments), so
+                // it would default to 0 → a zero-width, INVISIBLE closing strip
+                // once a width is set ("closed pline doesn't draw the closing
+                // edge"). Inherit the sticky current width so it matches the
+                // rest. See KERNEL_EDITS.md #007.
+                if closed && i == seg_count - 1 { self.pline_next_width } else { (0.0, 0.0) }
+            }))
             .collect();
         if widths.iter().all(|&(s, e)| s.abs() < 1e-9 && e.abs() < 1e-9) {
             widths.clear();
@@ -22155,13 +22178,17 @@ fn render_prompt_inline(ui: &mut egui::Ui, p: &egui::Painter, mono: &egui::FontI
     for (s, kind) in &segs {
         if x >= max_x { break; }
         if *kind == 2 && is_chip(s) {
-            let tw = ui.fonts(|f| f.layout_no_wrap(s.clone(), mono.clone(), key_col).size());
+            // Render the TRIMMED label — the slash-split segments carry the
+            // spaces around `/` (e.g. `" Close "`), which would otherwise inflate
+            // the chip and push the text off-centre.
+            let label = s.trim().to_string();
+            let tw = ui.fonts(|f| f.layout_no_wrap(label.clone(), mono.clone(), key_col).size());
             let chip_h = tw.y + CHIP_PAD_V * 2.0;
             let chip_w = tw.x + CHIP_PAD_H * 2.0;
             let rect = egui::Rect::from_min_size(
                 egui::pos2(x, cy - chip_h * 0.5), egui::vec2(chip_w, chip_h));
             let resp = ui.interact(rect,
-                ui.id().with(("cmdkw", x as i32, s.as_str())), egui::Sense::click());
+                ui.id().with(("cmdkw", x as i32, label.as_str())), egui::Sense::click());
             let down = resp.is_pointer_button_down_on();
             let (bg, txt) = if down { (CHIP_PRESS, tc::TEXT_PRIMARY) }
                 else if resp.hovered() { (CHIP_HOVER, tc::TEXT_PRIMARY) }
@@ -22170,10 +22197,12 @@ fn render_prompt_inline(ui: &mut egui::Ui, p: &egui::Painter, mono: &egui::FontI
             p.rect_stroke(rect, egui::Rounding::same(CHIP_ROUND),
                 egui::Stroke::new(1.0, CHIP_BORDER));
             let dy = if down { 1.0 } else { 0.0 };  // press: nudge label down 1px
-            let g = ui.fonts(|f| f.layout_no_wrap(s.clone(), mono.clone(), txt));
-            p.galley(egui::pos2(x + CHIP_PAD_H, cy - g.size().y * 0.5 + dy), g, txt);
+            // Centre the label in the chip (equal 2px both sides).
+            let g = ui.fonts(|f| f.layout_no_wrap(label.clone(), mono.clone(), txt));
+            let gw = g.size().x;
+            p.galley(egui::pos2(x + (chip_w - gw) * 0.5, cy - g.size().y * 0.5 + dy), g, txt);
             if resp.hovered() { ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
-            if resp.clicked() { *clicked = Some(s.trim().to_ascii_lowercase()); }
+            if resp.clicked() { *clicked = Some(label.to_ascii_lowercase()); }
             x += chip_w + CHIP_GAP;
         } else if *kind == 1 {
             // '[' → leading gap; ']' and '/' are suppressed in the chip style.
@@ -26707,7 +26736,10 @@ impl eframe::App for CadApp {
                                 self.add_dobject(Geom::Polyline(Polyline {
                                     vertices: verts, closed: true, widths,
                                 }), "canvas (auto-closed on first vertex)");
-                                self.update_pline_prompt();
+                                // Close ends the PLINE command — exit to idle
+                                // (matches the typed/clicked Close). #009.
+                                self.tool = Tool::None;
+                                self.clear_prompt();
                             } else {
                                 if self.tool == Tool::Polyline && !self.pending.is_empty() {
                                     let new_bulge = if self.pline_mode == PlineMode::Arc {
@@ -28485,7 +28517,7 @@ impl eframe::App for CadApp {
                                     }
                                 }
                                 fill_width_strip(&painter, rect, self, &cl,
-                                    preview_col.gamma_multiply(0.40));
+                                    false, preview_col.gamma_multiply(0.40));
                             }
                             let solid = egui::Stroke::new(
                                 1.0, preview_col.gamma_multiply(0.7));
@@ -29866,6 +29898,7 @@ fn fill_width_strip(
     rect: egui::Rect,
     app: &CadApp,
     cl: &[(Vec2, f64)],
+    closed: bool,
     color: egui::Color32,
 ) {
     let m = cl.len();
@@ -29896,6 +29929,11 @@ fn fill_width_strip(
         painter.add(egui::Shape::convex_polygon(scr, color, egui::Stroke::NONE));
     };
     const MITER_LIMIT: f64 = 8.0;
+    // Half-width with a hairline floor (~1px) so an explicitly 0-width segment
+    // still renders as a thin line instead of vanishing in a mixed-width or
+    // closing run — the "0-width segment gets removed" case.
+    let min_h = 0.5 / (app.scale as f64).max(1e-6);
+    let hw = |w: f64| (w * 0.5).max(min_h);
     // Per-segment unit direction.
     let seg_dir: Vec<Vec2> = (0..m - 1).map(|k| unit(cl[k + 1].0 - cl[k].0)).collect();
     // Per-vertex miter decision + shared left/right miter points. A vertex
@@ -29908,7 +29946,7 @@ fn fill_width_strip(
     for k in 1..m - 1 {
         let (da, db) = (seg_dir[k - 1], seg_dir[k]);
         if da.len() < 0.5 || db.len() < 0.5 { continue; }
-        let h = cl[k].1 * 0.5;
+        let h = hw(cl[k].1);
         let (na, nb) = (perp(da), perp(db));
         let l = isect(cl[k].0 + na * h, da, cl[k].0 + nb * h, db);
         let r = isect(cl[k].0 - na * h, da, cl[k].0 - nb * h, db);
@@ -29919,14 +29957,33 @@ fn fill_width_strip(
             }
         }
     }
+    // CLOSED polyline: the first and last centerline points are the SAME vertex
+    // (v0), so mitre the closing segment (m-2) into the first segment (0) there.
+    // Without this the close corner is two butt-caps → a broken/notched joint.
+    if closed && m >= 3 {
+        let (da, db) = (seg_dir[m - 2], seg_dir[0]);
+        if da.len() >= 0.5 && db.len() >= 0.5 {
+            let h = hw(cl[0].1);
+            let (na, nb) = (perp(da), perp(db));
+            let l = isect(cl[0].0 + na * h, da, cl[0].0 + nb * h, db);
+            let r = isect(cl[0].0 - na * h, da, cl[0].0 - nb * h, db);
+            if let (Some(lp), Some(rp)) = (l, r) {
+                let dmax = (lp - cl[0].0).len().max((rp - cl[0].0).len());
+                if dmax <= MITER_LIMIT * h {
+                    mitered[0] = true;     ml[0] = lp;     mr[0] = rp;
+                    mitered[m - 1] = true; ml[m - 1] = lp; mr[m - 1] = rp;
+                }
+            }
+        }
+    }
     // Segment quads — mitered corners reuse the SHARED apex (seamless edge);
     // non-mitered corners use the segment's own normal (bevel).
     for k in 0..m - 1 {
         let dseg = seg_dir[k];
         if dseg.len() < 0.5 { continue; }
         let n = perp(dseg);
-        let h0 = cl[k].1 * 0.5;
-        let h1 = cl[k + 1].1 * 0.5;
+        let h0 = hw(cl[k].1);
+        let h1 = hw(cl[k + 1].1);
         let (l0, r0) = if mitered[k] { (ml[k], mr[k]) }
                        else { (cl[k].0 + n * h0, cl[k].0 - n * h0) };
         let (l1, r1) = if mitered[k + 1] { (ml[k + 1], mr[k + 1]) }
@@ -29938,12 +29995,24 @@ fn fill_width_strip(
         if mitered[k] { continue; }
         let (da, db) = (seg_dir[k - 1], seg_dir[k]);
         if da.len() < 0.5 || db.len() < 0.5 { continue; }
-        let h = cl[k].1 * 0.5;
+        let h = hw(cl[k].1);
         let (na, nb) = (perp(da), perp(db));
         fill_hull(&[
             cl[k].0 + na * h, cl[k].0 - na * h,
             cl[k].0 + nb * h, cl[k].0 - nb * h, cl[k].0,
         ]);
+    }
+    // Bevel fill at the CLOSED join vertex (v0) when it didn't mitre.
+    if closed && m >= 3 && !mitered[0] {
+        let (da, db) = (seg_dir[m - 2], seg_dir[0]);
+        if da.len() >= 0.5 && db.len() >= 0.5 {
+            let h = hw(cl[0].1);
+            let (na, nb) = (perp(da), perp(db));
+            fill_hull(&[
+                cl[0].0 + na * h, cl[0].0 - na * h,
+                cl[0].0 + nb * h, cl[0].0 - nb * h, cl[0].0,
+            ]);
+        }
     }
 }
 
@@ -29957,7 +30026,7 @@ fn draw_polyline_widths(
     color: egui::Color32,
 ) {
     let cl = polyline_width_centerline(p);
-    fill_width_strip(painter, rect, app, &cl, color);
+    fill_width_strip(painter, rect, app, &cl, p.closed, color);
 }
 
 /// Render a DObject honouring its style.linetype (resolved through
