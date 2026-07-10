@@ -523,21 +523,59 @@ const ALL_ARC_METHODS: &[ArcMethod] = &[
     ArcMethod::Continue,
 ];
 
-/// Build an axis-aligned rectangle (CLOSED 4-vertex Polyline) from two
-/// opposite corners. Vertices are emitted CCW-ish in corner order; `closed`
-/// makes the 4th→1st edge implicit. Mirrors AutoCAD RECTANG (one LWPOLYLINE).
-fn rect_polyline(a: Vec2, b: Vec2) -> Geom {
-    let v = |x: f64, y: f64| PolyVertex { pos: Vec2::new(x, y), bulge: 0.0 };
-    Geom::Polyline(Polyline {
-        vertices: vec![
-            v(a.x, a.y),
-            v(b.x, a.y),
-            v(b.x, b.y),
-            v(a.x, b.y),
+/// Build a rectangle polyline from opposite corners applying a corner STYLE
+/// (fillet / chamfer) and a constant pen WIDTH. A non-zero fillet radius always
+/// rounds the corners; non-zero chamfer distances always cut them (owner
+/// decision — no trim/no-trim option). Always a single CLOSED polyline. See
+/// KERNEL_EDITS #013.
+fn rect_polyline_styled(a: Vec2, b: Vec2, corner: RectCorner, width: f64) -> Geom {
+    let xmin = a.x.min(b.x); let xmax = a.x.max(b.x);
+    let ymin = a.y.min(b.y); let ymax = a.y.max(b.y);
+    let w = xmax - xmin; let h = ymax - ymin;
+    let v = |x: f64, y: f64, bulge: f64| PolyVertex { pos: Vec2::new(x, y), bulge };
+    let verts: Vec<PolyVertex> = match corner {
+        RectCorner::Fillet(r) if r > 1e-9 => {
+            let r = r.min(w * 0.5).min(h * 0.5);
+            // tan(22.5°): the bulge of a quarter-circle (90°) fillet arc. CCW
+            // from bottom-left; the arc's START vertex carries the bulge
+            // (positive = CCW, which rounds the corner outward).
+            const B: f64 = 0.414_213_562_373_095_1;
+            vec![
+                v(xmin + r, ymin, 0.0),
+                v(xmax - r, ymin, B),
+                v(xmax, ymin + r, 0.0),
+                v(xmax, ymax - r, B),
+                v(xmax - r, ymax, 0.0),
+                v(xmin + r, ymax, B),
+                v(xmin, ymax - r, 0.0),
+                v(xmin, ymin + r, B),
+            ]
+        }
+        RectCorner::Chamfer(d1, d2) if d1 > 1e-9 || d2 > 1e-9 => {
+            let d1 = d1.min(w).min(h);
+            let d2 = d2.min(w).min(h);
+            // At each CCW corner cut from d1 BACK along the incoming edge to d2
+            // FORWARD along the outgoing edge (all straight, bulge 0).
+            vec![
+                v(xmin + d2, ymin, 0.0),
+                v(xmax - d1, ymin, 0.0),
+                v(xmax, ymin + d2, 0.0),
+                v(xmax, ymax - d1, 0.0),
+                v(xmax - d2, ymax, 0.0),
+                v(xmin + d1, ymax, 0.0),
+                v(xmin, ymax - d2, 0.0),
+                v(xmin, ymin + d1, 0.0),
+            ]
+        }
+        // Square — sharp corners (also when radius / distance is zero).
+        _ => vec![
+            v(xmin, ymin, 0.0), v(xmax, ymin, 0.0),
+            v(xmax, ymax, 0.0), v(xmin, ymax, 0.0),
         ],
-        closed: true,
-        widths: Vec::new(),
-    })
+    };
+    // Closed polyline: one (start,end) width per segment == vertex count.
+    let widths = if width > 1e-9 { vec![(width, width); verts.len()] } else { Vec::new() };
+    Geom::Polyline(Polyline { vertices: verts, closed: true, widths })
 }
 
 /// Explode a polyline (a rectangle is just a closed polyline) into its
@@ -887,8 +925,8 @@ fn current_hint(tool: Tool, arc_method: ArcMethod, n: usize) -> &'static str {
         (Tool::EllipseArc, 3) => "ell.arc: click START point on the ellipse",
         (Tool::EllipseArc, _) => "ell.arc: click END point on the ellipse (CCW)    [Esc cancels]",
         (Tool::Point, _) => "point: click to place    [Esc cancels]",
-        (Tool::Rectangle, 0) => "rectangle: click FIRST corner    [Esc cancels]",
-        (Tool::Rectangle, _) => "rectangle: click OPPOSITE corner — or type  width height  (e.g. 5 3)    [Esc cancels]",
+        (Tool::Rectangle, 0) => "rectangle: click FIRST corner  or [Dimension / Fillet / Chamfer / Width]",
+        (Tool::Rectangle, _) => "rectangle: click OPPOSITE corner — or type  width height  or [Dimension]",
         (Tool::Polyline, 0) => "polyline: click first vertex",
         (Tool::Polyline, 1) => "polyline: click next vertex; Enter finishes (open); 'c' Enter closes",
         (Tool::Polyline, _) => "polyline: keep clicking vertices; Enter finishes (open); 'c' Enter closes",
@@ -1658,6 +1696,24 @@ pub struct CadApp {
     /// At each step, empty input keeps the current value. Inline
     /// `d 2 3` / `d 2,3` / `d1=2 d2=3` bypasses both steps.
     chamfer_dist_wait: ChamferDistWait,
+
+    // ---- RECTANGLE sub-command options (COMMAND_LINE / KERNEL_EDITS #013) ----
+    /// Corner style applied to the next rectangle(s): Square / Fillet / Chamfer.
+    /// Persists across rectangles until changed (AutoCAD RECTANG memory).
+    /// Active corner treatment (which of the two value sets below is applied).
+    rect_mode: RectMode,
+    /// Persisted fillet radius (0 = none). Kept even while chamfer is active so
+    /// the value survives switching modes (owner request).
+    rect_fillet: f64,
+    /// Persisted chamfer distances (d1, d2). Kept even while fillet is active.
+    rect_cham: (f64, f64),
+    /// Constant pen WIDTH for the rectangle outline (polyline width). 0 = thin.
+    rect_width: f64,
+    /// Active sub-command value entry (Dimension / Fillet / Chamfer / Width).
+    rect_sub: RectSub,
+    /// Dimension sub-command: locked L×W for the NEXT rectangle. One-shot —
+    /// consumed the moment that rectangle is drawn.
+    rect_dim: Option<(f64, f64)>,
 
     // ---- Slice M.1 / M.2: trim / extend (two-basket) ----
     trim_state:   TrimState,
@@ -2563,6 +2619,35 @@ pub enum ChamferState {
     WaitingForFirst(f64, f64),
     WaitingForSecond(f64, f64, usize, Vec2),
 }
+
+/// RECTANGLE corner STYLE, set by the Fillet / Chamfer sub-commands before the
+/// first corner is picked. `Square` = sharp corners (the default). The style
+/// persists across rectangles (AutoCAD RECTANG memory) until changed. See
+/// KERNEL_EDITS #013.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum RectCorner { Square, Fillet(f64), Chamfer(f64, f64) }
+
+/// Which corner treatment is ACTIVE (applied to the drawn rectangle). The
+/// fillet radius and the chamfer distances are stored SEPARATELY (see the
+/// `rect_fillet` / `rect_cham` fields) so switching modes never wipes the
+/// other's value — this flag just selects which set is used.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum RectMode { Square, Fillet, Chamfer }
+
+/// RECTANGLE sub-command value-entry state. `None` = normal corner picking; the
+/// rest capture the sub-command's value(s) typed (or chip-clicked) in the
+/// command line, returning to `None` when complete.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum RectSub {
+    None,
+    DimLen,                // Dimension: awaiting length
+    DimWid(f64),           // Dimension: awaiting width (length captured)
+    Fillet,                // awaiting fillet radius (applied immediately)
+    Chamfer1,              // awaiting first chamfer distance
+    Chamfer2(f64),         // d1 captured, awaiting second distance
+    Width,                 // awaiting pen width (type it, or click the 1st point)
+    WidthP2(Vec2),         // width by 2 points: 1st point picked, awaiting 2nd
+}
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum AlignState {
     Off,
@@ -2989,6 +3074,12 @@ impl Default for CadApp {
             chamfer_multiple: false,
             chamfer_poly_all: false,
             chamfer_dist_wait: ChamferDistWait::Off,
+            rect_mode: RectMode::Square,
+            rect_fillet: 0.0,
+            rect_cham: (0.0, 0.0),
+            rect_width: 0.0,
+            rect_sub: RectSub::None,
+            rect_dim: None,
             trim_state:     TrimState::Off,
             extend_state:   ExtendState::Off,
             pre_op_selection: Vec::new(),
@@ -3233,7 +3324,7 @@ impl CadApp {
             }
             Tool::Rectangle => {
                 if self.pending.pop().is_some() {
-                    self.set_prompt(current_hint(Tool::Rectangle, self.arc_method, 0));
+                    self.rect_set_prompt();
                     self.history.push("  rectangle: removed last corner".into());
                     CmdUndo::Handled
                 } else { CmdUndo::NothingLeft }
@@ -3329,6 +3420,10 @@ impl CadApp {
         self.pline_arc_sub = PlineArcSub::Normal;
         self.pline_dir_override = None;
         self.pline_width_cap = PlineWidthCap::None;
+        // RECTANGLE: drop the in-progress sub-command + one-shot dimension lock.
+        // The corner STYLE + pen width persist as the current mode (AutoCAD).
+        self.rect_sub = RectSub::None;
+        self.rect_dim = None;
         self.dim_draft = DimDraftState::Off;
         self.text_draft = TextDraftState::Off;
         self.pending_text = None;
@@ -3740,6 +3835,131 @@ impl CadApp {
             }
         }
 
+        // ---- Rectangle sub-commands (Dimension / Fillet / Chamfer / Width) ---
+        // Command-line UI for the RECTANGLE tool (KERNEL_EDITS #013). Pill chips
+        // inject their keyword exactly as typing it (both arrive here). Runs
+        // before the W×H entry + the main parser. Value entry for an active
+        // sub-command is intercepted first; then the sub-command keywords.
+        if self.tool == Tool::Rectangle {
+            let low = trimmed.trim().to_ascii_lowercase();
+            // (a) A sub-command KEYWORD always (re)starts that sub-command — even
+            // in the middle of another one — so a mistaken keypress is never
+            // trapped as the wrong value (e.g. typing `w` while a fillet radius
+            // is pending used to be eaten as the radius). Dimension is available
+            // before AND after the first corner; Fillet/Chamfer/Width only
+            // before it. Checked BEFORE value entry (below).
+            match low.as_str() {
+                "dimension" | "dim" | "d" => { self.rect_sub = RectSub::DimLen;   self.rect_set_prompt(); return; }
+                "fillet"  | "f" if self.pending.is_empty() => { self.rect_sub = RectSub::Fillet;   self.rect_set_prompt(); return; }
+                "chamfer" | "c" if self.pending.is_empty() => { self.rect_sub = RectSub::Chamfer1; self.rect_set_prompt(); return; }
+                "width"   | "w" if self.pending.is_empty() => { self.rect_sub = RectSub::Width;    self.rect_set_prompt(); return; }
+                _ => {}
+            }
+            // (b) A recognized COMMAND VERB typed mid-entry (e.g. `rectangle`,
+            // `line`, `circle`) abandons the half-finished sub-command so it
+            // dispatches normally instead of being eaten as a bad value — which
+            // otherwise left the command stuck asking for the width/radius.
+            // Numbers / x,y coordinates stay with the entry. Clearing rect_sub
+            // makes the value match below a no-op, so we fall through to the
+            // normal supersede + parser path.
+            if self.rect_sub != RectSub::None
+                && low.parse::<f64>().is_err()
+                && parse_xy(trimmed).is_none()
+                && cad_kernel::parser::parse(&low).is_ok()
+            {
+                self.rect_sub = RectSub::None;
+            }
+            // (c) Otherwise feed the input as the ACTIVE sub-command's value.
+            match self.rect_sub {
+                RectSub::DimLen => {
+                    match low.parse::<f64>() {
+                        Ok(l) if l.abs() >= EPS => self.rect_sub = RectSub::DimWid(l.abs()),
+                        Ok(_) => self.history.push("  ! length must be non-zero".into()),
+                        Err(_) => self.history.push("  ! enter a length number".into()),
+                    }
+                    self.rect_set_prompt(); return;
+                }
+                RectSub::DimWid(l) => {
+                    match low.parse::<f64>() {
+                        Ok(w) if w.abs() >= EPS => {
+                            self.rect_dim = Some((l, w.abs()));
+                            self.rect_sub = RectSub::None;
+                            self.history.push(format!(
+                                "  rectangle: {}×{} locked — click a corner, then pick the direction",
+                                l, w.abs()));
+                        }
+                        Ok(_) => self.history.push("  ! width must be non-zero".into()),
+                        Err(_) => self.history.push("  ! enter a width number".into()),
+                    }
+                    self.rect_set_prompt(); return;
+                }
+                RectSub::Fillet => {
+                    match low.parse::<f64>() {
+                        Ok(r) if r > 0.0 => {
+                            // Activate fillet; chamfer is cleared (only the latest
+                            // corner style is kept — owner rule).
+                            self.rect_fillet = r;
+                            self.rect_cham = (0.0, 0.0);
+                            self.rect_mode = RectMode::Fillet;
+                            self.rect_sub = RectSub::None;
+                            self.history.push(format!("  rectangle: fillet r={} (corners rounded)", r));
+                        }
+                        Ok(_) => {                       // radius 0 → back to sharp corners
+                            self.rect_fillet = 0.0;
+                            self.rect_mode = RectMode::Square;
+                            self.rect_sub = RectSub::None;
+                            self.history.push("  rectangle: fillet off (sharp corners)".into());
+                        }
+                        Err(_) => self.history.push("  ! enter a fillet radius".into()),
+                    }
+                    self.rect_set_prompt(); return;
+                }
+                RectSub::Chamfer1 => {
+                    match low.parse::<f64>() {
+                        Ok(d) if d >= 0.0 => self.rect_sub = RectSub::Chamfer2(d),
+                        Ok(_) => self.history.push("  ! distance must be ≥ 0".into()),
+                        Err(_) => self.history.push("  ! enter the first chamfer distance".into()),
+                    }
+                    self.rect_set_prompt(); return;
+                }
+                RectSub::Chamfer2(d1) => {
+                    match low.parse::<f64>() {
+                        Ok(d2) if d2 >= 0.0 => {
+                            // Activate chamfer; fillet is cleared (only the latest
+                            // corner style is kept — owner rule).
+                            self.rect_cham = (d1, d2);
+                            self.rect_fillet = 0.0;
+                            if d1 <= 0.0 && d2 <= 0.0 {  // both zero → sharp corners
+                                self.rect_mode = RectMode::Square;
+                                self.history.push("  rectangle: chamfer off (sharp corners)".into());
+                            } else {
+                                self.rect_mode = RectMode::Chamfer;
+                                self.history.push(format!("  rectangle: chamfer {}×{} (corners cut)", d1, d2));
+                            }
+                            self.rect_sub = RectSub::None;
+                        }
+                        Ok(_) => self.history.push("  ! distance must be ≥ 0".into()),
+                        Err(_) => self.history.push("  ! enter the second chamfer distance".into()),
+                    }
+                    self.rect_set_prompt(); return;
+                }
+                // A typed number sets the width directly whether we're waiting
+                // for it (Width) or midway through the 2-point pick (WidthP2).
+                RectSub::Width | RectSub::WidthP2(_) => {
+                    match low.parse::<f64>() {
+                        Ok(w) if w >= 0.0 => {
+                            self.rect_width = w; self.rect_sub = RectSub::None;
+                            self.history.push(format!("  rectangle: line width = {}", w));
+                        }
+                        Ok(_) => self.history.push("  ! width must be ≥ 0".into()),
+                        Err(_) => self.history.push("  ! enter a line width, or click two points".into()),
+                    }
+                    self.rect_set_prompt(); return;
+                }
+                RectSub::None => {}
+            }
+        }
+
         // ---- Rectangle width/height entry --------------------------
         // After the first corner is captured, the user can type `W H`
         // (or `W,H`) instead of clicking the opposite corner — the two
@@ -3762,13 +3982,14 @@ impl CadApp {
                             "  ! rectangle: width and height must be non-zero".into());
                     } else {
                         let b = Vec2::new(a.x + w, a.y + h);
-                        self.add_dobject(rect_polyline(a, b), "canvas (W×H)");
+                        let g = self.rect_geom(a, b);
+                        self.add_dobject(g, "canvas (W×H)");
                         self.history.push(format!(
                             "  ▭ rectangle {}×{} from ({:.3},{:.3})",
                             w, h, a.x, a.y));
                     }
                     // Tool stays active for the next rectangle (like line).
-                    self.set_prompt(current_hint(self.tool, self.arc_method, 0));
+                    self.rect_set_prompt();
                     return;
                 }
             }
@@ -4712,7 +4933,19 @@ impl CadApp {
                 };
                 self.pending.clear();
                 self.line_chain_start = None;   // fresh LINE chain
-                self.set_prompt(current_hint(self.tool, self.arc_method, 0));
+                if self.tool == Tool::Rectangle {
+                    // Fresh command → fillet/chamfer reset to 0 (owner rule); only
+                    // pen WIDTH persists. Also drop any half-typed option + the
+                    // one-shot Dimension lock. Then show the corner prompt + tag.
+                    self.rect_fillet = 0.0;
+                    self.rect_cham = (0.0, 0.0);
+                    self.rect_mode = RectMode::Square;
+                    self.rect_sub = RectSub::None;
+                    self.rect_dim = None;
+                    self.rect_set_prompt();     // width tag only, on a fresh start
+                } else {
+                    self.set_prompt(current_hint(self.tool, self.arc_method, 0));
+                }
             }
             Ok(Command::SnapOverride(kind)) => {
                 // PER and TAN need a "from" anchor. That anchor is the draw's
@@ -15606,10 +15839,10 @@ impl CadApp {
             CircleStep::Center      => "circle: click center point".into(),
             CircleStep::Radius(_)   => match self.last_circle_radius {
                 Some(r) => format!(
-                    "circle: click point on circle  or [Diameter]  <r={:.3}, Enter=default>", r),
-                None => "circle: click point on circle  or [Diameter]".into(),
+                    "circle: click a point or type radius  or [Diameter]  <r={:.3}, Enter=default>", r),
+                None => "circle: click a point or type radius  or [Diameter]".into(),
             },
-            CircleStep::Diameter(_) => "circle: click point across diameter".into(),
+            CircleStep::Diameter(_) => "circle: click a point or type diameter".into(),
             CircleStep::P3a         => "circle: click first point on circle".into(),
             CircleStep::P3b(_)      => "circle: click second point on circle".into(),
             CircleStep::P3c(_, _)   => "circle: click third point on circle".into(),
@@ -19224,6 +19457,102 @@ impl CadApp {
 
     // ---- interactive draw: finalise dobject from clicked points ---------
 
+    /// The rectangle Geom for the CURRENT corner style + pen width. Used by
+    /// every rectangle commit path (two clicks, typed W×H, Dimension lock).
+    fn rect_geom(&self, a: Vec2, b: Vec2) -> Geom {
+        let corner = match self.rect_mode {
+            RectMode::Fillet  => RectCorner::Fillet(self.rect_fillet),
+            RectMode::Chamfer => RectCorner::Chamfer(self.rect_cham.0, self.rect_cham.1),
+            RectMode::Square  => RectCorner::Square,
+        };
+        rect_polyline_styled(a, b, corner, self.rect_width)
+    }
+
+    /// Sample the styled rectangle outline (fillet arcs included) into
+    /// screen-space points for the rubber-band preview. Returns a closed loop
+    /// (the last point returns to the first).
+    fn rect_preview_pts(&self, a: Vec2, b: Vec2, rect: egui::Rect) -> Vec<egui::Pos2> {
+        let geom = self.rect_geom(a, b);
+        let Geom::Polyline(pl) = &geom else { return Vec::new(); };
+        let mut pts: Vec<egui::Pos2> = Vec::new();
+        for seg in explode_polyline(pl) {
+            let sample: Vec<Vec2> = match seg {
+                Geom::Line(l) => vec![l.a, l.b],
+                Geom::Arc(arc) => {
+                    let steps = 12;
+                    (0..=steps).map(|i| {
+                        let t = i as f64 / steps as f64;
+                        let ang = arc.start_angle + arc.sweep_angle * t;
+                        arc.center + Vec2::new(arc.radius * ang.cos(), arc.radius * ang.sin())
+                    }).collect()
+                }
+                _ => Vec::new(),
+            };
+            for p in sample {
+                let sp = self.w2s(p, rect);
+                if pts.last().map_or(true, |q| (q.x - sp.x).abs() > 0.01 || (q.y - sp.y).abs() > 0.01) {
+                    pts.push(sp);
+                }
+            }
+        }
+        pts
+    }
+
+    /// Compact tag of the PERSISTED rectangle settings for the pill — e.g.
+    /// `  <r=0.3, w=2>`. Zero values are omitted; empty string when nothing is
+    /// set. Lets the user see what fillet/chamfer/width is currently active
+    /// (owner request).
+    fn rect_settings_tag(&self) -> String {
+        // Only the ACTIVE corner style is shown (fillet/chamfer reset to 0 on a
+        // fresh command, so this is meaningful only within the same command).
+        // Width persists across commands and always shows when set. Owner rule.
+        let mut parts: Vec<String> = Vec::new();
+        match self.rect_mode {
+            RectMode::Fillet if self.rect_fillet != 0.0 =>
+                parts.push(format!("r={}", self.rect_fillet)),
+            RectMode::Chamfer => {
+                let (d1, d2) = self.rect_cham;
+                if d1 != 0.0 { parts.push(format!("d1={}", d1)); }
+                if d2 != 0.0 { parts.push(format!("d2={}", d2)); }
+            }
+            _ => {}
+        }
+        if self.rect_width != 0.0 { parts.push(format!("w={}", self.rect_width)); }
+        if parts.is_empty() { String::new() } else { format!("  <{}>", parts.join(", ")) }
+    }
+
+    /// Set the command-pill prompt for RECTANGLE, reflecting the active
+    /// sub-command value entry or the base corner step. Persisted settings show
+    /// as a `<…>` tag; the value being edited shows its current default so the
+    /// user sees what's already set (KERNEL_EDITS #013/#015).
+    fn rect_set_prompt(&mut self) {
+        let tag = self.rect_settings_tag();
+        let p: String = match self.rect_sub {
+            RectSub::None => if self.pending.is_empty() {
+                format!("rectangle: click FIRST corner  or [Dimension / Fillet / Chamfer / Width]{}", tag)
+            } else {
+                format!("rectangle: click OPPOSITE corner — or type  width height  or [Dimension]{}", tag)
+            },
+            RectSub::DimLen             => "rectangle: enter length".into(),
+            RectSub::DimWid(l)          => format!("rectangle: enter width   <length={}>", l),
+            RectSub::Fillet             => if self.rect_fillet != 0.0 {
+                format!("rectangle: enter fillet radius   <r={}>", self.rect_fillet)
+            } else { "rectangle: enter fillet radius".into() },
+            RectSub::Chamfer1           => if self.rect_cham.0 != 0.0 {
+                format!("rectangle: enter first chamfer distance   <d1={}>", self.rect_cham.0)
+            } else { "rectangle: enter first chamfer distance".into() },
+            RectSub::Chamfer2(_)        => if self.rect_cham.1 != 0.0 {
+                format!("rectangle: enter second chamfer distance   <d2={}>", self.rect_cham.1)
+            } else { "rectangle: enter second chamfer distance".into() },
+            RectSub::Width              => if self.rect_width != 0.0 {
+                format!("rectangle: type line width, or click two points   <w={}>", self.rect_width)
+            } else { "rectangle: type line width, or click two points".into() },
+            RectSub::WidthP2(_)         => "rectangle: click the SECOND point (or type width)".into(),
+        };
+        self.set_prompt(p);
+        self.refocus_cmd = true;
+    }
+
     fn try_finalise(&mut self) {
         match (self.tool, self.pending.len()) {
             (Tool::Line, 2) => {
@@ -19238,15 +19567,27 @@ impl CadApp {
                 self.pending.push(last);
             }
             (Tool::Rectangle, 2) => {
-                // Two opposite corners → an axis-aligned closed polyline.
+                // Two opposite corners → an axis-aligned closed polyline, with
+                // the current corner style (fillet / chamfer) + pen width.
                 let a = self.pending[0];
-                let b = self.pending[1];
+                let b_raw = self.pending[1];
                 self.pending.clear();
+                // Dimension lock: the first click is the anchor; the second click
+                // only chooses the DIRECTION — the size stays L×W, mirrored into
+                // the quadrant of the second point. One-shot (clears the lock).
+                let (b, tag) = if let Some((l, w)) = self.rect_dim.take() {
+                    let sx = if b_raw.x >= a.x { 1.0 } else { -1.0 };
+                    let sy = if b_raw.y >= a.y { 1.0 } else { -1.0 };
+                    (Vec2::new(a.x + sx * l, a.y + sy * w), "canvas (dim)")
+                } else {
+                    (b_raw, "canvas")
+                };
                 if (b.x - a.x).abs() < EPS || (b.y - a.y).abs() < EPS {
                     self.history.push(
                         "  ! rectangle: corners are collinear (zero width or height)".into());
                 } else {
-                    self.add_dobject(rect_polyline(a, b), "canvas");
+                    let g = self.rect_geom(a, b);
+                    self.add_dobject(g, tag);
                 }
             }
             (Tool::Wall, 2) => {
@@ -22284,6 +22625,7 @@ fn command_icon(token: &str) -> MenuIcon<'static> {
     // Aliases whose registry key isn't a plain category-prefix of the token.
     match token {
         "dim" | "dimension" => return MenuIcon::Draw("dim"),
+        "rect" | "rectangle" => return MenuIcon::Draw("rect"),
         _ => {}
     }
     for pref in ["draw.", "modify.", "edit.", "view.", "file.", ""] {
@@ -22533,6 +22875,158 @@ mod circle_flow_tests {
         app.cmd_flow = Some(CmdFlow { name: "circle", circle: CircleStep::Radius(c) });
         app.flow_finish_circle("5", c, 5.0);
         assert_eq!(app.last_circle_radius, Some(5.0));
+    }
+}
+
+// REGRESSION LOCKS for the RECTANGLE sub-commands (KERNEL_EDITS #013). These
+// pin the styled geometry + the sub-command state machine so `cargo test` fails
+// if the owner-confirmed behaviour regresses.
+#[cfg(test)]
+mod rect_tests {
+    use super::*;
+
+    fn poly(g: &Geom) -> &Polyline {
+        match g { Geom::Polyline(p) => p, _ => panic!("expected polyline") }
+    }
+    const B: f64 = 0.414_213_562_373_095_1; // tan(22.5°)
+
+    #[test]
+    fn square_is_four_sharp_corners() {
+        let g = rect_polyline_styled(Vec2::new(0.0, 0.0), Vec2::new(4.0, 3.0),
+            RectCorner::Square, 0.0);
+        let p = poly(&g);
+        assert_eq!(p.vertices.len(), 4);
+        assert!(p.closed);
+        assert!(p.vertices.iter().all(|v| v.bulge == 0.0));
+        assert!(p.widths.is_empty());
+    }
+
+    #[test]
+    fn fillet_rounds_with_quarter_arcs() {
+        let g = rect_polyline_styled(Vec2::new(0.0, 0.0), Vec2::new(10.0, 8.0),
+            RectCorner::Fillet(2.0), 0.0);
+        let p = poly(&g);
+        assert_eq!(p.vertices.len(), 8);                      // 2 tangent pts / corner
+        let arcs = p.vertices.iter().filter(|v| (v.bulge - B).abs() < 1e-9).count();
+        assert_eq!(arcs, 4);                                  // one 90° arc / corner
+    }
+
+    #[test]
+    fn chamfer_cuts_with_straight_edges() {
+        let g = rect_polyline_styled(Vec2::new(0.0, 0.0), Vec2::new(10.0, 8.0),
+            RectCorner::Chamfer(1.0, 1.0), 0.0);
+        let p = poly(&g);
+        assert_eq!(p.vertices.len(), 8);
+        assert!(p.vertices.iter().all(|v| v.bulge == 0.0));   // all straight
+    }
+
+    #[test]
+    fn width_sets_constant_polyline_width() {
+        let g = rect_polyline_styled(Vec2::new(0.0, 0.0), Vec2::new(4.0, 3.0),
+            RectCorner::Square, 2.5);
+        let p = poly(&g);
+        assert_eq!(p.widths.len(), p.vertices.len());         // one / segment (closed)
+        assert!(p.widths.iter().all(|&(s, e)| s == 2.5 && e == 2.5));
+    }
+
+    #[test]
+    fn fillet_subcommand_rounds_immediately() {
+        // No trim/no-trim step: radius alone sets the rounded corner style.
+        let mut app = CadApp::default();
+        app.tool = Tool::Rectangle;
+        app.run_command("fillet");
+        assert_eq!(app.rect_sub, RectSub::Fillet);
+        app.run_command("2");
+        assert_eq!(app.rect_mode, RectMode::Fillet);
+        assert_eq!(app.rect_fillet, 2.0);
+        assert_eq!(app.rect_sub, RectSub::None);
+    }
+
+    #[test]
+    fn dimension_subcommand_locks_size() {
+        let mut app = CadApp::default();
+        app.tool = Tool::Rectangle;
+        app.run_command("dimension");
+        app.run_command("5");
+        app.run_command("3");
+        assert_eq!(app.rect_dim, Some((5.0, 3.0)));
+    }
+
+    #[test]
+    fn chamfer_subcommand_cuts_immediately() {
+        let mut app = CadApp::default();
+        app.tool = Tool::Rectangle;
+        app.run_command("chamfer");
+        app.run_command("1");
+        app.run_command("1.5");
+        assert_eq!(app.rect_mode, RectMode::Chamfer);
+        assert_eq!(app.rect_cham, (1.0, 1.5));
+        assert_eq!(app.rect_sub, RectSub::None);
+    }
+
+    #[test]
+    fn width_accepts_a_typed_value() {
+        let mut app = CadApp::default();
+        app.tool = Tool::Rectangle;
+        app.run_command("width");
+        assert_eq!(app.rect_sub, RectSub::Width);
+        app.run_command("2.5");
+        assert_eq!(app.rect_width, 2.5);
+        assert_eq!(app.rect_sub, RectSub::None);
+    }
+
+    #[test]
+    fn width_typed_value_works_mid_two_point_pick() {
+        // After the 1st point is picked (WidthP2), a typed number still sets it.
+        let mut app = CadApp::default();
+        app.tool = Tool::Rectangle;
+        app.rect_sub = RectSub::WidthP2(Vec2::new(0.0, 0.0));
+        app.run_command("4");
+        assert_eq!(app.rect_width, 4.0);
+        assert_eq!(app.rect_sub, RectSub::None);
+    }
+
+    #[test]
+    fn restarting_command_clears_pending_subcommand() {
+        // Owner: selecting Width then bailing (Esc / re-run) must not leave the
+        // command stuck asking for a width.
+        let mut app = CadApp::default();
+        app.tool = Tool::Rectangle;
+        app.run_command("width");
+        assert_eq!(app.rect_sub, RectSub::Width);
+        app.run_command("rectangle");                 // fresh command
+        assert_eq!(app.rect_sub, RectSub::None);
+    }
+
+    #[test]
+    fn latest_corner_style_wins_and_clears_the_other() {
+        // Owner: only the LATEST corner style is kept; setting one clears the
+        // other so dimension follows the most recent value.
+        let mut app = CadApp::default();
+        app.tool = Tool::Rectangle;
+        app.run_command("fillet"); app.run_command("5");
+        assert_eq!(app.rect_mode, RectMode::Fillet);
+        app.run_command("chamfer"); app.run_command("20"); app.run_command("30");
+        assert_eq!(app.rect_mode, RectMode::Chamfer);
+        assert_eq!(app.rect_cham, (20.0, 30.0));
+        assert_eq!(app.rect_fillet, 0.0);              // fillet cleared
+        app.run_command("fillet"); app.run_command("7");
+        assert_eq!(app.rect_mode, RectMode::Fillet);
+        assert_eq!(app.rect_fillet, 7.0);
+        assert_eq!(app.rect_cham, (0.0, 0.0));         // chamfer cleared
+    }
+
+    #[test]
+    fn fresh_command_resets_corner_but_keeps_width() {
+        // Owner: a fresh `rectangle` zeroes fillet/chamfer; pen width persists.
+        let mut app = CadApp::default();
+        app.tool = Tool::Rectangle;
+        app.run_command("fillet"); app.run_command("5");
+        app.run_command("width");  app.run_command("2");
+        app.run_command("rectangle");                  // fresh command
+        assert_eq!(app.rect_mode, RectMode::Square);
+        assert_eq!(app.rect_fillet, 0.0);
+        assert_eq!(app.rect_width, 2.0);               // width kept
     }
 }
 
@@ -23594,6 +24088,14 @@ impl eframe::App for CadApp {
             self.pline_dir_override = None;
             self.pline_width_cap = PlineWidthCap::None;
             // pline_next_width persists (sticky default) across cancel too.
+            // RECTANGLE: exiting ends the command → reset the corner style
+            // (fillet/chamfer → 0) and drop a half-typed sub-command + the
+            // one-shot Dimension lock. Only pen WIDTH persists (owner rule).
+            self.rect_fillet = 0.0;
+            self.rect_cham = (0.0, 0.0);
+            self.rect_mode = RectMode::Square;
+            self.rect_sub = RectSub::None;
+            self.rect_dim = None;
             self.wall_waiting_thickness = false;
             if self.block_def_state != BlockDefState::Off {
                 self.block_def_state = BlockDefState::Off;
@@ -27000,12 +27502,40 @@ impl eframe::App for CadApp {
                                     self.handle_dim_click(click_world);
                                     true
                                 } else { false };
-                                if !dim_handled {
+                                // RECTANGLE Width by TWO picked points: the click
+                                // captures the 1st point, the next click the 2nd —
+                                // their distance is the pen width. Typing a number
+                                // still works (handled in run_command). These
+                                // clicks must NOT place a rectangle corner.
+                                let rect_w_handled = match (self.tool, self.rect_sub) {
+                                    (Tool::Rectangle, RectSub::Width) => {
+                                        self.rect_sub = RectSub::WidthP2(click_world);
+                                        self.rect_set_prompt();
+                                        true
+                                    }
+                                    (Tool::Rectangle, RectSub::WidthP2(p1)) => {
+                                        let w = (click_world - p1).len();
+                                        self.rect_width = w;
+                                        self.rect_sub = RectSub::None;
+                                        self.history.push(format!(
+                                            "  rectangle: line width = {:.3} (2 points)", w));
+                                        self.rect_set_prompt();
+                                        true
+                                    }
+                                    _ => false,
+                                };
+                                if !dim_handled && !rect_w_handled {
                                     // Remember the LINE chain's first point so
                                     // Close can return to it (pending only keeps
                                     // the current anchor).
                                     if self.tool == Tool::Line && self.pending.is_empty() {
                                         self.line_chain_start = Some(click_world);
+                                    }
+                                    // Clicking to place the first corner abandons
+                                    // any half-typed RECTANGLE sub-command (so the
+                                    // entry can't linger and eat the next keyword).
+                                    if self.tool == Tool::Rectangle && self.pending.is_empty() {
+                                        self.rect_sub = RectSub::None;
                                     }
                                     self.pending.push(click_world);
                                     if self.tool == Tool::Polyline {
@@ -27015,8 +27545,11 @@ impl eframe::App for CadApp {
                                     // Advance the live prompt to the new step so
                                     // the command pill tracks progress (LINE
                                     // first→next point, etc.). Polyline keeps its
-                                    // own richer prompt; Dim uses dim_draft.
-                                    if self.tool != Tool::Polyline && self.tool != Tool::None {
+                                    // own richer prompt; Dim uses dim_draft;
+                                    // Rectangle shows its settings tag.
+                                    if self.tool == Tool::Rectangle {
+                                        self.rect_set_prompt();
+                                    } else if self.tool != Tool::Polyline && self.tool != Tool::None {
                                         self.set_prompt(current_hint(
                                             self.tool, self.arc_method, self.pending.len()));
                                     }
@@ -28668,6 +29201,18 @@ impl eframe::App for CadApp {
                     let dash = egui::Stroke::new(1.0, preview_col);
                     let hint = egui::Stroke::new(0.5, preview_col.gamma_multiply(0.45));
 
+                    // RECTANGLE Width-by-2-points: rubber-band from the 1st point
+                    // to the cursor, with the live distance (= pen width).
+                    if let RectSub::WidthP2(p1) = self.rect_sub {
+                        let p1s = self.w2s(p1, rect);
+                        painter.circle_filled(p1s, 4.0, preview_col);
+                        painter.line_segment([p1s, cursor], dash);
+                        painter.text(cursor + egui::vec2(12.0, -12.0),
+                            egui::Align2::LEFT_BOTTOM,
+                            format!("w={:.3}", (cw - p1).len()),
+                            crate::theme::typ::data_value(), preview_col);
+                    }
+
                     // Tool::Line + Tool::Circle + Tool::Ellipse — independent
                     // of arc_method.
                     match (self.tool, self.pending.as_slice()) {
@@ -28675,12 +29220,23 @@ impl eframe::App for CadApp {
                             painter.line_segment([self.w2s(*a, rect), cursor], dash);
                         }
                         (Tool::Rectangle, [a]) => {
-                            // Rubber-band rectangle from the first corner to
-                            // the (constrained) cursor — the shape the click
-                            // will commit.
-                            let a_s = self.w2s(*a, rect);
-                            let r = egui::Rect::from_two_pos(a_s, cursor);
-                            painter.rect_stroke(r, 0.0, dash);
+                            // Rubber-band the shape the click will commit — the
+                            // styled outline (fillet/chamfer) sampled to points.
+                            // With a Dimension lock the size is fixed at L×W but
+                            // mirrors into the quadrant of the cursor, so the
+                            // second click picks the direction.
+                            let b = match self.rect_dim {
+                                Some((l, w)) => {
+                                    let sx = if cw.x >= a.x { 1.0 } else { -1.0 };
+                                    let sy = if cw.y >= a.y { 1.0 } else { -1.0 };
+                                    Vec2::new(a.x + sx * l, a.y + sy * w)
+                                }
+                                None => cw,
+                            };
+                            let pts = self.rect_preview_pts(*a, b, rect);
+                            for seg in pts.windows(2) {
+                                painter.line_segment([seg[0], seg[1]], dash);
+                            }
                         }
                         (Tool::Wall, [a]) => {
                             // Ghost = the wall the user is about to

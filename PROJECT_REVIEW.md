@@ -3,7 +3,7 @@
 Read this first. It is a status + orientation brief so another agent can pick up
 the project without re-discovering everything. It states **what the project is,
 how it's built, what's done, what's in flight, what's parked, and the rules that
-must not be broken.** Written 2026-07-01, last updated 2026-07-08, against
+must not be broken.** Written 2026-07-01, last updated 2026-07-09, against
 branch `windows-ui-session-2026-06-20`.
 
 > **Rules / conventions set this session (2026-07-08)** — full handoff for the
@@ -98,6 +98,29 @@ branch `windows-ui-session-2026-06-20`.
 > `CadApp::default()`) that lock these behaviours — the answer to "how do we
 > trust confirmed changes persist": `cargo test` now fails if they regress.
 > Extend this pattern as more behaviours are confirmed.
+>
+> **CIRCLE radius wording + RECTANGLE live-prompt + sub-commands — 2026-07-09
+> (KERNEL_EDITS #012–#019, owner-verified; commit pending).** CIRCLE (#012): the
+> radius/diameter step already accepted both a click and a typed value; reworded
+> the prompt to "click a point or type radius" so both are obvious. RECTANGLE
+> (#013–#019) — full live-prompt + sub-command build, all owner-verified:
+> glyph in the pill, "Esc cancels" dropped, and four sub-commands as chips —
+> **Dimension**, **Fillet**, **Chamfer**, **Width**. Geometry: one CLOSED styled
+> polyline via `rect_polyline_styled` — Fillet rounds each corner with a
+> `tan(22.5°)` quarter-arc bulge, Chamfer cuts 8 straight verts, Width sets a
+> constant polyline width. Owner-driven refinements: **no trim/no-trim** — a set
+> fillet/chamfer always applies (#014); the keyword check runs BEFORE value entry
+> so a sub-command is never trapped as the wrong value, and a command verb typed
+> mid-entry escapes cleanly (#015, #017); **corner style is per-command** — fillet
+> and chamfer are mutually exclusive (latest wins), a fresh command / Esc resets
+> them to 0, only pen **width** persists across commands (#018); the pill shows a
+> live settings tag (`<r=…>` / `<d1=…, d2=…>` + `<w=…>`, zeros omitted). **Dimension**
+> is two-click — first click anchors, a ghost preview mirrors the locked L×W into
+> the cursor's quadrant, second click picks direction (#016). **Width** accepts a
+> typed value OR two picked points (distance = width) with a live rubber-band
+> (#019). Regression-locked: `rect_tests` grew to **13** (`CadApp::default()`);
+> `cargo test -p cad_app rect` green. `rect_sub`/`rect_dim`/style reset wired into
+> both `supersede_active_command` and the Esc handler.
 
 For deep detail, follow the links into the topic docs (indexed in §12). This doc
 is the map, not the territory.

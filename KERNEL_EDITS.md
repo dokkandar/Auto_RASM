@@ -14,6 +14,228 @@
 
 ---
 
+## Entry 019 — RECTANGLE: Width accepts a typed value OR two picked points
+
+- **Date:** 2026-07-09
+- **Area:** `cad_app/src/app.rs` — `RectSub` (new `WidthP2(Vec2)`), the typed
+  value-entry, the canvas-click handler, `rect_set_prompt`, the preview, tests.
+- **Request:** at the Width step the user can either type the value or pick two
+  points (distance = width); clicking the first point auto-asks for the second,
+  and typing is still accepted at any moment.
+- **Implementation:** at `RectSub::Width` a canvas click captures the 1st point
+  (→ `WidthP2(p1)`); the next click sets `rect_width = |p2−p1|`. These clicks are
+  intercepted before the corner-placement path so they don't start a rectangle.
+  A typed number sets the width in either state. Prompt reads "type line width,
+  or click two points" / "click the SECOND point". Live rubber-band from p1 to
+  the cursor shows the running `w=…`.
+- **Durability:** `width_accepts_a_typed_value`,
+  `width_typed_value_works_mid_two_point_pick`. 13 rect_tests pass.
+- **Risk:** low — additive; a new click branch guarded by `rect_sub`. Build green.
+- **Status:** implemented, builds green, awaiting owner verification.
+
+---
+
+## Entry 018 — RECTANGLE: corner style is per-command (latest wins); only width persists
+
+- **Date:** 2026-07-09
+- **Area:** `cad_app/src/app.rs` — Fillet/Chamfer handlers, `rect_settings_tag`,
+  `SetTool(Rectangle)` start, global Esc handler, `rect_tests`.
+- **Owner rule (supersedes #016's independent-persistence):** keeping both a
+  fillet and a chamfer value was confusing (especially with Dimension). New
+  model:
+  - Setting fillet **clears** chamfer and vice-versa — only the LATEST corner
+    style is active; Dimension follows it.
+  - A **fresh** `rectangle` command (re-run) and Esc reset fillet/chamfer to 0.
+    Only pen **width** persists across commands.
+  - The pill tag shows only the active corner value (no `*`), plus width. So a
+    fresh command shows just `<w=…>` (if set); the fillet/chamfer value appears
+    only within the same command after it's set.
+- **Durability:** replaced the persist-independently test with
+  `latest_corner_style_wins_and_clears_the_other` and
+  `fresh_command_resets_corner_but_keeps_width`. 11 rect_tests pass.
+- **Risk:** low — state-lifetime + display; geometry untouched. Build green.
+- **Status:** implemented, builds green, awaiting owner verification.
+
+---
+
+## Entry 017 — RECTANGLE: sub-command entry no longer traps Esc / restart
+
+- **Date:** 2026-07-09
+- **Area:** `cad_app/src/app.rs` — global Esc handler, the `SetTool(Rectangle)`
+  start, and the `run_command` rectangle value-entry block.
+- **Bug (owner):** selecting Width then pressing Esc left `rect_sub == Width`; the
+  tool exited but the entry lingered, so re-running `rectangle` started stuck
+  "enter line width". Worse, typing `rectangle` to escape was itself *eaten* as a
+  bad width value (the value-entry `return`ed on any input).
+- **Fixes:**
+  1. Esc now clears `rect_sub` + `rect_dim` (persisted style stays).
+  2. `SetTool(Rectangle)` (fresh command) clears `rect_sub` + `rect_dim`.
+  3. A recognized command verb typed mid-entry (parses via
+     `cad_kernel::parser`, not a number/`x,y`) abandons the sub-command and
+     dispatches normally, instead of being trapped as a bad value.
+- **Durability:** `restarting_command_clears_pending_subcommand`; 10 rect_tests
+  pass.
+- **Risk:** low — cancel/dispatch paths; covered by the test. Build green.
+- **Status:** implemented, builds green, awaiting owner verification.
+
+---
+
+## Entry 016 — RECTANGLE: fillet + chamfer values persist independently; Dimension is two-click
+
+- **Date:** 2026-07-09
+- **Area:** `cad_app/src/app.rs` — corner storage refactor (new `RectMode`
+  enum; `rect_fillet` / `rect_cham` fields replace the single `rect_corner`),
+  `rect_geom`, Fillet/Chamfer handlers, `rect_settings_tag`, `rect_set_prompt`,
+  `try_finalise` rectangle arms, the rubber-band preview, and `rect_tests`.
+- **Bug (owner dump):** the corner was one enum (`Fillet(r)` OR `Chamfer(d1,d2)`),
+  so setting a chamfer wiped the fillet radius and vice-versa. Fix: store the
+  fillet radius and the chamfer distances in SEPARATE persistent fields, with a
+  `rect_mode` flag selecting which is applied. Setting one keeps the other's
+  value. The pill tag now lists both (`<r=5*, d1=20, d2=30, w=2>`); `*` marks
+  the active mode.
+- **Request:** Dimension should be **two clicks** — first click = anchor, then a
+  ghost preview, second click chooses the direction. Implemented: DimWid no
+  longer commits on entry; the locked L×W is drawn on the SECOND corner, mirrored
+  into the quadrant of that click; the rubber-band preview mirrors L×W into the
+  cursor's quadrant so direction is visible. One-shot (clears the lock on draw).
+- **Durability:** added `fillet_and_chamfer_values_persist_independently`;
+  9 rect_tests pass.
+- **Risk:** low–moderate — state refactor + finalize/preview change; covered by
+  tests. Build green.
+- **Status:** implemented, builds green, awaiting owner verification.
+
+---
+
+## Entry 015 — RECTANGLE: sub-command keyword no longer trapped; show current values
+
+- **Date:** 2026-07-09
+- **Area:** `cad_app/src/app.rs` — the `run_command` rectangle sub-command block,
+  `rect_set_prompt` (+ new `rect_settings_tag`), the canvas-click first-corner
+  path, and the four rectangle prompt-set sites.
+- **Bugs (owner dump):**
+  1. **Keyword eaten as a value.** The value-entry match ran BEFORE the keyword
+     match, so typing `w` (Width) while a fillet radius was pending was parsed
+     as the radius → "enter a fillet radius". Root cause of "select width, asks
+     for fillet radius / select fillet but chamfer runs". Fix: the sub-command
+     KEYWORD check now runs FIRST and always (re)starts that sub-command, even
+     mid-entry — nothing is trapped.
+  2. **Stuck entry across draws.** Clicking corners left `rect_sub` in its
+     value-entry state, so the next keyword was mis-read. Fix: placing the first
+     corner clears `rect_sub`.
+- **Request:** show the persisted values in the live prompt so the user knows
+  what's active. Added `rect_settings_tag()` → e.g. `  <r=0.3, w=2>` on the
+  base corner prompt (zeros omitted), and each value-entry prompt now shows its
+  current default (`<r=…>`, `<d1=…>`, `<d2=…>`, `<w=…>`, `<length=…>`). All four
+  rectangle prompt-set sites (tool-start, undo, W×H finish, click) route through
+  `rect_set_prompt` so the tag is always current.
+- **Risk:** low — reordering + display only; geometry untouched. Build green,
+  7 rect_tests pass.
+- **Status:** implemented, builds green, awaiting owner verification.
+
+---
+
+## Entry 014 — RECTANGLE: drop Fillet/Chamfer trim step (always apply)
+
+- **Date:** 2026-07-09
+- **Area:** `cad_app/src/app.rs` — `RectSub` enum, `rect_polyline_styled`
+  signature, `rect_corner`/`rect_width` fields, the Fillet/Chamfer sub-command
+  handlers, `rect_set_prompt`, and `rect_tests`.
+- **Why:** the No-trim path from #013 produced a plain square (the agreed
+  "square corners" semantics), which read as "no-trim doesn't function" in
+  testing — a set fillet/chamfer with No-trim looked identical to an ordinary
+  rectangle. Owner decision: **drop the Trim / No-trim question entirely** —
+  Fillet/Chamfer always apply (AutoCAD RECTANG, where a set radius always
+  rounds).
+- **Changes:**
+  - Removed `RectSub::FilletTrim` / `RectSub::ChamferTrim` and the `rect_trim`
+    field. Fillet: radius → applies immediately (0 = back to sharp). Chamfer:
+    d1 → d2 → applies immediately (both 0 = sharp).
+  - `rect_polyline_styled(a, b, corner, width)` — dropped the `trim` param; the
+    match guards now round/cut whenever the radius/distance is non-zero.
+  - Removed the `[Trim / Notrim]` pill prompts.
+  - Tests updated: dropped the two no-trim tests; `fillet`/`chamfer` sub-command
+    tests now assert the style is set straight after the value. 7 rect_tests
+    pass (43/43 filtered set green).
+- **Risk:** low — narrows an existing feature; geometry builder unchanged except
+  the guard. Build green.
+- **Status:** implemented, builds green, tests pass, awaiting owner verification.
+- **Note:** supersedes the Trim/No-trim parts of #013 below.
+
+---
+
+## Entry 013 — RECTANGLE: live-prompt glyph + sub-commands (Dimension / Fillet / Chamfer / Width)
+
+> **Superseded in part by #014** — the Trim / No-trim step described below was
+> removed; Fillet/Chamfer now always apply.
+
+- **Date:** 2026-07-09
+- **Area:** `cad_app/src/app.rs` — new `RectCorner` / `RectSub` enums, five
+  `rect_*` app fields, `rect_polyline_styled()` geometry builder, `rect_geom` /
+  `rect_preview_pts` / `rect_set_prompt` methods, `run_command` rectangle
+  sub-command block, `try_finalise` + typed-W×H commit paths, the rubber-band
+  preview, `current_hint` rectangle arms, `command_icon` glyph alias,
+  `supersede_active_command` reset. Removed the now-unused `rect_polyline`.
+- **Requests (owner, from the pill screenshot):**
+  1. **Glyph missing** in the pill — `command_icon("rect")` probed `draw.rect`
+     but the registry key is `draw.rectangle`. Added a `"rect"|"rectangle"`
+     alias (same pattern as `dim`) → the rectangle glyph now renders.
+  2. **Remove "Esc cancels"** from the rectangle prompt.
+  3. **Sub-commands** selectable *before the first corner*, adjusting a value:
+     - **Dimension** → length + width (locks L×W; also available *after* the
+       first corner, per spec).
+     - **Fillet** → radius, then Trim / Notrim (rounds the corners).
+     - **Chamfer** → d1, d2, then Trim / Notrim (cuts the corners).
+     - **Width** → constant pen width (polyline width) for the outline.
+     After the first corner only **Dimension** is offered.
+- **Geometry:** `rect_polyline_styled` emits one CLOSED polyline — Square = 4
+  sharp verts; Fillet(trim) = 8 verts with a `tan(22.5°)` bulge per corner
+  (quarter-circle); Chamfer(trim) = 8 straight verts; Width = per-segment
+  `(w,w)`. **No-trim = plain square** (owner decision: value remembered, not
+  applied) so the result is always a single clean polyline. The rubber-band
+  preview samples the styled outline (arcs included) and honours the Dimension
+  lock.
+- **State:** corner STYLE + pen width persist across rectangles (AutoCAD RECTANG
+  memory); the Dimension lock is one-shot; `supersede` clears the in-progress
+  sub-command + lock but keeps the style. The sub-command block runs before the
+  `supersede` call in `run_command` and returns on match, so value entry
+  survives across turns.
+- **Durability:** `#[cfg(test)] mod rect_tests` — 8 tests pinning the geometry
+  (square / fillet-arcs / chamfer / no-trim-square / width) and the state
+  machine (fillet, dimension-lock, notrim). All pass; full suite 43/43.
+- **Known-minor:** the yellow canvas HUD hint (top-left overlay) still shows the
+  base corner text during sub-command entry — the authoritative pill is correct.
+  Flagged for a follow-up if the owner wants them in lock-step.
+- **Risk:** moderate — new tool-state + geometry; covered by the new tests +
+  owner in-app verification. Build green.
+- **Status:** implemented, builds green, tests pass, awaiting owner verification.
+
+---
+
+## Entry 012 — CIRCLE: radius/diameter prompt says both "click OR type" are live
+
+- **Date:** 2026-07-09
+- **Area:** `cad_app/src/app.rs` — `flow_prompt()`, the `CircleStep::Radius`
+  and `CircleStep::Diameter` step text only.
+- **Request (owner):** at the radius / diameter step both input methods should
+  be active at the same time, AutoCAD-style — click a point to take the picked
+  distance, or type a value; no mode to choose.
+- **Finding:** the behaviour was **already implemented** — the click path
+  (`flow_input_point` → `CircleStep::Radius(c) => (p-c).len()`) and the typed
+  path (`flow_input_text` → `low.parse::<f64>()`) are both live, and a bare
+  number is excluded from `flow_input_is_command_switch` so it stays with the
+  flow. The only gap was the **prompt wording**: it read
+  `"circle: click point on circle"` / `"click point across diameter"`, which
+  looked click-only.
+- **Change:** reworded the two step prompts to
+  `"circle: click a point or type radius  or [Diameter]"` (and the `<r=…,
+  Enter=default>` variant) and `"circle: click a point or type diameter"`.
+  No functional/flow logic touched.
+- **Risk:** minimal — display string only; both code paths were already tested
+  by the existing `circle_flow_tests`.
+- **Status:** implemented, builds green, awaiting owner in-app verification.
+
+---
+
 ## Entry 011 — CIRCLE: live-prompt blink, method persistence + defaults, radius default
 
 - **Date:** 2026-07-08
