@@ -1113,6 +1113,11 @@ pub struct CadApp {
     /// Left command rails (Phase 1): which are shown + the last-invoked
     /// command name for the active-icon highlight.
     draw_rail_open:      bool,
+    /// NEW draw rail: grip right-click "Close rail" flyout open (§2/§10).
+    draw_rail_grip_menu: bool,
+    /// NEW draw rail: open method flyout — (command dispatch, glyph band rect for
+    /// anchoring), set by clicking a glyph's corner triangle (§4).
+    draw_rail_method_menu: Option<(String, egui::Rect)>,
     modify_rail_open:    bool,
     /// Rail docking state (docked Left vs floating), driven by the unified dock
     /// host (dock.rs) — the SAME engine as the Inspector and command bar. Rails
@@ -2828,7 +2833,12 @@ impl Default for CadApp {
         // default rail lists as ids in canonical (array) order (Phase 3). One
         // source: the arrays → registry → item ids.
         let command_registry = crate::command::build(DRAW_CMDS, MODIFY_CMDS);
-        let draw_items   = command_registry.by_category(crate::command::CommandCategory::Draw);
+        // DRAW RAIL default order (mentor MD/DRAW_RAIL_MENTOR.md §3) — an explicit
+        // 14-tool set: drops `dim`, adds `polygon`, point/spline + hatch/text
+        // ordered per the spec. This is the rail's OWN layout state (persisted via
+        // env.DrwRlO below), not `by_category`.
+        let draw_items: Vec<crate::command::CommandId> = DRAW_RAIL_DEFAULT
+            .iter().map(|s| s.to_string()).collect();
         let modify_items = command_registry.by_category(crate::command::CommandCategory::Modify);
         // Load persisted settings ONCE so UI state that mirrors env (e.g. the
         // Zoom rail's open flag + remembered position) can read it below.
@@ -2875,6 +2885,8 @@ impl Default for CadApp {
             ui_inspect:          false,
             ui_inspect_log:      Vec::new(),
             draw_rail_open:      true,
+            draw_rail_grip_menu: false,
+            draw_rail_method_menu: None,
             modify_rail_open:    true,
             draw_rail_dock_state:   crate::dock::DockState::Docked(crate::dock::DockRegion::Left),
             modify_rail_dock_state: crate::dock::DockState::Docked(crate::dock::DockRegion::Left),
@@ -12381,6 +12393,243 @@ impl CadApp {
     /// (dock.rs) — the SAME swappable engine as the Inspector and command bar.
     /// Rails dock only to the LEFT edge and carry NO title in their header. Icons
     /// flow into 1 or 2 columns so they always fit the height WITHOUT a scrollbar.
+    /// NEW vertical Draw rail — left-locked, full height, icon-only
+    /// (mentor MD/DRAW_RAIL_MENTOR.md §1–§3). Method triangles/flyouts, name-tip,
+    /// remove, reorder, overflow and the Add picker land in later phases.
+    fn render_draw_rail(&mut self, ctx: &egui::Context) {
+        if !self.draw_rail_open { return; }
+        use egui::{Color32, Stroke, Rect, pos2, vec2, Sense};
+        // Tokens — DRAW_RAIL / THEME §5.
+        let body_fill = Color32::from_rgb(0x1A, 0x24, 0x30);   // surface-1
+        let hdr_fill  = Color32::from_rgb(0x34, 0x41, 0x4B);
+        let hdr_brd   = Color32::from_rgb(0x46, 0x52, 0x5E);
+        let band_col  = Color32::from_rgb(0x22, 0x2B, 0x34);   // surface-2 hover
+        let accent    = Color32::from_rgb(0x00, 0xE5, 0xFF);
+        let ink       = Color32::from_rgb(0xC2, 0xCA, 0xD2);
+        let border    = Color32::from_rgb(0x34, 0x41, 0x4B);
+        const RAIL_W: f32 = 48.0;
+        let hdr_h  = SPECS_TRAY_H;      // = the zoom-rail tray height (~32)
+        const BAND_H: f32 = 30.0;       // §3 glyph band ~44×30
+
+        let items = self.draw_items.clone();
+        let mut clicked: Option<crate::command::CommandId> = None;
+        let mut open_grip = false;
+        let mut grip_screen: Option<egui::Rect> = None;
+        let mut open_method: Option<(String, egui::Rect)> = None;
+
+        egui::SidePanel::left("draw_rail_v")
+            .exact_width(RAIL_W)
+            .resizable(false)
+            .frame(egui::Frame::none().fill(body_fill).stroke(Stroke::new(1.0, border)))
+            .show(ctx, |ui| {
+                // Owned painter handle (Clone) so ui.interact() can run without a
+                // conflicting borrow of `ui`.
+                let p = ui.painter().clone();
+                let full = ui.max_rect();
+
+                // ---- Header strip (§2): zoom-rail height + tone, no title -------
+                let hdr = Rect::from_min_size(full.left_top(), vec2(full.width(), hdr_h));
+                p.rect(hdr, 0.0, hdr_fill, Stroke::new(1.0, hdr_brd));
+                // `+` (left) — semi-bold, ~30% smaller than a glyph, press state.
+                let plus_c = pos2(hdr.left() + 13.0, hdr.center().y);
+                let plus_r = Rect::from_center_size(plus_c, vec2(20.0, 20.0));
+                let plus_resp = ui.interact(plus_r, ui.id().with("draw_rail_plus"), Sense::click());
+                if plus_resp.hovered() { p.rect_filled(plus_r, 3.0, band_col); }
+                let pressed = plus_resp.is_pointer_button_down_on();
+                let sc = if pressed { 0.96 } else { 1.0 };
+                let pl = 5.0 * sc;
+                let pw = 2.1;
+                p.line_segment([plus_c - vec2(pl, 0.0), plus_c + vec2(pl, 0.0)], Stroke::new(pw, ink));
+                p.line_segment([plus_c - vec2(0.0, pl), plus_c + vec2(0.0, pl)], Stroke::new(pw, ink));
+                // grip (right) — 5×(5×1.5px), 1.5 gap, surface-1, grip_edge 5.
+                let grip_w = 5.0;
+                let grip_x = hdr.right() - 5.0 - grip_w;
+                let grip_col = Color32::from_rgb(0x1A, 0x24, 0x30);
+                let total_h = 5.0 * 1.5 + 4.0 * 1.5;
+                let mut gy = hdr.center().y - total_h * 0.5;
+                for _ in 0..5 {
+                    p.rect_filled(Rect::from_min_size(pos2(grip_x, gy), vec2(grip_w, 1.5)), 0.0, grip_col);
+                    gy += 3.0;
+                }
+                let grip_r = Rect::from_min_size(pos2(grip_x - 2.0, hdr.top()), vec2(grip_w + 4.0, hdr_h));
+                let grip_resp = ui.interact(grip_r, ui.id().with("draw_rail_grip"), Sense::click());
+                grip_screen = Some(grip_r);
+                if grip_resp.secondary_clicked() { open_grip = true; }   // §2 → Close-rail flyout
+
+                // ---- Body: glyph bands (§3) ------------------------------------
+                let body_top = hdr.bottom();
+                for (i, id) in items.iter().enumerate() {
+                    let top = body_top + i as f32 * BAND_H;
+                    let band = Rect::from_min_size(pos2(full.left(), top), vec2(full.width(), BAND_H));
+                    if band.bottom() > full.bottom() { break; }   // 2-col overflow = later phase
+                    let (cmd, icon) = match self.command_registry.get(id) {
+                        Some(info) => (info.dispatch, info.icon),
+                        None => continue,
+                    };
+                    let resp = ui.interact(band, ui.id().with(("draw_rail_item", id.as_str())), Sense::click());
+                    let active = self.rail_active == cmd;
+                    if resp.hovered() || active {
+                        p.rect_filled(band, 0.0, band_col);
+                        // 2px cyan LEFT BAR — unique to the rail glyph (§3).
+                        p.rect_filled(Rect::from_min_size(band.left_top(), vec2(2.0, BAND_H)), 0.0, accent);
+                    }
+                    let gc = band.center();
+                    let pen = Stroke::new(1.4, ink);
+                    let dot = |q: egui::Pos2| { p.circle_filled(q, 1.5, accent); };   // cyan pick-nodes
+                    // Method-bearing commands render their REMEMBERED method glyph
+                    // (§4 / METHOD_ACCESS persistence); others the base glyph.
+                    let methods = rail_flyout_items(cmd);
+                    let last_m = self.command_method.get(cmd).cloned();
+                    match (&last_m, icon) {
+                        (Some(k), _) if !methods.is_empty() =>
+                            draw_method_glyph(&p, gc, cmd, k, pen, ink, 1.3),
+                        (_, crate::command::IconId::DrawGlyph(s))   => draw_draw_glyph(&p, gc, s, pen, dot, ink, 1.0),
+                        (_, crate::command::IconId::ModifyGlyph(kk)) => draw_cmd_glyph(&p, gc, kk, pen, dot, ink, 1.0),
+                    }
+                    // §4 method triangle: a small accent triangle at the band
+                    // bottom, +3px right of centre, clear of the glyph. Clicking it
+                    // opens the method flyout; clicking the body runs the command.
+                    let mut tri_rect = Rect::NOTHING;
+                    if !methods.is_empty() {
+                        let tx = band.center().x + 3.0;
+                        let ty = band.bottom() - 6.0;
+                        p.add(egui::Shape::convex_polygon(
+                            vec![pos2(tx - 2.5, ty), pos2(tx + 2.5, ty), pos2(tx, ty + 4.5)],
+                            accent, Stroke::NONE));
+                        tri_rect = Rect::from_min_max(
+                            pos2(band.center().x, band.bottom() - 12.0), band.right_bottom());
+                    }
+                    if resp.clicked() {
+                        let on_tri = !methods.is_empty()
+                            && resp.interact_pointer_pos().is_some_and(|q| tri_rect.contains(q));
+                        if on_tri {
+                            open_method = Some((cmd.to_string(), band));
+                        } else {
+                            clicked = Some(id.clone());
+                        }
+                    }
+                }
+            });
+
+        // Grip right-click → "Close rail" flyout (§2/§10 — unified single-line,
+        // danger red). Click it hides the rail; a click elsewhere dismisses.
+        if open_grip { self.draw_rail_grip_menu = true; }
+        if self.draw_rail_grip_menu {
+            match grip_screen {
+                Some(gr) => {
+                    // Open to the RIGHT of the rail, top-aligned to the grip (§10).
+                    let anchor = egui::pos2(gr.right() + 8.0, gr.top());
+                    let (clk, over) = self.flyout_single_line(
+                        ctx, egui::Id::new("draw_rail_grip_menu"), anchor, "Close rail", false);
+                    if clk {
+                        self.draw_rail_open = false;
+                        self.draw_rail_grip_menu = false;
+                    } else if ctx.input(|i| i.pointer.any_pressed()) && !over && !open_grip {
+                        self.draw_rail_grip_menu = false;
+                    }
+                }
+                None => self.draw_rail_grip_menu = false,
+            }
+        }
+        // §4 method flyout: opened by a triangle click; toggles if re-clicked.
+        let opened_method_this_frame = open_method.is_some();
+        if let Some((cmd, band)) = open_method {
+            let same = self.draw_rail_method_menu.as_ref().map(|(c, _)| c == &cmd).unwrap_or(false);
+            self.draw_rail_method_menu = if same { None } else { Some((cmd, band)) };
+        }
+        if let Some((cmd, band)) = self.draw_rail_method_menu.clone() {
+            let methods = rail_flyout_items(&cmd);
+            let cur = self.command_method.get(&cmd).cloned();
+            let anchor = egui::pos2(band.right() + 2.0, band.top());
+            let (picked, over) = self.flyout_methods(
+                ctx, egui::Id::new(("draw_rail_method", cmd.as_str())), anchor,
+                &cmd, &methods, cur.as_deref());
+            if let Some(key) = picked {
+                self.dispatch_method(&cmd, &key);
+                self.draw_rail_method_menu = None;
+            } else if ctx.input(|i| i.pointer.any_pressed()) && !over && !opened_method_this_frame {
+                self.draw_rail_method_menu = None;
+            }
+        }
+        if let Some(id) = clicked {
+            if let Some(info) = self.command_registry.get(&id) {
+                self.rail_active = info.dispatch.to_string();
+            }
+            self.execute(&id);
+        }
+    }
+
+    /// The ONE flyout style, MULTI-row method variant (DRAW_RAIL §4/§10): rows of
+    /// `[construction glyph] Full Name (CODE)`, current method in cyan, hug width
+    /// `12 + 20 + 14 + longest + 12`. Returns (picked_key, pointer_over_flyout).
+    fn flyout_methods(&self, ctx: &egui::Context, id: egui::Id, anchor: egui::Pos2,
+                      cmd: &str, methods: &[(String, String, String)],
+                      current: Option<&str>) -> (Option<String>, bool) {
+        use egui::{Color32, Stroke, Rounding, vec2, pos2, Sense, Align2, FontId};
+        let surf = Color32::from_rgb(0x2A, 0x37, 0x44);
+        let brd  = Color32::from_rgb(0x34, 0x41, 0x4B);
+        let band = Color32::from_rgb(0x22, 0x2B, 0x34);
+        let ink  = Color32::from_rgb(0xC2, 0xCA, 0xD2);
+        let cyan = Color32::from_rgb(0x00, 0xE5, 0xFF);
+        let font = FontId::proportional(12.0);
+        let label_of = |full: &str, code: &str| format!("{} ({})", full, code.to_uppercase());
+        let longest = methods.iter().map(|(code, full, _)|
+            ctx.fonts(|f| f.layout_no_wrap(label_of(full, code), font.clone(), ink).size().x))
+            .fold(0.0_f32, f32::max);
+        let (w, row_h) = (12.0 + 20.0 + 14.0 + longest + 12.0, 24.0_f32);
+        let h = row_h * methods.len() as f32;
+        let mut picked = None;
+        let inner = egui::Area::new(id).order(egui::Order::Foreground)
+            .fixed_pos(anchor).constrain(true)
+            .show(ctx, |ui| {
+                let (rect, _) = ui.allocate_exact_size(vec2(w, h), Sense::hover());
+                let p = ui.painter().clone();
+                p.rect(rect, Rounding::same(4.0), surf, Stroke::new(1.0, brd));
+                for (i, (code, full, key)) in methods.iter().enumerate() {
+                    let ry = rect.top() + i as f32 * row_h;
+                    let row = egui::Rect::from_min_size(pos2(rect.left(), ry), vec2(w, row_h));
+                    let rr = ui.interact(row, id.with(("m", i)), Sense::click());
+                    if rr.hovered() { p.rect_filled(row, 0.0, band); }
+                    let gc = pos2(row.left() + 12.0 + 10.0, row.center().y);
+                    draw_method_glyph(&p, gc, cmd, key, Stroke::new(1.4, ink), ink, 20.0 / GLYPH_BOX_METHOD);
+                    let col = if current == Some(key.as_str()) { cyan } else { ink };
+                    p.text(pos2(row.left() + 12.0 + 20.0 + 14.0, row.center().y),
+                           Align2::LEFT_CENTER, label_of(full, code), font.clone(), col);
+                    if rr.clicked() { picked = Some(key.clone()); }
+                }
+            });
+        (picked, inner.response.hovered())
+    }
+
+    /// The ONE flyout style, single-line variant (DRAW_RAIL §10 / METHOD_ACCESS
+    /// §2.1): `12 + text + 12`, surface-3 fill, 1px border, radius 4, no beak.
+    /// `danger` → label in danger red. Returns (row_clicked, pointer_over_flyout).
+    fn flyout_single_line(&self, ctx: &egui::Context, id: egui::Id, anchor: egui::Pos2,
+                          label: &str, danger: bool) -> (bool, bool) {
+        use egui::{Color32, Stroke, Rounding, vec2, pos2, Sense, Align2, FontId};
+        let surf = Color32::from_rgb(0x2A, 0x37, 0x44);
+        let brd  = Color32::from_rgb(0x34, 0x41, 0x4B);
+        let band = Color32::from_rgb(0x22, 0x2B, 0x34);
+        let txt  = if danger { Color32::from_rgb(0xE5, 0x48, 0x4D) }
+                   else       { Color32::from_rgb(0xC2, 0xCA, 0xD2) };
+        let font = FontId::proportional(12.0);
+        let tw = ctx.fonts(|f| f.layout_no_wrap(label.to_string(), font.clone(), txt).size().x);
+        let (w, h) = (12.0 + tw + 12.0, 24.0_f32);
+        let mut clicked = false;
+        let inner = egui::Area::new(id).order(egui::Order::Foreground)
+            .fixed_pos(anchor).constrain(true)
+            .show(ctx, |ui| {
+                let (rect, resp) = ui.allocate_exact_size(vec2(w, h), Sense::click());
+                let p = ui.painter();
+                p.rect(rect, Rounding::same(4.0), surf, Stroke::new(1.0, brd));
+                if resp.hovered() { p.rect_filled(rect.shrink(1.0), Rounding::same(3.0), band); }
+                p.text(pos2(rect.left() + 12.0, rect.center().y), Align2::LEFT_CENTER,
+                       label, font.clone(), txt);
+                clicked = resp.clicked();
+            });
+        (clicked, inner.response.hovered())
+    }
+
     fn render_command_rails(&mut self, ctx: &egui::Context) {
         // Rows that fit in the rail body (rail height minus header + footer)
         // decide 1 vs 2 columns — never a scrollbar. Uses the rail's OWN height
@@ -12390,31 +12639,11 @@ impl CadApp {
         let cols_for = |n: usize| if n <= rows_fit { 1usize } else { 2usize };
         let width_for = |cols: usize| if cols == 1 { 50.0 } else { 92.0 };
 
-        // DRAW
-        if self.draw_rail_open {
-            let cols = cols_for(self.draw_items.len());
-            let w = width_for(cols);
-            let cfg = crate::dock::DockConfig {
-                id: "rail_draw", title: "", badge: None,
-                dock_region: crate::dock::DockRegion::Left,
-                size: w, min: w, max: w, resizable: false,
-                flush_body: true, float_w: w, float_max_h_frac: 0.92,
-            };
-            let mut state = self.draw_rail_dock_state;
-            let mut open = self.draw_rail_open;
-            let rect = crate::dock::HOST.show(ctx, &cfg, &mut state, &mut open, |ui, _cap| {
-                self.rail_inner(ui, true, cols);
-                pp_cap_ui(ui, "DRAW rail");
-            });
-            self.draw_rail_dock_state = state;
-            self.draw_rail_open = open;
-            // Capture the DOCKED rail height (full menu→status) to drive the
-            // column decision from a height that doesn't move with the command bar.
-            if matches!(state, crate::dock::DockState::Docked(_)) && rect.is_finite() {
-                self.rail_panel_h = rect.height();
-            }
-        }
-        // MODIFY
+        // DRAW rail: the NEW vertical left rail is rendered separately in
+        // `render_draw_rail` (mentor MD/DRAW_RAIL_MENTOR.md). The legacy
+        // horizontal draw grid was retired — snapshot in
+        // `src/_archive/rails_legacy/`.
+        // MODIFY (unchanged legacy rail — its redesign is a later pass).
         if self.modify_rail_open {
             let cols = cols_for(self.modify_items.len());
             let w = width_for(cols);
@@ -12426,12 +12655,15 @@ impl CadApp {
             };
             let mut state = self.modify_rail_dock_state;
             let mut open = self.modify_rail_open;
-            crate::dock::HOST.show(ctx, &cfg, &mut state, &mut open, |ui, _cap| {
+            let rect = crate::dock::HOST.show(ctx, &cfg, &mut state, &mut open, |ui, _cap| {
                 self.rail_inner(ui, false, cols);
                 pp_cap_ui(ui, "MODIFY rail");
             });
             self.modify_rail_dock_state = state;
             self.modify_rail_open = open;
+            if matches!(state, crate::dock::DockState::Docked(_)) && rect.is_finite() {
+                self.rail_panel_h = rect.height();
+            }
         }
         // Reopen handles for collapsed (closed) rails.
         if !self.draw_rail_open || !self.modify_rail_open {
@@ -21356,6 +21588,15 @@ fn panel_button(ui: &mut egui::Ui, label: &str, active: bool) -> bool {
 // ── Left command rails (Draw / Modify) ──────────────────────────────────
 // (icon-id, command-string, tooltip). Draw icons are painted by
 // `draw_draw_glyph`; Modify icons reuse `draw_cmd_glyph` via GlyphKind.
+/// DRAW RAIL default order — the 14 tools of `DRAW_RAIL_MENTOR.md §3`, as
+/// registry ids. (Note: `dim` is intentionally NOT on the draw rail; `polygon`
+/// is; point precedes spline is reversed here to spline→point per the spec.)
+const DRAW_RAIL_DEFAULT: &[&str] = &[
+    "draw.pointer", "draw.line", "draw.pline", "draw.circle", "draw.arc",
+    "draw.rectangle", "draw.polygon", "draw.ellipse", "draw.ellipsearc",
+    "draw.spline", "draw.point", "draw.wall", "draw.hatch", "draw.text",
+];
+
 const DRAW_CMDS: &[(&str, &str, &'static str)] = &[
     ("pointer", "pointer",    "Selection pointer  (Esc)"),
     ("line",    "line",       "Line  (L)"),
@@ -21363,6 +21604,7 @@ const DRAW_CMDS: &[(&str, &str, &'static str)] = &[
     ("circle",  "circle",     "Circle  (C)"),
     ("arc",     "arc",        "Arc  (A)"),
     ("rect",    "rectangle",  "Rectangle  (REC)"),
+    ("polygon", "polygon",    "Polygon  (POL)"),
     ("ellipse", "ellipse",    "Ellipse  (EL)"),
     ("ellarc",  "ellipsearc", "Elliptical arc"),
     ("point",   "point",      "Point  (PO)"),
@@ -21404,7 +21646,7 @@ const MODIFY_CMDS: &[(GlyphKind, &str, &'static str)] = &[
 /// A caller passes `scale = target_icon_box / GLYPH_BOX_*` so every glyph fills
 /// the SAME icon box regardless of which fn drew it (§4/§7 — one uniform icon
 /// size). The rail passes 1.0 (its glyphs are unchanged).
-const GLYPH_BOX_DRAW:   f32 = 18.0;
+const GLYPH_BOX_DRAW:   f32 = 24.0;   // §3.1 optical envelope Ø24 (was 18)
 const GLYPH_BOX_METHOD: f32 = 18.0;
 const GLYPH_BOX_CMD:    f32 = 24.0;
 
@@ -22083,37 +22325,86 @@ fn draw_draw_glyph(
     // box so glyphs are one uniform physical size across surfaces (§4/§7). The
     // rail passes 1.0 (unchanged); palette/menus pass `icon_box / natural`.
     use egui::vec2;
+    // ALL 14 glyphs follow mentor MD/DRAW_RAIL_MENTOR.md §3.1: normalized box
+    // centred at origin, optical envelope ≈ r12, one thin stroke, faint (≈0.34)
+    // construction lines, cyan pick-nodes via `dot` (rail passes cyan; menus pass
+    // ink → monochrome per METHOD_ACCESS §4).
     let v = |x: f32, y: f32| c + vec2(x * scale, y * scale);
     let poly = |pts: Vec<egui::Pos2>| { p.add(egui::Shape::line(pts, pen)); };
-    let ring = |cx: f32, cy: f32, rx: f32, ry: f32, a0: f32, a1: f32| {
-        let n = 22; let mut pts = Vec::with_capacity(n + 1);
-        for i in 0..=n {
-            let t = a0 + (a1 - a0) * (i as f32 / n as f32);
-            pts.push(c + vec2((cx + rx * t.cos()) * scale, (cy - ry * t.sin()) * scale));
-        }
-        p.add(egui::Shape::line(pts, pen));
-    };
+    let seg  = |a: egui::Pos2, b: egui::Pos2| { p.line_segment([a, b], pen); };
+    let faint = egui::Stroke::new(pen.width, pen.color.gamma_multiply(0.34));
+    let fseg = |a: egui::Pos2, b: egui::Pos2| { p.line_segment([a, b], faint); };
+    let node = |x: f32, y: f32| dot(v(x, y));
     let tau = std::f32::consts::TAU;
-    let rstroke = |a: egui::Pos2, b: egui::Pos2|
-        p.rect(egui::Rect::from_two_pos(a, b), 0.0, egui::Color32::TRANSPARENT, pen);
+    // Elliptical-arc sampler in the glyph's (screen y-down) space.
+    let arcln = |cx: f32, cy: f32, rx: f32, ry: f32, a0: f32, a1: f32, st: egui::Stroke| {
+        let n = 30; let mut pts = Vec::with_capacity(n + 1);
+        for i in 0..=n { let t = a0 + (a1 - a0) * (i as f32 / n as f32);
+            pts.push(v(cx + rx * t.cos(), cy + ry * t.sin())); }
+        p.add(egui::Shape::line(pts, st));
+    };
+    // Cubic Bézier sampler (control-point space).
+    let bez = |p0: (f32, f32), c0: (f32, f32), c1: (f32, f32), p1: (f32, f32), st: egui::Stroke| {
+        let n = 26; let mut pts = Vec::with_capacity(n + 1);
+        for i in 0..=n { let t = i as f32 / n as f32; let u = 1.0 - t;
+            let x = u*u*u*p0.0 + 3.0*u*u*t*c0.0 + 3.0*u*t*t*c1.0 + t*t*t*p1.0;
+            let y = u*u*u*p0.1 + 3.0*u*u*t*c0.1 + 3.0*u*t*t*c1.1 + t*t*t*p1.1;
+            pts.push(v(x, y)); }
+        p.add(egui::Shape::line(pts, st));
+    };
+    let rrect = |x0: f32, y0: f32, x1: f32, y1: f32| p.rect(
+        egui::Rect::from_two_pos(v(x0, y0), v(x1, y1)),
+        egui::Rounding::same(1.2 * scale), egui::Color32::TRANSPARENT, pen);
     match id {
-        "pointer" => { poly(vec![v(-5.0, -8.0), v(-5.0, 6.0), v(-1.0, 2.0), v(2.0, 8.0),
-                                 v(4.0, 7.0), v(1.0, 1.0), v(6.0, 1.0), v(-5.0, -8.0)]); }
-        "line"    => { p.line_segment([v(-7.0, 7.0), v(7.0, -7.0)], pen); dot(v(-7.0, 7.0)); dot(v(7.0, -7.0)); }
-        "pline"   => { poly(vec![v(-8.0, 5.0), v(-3.0, -3.0), v(2.0, 3.0), v(8.0, -5.0)]); }
-        "circle"  => { p.circle_stroke(c, 8.0 * scale, pen); dot(c); }
-        "arc"     => { ring(0.0, 4.0, 9.0, 9.0, 0.06 * tau, 0.44 * tau); }
-        "rect"    => { rstroke(v(-8.0, -5.0), v(8.0, 5.0)); }
-        "ellipse" => { ring(0.0, 0.0, 9.0, 5.5, 0.0, tau); }
-        "point"   => { p.line_segment([v(-6.0, 0.0), v(6.0, 0.0)], pen); p.line_segment([v(0.0, -6.0), v(0.0, 6.0)], pen); dot(c); }
-        "spline"  => { let n = 20; let mut pts = Vec::with_capacity(n + 1);
-                       for i in 0..=n { let x = -9.0 + 18.0 * (i as f32 / n as f32); let y = 4.5 * (x * 0.55).sin(); pts.push(v(x, -y)); }
-                       poly(pts); }
-        "hatch"   => { rstroke(v(-8.0, -6.0), v(8.0, 6.0));
-                       for k in -1..=1 { let o = k as f32 * 5.0; p.line_segment([v(o - 1.0, 6.0), v(o + 5.0, -6.0)], pen); } }
-        "text"    => { poly(vec![v(-6.0, 8.0), v(0.0, -8.0), v(6.0, 8.0)]); p.line_segment([v(-3.5, 2.0), v(3.5, 2.0)], pen); }
-        "ellarc"  => { ring(0.0, 0.0, 9.0, 5.5, 0.12 * tau, 0.66 * tau); }
-        "wall"    => { rstroke(v(-9.0, -3.5), v(9.0, 3.5)); p.line_segment([v(-9.0, 0.0), v(9.0, 0.0)], pen); }
+        // Selection = a FILLED cursor (the only solid glyph): light fill + thin
+        // dark outline. ZERO pick-nodes. Concave path → PathShape fill (a convex
+        // hull fill would blob the tail notch). Centred to the envelope (§3.1 #9).
+        "pointer" => {
+            let pts = vec![v(-6.0, -9.0), v(-6.0, 7.0), v(-1.8, 3.2), v(1.0, 9.0),
+                           v(3.3, 8.0), v(0.6, 2.4), v(6.0, 2.0)];
+            p.add(egui::Shape::Path(egui::epaint::PathShape {
+                points: pts,
+                closed: true,
+                fill: egui::Color32::from_rgb(0xE6, 0xEA, 0xEE),
+                stroke: egui::Stroke::new(0.9, egui::Color32::from_rgb(0x34, 0x41, 0x4B)).into(),
+            }));
+        }
+        "line"    => { seg(v(-9.0, 9.0), v(9.0, -9.0)); node(-9.0, 9.0); node(9.0, -9.0); }
+        "pline"   => { poly(vec![v(-11.0, 6.0), v(-4.0, -6.0), v(3.0, 3.0), v(11.0, -8.0)]);
+                       node(-11.0, 6.0); node(-4.0, -6.0); node(3.0, 3.0); node(11.0, -8.0); }
+        "circle"  => { p.circle_stroke(c, 11.0 * scale, pen); fseg(v(0.0, 0.0), v(11.0, 0.0)); node(0.0, 0.0); }
+        // Arc `M−11,6 A12 0 0 1 11,6` → circular arc, centre (0,10.8), r12.
+        "arc"     => { arcln(0.0, 10.8, 12.0, 12.0, -2.7305, -0.4111, pen); node(-11.0, 6.0); node(11.0, 6.0); }
+        "rect"    => { rrect(-10.0, -7.5, 10.0, 7.5); node(-10.0, -7.5); node(10.0, 7.5); }
+        "polygon" => { poly(vec![v(11.5, 0.0), v(5.75, 9.96), v(-5.75, 9.96), v(-11.5, 0.0),
+                                 v(-5.75, -9.96), v(5.75, -9.96), v(11.5, 0.0)]); node(0.0, 0.0); }
+        "ellipse" => { arcln(0.0, 0.0, 12.5, 8.0, 0.0, tau, pen);
+                       fseg(v(0.0, 0.0), v(12.5, 0.0)); fseg(v(0.0, 0.0), v(0.0, 8.0)); node(0.0, 0.0); }
+        "ellarc"  => { arcln(0.0, 0.0, 12.0, 8.0, 0.0, tau, faint);      // faint full ellipse
+                       arcln(0.0, 0.0, 12.0, 8.0, std::f32::consts::PI, std::f32::consts::PI + 2.269, pen);
+                       node(-12.0, 0.0); node(7.7, -6.1); node(0.0, 0.0); }
+        "spline"  => { bez((-11.0, 6.0), (-7.0, -9.0), (-2.0, -9.0), (0.0, 0.0), pen);
+                       bez((0.0, 0.0), (2.0, 9.0), (7.0, 9.0), (11.0, -6.0), pen);
+                       node(-11.0, 6.0); node(0.0, 0.0); node(11.0, -6.0); }
+        "point"   => { fseg(v(-11.0, 0.0), v(11.0, 0.0)); fseg(v(0.0, -11.0), v(0.0, 11.0)); node(0.0, 0.0); }
+        "wall"    => { seg(v(-11.0, -3.5), v(11.0, -3.5)); seg(v(-11.0, 3.5), v(11.0, 3.5));
+                       seg(v(-11.0, -3.5), v(-11.0, 3.5)); seg(v(11.0, -3.5), v(11.0, 3.5));
+                       node(-11.0, 0.0); node(11.0, 0.0); }
+        "hatch"   => { rrect(-10.0, -8.0, 10.0, 8.0);
+                       fseg(v(1.0, -8.0), v(10.0, 1.0)); fseg(v(-5.0, -8.0), v(10.0, 7.0));
+                       fseg(v(-10.0, -7.0), v(5.0, 8.0)); fseg(v(-10.0, -2.0), v(0.0, 8.0)); }
+        // Text = serif BOLD "T" at natural letter proportions, cap-height ≈ 17,
+        // centred with margin so it fits its band like the other glyphs (§3.1).
+        "text"    => {
+            let bold = egui::Stroke::new((pen.width * 1.7).max(2.0), pen.color);
+            let ser  = egui::Stroke::new((pen.width * 1.2).max(1.4), pen.color);
+            let (hw, top, bot) = (6.5_f32, -8.5_f32, 8.5_f32);   // bar half-width, cap top/base
+            p.line_segment([v(-hw, top), v(hw, top)], bold);      // top bar
+            p.line_segment([v(0.0, top), v(0.0, bot)], bold);     // stem
+            p.line_segment([v(-hw, top), v(-hw, top + 2.4)], ser); // top-left serif
+            p.line_segment([v(hw, top), v(hw, top + 2.4)], ser);   // top-right serif
+            p.line_segment([v(-3.0, bot), v(3.0, bot)], ser);      // base serif
+        }
         "dim"     => {
             p.line_segment([v(-8.0, 3.0), v(-8.0, -5.0)], pen);
             p.line_segment([v(8.0, 3.0), v(8.0, -5.0)], pen);
@@ -25853,7 +26144,8 @@ impl eframe::App for CadApp {
         // ---- left command rails + right Inspector dock — added BEFORE the
         // command bar so the rails + dock span full height (menu → status) and
         // the command bar stays confined to the CENTER column (WORKSPACE_SYSTEM).
-        self.render_command_rails(ctx);
+        self.render_draw_rail(ctx);       // NEW vertical Draw rail (leftmost)
+        self.render_command_rails(ctx);   // Modify rail (legacy) + reopen handles
         if self.info_panel_open {
             self.render_info_panel(ctx);
         }

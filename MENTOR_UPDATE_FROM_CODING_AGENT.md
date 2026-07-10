@@ -1,9 +1,12 @@
-# Coding-agent → Mentor update  (2026-07-08)
+# Coding-agent → Mentor update  (2026-07-08 → 2026-07-09)
 
 Handoff from the coding agent to the mentor agent. It lists the **rules/
-conventions** and **behaviour changes** set today so the mentor can reconcile the
+conventions** and **behaviour changes** set so the mentor can reconcile the
 authoritative UI-design docs in `mentor MD/`. This is a status/handoff doc — it
 does **not** edit `mentor MD/` (owner/mentor-authored) or the mentor's memory.
+
+Running log: §1–4 are the 2026-07-08 pass; **§5 is the 2026-07-09 pass**
+(RECTANGLE + SPLINE live-prompt sub-commands).
 
 Sources of truth referenced here:
 - `KERNEL_EDITS.md` — the full behaviour-change log (command-line / tool-state).
@@ -75,3 +78,61 @@ Sources of truth referenced here:
 Menu parity for the rail "new command cancels active tool"; LINE Close → exit
 (currently keeps tool active); PLINE open-finish (Enter) exit; `pedit` (last
 early-return command not wired for supersede/label).
+
+---
+
+## 5. 2026-07-09 pass — RECTANGLE + SPLINE live-prompt (KERNEL_EDITS #012–#020)
+
+All owner-verified in-app and pushed (commits `ada2126`, `bd00eec`).
+
+### 5a. New rules / conventions (UI — mentor should document)
+
+7. **Current-settings TAG in the pill (UI).** A command that carries persisted
+   values shows them as a trailing `  <k=v, …>` tag on the base prompt (muted
+   plain text, NOT chips; zero values omitted). RECTANGLE shows the active corner
+   style + pen width, e.g. `…[Dimension / Fillet / Chamfer / Width]  <r=5, w=2>`;
+   each value-entry step shows its current default inline (`<r=…>`, `<d1=…>`,
+   `<w=…>`, `<length=…>`).
+8. **Value entry = type OR pick 2 points (UX).** Any **width / distance / radius /
+   diameter** prompt accepts BOTH a typed number AND a 2-point pick (distance
+   between two clicks = the value), simultaneously — no mode to choose. A live
+   rubber-band + `w=…`/`r=…` readout previews the picked value. Precedents:
+   rectangle Width (`click 1st → click 2nd`), circle radius/diameter (`click a
+   point or type`). This is a standing input convention for the whole command bar.
+9. **Per-command MODAL settings vs sticky settings (behaviour the pill reflects).**
+   RECTANGLE's corner style (fillet **or** chamfer — mutually exclusive, latest
+   wins) is **per-command**: a fresh command / Esc resets it to sharp. Pen **width
+   persists** across commands. The tag shows only what's live, so a fresh command
+   reads `<w=…>` (if any) and nothing else.
+
+### 5b. Behaviour changes shipped (see `KERNEL_EDITS.md` #012–#020)
+
+- **CIRCLE (#012):** radius/diameter prompt reworded to "click a point **or type**
+  radius" so both live inputs are obvious (behaviour already existed).
+- **RECTANGLE (#013–#019):** pill glyph added, "Esc cancels" dropped, four
+  sub-command chips — **Dimension / Fillet / Chamfer / Width**. Fillet/Chamfer
+  always apply (no trim/no-trim step); keyword always switches (never trapped as a
+  value); a command verb typed mid-entry escapes cleanly. **Dimension** is
+  two-click: anchor → ghost preview mirrors the locked L×W into the cursor's
+  quadrant → 2nd click picks direction. **Width** by value or two points. Geometry
+  is one closed styled polyline (quarter-arc fillet bulge / straight chamfer /
+  constant pen width).
+- **SPLINE (#020):** "Esc cancels" dropped; `[Undo]` (from the 2nd control point)
+  and `[Close / Undo]` (from the 3rd). Close returns the curve to its start and
+  exits the tool, like PLINE Close. **Spline Width was declined by the owner** —
+  splines carry no width geometry (only polylines do), matching AutoCAD.
+- Regression tests grew to 13 (`rect_tests`) + 2 (`spline_flow_tests`).
+
+### 5c. What the mentor should reconcile in `mentor MD/`
+
+- **`COMMAND_BAR_MENTOR.md`** — document the **settings-tag rule** (5a-7), the
+  **type-or-2-points value rule** (5a-8), and the RECTANGLE/SPLINE sub-command
+  chip sets. Note that Dimension is a two-click (anchor + direction) flow with a
+  quadrant ghost — worth a line in whatever section covers modal draw options.
+- No `mentor MD/` change needed for the geometry/state internals (§5b) — logged in
+  `KERNEL_EDITS.md`, flagged here for awareness.
+
+### 5d. Open / deferred (unchanged from §4)
+
+Same list as §4. Rectangle & spline live-prompt passes are complete; the next
+command-by-command live-prompt targets and the §4 deferrals remain.
