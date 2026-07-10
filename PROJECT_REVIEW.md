@@ -121,6 +121,20 @@ branch `windows-ui-session-2026-06-20`.
 > (#019). Regression-locked: `rect_tests` grew to **13** (`CadApp::default()`);
 > `cargo test -p cad_app rect` green. `rect_sub`/`rect_dim`/style reset wired into
 > both `supersede_active_command` and the Esc handler.
+>
+> **SPLINE live-prompt Close / Undo — 2026-07-09 (KERNEL_EDITS #020, owner-verified;
+> commit pending).** Dropped "Esc cancels"; the prompt now offers `[Undo]` (from
+> the 2nd control point) and `[Close / Undo]` (from the 3rd), matching PLINE's
+> chip style. **Undo** already existed (`command_internal_undo` pops a control
+> point) — added a prompt refresh. **Close** (new `spline_close`): needs ≥3
+> controls, appends the first control point so the curve returns to its start,
+> commits a closed spline, and exits to idle — same end-behaviour as PLINE Close.
+> (`Spline` has no `closed`/width field; closure = wrap the first point, a C0
+> join.) **Spline Width was SKIPPED by owner decision** — splines carry no width
+> geometry (only polylines do), matching AutoCAD. Regression-locked in
+> `spline_flow_tests` (2 tests). **Standing rule reaffirmed:** any width/distance/
+> radius/diameter prompt accepts a typed value OR a 2-point pick (already in
+> rectangle Width + circle radius).
 
 For deep detail, follow the links into the topic docs (indexed in §12). This doc
 is the map, not the territory.

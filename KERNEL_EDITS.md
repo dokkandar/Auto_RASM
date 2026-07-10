@@ -14,6 +14,31 @@
 
 ---
 
+## Entry 020 — SPLINE: live-prompt Close / Undo sub-commands (like PLINE)
+
+- **Date:** 2026-07-09
+- **Area:** `cad_app/src/app.rs` — `current_hint` spline arms, a new
+  `spline_close()` method + its `run_command` interception, the
+  `command_internal_undo` spline arm, and `spline_flow_tests`.
+- **Request:** SPLINE live prompt — remove "Esc cancels", add **Undo** and
+  **Close** sub-commands that behave like PLINE.
+- **Changes:**
+  - Prompt: dropped "Esc cancels" / vertex-count noise. Now `[Undo]` (from the
+    2nd point) and `[Close / Undo]` (from the 3rd), matching PLINE's chip style.
+  - **Undo** already existed (`command_internal_undo` pops the last control
+    point); added a prompt refresh so the chip row updates as points drop.
+  - **Close** (new): `c`/`close` intercepted before the parser (so it doesn't
+    leak to Copy); needs ≥3 control points; appends the first control point so
+    the curve returns to its start, commits a closed spline, and exits the tool
+    to idle — same end-behaviour as PLINE Close (#009). (`Spline` has no `closed`
+    flag, so closure = wrap the first control point; C0 join, like PLINE.)
+- **Durability:** `spline_flow_tests` — Close-needs-3-then-exits + Undo-pops.
+  Both pass.
+- **Risk:** low — additive sub-commands mirroring PLINE. Build green.
+- **Status:** implemented, builds green, awaiting owner verification.
+
+---
+
 ## Entry 019 — RECTANGLE: Width accepts a typed value OR two picked points
 
 - **Date:** 2026-07-09

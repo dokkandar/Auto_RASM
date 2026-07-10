@@ -930,10 +930,10 @@ fn current_hint(tool: Tool, arc_method: ArcMethod, n: usize) -> &'static str {
         (Tool::Polyline, 0) => "polyline: click first vertex",
         (Tool::Polyline, 1) => "polyline: click next vertex; Enter finishes (open); 'c' Enter closes",
         (Tool::Polyline, _) => "polyline: keep clicking vertices; Enter finishes (open); 'c' Enter closes",
-        (Tool::Spline,   0) => "spline: click first control point    [Esc cancels]",
-        (Tool::Spline,   1) => "spline: click next control point",
-        (Tool::Spline,   2) => "spline: click next control point (Enter finishes after ≥3 ctrls)",
-        (Tool::Spline,   _) => "spline: keep clicking control points; Enter finishes (open)",
+        (Tool::Spline,   0) => "spline: click first control point",
+        (Tool::Spline,   1) => "spline: click next control point  [Undo]",
+        (Tool::Spline,   2) => "spline: click next control point  [Undo]",
+        (Tool::Spline,   _) => "spline: click next control point  [Close / Undo]",
         (Tool::Arc,    _) => arc_method.hint(n),
     }
 }
@@ -3333,6 +3333,8 @@ impl CadApp {
                 if self.pending.pop().is_some() {
                     self.pending_bulges.pop();
                     self.pending_widths.pop();
+                    self.set_prompt(current_hint(
+                        Tool::Spline, self.arc_method, self.pending.len()));
                     self.history.push("  spline: removed last point".into());
                     CmdUndo::Handled
                 } else { CmdUndo::NothingLeft }
@@ -3577,6 +3579,18 @@ impl CadApp {
             && matches!(trimmed.to_ascii_lowercase().as_str(), "c" | "close")
         {
             self.line_close_chain();
+            return;
+        }
+
+        // ---- SPLINE sub-command: Close ------------------------------------
+        // Like PLINE: `c`/`close` closes the spline (curve returns to its first
+        // control point) and ENDS the command. Intercepted before the parser so
+        // `c` doesn't leak to Copy. `u`/`undo` is the command-internal-undo below
+        // (already pops a spline control point). See KERNEL_EDITS.md #020.
+        if self.tool == Tool::Spline
+            && matches!(trimmed.to_ascii_lowercase().as_str(), "c" | "close")
+        {
+            self.spline_close();
             return;
         }
 
@@ -19455,6 +19469,28 @@ impl CadApp {
         }
     }
 
+    /// SPLINE `Close` — append the first control point so the curve returns to
+    /// its start, commit the closed spline, and END the command (tool → idle),
+    /// mirroring PLINE Close. Needs ≥3 control points. See KERNEL_EDITS #020.
+    fn spline_close(&mut self) {
+        if self.pending.len() >= 3 {
+            let mut ctrls: Vec<Vec2> = self.pending.drain(..).collect();
+            let first = ctrls[0];
+            ctrls.push(first);                       // return to start
+            self.pending_bulges.clear();
+            self.pending_widths.clear();
+            let degree = 3.min(ctrls.len() - 1);
+            let spline = cad_kernel::Spline::new_bspline(degree, ctrls);
+            self.add_dobject(Geom::Spline(spline), "canvas (closed)");
+            self.tool = Tool::None;                  // exit like PLINE Close
+            self.clear_prompt();
+            self.history.push("  ✔ spline: closed".into());
+        } else {
+            self.history.push(
+                "  ! spline: need at least 3 control points before Close".into());
+        }
+    }
+
     // ---- interactive draw: finalise dobject from clicked points ---------
 
     /// The rectangle Geom for the CURRENT corner style + pen width. Used by
@@ -22875,6 +22911,43 @@ mod circle_flow_tests {
         app.cmd_flow = Some(CmdFlow { name: "circle", circle: CircleStep::Radius(c) });
         app.flow_finish_circle("5", c, 5.0);
         assert_eq!(app.last_circle_radius, Some(5.0));
+    }
+}
+
+// REGRESSION LOCKS for the SPLINE Close / Undo sub-commands (KERNEL_EDITS #020).
+#[cfg(test)]
+mod spline_flow_tests {
+    use super::*;
+
+    #[test]
+    fn close_needs_three_points_then_exits() {
+        let mut app = CadApp::default();
+        app.tool = Tool::Spline;
+        app.pending = vec![Vec2::new(0.0, 0.0), Vec2::new(5.0, 0.0)];
+        app.run_command("close");                 // only 2 → refused, tool stays
+        assert_eq!(app.tool, Tool::Spline);
+        app.pending.push(Vec2::new(5.0, 5.0));    // now 3
+        let before = app.doc.dobjects.len();
+        app.run_command("close");
+        assert_eq!(app.tool, Tool::None);         // closed + exited (like PLINE)
+        assert_eq!(app.doc.dobjects.len(), before + 1);
+        match &app.doc.dobjects.last().unwrap().geom {
+            Geom::Spline(s) => {
+                // First control point appended → curve returns to its start.
+                assert_eq!(s.control_points.first(), s.control_points.last());
+            }
+            _ => panic!("expected a spline"),
+        }
+    }
+
+    #[test]
+    fn undo_pops_last_control_point() {
+        let mut app = CadApp::default();
+        app.tool = Tool::Spline;
+        app.pending = vec![Vec2::new(0.0, 0.0), Vec2::new(5.0, 0.0), Vec2::new(5.0, 5.0)];
+        app.run_command("undo");
+        assert_eq!(app.pending.len(), 2);
+        assert_eq!(app.tool, Tool::Spline);       // still drawing
     }
 }
 
