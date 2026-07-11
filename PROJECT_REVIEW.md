@@ -135,6 +135,26 @@ branch `windows-ui-session-2026-06-20`.
 > `spline_flow_tests` (2 tests). **Standing rule reaffirmed:** any width/distance/
 > radius/diameter prompt accepts a typed value OR a 2-point pick (already in
 > rectangle Width + circle radius).
+>
+> **DRAW RAIL redesign — vertical left icon rail (mentor MD/DRAW_RAIL_MENTOR.md),
+> 2026-07 (app-layer; owner-verified P1–P5, P6 landing).** Replaced the old
+> horizontal draw grid with a slim **vertical, left-locked, full-height** icon
+> rail (`render_draw_rail`; body `#1A2430`, zoom-rail-tone header with `+`/grip).
+> The legacy Draw+Modify rail source is archived (out of build) at
+> `cad_app/src/_archive/rails_legacy/`; the **Modify rail still runs live** from
+> `render_command_rails`/`rail_inner` (its redesign is a later pass). Built to the
+> spec: all **14 §3.1 glyphs** rewritten in `draw_draw_glyph` (one thin stroke,
+> faint construction, cyan pick-nodes via the `dot` closure so menus/palette stay
+> monochrome; Select = filled cursor, Text = serif T; `GLYPH_BOX_DRAW` 18→24);
+> **method triangle → method flyout** (§4, circle/arc); **hover name-tip** (§5),
+> **right-click Remove** (§6, danger red), **drag-reorder** with cyan insertion
+> line (§7), **2-col overflow** (§8); the **`+` Add-glyph picker** (§9, 5-col grid,
+> greyed=on-rail, Reset). All popovers use ONE flyout style (§10) via
+> `flyout_single_line` / `flyout_methods` / `draw_rail_add_picker` (surface-3, 1px
+> border, r4, soft shadow, hug sizing). **Order persists** across restart via a new
+> `env.DrwRlO` setting. **No parser/run_command/tool edits** — rail layout state
+> only (calls the existing `execute`/`dispatch_method`). Known: `polygon` glyph has
+> no draw tool yet (dispatch is a no-op); Point node rendered at r1.5 not r2.3.
 
 For deep detail, follow the links into the topic docs (indexed in §12). This doc
 is the map, not the territory.

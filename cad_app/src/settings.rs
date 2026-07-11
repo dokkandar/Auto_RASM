@@ -203,6 +203,10 @@ pub struct UserEnv {
     /// Canvas-rail dock order (comma-separated rail keys, e.g. "dim,zoom").
     /// Empty → canonical default order. Reordered by dragging rails in the dock.
     pub CnvRlO: String,
+    /// Draw-rail tool order (comma-separated command ids, e.g. "draw.line,…").
+    /// Empty → the DRAW_RAIL_MENTOR §3 default. Edited by add / remove / reorder /
+    /// reset in the vertical Draw rail.
+    pub DrwRlO: String,
 }
 
 impl Default for UserEnv {
@@ -253,6 +257,7 @@ impl Default for UserEnv {
             ZmRlY: -1.0,
             DmRail: true,        // second rail — default on so it's visible
             CnvRlO: String::new(),   // empty → canonical default order
+            DrwRlO: String::new(),   // empty → DRAW_RAIL §3 default order
         }
     }
 }
@@ -343,6 +348,7 @@ impl UserEnv {
         push_f32(&mut s, "ZmRlY", self.ZmRlY);
         push_bool(&mut s, "DmRail", self.DmRail);
         push_str(&mut s, "CnvRlO", &self.CnvRlO);
+        push_str(&mut s, "DrwRlO", &self.DrwRlO);
         fs::write(&path, s)
     }
 
@@ -412,6 +418,7 @@ impl UserEnv {
             "ZmRlY"  => if let Ok(v) = val.parse() { self.ZmRlY = v; }
             "DmRail" => if let Some(v) = parse_bool(val) { self.DmRail = v; }
             "CnvRlO" => self.CnvRlO = val.to_string(),
+            "DrwRlO" => self.DrwRlO = val.to_string(),
             _ => {}     // unknown — forward-compatible
         }
     }

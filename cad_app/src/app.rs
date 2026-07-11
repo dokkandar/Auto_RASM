@@ -1118,6 +1118,14 @@ pub struct CadApp {
     /// NEW draw rail: open method flyout — (command dispatch, glyph band rect for
     /// anchoring), set by clicking a glyph's corner triangle (§4).
     draw_rail_method_menu: Option<(String, egui::Rect)>,
+    /// NEW draw rail: right-click "Remove <Name>" flyout — (id, name, band) (§6).
+    draw_rail_remove_menu: Option<(crate::command::CommandId, String, egui::Rect)>,
+    /// NEW draw rail: `+` Add-glyph picker open, with the header `+` rect for
+    /// anchoring the flyout (§9).
+    draw_rail_add_menu: Option<egui::Rect>,
+    /// NEW draw rail: last-frame body height (below the header), to decide 1-vs-2
+    /// columns a frame ahead so the panel width stays stable (§8).
+    draw_rail_body_h: f32,
     modify_rail_open:    bool,
     /// Rail docking state (docked Left vs floating), driven by the unified dock
     /// host (dock.rs) — the SAME engine as the Inspector and command bar. Rails
@@ -2837,12 +2845,18 @@ impl Default for CadApp {
         // 14-tool set: drops `dim`, adds `polygon`, point/spline + hatch/text
         // ordered per the spec. This is the rail's OWN layout state (persisted via
         // env.DrwRlO below), not `by_category`.
-        let draw_items: Vec<crate::command::CommandId> = DRAW_RAIL_DEFAULT
-            .iter().map(|s| s.to_string()).collect();
         let modify_items = command_registry.by_category(crate::command::CommandCategory::Modify);
         // Load persisted settings ONCE so UI state that mirrors env (e.g. the
         // Zoom rail's open flag + remembered position) can read it below.
         let env = UserEnv::load();
+        // DRAW RAIL order: from the persisted `env.DrwRlO` (§7/§9), else the §3
+        // default. Ids not in the registry are dropped (forward-compatible).
+        let draw_items: Vec<crate::command::CommandId> =
+            draw_rail_order_decode(&env.DrwRlO)
+                .into_iter().filter(|id| command_registry.get(id).is_some()).collect();
+        let draw_items = if draw_items.is_empty() {
+            DRAW_RAIL_DEFAULT.iter().map(|s| s.to_string()).collect()
+        } else { draw_items };
         let mut s = Self {
             doc:           Document::default(),
             intersections: Vec::new(),
@@ -2887,6 +2901,9 @@ impl Default for CadApp {
             draw_rail_open:      true,
             draw_rail_grip_menu: false,
             draw_rail_method_menu: None,
+            draw_rail_remove_menu: None,
+            draw_rail_add_menu:  None,
+            draw_rail_body_h:    560.0,
             modify_rail_open:    true,
             draw_rail_dock_state:   crate::dock::DockState::Docked(crate::dock::DockRegion::Left),
             modify_rail_dock_state: crate::dock::DockState::Docked(crate::dock::DockRegion::Left),
@@ -12393,9 +12410,17 @@ impl CadApp {
     /// (dock.rs) — the SAME swappable engine as the Inspector and command bar.
     /// Rails dock only to the LEFT edge and carry NO title in their header. Icons
     /// flow into 1 or 2 columns so they always fit the height WITHOUT a scrollbar.
+    /// Persist the draw-rail tool order to `env.DrwRlO` (§7/§9) after any
+    /// add / remove / reorder / reset, so it survives a restart.
+    fn persist_draw_rail(&mut self) {
+        self.env.DrwRlO = draw_rail_order_encode(&self.draw_items);
+        let _ = self.env.save();
+    }
+
     /// NEW vertical Draw rail — left-locked, full height, icon-only
-    /// (mentor MD/DRAW_RAIL_MENTOR.md §1–§3). Method triangles/flyouts, name-tip,
-    /// remove, reorder, overflow and the Add picker land in later phases.
+    /// (mentor MD/DRAW_RAIL_MENTOR.md §1–§10). Header (+/grip), 14 §3.1 glyphs,
+    /// method triangle→flyout (§4), name-tip (§5), Remove (§6), drag-reorder (§7),
+    /// 2-col overflow (§8), and the `+` Add picker (§9). Persisted via `DrwRlO`.
     fn render_draw_rail(&mut self, ctx: &egui::Context) {
         if !self.draw_rail_open { return; }
         use egui::{Color32, Stroke, Rect, pos2, vec2, Sense};
@@ -12407,18 +12432,33 @@ impl CadApp {
         let accent    = Color32::from_rgb(0x00, 0xE5, 0xFF);
         let ink       = Color32::from_rgb(0xC2, 0xCA, 0xD2);
         let border    = Color32::from_rgb(0x34, 0x41, 0x4B);
-        const RAIL_W: f32 = 48.0;
         let hdr_h  = SPECS_TRAY_H;      // = the zoom-rail tray height (~32)
         const BAND_H: f32 = 30.0;       // §3 glyph band ~44×30
+        const COL_W: f32 = 48.0;
+
+        // §8 overflow: decide 1 vs 2 columns from LAST frame's body height so the
+        // panel width is stable this frame. Keep ≥24px below the last glyph.
+        let n = self.draw_items.len().max(1);
+        let rows_fit = (((self.draw_rail_body_h - 24.0) / BAND_H).floor() as usize).max(1);
+        let cols = if n <= rows_fit { 1 } else { 2 };
+        let col_cap = if cols == 1 { n } else { rows_fit.max(1) };
+        let rail_w = COL_W * cols as f32;
 
         let items = self.draw_items.clone();
         let mut clicked: Option<crate::command::CommandId> = None;
         let mut open_grip = false;
         let mut grip_screen: Option<egui::Rect> = None;
         let mut open_method: Option<(String, egui::Rect)> = None;
+        let mut hover_tip: Option<(String, egui::Rect)> = None;
+        let mut open_remove: Option<(crate::command::CommandId, String, egui::Rect)> = None;
+        let mut drag_from: Option<usize> = None;
+        let mut drag_release: Option<usize> = None;
+        let mut reorder: Option<(usize, usize)> = None;
+        let mut toggle_add: Option<egui::Rect> = None;
+        let mut new_body_h = self.draw_rail_body_h;
 
         egui::SidePanel::left("draw_rail_v")
-            .exact_width(RAIL_W)
+            .exact_width(rail_w)
             .resizable(false)
             .frame(egui::Frame::none().fill(body_fill).stroke(Stroke::new(1.0, border)))
             .show(ctx, |ui| {
@@ -12434,6 +12474,7 @@ impl CadApp {
                 let plus_c = pos2(hdr.left() + 13.0, hdr.center().y);
                 let plus_r = Rect::from_center_size(plus_c, vec2(20.0, 20.0));
                 let plus_resp = ui.interact(plus_r, ui.id().with("draw_rail_plus"), Sense::click());
+                if plus_resp.clicked() { toggle_add = Some(plus_r); }   // §9 Add picker
                 if plus_resp.hovered() { p.rect_filled(plus_r, 3.0, band_col); }
                 let pressed = plus_resp.is_pointer_button_down_on();
                 let sc = if pressed { 0.96 } else { 1.0 };
@@ -12456,60 +12497,106 @@ impl CadApp {
                 grip_screen = Some(grip_r);
                 if grip_resp.secondary_clicked() { open_grip = true; }   // §2 → Close-rail flyout
 
-                // ---- Body: glyph bands (§3) ------------------------------------
+                // ---- Body: glyph bands (§3), laid out in `cols` columns (§8) ---
                 let body_top = hdr.bottom();
+                new_body_h = (full.bottom() - body_top).max(0.0);
+                let pen = Stroke::new(1.4, ink);
                 for (i, id) in items.iter().enumerate() {
-                    let top = body_top + i as f32 * BAND_H;
-                    let band = Rect::from_min_size(pos2(full.left(), top), vec2(full.width(), BAND_H));
-                    if band.bottom() > full.bottom() { break; }   // 2-col overflow = later phase
-                    let (cmd, icon) = match self.command_registry.get(id) {
-                        Some(info) => (info.dispatch, info.icon),
+                    let col = i / col_cap;
+                    let row = i % col_cap;
+                    let band = Rect::from_min_size(
+                        pos2(full.left() + col as f32 * COL_W, body_top + row as f32 * BAND_H),
+                        vec2(COL_W, BAND_H));
+                    if band.bottom() > full.bottom() + 0.5 { continue; }
+                    let (cmd, icon, name) = match self.command_registry.get(id) {
+                        Some(info) => (info.dispatch, info.icon, info.title.clone()),
                         None => continue,
                     };
-                    let resp = ui.interact(band, ui.id().with(("draw_rail_item", id.as_str())), Sense::click());
+                    let resp = ui.interact(band, ui.id().with(("draw_rail_item", id.as_str())),
+                                           Sense::click_and_drag());
+                    let dragging = resp.dragged();
                     let active = self.rail_active == cmd;
-                    if resp.hovered() || active {
+                    if (resp.hovered() || active) && !dragging {
                         p.rect_filled(band, 0.0, band_col);
                         // 2px cyan LEFT BAR — unique to the rail glyph (§3).
                         p.rect_filled(Rect::from_min_size(band.left_top(), vec2(2.0, BAND_H)), 0.0, accent);
                     }
                     let gc = band.center();
-                    let pen = Stroke::new(1.4, ink);
                     let dot = |q: egui::Pos2| { p.circle_filled(q, 1.5, accent); };   // cyan pick-nodes
-                    // Method-bearing commands render their REMEMBERED method glyph
-                    // (§4 / METHOD_ACCESS persistence); others the base glyph.
                     let methods = rail_flyout_items(cmd);
                     let last_m = self.command_method.get(cmd).cloned();
-                    match (&last_m, icon) {
-                        (Some(k), _) if !methods.is_empty() =>
-                            draw_method_glyph(&p, gc, cmd, k, pen, ink, 1.3),
-                        (_, crate::command::IconId::DrawGlyph(s))   => draw_draw_glyph(&p, gc, s, pen, dot, ink, 1.0),
-                        (_, crate::command::IconId::ModifyGlyph(kk)) => draw_cmd_glyph(&p, gc, kk, pen, dot, ink, 1.0),
+                    if !dragging {
+                        // Method-bearing commands render their REMEMBERED method glyph.
+                        match (&last_m, icon) {
+                            (Some(k), _) if !methods.is_empty() =>
+                                draw_method_glyph(&p, gc, cmd, k, pen, ink, 1.3),
+                            (_, crate::command::IconId::DrawGlyph(s))   => draw_draw_glyph(&p, gc, s, pen, dot, ink, 1.0),
+                            (_, crate::command::IconId::ModifyGlyph(kk)) => draw_cmd_glyph(&p, gc, kk, pen, dot, ink, 1.0),
+                        }
                     }
-                    // §4 method triangle: a small accent triangle at the band
-                    // bottom, +3px right of centre, clear of the glyph. Clicking it
-                    // opens the method flyout; clicking the body runs the command.
+                    // §4 method triangle (45° corner fold, bottom-right, 2px in).
                     let mut tri_rect = Rect::NOTHING;
-                    if !methods.is_empty() {
-                        let tx = band.center().x + 3.0;
-                        let ty = band.bottom() - 6.0;
+                    if !methods.is_empty() && !dragging {
+                        let (ins, sz) = (2.0, 6.0);
+                        let (rx, by) = (band.right() - ins, band.bottom() - ins);
                         p.add(egui::Shape::convex_polygon(
-                            vec![pos2(tx - 2.5, ty), pos2(tx + 2.5, ty), pos2(tx, ty + 4.5)],
-                            accent, Stroke::NONE));
+                            vec![pos2(rx, by), pos2(rx - sz, by), pos2(rx, by - sz)], accent, Stroke::NONE));
                         tri_rect = Rect::from_min_max(
-                            pos2(band.center().x, band.bottom() - 12.0), band.right_bottom());
+                            pos2(band.right() - 12.0, band.bottom() - 12.0), band.right_bottom());
                     }
+                    // §5 hover → name-tip (suppressed while dragging / a menu is open).
+                    if resp.hovered() && !dragging
+                        && self.draw_rail_method_menu.is_none() && self.draw_rail_remove_menu.is_none()
+                        && !self.draw_rail_grip_menu {
+                        hover_tip = Some((name.clone(), band));
+                    }
+                    // §6 right-click → Remove flyout.
+                    if resp.secondary_clicked() { open_remove = Some((id.clone(), name.clone(), band)); }
+                    // Left-click: triangle → method flyout, body → run command.
                     if resp.clicked() {
                         let on_tri = !methods.is_empty()
                             && resp.interact_pointer_pos().is_some_and(|q| tri_rect.contains(q));
-                        if on_tri {
-                            open_method = Some((cmd.to_string(), band));
-                        } else {
-                            clicked = Some(id.clone());
+                        if on_tri { open_method = Some((cmd.to_string(), band)); }
+                        else { clicked = Some(id.clone()); }
+                    }
+                    if dragging { drag_from = Some(i); }
+                    if resp.drag_stopped() { drag_release = Some(i); }
+                }
+                // §7 drag-reorder: cyan insertion line at the drop slot + a lifted
+                // glyph following the cursor. Applied on release.
+                if let Some(from) = drag_from.or(drag_release) {
+                    if let Some(pp) = ui.ctx().pointer_interact_pos() {
+                        let col = (((pp.x - full.left()) / COL_W).floor() as i32)
+                            .clamp(0, cols as i32 - 1) as usize;
+                        let row = (((pp.y - body_top) / BAND_H).floor()).max(0.0) as usize;
+                        let to = (col * col_cap + row).min(items.len().saturating_sub(1));
+                        let ix = full.left() + col as f32 * COL_W;
+                        let iy = body_top + (to.saturating_sub(col * col_cap)) as f32 * BAND_H;
+                        p.rect_filled(Rect::from_min_size(pos2(ix, iy - 1.0), vec2(COL_W, 2.0)), 0.0, accent);
+                        if let Some(info) = self.command_registry.get(&items[from]) {
+                            let lc = pos2(ix + COL_W * 0.5, pp.y);
+                            p.rect_filled(Rect::from_center_size(lc, vec2(COL_W - 4.0, BAND_H - 4.0)),
+                                egui::Rounding::same(4.0), band_col);
+                            let dot = |q: egui::Pos2| { p.circle_filled(q, 1.5, accent); };
+                            match info.icon {
+                                crate::command::IconId::DrawGlyph(s)   => draw_draw_glyph(&p, lc, s, pen, dot, ink, 1.0),
+                                crate::command::IconId::ModifyGlyph(kk) => draw_cmd_glyph(&p, lc, kk, pen, dot, ink, 1.0),
+                            }
                         }
+                        if drag_release.is_some() { reorder = Some((from, to)); }
                     }
                 }
             });
+        self.draw_rail_body_h = new_body_h;
+
+        // §7 apply the reorder (mutates the rail's own layout state).
+        if let Some((from, to)) = reorder {
+            if from < self.draw_items.len() && from != to {
+                let x = self.draw_items.remove(from);
+                self.draw_items.insert(to.min(self.draw_items.len()), x);
+                self.persist_draw_rail();
+            }
+        }
 
         // Grip right-click → "Close rail" flyout (§2/§10 — unified single-line,
         // danger red). Click it hides the rail; a click elsewhere dismisses.
@@ -12551,11 +12638,141 @@ impl CadApp {
                 self.draw_rail_method_menu = None;
             }
         }
+        // §6 Remove flyout: "Remove <Name>", danger red, text-only.
+        let opened_remove_this_frame = open_remove.is_some();
+        if let Some(entry) = open_remove { self.draw_rail_remove_menu = Some(entry); }
+        if let Some((rid, name, band)) = self.draw_rail_remove_menu.clone() {
+            let anchor = egui::pos2(band.right() + 2.0, band.top());
+            let (clk, over) = self.flyout_single_line(
+                ctx, egui::Id::new(("draw_rail_remove", rid.as_str())), anchor,
+                &format!("Remove {}", name), true);
+            if clk {
+                self.draw_items.retain(|x| x != &rid);
+                self.persist_draw_rail();
+                self.draw_rail_remove_menu = None;
+            } else if ctx.input(|i| i.pointer.any_pressed()) && !over && !opened_remove_this_frame {
+                self.draw_rail_remove_menu = None;
+            }
+        }
+        // §5 name-tip: transient hover label (no state; rendered while hovered).
+        // Suppressed while the Add picker is open (it would overlap).
+        if let (Some((name, band)), None) = (hover_tip, self.draw_rail_add_menu) {
+            let anchor = egui::pos2(band.right() + 2.0, band.top());
+            let _ = self.flyout_single_line(
+                ctx, egui::Id::new("draw_rail_name_tip"), anchor, &name, false);
+        }
+        // §9 Add-glyph picker: toggled by the header `+`; stays open while adding.
+        if let Some(plus) = toggle_add {
+            self.draw_rail_add_menu = if self.draw_rail_add_menu.is_some() { None } else { Some(plus) };
+        }
+        if let Some(plus) = self.draw_rail_add_menu {
+            let anchor = egui::pos2(plus.left(), plus.bottom() + 4.0);
+            self.draw_rail_add_picker(ctx, anchor, toggle_add.is_some());
+        }
         if let Some(id) = clicked {
             if let Some(info) = self.command_registry.get(&id) {
                 self.rail_active = info.dispatch.to_string();
             }
             self.execute(&id);
+        }
+    }
+
+    /// §9 Add-glyph picker: a §10-style flyout, 5-col grid of the draw-rail tool
+    /// set. On-rail tools are greyed/locked; removed ones are clickable → append
+    /// to the rail (picker STAYS OPEN). Reset (accent text) restores the default
+    /// order. `just_opened` guards the opening click from self-dismissing.
+    fn draw_rail_add_picker(&mut self, ctx: &egui::Context, anchor: egui::Pos2, just_opened: bool) {
+        use egui::{Color32, Stroke, Rounding, vec2, pos2, Sense, Align2, FontId};
+        let surf = Color32::from_rgb(0x2A, 0x37, 0x44);
+        let brd  = Color32::from_rgb(0x34, 0x41, 0x4B);
+        let cell_bg = Color32::from_rgb(0x22, 0x2B, 0x34);
+        let ink  = Color32::from_rgb(0xC2, 0xCA, 0xD2);
+        let disabled = Color32::from_rgb(0x5A, 0x64, 0x70);
+        let accent = Color32::from_rgb(0x00, 0xE5, 0xFF);
+        const COLS: usize = 5;
+        const CW: f32 = 44.0; const CH: f32 = 46.0;
+        const CGAP: f32 = 10.0; const RGAP: f32 = 8.0; const PAD: f32 = 12.0;
+        let name_font = FontId::proportional(8.5);
+
+        let tools: Vec<crate::command::CommandId> =
+            DRAW_RAIL_DEFAULT.iter().map(|s| s.to_string()).collect();
+        let on_rail: std::collections::HashSet<String> = self.draw_items.iter().cloned().collect();
+        let rows = tools.len().div_ceil(COLS);
+        let content_w = COLS as f32 * CW + (COLS as f32 - 1.0) * CGAP;
+        let content_h = rows as f32 * CH + (rows as f32 - 1.0) * RGAP;
+        let (div_gap, reset_h) = (10.0_f32, 22.0_f32);
+        let w = PAD + content_w + PAD;
+        let h = PAD + content_h + 2.0 * div_gap + reset_h + PAD;
+        // Names shrunk to fit the 44px footprint (§9).
+        let short = |id: &str, title: &str| -> String {
+            match id {
+                "draw.pointer"    => "Select".into(),
+                "draw.ellipsearc" => "Ell.arc".into(),
+                "draw.rectangle"  => "Rect".into(),
+                _ => title.to_string(),
+            }
+        };
+        let mut add: Option<crate::command::CommandId> = None;
+        let mut do_reset = false;
+        let mut over = false;
+        egui::Area::new(egui::Id::new("draw_rail_add_picker")).order(egui::Order::Foreground)
+            .fixed_pos(anchor).constrain(true)
+            .show(ctx, |ui| {
+                let (rect, _) = ui.allocate_exact_size(vec2(w, h), Sense::hover());
+                let p = ui.painter().clone();
+                p.rect_filled(rect.translate(vec2(0.0, 2.0)).expand(1.5),
+                    Rounding::same(6.0), Color32::from_black_alpha(50));   // §10 soft drop shadow
+                p.rect(rect, Rounding::same(4.0), surf, Stroke::new(1.0, brd));
+                let g0 = pos2(rect.left() + PAD, rect.top() + PAD);
+                for (i, id) in tools.iter().enumerate() {
+                    let (col, row) = (i % COLS, i / COLS);
+                    let cell = egui::Rect::from_min_size(
+                        pos2(g0.x + col as f32 * (CW + CGAP), g0.y + row as f32 * (CH + RGAP)),
+                        vec2(CW, CH));
+                    let on = on_rail.contains(id);
+                    let rr = ui.interact(cell, egui::Id::new(("draw_add", id.as_str())),
+                        if on { Sense::hover() } else { Sense::click() });
+                    if rr.hovered() && !on { p.rect(cell, Rounding::same(5.0), cell_bg, Stroke::NONE); }
+                    let info = match self.command_registry.get(id) { Some(x) => x, None => continue };
+                    let tone = if on { disabled } else { ink };
+                    let pen = Stroke::new(1.4, tone);
+                    let ndot = if on { disabled } else { accent };
+                    let dot = |q: egui::Pos2| { p.circle_filled(q, 1.4, ndot); };
+                    let gc = pos2(cell.center().x, cell.top() + 17.0);
+                    match info.icon {
+                        crate::command::IconId::DrawGlyph(s)   => draw_draw_glyph(&p, gc, s, pen, dot, tone, 0.9),
+                        crate::command::IconId::ModifyGlyph(k) => draw_cmd_glyph(&p, gc, k, pen, dot, tone, 0.9),
+                    }
+                    p.text(pos2(cell.center().x, cell.bottom() - 6.0), Align2::CENTER_CENTER,
+                        short(id, &info.title), name_font.clone(), tone);
+                    if !on && rr.clicked() { add = Some(id.clone()); }
+                }
+                // Divider + Reset (accent text-only, press state).
+                let dy = g0.y + content_h + div_gap;
+                p.hline(rect.left() + PAD..=rect.right() - PAD, dy, Stroke::new(1.0, brd));
+                let reset_c = pos2(rect.center().x, dy + div_gap + reset_h * 0.5);
+                let reset_rect = egui::Rect::from_center_size(reset_c, vec2(64.0, reset_h));
+                let rr = ui.interact(reset_rect, egui::Id::new("draw_add_reset"), Sense::click());
+                // Backfill on hover only — like the header `+` button.
+                if rr.hovered() { p.rect_filled(reset_rect, 3.0, cell_bg); }
+                let fs = if rr.is_pointer_button_down_on() { 12.0 } else { 13.0 };
+                p.text(reset_c, Align2::CENTER_CENTER, "Reset", FontId::proportional(fs), accent);
+                if rr.clicked() { do_reset = true; }
+                over = ui.rect_contains_pointer(rect);
+            });
+        if let Some(id) = add {
+            if !self.draw_items.contains(&id) {
+                self.draw_items.push(id);   // append to bottom
+                self.persist_draw_rail();
+            }
+        }
+        if do_reset {
+            self.draw_items = DRAW_RAIL_DEFAULT.iter().map(|s| s.to_string()).collect();
+            self.persist_draw_rail();
+        }
+        // Dismiss on a click outside the picker (adds/reset keep it open — `over`).
+        if ctx.input(|i| i.pointer.any_pressed()) && !over && !just_opened {
+            self.draw_rail_add_menu = None;
         }
     }
 
@@ -12579,11 +12796,14 @@ impl CadApp {
         let (w, row_h) = (12.0 + 20.0 + 14.0 + longest + 12.0, 24.0_f32);
         let h = row_h * methods.len() as f32;
         let mut picked = None;
-        let inner = egui::Area::new(id).order(egui::Order::Foreground)
+        let mut over = false;
+        egui::Area::new(id).order(egui::Order::Foreground)
             .fixed_pos(anchor).constrain(true)
             .show(ctx, |ui| {
                 let (rect, _) = ui.allocate_exact_size(vec2(w, h), Sense::hover());
                 let p = ui.painter().clone();
+                p.rect_filled(rect.translate(vec2(0.0, 2.0)).expand(1.5),
+                    Rounding::same(6.0), Color32::from_black_alpha(50));   // §10 soft drop shadow
                 p.rect(rect, Rounding::same(4.0), surf, Stroke::new(1.0, brd));
                 for (i, (code, full, key)) in methods.iter().enumerate() {
                     let ry = rect.top() + i as f32 * row_h;
@@ -12597,8 +12817,9 @@ impl CadApp {
                            Align2::LEFT_CENTER, label_of(full, code), font.clone(), col);
                     if rr.clicked() { picked = Some(key.clone()); }
                 }
+                over = ui.rect_contains_pointer(rect);
             });
-        (picked, inner.response.hovered())
+        (picked, over)
     }
 
     /// The ONE flyout style, single-line variant (DRAW_RAIL §10 / METHOD_ACCESS
@@ -12616,18 +12837,22 @@ impl CadApp {
         let tw = ctx.fonts(|f| f.layout_no_wrap(label.to_string(), font.clone(), txt).size().x);
         let (w, h) = (12.0 + tw + 12.0, 24.0_f32);
         let mut clicked = false;
-        let inner = egui::Area::new(id).order(egui::Order::Foreground)
+        let mut over = false;
+        egui::Area::new(id).order(egui::Order::Foreground)
             .fixed_pos(anchor).constrain(true)
             .show(ctx, |ui| {
                 let (rect, resp) = ui.allocate_exact_size(vec2(w, h), Sense::click());
                 let p = ui.painter();
+                p.rect_filled(rect.translate(vec2(0.0, 2.0)).expand(1.5),
+                    Rounding::same(6.0), Color32::from_black_alpha(50));   // §10 soft drop shadow
                 p.rect(rect, Rounding::same(4.0), surf, Stroke::new(1.0, brd));
                 if resp.hovered() { p.rect_filled(rect.shrink(1.0), Rounding::same(3.0), band); }
                 p.text(pos2(rect.left() + 12.0, rect.center().y), Align2::LEFT_CENTER,
                        label, font.clone(), txt);
                 clicked = resp.clicked();
+                over = ui.rect_contains_pointer(rect);
             });
-        (clicked, inner.response.hovered())
+        (clicked, over)
     }
 
     fn render_command_rails(&mut self, ctx: &egui::Context) {
@@ -21596,6 +21821,17 @@ const DRAW_RAIL_DEFAULT: &[&str] = &[
     "draw.rectangle", "draw.polygon", "draw.ellipse", "draw.ellipsearc",
     "draw.spline", "draw.point", "draw.wall", "draw.hatch", "draw.text",
 ];
+
+/// Serialize the draw-rail tool order for persistence (`env.DrwRlO`), a
+/// comma-separated list of command ids (§7/§9).
+fn draw_rail_order_encode(order: &[crate::command::CommandId]) -> String {
+    order.join(",")
+}
+/// Parse `env.DrwRlO` back into ids. Empty string → empty vec (caller falls back
+/// to the §3 default). Blank entries are dropped.
+fn draw_rail_order_decode(s: &str) -> Vec<crate::command::CommandId> {
+    s.split(',').filter(|t| !t.is_empty()).map(|t| t.to_string()).collect()
+}
 
 const DRAW_CMDS: &[(&str, &str, &'static str)] = &[
     ("pointer", "pointer",    "Selection pointer  (Esc)"),
