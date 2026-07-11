@@ -9,6 +9,12 @@ and re-commit them after each push. This is one of the project's two doc folders
   coding agent treats these as read-only reference for UI work.
 
 ## Contents
+By owner decision (2026-07-11) this folder holds **all project documentation
+except the mentor's UI-design specs** — i.e. every root-level `.md` moved here
+except `README.md` and `AGENTS.md`, which stay at the repo root (GitHub landing
+page + agent-config convention). `mentor MD/` remains separate.
+
+Coding-agent living docs (I keep these current):
 - `KERNEL_EDITS.md` — log of command-line / tool-state edits (the standing
   command-line exception requires every such edit be recorded here).
 - `PROJECT_REVIEW.md` — running status brief for an incoming agent.
@@ -17,6 +23,10 @@ and re-commit them after each push. This is one of the project's two doc folders
 - `OPEN_ISSUES.md` — living open-issues tracker.
 - `SETTINGS.md` — living reference for the variable/settings system.
 - `MERGE_HANDOFF_FOR_DOKKANDAR.md` — co-dev merge handoff.
+
+Also here: the project/architecture references and guides (ARCHITECTURE,
+COMMAND_LINE, COMMAND_SYSTEM, THEME_SYSTEM, WORKSPACE_SYSTEM, PANEL_SYSTEM,
+PLUGIN_API, MODULES, ROADMAP, the `*_GUIDE.md` set, and the rest).
 
 ## Convention
 - New docs I create, and any report/review file, go **here**.
