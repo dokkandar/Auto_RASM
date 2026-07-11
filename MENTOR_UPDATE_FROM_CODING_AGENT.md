@@ -177,3 +177,19 @@ old `render_command_rails`/`rail_inner` (its redesign is a later pass).
   click dispatches an unknown command (tool-layer, out of the rail's scope).
 - **Point** centre node rendered at r1.5 (the shared `dot` closure is fixed-size),
   not §3.1's r2.3.
+
+### 6d. Reconciled with the updated mentor doc (implemented to match)
+The mentor since updated `DRAW_RAIL_MENTOR.md`; these landed as a follow-up and
+now MATCH the doc:
+- **§3 hover fill = `surface-3 #2A3744`** (was surface-2 `#222B34`, too close to
+  the `#1A2430` body). 2px cyan left bar kept. (Doc note: if still faint, go one
+  step lighter — pending owner judgement.)
+- **§2/§9/§10 header flyouts open UNDER the header band** — the `+` Add-glyph
+  picker (drops from the header's left) and the grip "Close rail" flyout (left
+  edge aligned to the grip glyph). All **glyph**-triggered flyouts (name-tip,
+  method, Remove) stay **top-aligned to the glyph, 2px right**.
+- Dismiss: glyph flyouts close on **hover-out** (cursor leaves flyout+glyph);
+  the two header flyouts close on **click-outside** (the picker stays open to add
+  several; the grip flyout is far from its trigger so hover-out doesn't apply).
+- Still-open reconciliation from §6b: confirm the doc reflects **hover-only band**
+  (no persistent active band) and the **0.75 glyph stroke** (match canvas rails).

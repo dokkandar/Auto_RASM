@@ -12440,7 +12440,9 @@ impl CadApp {
         let body_fill = Color32::from_rgb(0x1A, 0x24, 0x30);   // surface-1
         let hdr_fill  = Color32::from_rgb(0x34, 0x41, 0x4B);
         let hdr_brd   = Color32::from_rgb(0x46, 0x52, 0x5E);
-        let band_col  = Color32::from_rgb(0x22, 0x2B, 0x34);   // surface-2 hover
+        // Rail-glyph hover fill = surface-3 (surface-2 was too close to the body
+        // and read faint — DRAW_RAIL §3, owner).
+        let band_col  = Color32::from_rgb(0x2A, 0x37, 0x44);   // surface-3
         let accent    = Color32::from_rgb(0x00, 0xE5, 0xFF);
         let ink       = Color32::from_rgb(0xC2, 0xCA, 0xD2);
         let border    = Color32::from_rgb(0x34, 0x41, 0x4B);
@@ -12467,6 +12469,8 @@ impl CadApp {
         let mut drag_release: Option<usize> = None;
         let mut reorder: Option<(usize, usize)> = None;
         let mut toggle_add: Option<egui::Rect> = None;
+        let mut header_bottom = 0.0_f32;   // header's bottom edge (§2 flyout anchor)
+        let mut header_left = 0.0_f32;
         let mut new_body_h = self.draw_rail_body_h;
 
         egui::SidePanel::left("draw_rail_v")
@@ -12482,6 +12486,8 @@ impl CadApp {
                 // ---- Header strip (§2): zoom-rail height + tone, no title -------
                 let hdr = Rect::from_min_size(full.left_top(), vec2(full.width(), hdr_h));
                 p.rect(hdr, 0.0, hdr_fill, Stroke::new(1.0, hdr_brd));
+                header_bottom = hdr.bottom();   // §2 header flyouts drop from here
+                header_left = hdr.left();
                 // `+` (left) — semi-bold, ~30% smaller than a glyph, press state.
                 let plus_c = pos2(hdr.left() + 13.0, hdr.center().y);
                 let plus_r = Rect::from_center_size(plus_c, vec2(20.0, 20.0));
@@ -12616,23 +12622,20 @@ impl CadApp {
         // danger red). Click it hides the rail; a click elsewhere dismisses.
         if open_grip { self.draw_rail_grip_menu = true; }
         if self.draw_rail_grip_menu {
-            match grip_screen {
-                Some(gr) => {
-                    // Open to the RIGHT of the rail, top-aligned to the grip (§10).
-                    let anchor = egui::pos2(gr.right() + 8.0, gr.top());
-                    let (clk, over) = self.flyout_single_line(
-                        ctx, egui::Id::new("draw_rail_grip_menu"), anchor, "Close rail", false);
-                    if clk {
-                        self.draw_rail_open = false;
-                        self.draw_rail_grip_menu = false;
-                    } else {
-                        // §10 close when the cursor leaves the flyout AND the grip.
-                        let pp = ctx.input(|i| i.pointer.hover_pos());
-                        let keep = over || pp.map_or(false, |q| gr.expand(6.0).contains(q));
-                        if !keep && !open_grip { self.draw_rail_grip_menu = false; }
-                    }
+            if let Some(gr) = grip_screen {
+                // §2: a HEADER flyout — drops UNDER the header band, left edge
+                // aligned to the grip glyph (owner).
+                let anchor = egui::pos2(gr.left(), header_bottom + 2.0);
+                let (clk, over) = self.flyout_single_line(
+                    ctx, egui::Id::new("draw_rail_grip_menu"), anchor, "Close rail", false);
+                if clk {
+                    self.draw_rail_open = false;
+                    self.draw_rail_grip_menu = false;
+                } else if ctx.input(|i| i.pointer.any_pressed()) && !over && !open_grip {
+                    self.draw_rail_grip_menu = false;   // click-outside (header flyout)
                 }
-                None => self.draw_rail_grip_menu = false,
+            } else {
+                self.draw_rail_grip_menu = false;
             }
         }
         // §4 method flyout: opened by a triangle click; toggles if re-clicked.
@@ -12688,8 +12691,9 @@ impl CadApp {
         if let Some(plus) = toggle_add {
             self.draw_rail_add_menu = if self.draw_rail_add_menu.is_some() { None } else { Some(plus) };
         }
-        if let Some(plus) = self.draw_rail_add_menu {
-            let anchor = egui::pos2(plus.left(), plus.bottom() + 4.0);
+        if self.draw_rail_add_menu.is_some() {
+            // §2/§9: the picker drops UNDER the header band, not under the `+`.
+            let anchor = egui::pos2(header_left, header_bottom + 2.0);
             self.draw_rail_add_picker(ctx, anchor, toggle_add.is_some());
         }
         if let Some(id) = clicked {
