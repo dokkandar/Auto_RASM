@@ -207,6 +207,9 @@ pub struct UserEnv {
     /// Empty → the DRAW_RAIL_MENTOR §3 default. Edited by add / remove / reorder /
     /// reset in the vertical Draw rail.
     pub DrwRlO: String,
+    /// Modify-rail tool order (same encoding as `DrwRlO`, `modify.*` ids). Empty
+    /// → the MODIFY_CMDS default order.
+    pub ModRlO: String,
 }
 
 impl Default for UserEnv {
@@ -258,6 +261,7 @@ impl Default for UserEnv {
             DmRail: true,        // second rail — default on so it's visible
             CnvRlO: String::new(),   // empty → canonical default order
             DrwRlO: String::new(),   // empty → DRAW_RAIL §3 default order
+            ModRlO: String::new(),   // empty → MODIFY_CMDS default order
         }
     }
 }
@@ -349,6 +353,7 @@ impl UserEnv {
         push_bool(&mut s, "DmRail", self.DmRail);
         push_str(&mut s, "CnvRlO", &self.CnvRlO);
         push_str(&mut s, "DrwRlO", &self.DrwRlO);
+        push_str(&mut s, "ModRlO", &self.ModRlO);
         fs::write(&path, s)
     }
 
@@ -419,6 +424,7 @@ impl UserEnv {
             "DmRail" => if let Some(v) = parse_bool(val) { self.DmRail = v; }
             "CnvRlO" => self.CnvRlO = val.to_string(),
             "DrwRlO" => self.DrwRlO = val.to_string(),
+            "ModRlO" => self.ModRlO = val.to_string(),
             _ => {}     // unknown — forward-compatible
         }
     }
