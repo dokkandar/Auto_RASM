@@ -12263,6 +12263,9 @@ impl CadApp {
         // The method chip to render in ACCENT (the command's CURRENT creation
         // method) — e.g. circle's active CR/3P/2P/TTR. None = no active method.
         let mut active_method: Option<String> = None;
+        // Remembered method of the running TOOL (arc), for the pill glyph (§ owner).
+        let tool_method_key: Option<String> =
+            tool_chip(self.tool).and_then(|(gk, _)| self.command_method.get(gk).cloned());
         let chip: Option<(MenuIcon, String, String, bool)> = if zoom_active {
             let step = self.current_prompt.splitn(2, ": ").nth(1).unwrap_or("").trim();
             let opts = "[ Window All Center Extents Previous Object Realtime ]";
@@ -12275,13 +12278,22 @@ impl CadApp {
             // row [CR/3P/2P/TTR] appended on EVERY step, with the current method
             // accented — clicking one switches + persists it as the default.
             let mut rest = strip_leading_token(&self.current_prompt);
+            let mut icon = command_icon(fname);
             if fname == "circle" {
                 active_method = Some(self.circle_method_key().to_string());
                 rest.push_str("   [CR/3P/2P/TTR]");
+                // Pill glyph mirrors the RUNNING draw method (§ owner).
+                let ckey: &'static str = match self.circle_method_key() { "cr" => "center", s => s };
+                icon = MenuIcon::Method("circle", ckey);
             }
-            Some((command_icon(fname), fname.to_ascii_uppercase(), rest, false))
+            Some((icon, fname.to_ascii_uppercase(), rest, false))
         } else if let Some((gkey, name)) = tool_chip(self.tool) {
-            Some((command_icon(gkey), name.to_string(), strip_leading_token(&self.current_prompt), false))
+            // Method-bearing running tool (e.g. arc) → its remembered method glyph.
+            let icon = match &tool_method_key {
+                Some(k) if !rail_flyout_items(gkey).is_empty() => MenuIcon::Method(gkey, k),
+                _ => command_icon(gkey),
+            };
+            Some((icon, name.to_string(), strip_leading_token(&self.current_prompt), false))
         } else if running {
             let token = self.current_prompt
                 .split(|c: char| c == ':' || c.is_whitespace())
@@ -12500,7 +12512,8 @@ impl CadApp {
                 // ---- Body: glyph bands (§3), laid out in `cols` columns (§8) ---
                 let body_top = hdr.bottom();
                 new_body_h = (full.bottom() - body_top).max(0.0);
-                let pen = Stroke::new(1.4, ink);
+                // Match the zoom/dimension canvas-rail glyph thinness (§ owner).
+                let pen = Stroke::new(RAIL_ICON_STROKE, ink);
                 for (i, id) in items.iter().enumerate() {
                     let col = i / col_cap;
                     let row = i % col_cap;
@@ -12515,10 +12528,10 @@ impl CadApp {
                     let resp = ui.interact(band, ui.id().with(("draw_rail_item", id.as_str())),
                                            Sense::click_and_drag());
                     let dragging = resp.dragged();
-                    let active = self.rail_active == cmd;
-                    if (resp.hovered() || active) && !dragging {
+                    // Band + cyan left bar appear ONLY while hovering the glyph
+                    // (§ owner: no persistent band for the active command).
+                    if resp.hovered() && !dragging {
                         p.rect_filled(band, 0.0, band_col);
-                        // 2px cyan LEFT BAR — unique to the rail glyph (§3).
                         p.rect_filled(Rect::from_min_size(band.left_top(), vec2(2.0, BAND_H)), 0.0, accent);
                     }
                     let gc = band.center();
@@ -12537,8 +12550,9 @@ impl CadApp {
                     // §4 method triangle (45° corner fold, bottom-right, 2px in).
                     let mut tri_rect = Rect::NOTHING;
                     if !methods.is_empty() && !dragging {
-                        let (ins, sz) = (2.0, 6.0);
-                        let (rx, by) = (band.right() - ins, band.bottom() - ins);
+                        // 10% smaller + shifted 2px further left (§ owner).
+                        let (ins, sz) = (4.0, 5.4);
+                        let (rx, by) = (band.right() - ins, band.bottom() - 2.0);
                         p.add(egui::Shape::convex_polygon(
                             vec![pos2(rx, by), pos2(rx - sz, by), pos2(rx, by - sz)], accent, Stroke::NONE));
                         tri_rect = Rect::from_min_max(
@@ -12611,8 +12625,11 @@ impl CadApp {
                     if clk {
                         self.draw_rail_open = false;
                         self.draw_rail_grip_menu = false;
-                    } else if ctx.input(|i| i.pointer.any_pressed()) && !over && !open_grip {
-                        self.draw_rail_grip_menu = false;
+                    } else {
+                        // §10 close when the cursor leaves the flyout AND the grip.
+                        let pp = ctx.input(|i| i.pointer.hover_pos());
+                        let keep = over || pp.map_or(false, |q| gr.expand(6.0).contains(q));
+                        if !keep && !open_grip { self.draw_rail_grip_menu = false; }
                     }
                 }
                 None => self.draw_rail_grip_menu = false,
@@ -12634,8 +12651,11 @@ impl CadApp {
             if let Some(key) = picked {
                 self.dispatch_method(&cmd, &key);
                 self.draw_rail_method_menu = None;
-            } else if ctx.input(|i| i.pointer.any_pressed()) && !over && !opened_method_this_frame {
-                self.draw_rail_method_menu = None;
+            } else {
+                // §10 close when the cursor leaves the flyout AND the trigger glyph.
+                let pp = ctx.input(|i| i.pointer.hover_pos());
+                let keep = over || pp.map_or(false, |q| band.expand(6.0).contains(q));
+                if !keep && !opened_method_this_frame { self.draw_rail_method_menu = None; }
             }
         }
         // §6 Remove flyout: "Remove <Name>", danger red, text-only.
@@ -12650,8 +12670,11 @@ impl CadApp {
                 self.draw_items.retain(|x| x != &rid);
                 self.persist_draw_rail();
                 self.draw_rail_remove_menu = None;
-            } else if ctx.input(|i| i.pointer.any_pressed()) && !over && !opened_remove_this_frame {
-                self.draw_rail_remove_menu = None;
+            } else {
+                // §10 close when the cursor leaves the flyout AND the trigger glyph.
+                let pp = ctx.input(|i| i.pointer.hover_pos());
+                let keep = over || pp.map_or(false, |q| band.expand(6.0).contains(q));
+                if !keep && !opened_remove_this_frame { self.draw_rail_remove_menu = None; }
             }
         }
         // §5 name-tip: transient hover label (no state; rendered while hovered).
@@ -12811,7 +12834,9 @@ impl CadApp {
                     let rr = ui.interact(row, id.with(("m", i)), Sense::click());
                     if rr.hovered() { p.rect_filled(row, 0.0, band); }
                     let gc = pos2(row.left() + 12.0 + 10.0, row.center().y);
-                    draw_method_glyph(&p, gc, cmd, key, Stroke::new(1.4, ink), ink, 20.0 / GLYPH_BOX_METHOD);
+                    // 15% smaller glyph + zoom/dim-rail stroke thinness (§ owner).
+                    draw_method_glyph(&p, gc, cmd, key, Stroke::new(RAIL_ICON_STROKE, ink), ink,
+                        20.0 / GLYPH_BOX_METHOD * 0.85);
                     let col = if current == Some(key.as_str()) { cyan } else { ink };
                     p.text(pos2(row.left() + 12.0 + 20.0 + 14.0, row.center().y),
                            Align2::LEFT_CENTER, label_of(full, code), font.clone(), col);

@@ -136,3 +136,44 @@ All owner-verified in-app and pushed (commits `ada2126`, `bd00eec`).
 
 Same list as §4. Rectangle & spline live-prompt passes are complete; the next
 command-by-command live-prompt targets and the §4 deferrals remain.
+
+---
+
+## 6. 2026-07 pass — DRAW RAIL redesign (mentor MD/DRAW_RAIL_MENTOR.md)
+
+App-layer only (no parser/run_command/tool edits). Built P1–P6 to the spec and
+owner-verified in-app. Legacy Draw+Modify rail source archived (out of build) at
+`cad_app/src/_archive/rails_legacy/`; the **Modify rail still runs live** from the
+old `render_command_rails`/`rail_inner` (its redesign is a later pass).
+
+### 6a. Built to spec
+- Vertical, left-locked, full-height rail (`render_draw_rail`); header (`+`/grip);
+  all **14 §3.1 glyphs** in `draw_draw_glyph`; method triangle→flyout (§4);
+  name-tip (§5); Remove (§6); drag-reorder (§7); 2-col overflow (§8); `+` Add
+  picker (§9); one flyout style (§10) via `flyout_single_line` /`flyout_methods`
+  /`draw_rail_add_picker` (surface-3, r4, soft shadow, hug sizing). Order
+  **persists** across restart via new `env.DrwRlO`.
+
+### 6b. Owner refinements that DIVERGE from the current mentor MD — please reconcile
+- **`DRAW_RAIL_MENTOR.md §3` — hover-only band.** The doc says *"Active tool =
+  band + cyan left bar, instant."* Owner changed it: the band + cyan bar appear
+  **only on hover**; the active/selected command keeps **no persistent band**.
+- **`§3.1` glyph stroke — match the canvas rails.** The doc says draw glyphs are a
+  1.4px stroke. Owner wants them to **match the zoom/dimension rail thinness**
+  (`RAIL_ICON_STROKE = 0.75`) while staying crisp — applied to the rail glyphs AND
+  the method-flyout glyphs. (§3.1's "one thin uniform stroke" now = 0.75.)
+- **`§4` method triangle.** Final form: a **45°-rotated corner-fold** triangle at
+  the band's **bottom-right**, ~10% smaller than the first cut (~5.4px) and inset
+  a couple px from the backfill's right/bottom edges.
+- **Method-flyout construction glyph** rendered **15% smaller** than the row's
+  icon box.
+- **Live prompt (COMMAND_BAR / METHOD_ACCESS): pill glyph = running method.** The
+  command-bar pill now shows the **active method's construction glyph** (e.g. 3P
+  while circle runs in 3-Point), matching the rail — not the base command glyph.
+  Worth a line in `COMMAND_BAR_MENTOR.md` / `METHOD_ACCESS_MENTOR.md`.
+
+### 6c. Known deviations (flagged, not blocking)
+- **Polygon** is on the rail (glyph + orderable) but has **no draw tool** yet — a
+  click dispatches an unknown command (tool-layer, out of the rail's scope).
+- **Point** centre node rendered at r1.5 (the shared `dot` closure is fixed-size),
+  not §3.1's r2.3.
