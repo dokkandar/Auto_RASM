@@ -178,6 +178,19 @@ branch `windows-ui-session-2026-06-20`.
 > **Close rail fully hides** (no stub; reopen from the View/Tools toggle),
 > hover-only band, **even 2-column split** (`ceil(n/2)` → 23 = 12/11). No
 > parser/run_command/tool edits.
+>
+> **Rail + command-bar polish, 2026-07-13 (`9d7aaf9`, owner-verified).** Final
+> visual pass: (a) **accent-context fix** — the method-aware rail glyph now reads
+> its accent from *where* it is drawn (cyan on the rail, grey in picker/menus), so
+> a running-method glyph is no longer greyed on the rail; rail shadow via
+> `paint_rail_shadow` on the bottom+right edges; a new **Selection** glyph traced
+> from the owner SVG (2-triangle fill, −30%). (b) **Name-tip inverted** —
+> `flyout_single_line` gains an `invert` param; the glyph name-tip renders on a
+> light surface with dark text, anchored just below the glyph (grip/Remove stay
+> dark). (c) **Command bar top-edge shadow** (COMMAND_BAR §3) — the hard 1px top
+> border is replaced by a soft drop shadow on its canvas-facing edge via a new
+> `paint_top_shadow` helper (top-edge sibling of `paint_rail_shadow`), painted on a
+> Middle layer; no hairline between canvas and command bar.
 
 For deep detail, follow the links into the topic docs (indexed in §12). This doc
 is the map, not the territory.
