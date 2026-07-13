@@ -12691,7 +12691,7 @@ impl CadApp {
                 // aligned to the grip glyph (owner).
                 let anchor = egui::pos2(gr.left(), header_bottom + 2.0);
                 let (clk, over) = self.flyout_single_line(
-                    ctx, egui::Id::new((salt, "grip_menu")), anchor, "Close rail", false);
+                    ctx, egui::Id::new((salt, "grip_menu")), anchor, "Close rail", false, false);
                 if clk {
                     if is_draw { self.draw_rail_open = false; self.draw_rail_grip_menu = false; }
                     else       { self.modify_rail_open = false; self.modify_rail_grip_menu = false; }
@@ -12739,7 +12739,7 @@ impl CadApp {
             let anchor = egui::pos2(band.right() + 2.0, band.top());
             let (clk, over) = self.flyout_single_line(
                 ctx, egui::Id::new((salt, "remove", rid.as_str())), anchor,
-                &format!("Remove {}", name), true);
+                &format!("Remove {}", name), true, false);
             let mut close = false;
             if clk {
                 { let list = if is_draw { &mut self.draw_items } else { &mut self.modify_items };
@@ -12759,9 +12759,11 @@ impl CadApp {
         // Suppressed while the Add picker is open (it would overlap).
         let add_open = if is_draw { self.draw_rail_add_menu } else { self.modify_rail_add_menu };
         if let (Some((name, band)), None) = (hover_tip, add_open) {
-            let anchor = egui::pos2(band.right() + 2.0, band.top());
+            // § owner: name-tip is the INVERTED light-gray tooltip, anchored just
+            // BELOW the glyph (not to its right).
+            let anchor = egui::pos2(band.left() + 2.0, band.bottom() + 2.0);
             let _ = self.flyout_single_line(
-                ctx, egui::Id::new((salt, "name_tip")), anchor, &name, false);
+                ctx, egui::Id::new((salt, "name_tip")), anchor, &name, false, true);
         }
         // §9 Add-glyph picker: toggled by the header `+`; stays open while adding.
         if let Some(plus) = toggle_add {
@@ -12938,12 +12940,15 @@ impl CadApp {
     /// §2.1): `12 + text + 12`, surface-3 fill, 1px border, radius 4, no beak.
     /// `danger` → label in danger red. Returns (row_clicked, pointer_over_flyout).
     fn flyout_single_line(&self, ctx: &egui::Context, id: egui::Id, anchor: egui::Pos2,
-                          label: &str, danger: bool) -> (bool, bool) {
+                          label: &str, danger: bool, invert: bool) -> (bool, bool) {
         use egui::{Color32, Stroke, Rounding, vec2, pos2, Sense, Align2, FontId};
-        let surf = Color32::from_rgb(0x2A, 0x37, 0x44);
-        let brd  = Color32::from_rgb(0x34, 0x41, 0x4B);
-        let band = Color32::from_rgb(0x22, 0x2B, 0x34);
-        let txt  = if danger { Color32::from_rgb(0xE5, 0x48, 0x4D) }
+        // `invert` = the name-tip's light-gray tooltip w/ dark text (§ owner); the
+        // rest use the dark surface-3 popover.
+        let surf = if invert { Color32::from_rgb(0xC2, 0xCA, 0xD2) } else { Color32::from_rgb(0x2A, 0x37, 0x44) };
+        let brd  = if invert { Color32::from_rgb(0x9A, 0xA3, 0xAD) } else { Color32::from_rgb(0x34, 0x41, 0x4B) };
+        let band = if invert { Color32::from_rgb(0xAE, 0xB6, 0xC0) } else { Color32::from_rgb(0x22, 0x2B, 0x34) };
+        let txt  = if invert { Color32::from_rgb(0x1A, 0x24, 0x30) }
+                   else if danger { Color32::from_rgb(0xE5, 0x48, 0x4D) }
                    else       { Color32::from_rgb(0xC2, 0xCA, 0xD2) };
         let font = FontId::proportional(12.0);
         let tw = ctx.fonts(|f| f.layout_no_wrap(label.to_string(), font.clone(), txt).size().x);
@@ -22972,6 +22977,23 @@ fn paint_rail_shadow(p: &egui::Painter, tray: egui::Rect, steps: i32) {
     }
 }
 
+/// Drop shadow on the TOP edge only — the canvas-facing side of the command bar
+/// (COMMAND_BAR §3): soft bands stacked just ABOVE the top edge, full width,
+/// darkest at the edge and fading up, so the bar reads as raised above the
+/// canvas. `p` MUST be a Middle-order painter so the bands fall onto the canvas.
+fn paint_top_shadow(p: &egui::Painter, rect: egui::Rect, steps: i32) {
+    for i in 0..steps {
+        let t = 1.0 - i as f32 / steps as f32;
+        let a = (118.0 * t).max(14.0) as u8;
+        let d = i as f32;
+        p.rect_filled(
+            egui::Rect::from_min_max(
+                egui::pos2(rect.left(),  rect.top() - d - 1.0),
+                egui::pos2(rect.right(), rect.top() - d)),
+            egui::Rounding::ZERO, egui::Color32::from_black_alpha(a));
+    }
+}
+
 /// A dashed rectangle outline in `st` — helper for the Zoom-rail marquee glyphs.
 fn dashed_rect(p: &egui::Painter, r: egui::Rect, st: egui::Stroke) {
     let (dash, gap) = (2.4_f32, 1.8_f32);
@@ -26569,10 +26591,11 @@ impl eframe::App for CadApp {
             };
             let bar_h = CMD_PAD_TOP + CMD_HIST_LINES as f32 * line_h
                 + CMD_PAD_TOP + CMD_PILL_H + CMD_PAD_BELOW;
-            egui::TopBottomPanel::bottom("command")
+            let cmd_panel = egui::TopBottomPanel::bottom("command")
                 .exact_height(bar_h)
-                .frame(egui::Frame::none().fill(tc::SURFACE_1)
-                    .stroke(egui::Stroke::new(1.0, tc::BORDER)))
+                // No hard stroke between canvas and command bar — the top edge
+                // gets a soft drop shadow instead (COMMAND_BAR §3, painted below).
+                .frame(egui::Frame::none().fill(tc::SURFACE_1))
                 .show(ctx, |ui| {
                     let h = ui.available_height();   // known panel height for the body
                     ui.horizontal(|ui| {
@@ -26599,6 +26622,13 @@ impl eframe::App for CadApp {
                         ui.vertical(|ui| self.command_bar_body(ui, None));
                     });
                 });
+            // Soft drop shadow on the command bar's canvas-facing (top) edge,
+            // full width, on a Middle-order painter so the bands fall onto the
+            // canvas above the bar (COMMAND_BAR §3).
+            paint_top_shadow(
+                &ctx.layer_painter(egui::LayerId::new(
+                    egui::Order::Middle, egui::Id::new("command_bar_shadow"))),
+                cmd_panel.response.rect, 6);
         }
         // F1 Command history dialog (§9) — floating over everything.
         self.render_cmd_history(ctx);
