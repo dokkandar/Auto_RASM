@@ -155,6 +155,26 @@ branch `windows-ui-session-2026-06-20`.
 > `env.DrwRlO` setting. **No parser/run_command/tool edits** — rail layout state
 > only (calls the existing `execute`/`dispatch_method`). Known: `polygon` glyph has
 > no draw tool yet (dispatch is a no-op); Point node rendered at r1.5 not r2.3.
+>
+> **MODIFY RAIL redesign + ONE shared rail engine (mentor MD/MODIFY_RAIL_MENTOR.md),
+> 2026-07 (app-layer; owner-verified).** Generalized `render_draw_rail` into a
+> single **`render_tool_rail(is_draw)`** engine — `render_draw_rail` /
+> `render_modify_rail` are thin wrappers, and the same helpers
+> (`flyout_single_line` / `flyout_methods` / `tool_rail_add_picker`) drive both.
+> The Modify rail is a full sibling with its OWN state: `modify_items` + new
+> **`env.ModRlO`** + `modify_rail_*` menu fields. Legacy horizontal rails fully
+> retired (`render_command_rails` now paints nothing; snapshot in
+> `_archive/rails_legacy/`). **23 modify glyphs** rewritten in `draw_cmd_glyph` per
+> §4/§5 — one `RAIL_ICON_STROKE` 0.75 stroke, envelope ±12, **cyan marks the
+> operation** (Move & Rotate all grey); Erase + Match-properties are **exact
+> traces** of the owner SVGs via a small `svg_subpaths` parser (auto-fit). Cyan is
+> **rail-only** — a new `accent` param on `draw_cmd_glyph` greys the whole glyph in
+> the picker/menus/palette. **Fillet + Array** show the method triangle → flyout;
+> Array = **Rectangular + Polar** (Polar *geometry* is a separate tool-layer task —
+> both currently dispatch the base `array` command). Applied to BOTH rails:
+> **Close rail fully hides** (no stub; reopen from the View/Tools toggle),
+> hover-only band, **even 2-column split** (`ceil(n/2)` → 23 = 12/11). No
+> parser/run_command/tool edits.
 
 For deep detail, follow the links into the topic docs (indexed in §12). This doc
 is the map, not the territory.

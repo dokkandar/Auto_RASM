@@ -11752,7 +11752,7 @@ impl CadApp {
                                             draw_draw_glyph(&p, gc, s, g_pen, dot, g_ink,
                                                 icon_box / GLYPH_BOX_DRAW),
                                         crate::command::IconId::ModifyGlyph(k) =>
-                                            draw_cmd_glyph(&p, gc, k, g_pen, dot, g_ink,
+                                            draw_cmd_glyph(&p, gc, k, g_pen, dot, g_ink, g_ink,
                                                 icon_box / GLYPH_BOX_CMD),
                                     }
                                 }
@@ -11857,7 +11857,7 @@ impl CadApp {
     /// nudges it into the requested method/option so all the usual setup runs.
     fn dispatch_method(&mut self, cmd: &str, key: &str) {
         // Remember the chosen method so the rail icon shows its glyph.
-        if matches!(cmd, "arc" | "circle" | "fillet") {
+        if matches!(cmd, "arc" | "circle" | "fillet" | "array") {
             self.command_method.insert(cmd.to_string(), key.to_string());
         }
         match cmd {
@@ -11890,6 +11890,12 @@ impl CadApp {
                     _        => {}
                 }
                 self.rail_active = "fillet".into();
+            }
+            // Array — method remembered above; Polar geometry is a separate
+            // tool-layer task, so both methods run the base array command for now.
+            "array" => {
+                self.run_command("array");
+                self.rail_active = "array".into();
             }
             _ => self.dispatch_base(cmd),
         }
@@ -11952,7 +11958,7 @@ impl CadApp {
                                 crate::command::IconId::DrawGlyph(s) =>
                                     draw_draw_glyph(p, c, s, pen, dot, ink, 1.0),
                                 crate::command::IconId::ModifyGlyph(k) =>
-                                    draw_cmd_glyph(p, c, k, pen, dot, ink, 1.0),
+                                    draw_cmd_glyph(p, c, k, pen, dot, ink, ink, 1.0),
                             }
                         }
                     });
@@ -12183,7 +12189,7 @@ impl CadApp {
                                 crate::command::IconId::DrawGlyph(s) =>
                                     draw_draw_glyph(&painter, c, s, pen, dot, ink, 1.0),
                                 crate::command::IconId::ModifyGlyph(k) =>
-                                    draw_cmd_glyph(&painter, c, k, pen, dot, ink, 1.0),
+                                    draw_cmd_glyph(&painter, c, k, pen, dot, ink, ink, 1.0),
                             }
                             painter.text(egui::pos2(rect.center().x, rect.bottom() - 6.0),
                                 egui::Align2::CENTER_CENTER, short, egui::FontId::proportional(7.5), ink);
@@ -12487,7 +12493,9 @@ impl CadApp {
         let n = items.len().max(1);
         let rows_fit = (((body_h_prev - 24.0) / BAND_H).floor() as usize).max(1);
         let cols = if n <= rows_fit { 1 } else { 2 };
-        let col_cap = if cols == 1 { n } else { rows_fit.max(1) };
+        // §8 (owner): split EVENLY — the two columns differ by ≤1 (e.g. 23→12/11),
+        // not fill-column-1-then-overflow.
+        let col_cap = if cols == 1 { n } else { n.div_ceil(2) };
         let rail_w = COL_W * cols as f32;
 
         let mut clicked: Option<crate::command::CommandId> = None;
@@ -12581,7 +12589,7 @@ impl CadApp {
                             (Some(k), _) if !methods.is_empty() =>
                                 draw_method_glyph(&p, gc, cmd, k, pen, ink, 1.3),
                             (_, crate::command::IconId::DrawGlyph(s))   => draw_draw_glyph(&p, gc, s, pen, dot, ink, 1.0),
-                            (_, crate::command::IconId::ModifyGlyph(kk)) => draw_cmd_glyph(&p, gc, kk, pen, dot, ink, 1.0),
+                            (_, crate::command::IconId::ModifyGlyph(kk)) => draw_cmd_glyph(&p, gc, kk, pen, dot, ink, accent, 1.0),
                         }
                     }
                     // §4 method triangle (45° corner fold, bottom-right, 2px in).
@@ -12629,7 +12637,7 @@ impl CadApp {
                             let dot = |q: egui::Pos2| { p.circle_filled(q, 1.5, accent); };
                             match info.icon {
                                 crate::command::IconId::DrawGlyph(s)   => draw_draw_glyph(&p, lc, s, pen, dot, ink, 1.0),
-                                crate::command::IconId::ModifyGlyph(kk) => draw_cmd_glyph(&p, lc, kk, pen, dot, ink, 1.0),
+                                crate::command::IconId::ModifyGlyph(kk) => draw_cmd_glyph(&p, lc, kk, pen, dot, ink, accent, 1.0),
                             }
                         }
                         if drag_release.is_some() { reorder = Some((from, to)); }
@@ -12823,7 +12831,7 @@ impl CadApp {
                     let gc = pos2(cell.center().x, cell.top() + 17.0);
                     match info.icon {
                         crate::command::IconId::DrawGlyph(s)   => draw_draw_glyph(&p, gc, s, pen, dot, tone, 0.9),
-                        crate::command::IconId::ModifyGlyph(k) => draw_cmd_glyph(&p, gc, k, pen, dot, tone, 0.9),
+                        crate::command::IconId::ModifyGlyph(k) => draw_cmd_glyph(&p, gc, k, pen, dot, tone, tone, 0.9),
                     }
                     p.text(pos2(cell.center().x, cell.bottom() - 6.0), Align2::CENTER_CENTER,
                         short(id, &info.title), name_font.clone(), tone);
@@ -12938,34 +12946,13 @@ impl CadApp {
         (clicked, over)
     }
 
-    fn render_command_rails(&mut self, ctx: &egui::Context) {
-        // Both the DRAW and MODIFY rails are now the NEW vertical rails, rendered
-        // via `render_draw_rail` / `render_modify_rail` (one `render_tool_rail`
-        // engine). The legacy horizontal-grid rails (`rail_inner`) were retired —
-        // snapshot in `src/_archive/rails_legacy/`. This fn only paints the
-        // reopen handles for a collapsed rail.
-        // Reopen handles for collapsed (closed) rails.
-        if !self.draw_rail_open || !self.modify_rail_open {
-            let strip = egui::Color32::from_rgb(0x0d, 0x14, 0x1b);
-            let line  = PP_BORDER;
-            egui::SidePanel::left("cmd_rail_reopen").exact_width(18.0)
-                .frame(egui::Frame::none().fill(strip).stroke(egui::Stroke::new(1.0, line)))
-                .show(ctx, |ui| {
-                    ui.add_space(8.0);
-                    let dock_left =
-                        crate::dock::DockState::Docked(crate::dock::DockRegion::Left);
-                    if !self.draw_rail_open
-                        && ui.small_button("D").on_hover_text("Show Draw rail").clicked() {
-                        self.draw_rail_open = true;
-                        self.draw_rail_dock_state = dock_left;
-                    }
-                    if !self.modify_rail_open
-                        && ui.small_button("M").on_hover_text("Show Modify rail").clicked() {
-                        self.modify_rail_open = true;
-                        self.modify_rail_dock_state = dock_left;
-                    }
-                });
-        }
+    fn render_command_rails(&mut self, _ctx: &egui::Context) {
+        // Both the DRAW and MODIFY rails are the NEW vertical rails, rendered via
+        // `render_draw_rail` / `render_modify_rail` (one `render_tool_rail` engine).
+        // The legacy horizontal-grid rails (`rail_inner`) were retired — snapshot
+        // in `src/_archive/rails_legacy/`.
+        // "Close rail" FULLY hides a rail (DRAW_RAIL §2, owner) — no reopen stub;
+        // it's reopened only from the View/Tools toggle ("Draw/Modify rail (left)").
     }
 
     // ---- helpers shared by the Properties dialog ----------------------
@@ -23191,7 +23178,7 @@ fn paint_menu_icon(p: &egui::Painter, gc: egui::Pos2, ibox: f32, icon: &MenuIcon
     let dot = |q: egui::Pos2| { p.circle_filled(q, 1.1, ink); };
     match icon {
         MenuIcon::Draw(s) => draw_draw_glyph(p, gc, s, pen, dot, ink, ibox / GLYPH_BOX_DRAW),
-        MenuIcon::Cmd(k)  => draw_cmd_glyph(p, gc, *k, pen, dot, ink, ibox / GLYPH_BOX_CMD),
+        MenuIcon::Cmd(k)  => draw_cmd_glyph(p, gc, *k, pen, dot, ink, ink, ibox / GLYPH_BOX_CMD),
         MenuIcon::Method(cmd, key) =>
             draw_method_glyph(p, gc, cmd, key, pen, ink, ibox / GLYPH_BOX_METHOD),
         MenuIcon::Qat(act) =>
@@ -23437,6 +23424,12 @@ fn rail_flyout_items(cmd: &str) -> Vec<(String, String, String)> {
             ("F".into(),   "Fillet (pick two)".into(), "run".into()),
             ("PL".into(),  "Polyline (whole)".into(),  "poly".into()),
             ("×N".into(),  "Multiple".into(),          "multi".into()),
+        ],
+        // MODIFY_RAIL §2: Array gets Rectangular + Polar (Polar geometry is a
+        // separate tool-layer task; both dispatch the array command for now).
+        "array" => vec![
+            ("R".into(),  "Rectangular".into(), "rect".into()),
+            ("P".into(),  "Polar".into(),       "polar".into()),
         ],
         _ => Vec::new(),
     }
@@ -23742,6 +23735,20 @@ fn draw_method_glyph(p: &egui::Painter, c: egui::Pos2, cmd: &str, key: &str,
                 _ => {}
             }
         }
+        // Array — Rectangular (2×2 grid) vs Polar (ring of nodes).
+        "array" => match key {
+            "polar" => {
+                p.circle_stroke(c, 8.0, pen);
+                for i in 0..6 { let a = i as f32 / 6.0 * std::f32::consts::TAU;
+                    d(v(8.0 * a.cos(), 8.0 * a.sin())); }
+                d(c);
+            }
+            _ => {
+                for (gx, gy) in [(-7.0, -7.0), (1.0, -7.0), (-7.0, 1.0), (1.0, 1.0)] {
+                    p.rect_stroke(egui::Rect::from_min_max(v(gx, gy), v(gx + 5.0, gy + 5.0)), 0.0, pen);
+                }
+            }
+        },
         _ => {}
     }
 }
@@ -23808,7 +23815,7 @@ fn cmd_button_resp(
     let ink = egui::Color32::from_rgb(225, 235, 245);
     let pen = egui::Stroke::new(1.6, ink);
     let dot = |p: egui::Pos2| { painter.circle_filled(p, 1.8, ink); };
-    draw_cmd_glyph(&painter, c, glyph_kind, pen, dot, ink, 1.0);
+    draw_cmd_glyph(&painter, c, glyph_kind, pen, dot, ink, ink, 1.0);
     // Label centered below the glyph.
     painter.text(
         egui::pos2(rect.center().x, rect.bottom() - 9.0),
@@ -23833,6 +23840,69 @@ pub(crate) enum GlyphKind {
     Block, Insert, Explode,
 }
 
+/// Minimal SVG path parser → subpaths as polylines (cubics tessellated). Handles
+/// M/m L/l H/h V/v C/c S/s Z/z (the commands in MODIFY_RAIL §5's owner artwork).
+/// Coordinates stay in SVG space; the caller centres + scales.
+fn svg_subpaths(d: &str) -> Vec<Vec<(f32, f32)>> {
+    #[derive(Clone, Copy)] enum T { C(char), N(f32) }
+    let mut toks: Vec<T> = Vec::new();
+    let b = d.as_bytes(); let mut i = 0;
+    while i < b.len() {
+        let c = b[i] as char;
+        if c.is_ascii_alphabetic() { toks.push(T::C(c)); i += 1; }
+        else if c == '-' || c == '+' || c == '.' || c.is_ascii_digit() {
+            let st = i; i += 1;
+            while i < b.len() { let e = b[i] as char;
+                if e.is_ascii_digit() || e == '.' { i += 1; } else { break; } }
+            if let Ok(n) = d[st..i].parse::<f32>() { toks.push(T::N(n)); }
+        } else { i += 1; }
+    }
+    let mut out: Vec<Vec<(f32, f32)>> = Vec::new();
+    let mut cur: Vec<(f32, f32)> = Vec::new();
+    let (mut x, mut y, mut sx, mut sy, mut cpx, mut cpy) = (0.0f32, 0.0, 0.0, 0.0, 0.0, 0.0);
+    let mut k = 0usize; let mut cmd = ' ';
+    let nxt = |k: &mut usize| -> Option<f32> {
+        if *k < toks.len() { if let T::N(n) = toks[*k] { *k += 1; return Some(n); } }
+        None
+    };
+    let cubic = |cur: &mut Vec<(f32,f32)>, x:f32,y:f32,x1:f32,y1:f32,x2:f32,y2:f32,ex:f32,ey:f32| {
+        for t in 1..=8 { let tt = t as f32 / 8.0; let u = 1.0 - tt;
+            cur.push((u*u*u*x + 3.0*u*u*tt*x1 + 3.0*u*tt*tt*x2 + tt*tt*tt*ex,
+                      u*u*u*y + 3.0*u*u*tt*y1 + 3.0*u*tt*tt*y2 + tt*tt*tt*ey)); }
+    };
+    while k < toks.len() {
+        if let T::C(c) = toks[k] { cmd = c; k += 1; }
+        let abs = cmd.is_ascii_uppercase();
+        match cmd.to_ascii_lowercase() {
+            'm' => { if !cur.is_empty() { out.push(std::mem::take(&mut cur)); }
+                if let (Some(a), Some(bb)) = (nxt(&mut k), nxt(&mut k)) {
+                    if abs { x = a; y = bb; } else { x += a; y += bb; }
+                    sx = x; sy = y; cur.push((x, y)); cmd = if abs { 'L' } else { 'l' };
+                } else { break; } }
+            'l' => { if let (Some(a), Some(bb)) = (nxt(&mut k), nxt(&mut k)) {
+                    if abs { x = a; y = bb; } else { x += a; y += bb; } cur.push((x, y)); } else { break; } }
+            'h' => { if let Some(a) = nxt(&mut k) { if abs { x = a; } else { x += a; } cur.push((x, y)); } else { break; } }
+            'v' => { if let Some(a) = nxt(&mut k) { if abs { y = a; } else { y += a; } cur.push((x, y)); } else { break; } }
+            'c' => { let g = (|k: &mut usize| { Some([nxt(k)?, nxt(k)?, nxt(k)?, nxt(k)?, nxt(k)?, nxt(k)?]) })(&mut k);
+                if let Some(a) = g {
+                    let (x1,y1,x2,y2,ex,ey) = if abs { (a[0],a[1],a[2],a[3],a[4],a[5]) }
+                        else { (x+a[0],y+a[1],x+a[2],y+a[3],x+a[4],y+a[5]) };
+                    cubic(&mut cur, x,y,x1,y1,x2,y2,ex,ey); cpx = x2; cpy = y2; x = ex; y = ey;
+                } else { break; } }
+            's' => { let g = (|k: &mut usize| { Some([nxt(k)?, nxt(k)?, nxt(k)?, nxt(k)?]) })(&mut k);
+                if let Some(a) = g {
+                    let (x2,y2,ex,ey) = if abs { (a[0],a[1],a[2],a[3]) } else { (x+a[0],y+a[1],x+a[2],y+a[3]) };
+                    let (x1, y1) = (2.0*x - cpx, 2.0*y - cpy);
+                    cubic(&mut cur, x,y,x1,y1,x2,y2,ex,ey); cpx = x2; cpy = y2; x = ex; y = ey;
+                } else { break; } }
+            'z' => { if !cur.is_empty() { cur.push((sx, sy)); out.push(std::mem::take(&mut cur)); } x = sx; y = sy; }
+            _ => { k += 1; }
+        }
+    }
+    if !cur.is_empty() { out.push(cur); }
+    out
+}
+
 fn draw_cmd_glyph(
     p: &egui::Painter,
     c: egui::Pos2,
@@ -23840,6 +23910,8 @@ fn draw_cmd_glyph(
     pen: egui::Stroke,
     dot: impl Fn(egui::Pos2),
     ink: egui::Color32,
+    accent: egui::Color32,   // CY on the RAIL; pass grey (= ink) off-rail so the
+                             // whole modify glyph greys in the picker/menus (§3).
     scale: f32,
 ) {
     // `scale` maps the fn's natural box (`GLYPH_BOX_CMD`) to the caller's icon box
@@ -23849,7 +23921,7 @@ fn draw_cmd_glyph(
     // MODIFY glyph language (mentor MD/MODIFY_RAIL_MENTOR.md §4/§5): one thin
     // stroke, optical envelope ±12; GREY = subject, CYAN = the operation.
     let v = |x: f32, y: f32| c + vec2(x * scale, y * scale);
-    let cy = Color32::from_rgb(0x00, 0xE5, 0xFF);
+    let cy = accent;                                // CY on rail, grey off-rail (§3)
     let g  = pen.color;                             // grey #C2CAD2
     let gp  = Stroke::new(pen.width, g);
     let cyp = Stroke::new(pen.width, cy);
@@ -23887,14 +23959,15 @@ fn draw_cmd_glyph(
             rectst(-9.0,-2.0, 2.0,9.0, gp);      // back (grey)
             rectst(-2.0,-9.0, 9.0,2.0, cyp);     // front (cyan)
         }
-        // §4.3 Rotate (all grey) — ~270° arc + head + 15°-tilted centre square.
+        // §4.3 Rotate (all grey) — bold ¾ arc + BIG grey arrowhead + tilted square.
         GlyphKind::Rotate => {
-            arcln(0.0, 0.0, 8.5, -0.785, 4.451, gp);   // -45° → +255° (long way)
-            ahead(v(6.0,-6.0), 1.0, 1.0, g);
+            arcln(0.0, 0.0, 8.5, -std::f32::consts::FRAC_PI_2, std::f32::consts::PI, gp);
+            p.add(egui::Shape::convex_polygon(
+                vec![v(-8.5,-4.2), v(-11.1,0.6), v(-5.9,0.6)], g, Stroke::NONE));   // big head, up
             let rot = |x: f32, y: f32| { let a = 15f32.to_radians();
                 v(x*a.cos() - y*a.sin(), x*a.sin() + y*a.cos()) };
             p.add(egui::Shape::line(
-                vec![rot(-3.6,-3.6), rot(3.6,-3.6), rot(3.6,3.6), rot(-3.6,3.6), rot(-3.6,-3.6)], gp));
+                vec![rot(-3.4,-3.4), rot(3.4,-3.4), rot(3.4,3.4), rot(-3.4,3.4), rot(-3.4,-3.4)], gp));
         }
         // §4.4 Scale — small grey square, faint large square, CY diagonal arrow.
         GlyphKind::Scale => {
@@ -23922,24 +23995,26 @@ fn draw_cmd_glyph(
             rectst(-8.0,-9.0, 1.0,-2.0, gp);
             rectst(-8.0,2.0, 4.0,9.0, gp);
         }
-        // §4.8 Trim — grey kept line, faint removed part, CY cutting edge.
+        // §4.8 Trim (WIDE line-tool, §3) — kept grey, faint removed, CY cut edge.
         GlyphKind::Trim => {
-            seg(v(-11.0,0.0), v(2.0,0.0), gp);
-            seg(v(2.0,0.0), v(11.0,0.0), faint);
+            seg(v(-15.0,0.0), v(2.0,0.0), gp);
+            seg(v(2.0,0.0), v(15.0,0.0), faint);
             seg(v(2.0,-8.0), v(2.0,8.0), cyp);
         }
-        // §4.9 Extend — CY boundary, grey line, grey ghost extension, CY head.
+        // §4.9 Extend (WIDE line-tool, §3) — CY boundary, short solid, LONG grey
+        // dashed extension (the dominant part), CY head near the boundary.
         GlyphKind::Extend => {
-            seg(v(8.0,-8.0), v(8.0,8.0), cyp);
-            seg(v(-10.0,0.0), v(-2.0,0.0), gp);
-            dash(v(-2.0,0.0), v(7.3,0.0), gp);
-            ahead(v(8.0,0.0), 1.0,0.0, cy);
+            seg(v(14.0,-8.0), v(14.0,8.0), cyp);
+            seg(v(-15.0,0.0), v(-5.0,0.0), gp);
+            dash(v(-5.0,0.0), v(11.0,0.0), gp);
+            ahead(v(13.5,0.0), 1.0,0.0, cy);
         }
-        // §4.10 Fillet — grey L, CY rounded corner (arc).
+        // §4.10 Fillet — grey L (vertical leg raised, both legs len 12) + CY
+        // rounded corner `M-8,2 A6,6 0 0 0 -2,8` (centre (-2,2), 180°→90°).
         GlyphKind::Fillet => {
             seg(v(-8.0,-10.0), v(-8.0,2.0), gp);
             seg(v(-2.0,8.0), v(10.0,8.0), gp);
-            arcln(-2.0, 2.0, 6.0, std::f32::consts::PI, std::f32::consts::PI * 1.5, cyp);
+            arcln(-2.0, 2.0, 6.0, std::f32::consts::PI, std::f32::consts::PI * 0.5, cyp);
         }
         // §4.11 Chamfer — same grey L, CY straight bevel.
         GlyphKind::Chamfer => {
@@ -23980,9 +24055,10 @@ fn draw_cmd_glyph(
             seg(v(-9.0,-3.5), v(8.0,-3.5), gp); ahead(v(8.0,-3.5), 1.0,0.0, g);
             seg(v(9.0,3.5), v(-8.0,3.5), cyp); ahead(v(-8.0,3.5), -1.0,0.0, cy);
         }
-        // §4.17 Array — 3×2 grid; source cell (top-left) CY, rest grey.
+        // §4.17 Array — CENTRED 2×2 grid of 7×7 squares, wide gap (7), ±10.5;
+        // source cell (top-left) CY, rest grey (owner).
         GlyphKind::ArrayGrid => {
-            let (cols, rows, s) = ([-11.0_f32, -3.5, 4.0], [-8.5_f32, -1.0], 5.5_f32);
+            let (cols, rows, s) = ([-10.5_f32, 3.5], [-10.5_f32, 3.5], 7.0_f32);
             for (ri, &ry) in rows.iter().enumerate() {
                 for (ci, &cx) in cols.iter().enumerate() {
                     let st = if ri == 0 && ci == 0 { cyp } else { gp };
@@ -23990,13 +24066,20 @@ fn draw_cmd_glyph(
                 }
             }
         }
-        // §4.18 Match properties — paintbrush; handle grey, bristle head CY.
-        // (Approximation of match property.svg §5 — refine to the exact trace.)
+        // §4.18/§5 Match properties — EXACT trace of match property.svg:
+        // bristle-head curves = CY, handle/cap/ferrule = grey. Auto-fit to ±11.
         GlyphKind::MatchProps => {
-            seg(v(10.0,-10.0), v(-1.0,1.0), gp);        // handle
-            seg(v(-1.0,1.0), v(-3.5,-1.5), gp);         // ferrule edge
-            arcln(-4.5,5.0, 6.0, -0.5, 2.1, cyp);       // bristle-head curves (CY)
-            arcln(-4.5,5.0, 3.4, -0.3, 2.3, cyp);
+            let cys = svg_subpaths("M269.1,428.7 c-3.3,4.8 -5.1,10.5 -5.1,16.4 c0,1.2 0.1,2.4 0.2,3.5 M285.8,421.9 c-1.1,-0.2 -2.2,-0.3 -3.2,-0.3 c-5.4,0 -10.4,2.7 -13.5,7.1 M271.2,443.5 c6.2,-2 11.5,-6 15.3,-11.3 M264.2,448.6 c1.2,0.1 2.4,0.2 3.5,0.2 c5.9,0 11.6,-1.8 16.4,-5.1 M284.2,443.7 c4.4,-3.1 7.1,-8.1 7.1,-13.5 c0,-1.1 -0.1,-2.2 -0.3,-3.2");
+            let greys = svg_subpaths("M285.7,421.9 l5,5.3 M285.7,421.9 l25.4,-29 M311.2,392.9 h19.2 M290.8,427.2 l39.6,-34.3 M289.3,417.9 l5.5,5.8");
+            let mut all: Vec<(f32,f32)> = Vec::new();
+            for sp in cys.iter().chain(greys.iter()) { all.extend_from_slice(sp); }
+            let (mut mnx, mut mny, mut mxx, mut mxy) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+            for &(px,py) in &all { mnx=mnx.min(px); mny=mny.min(py); mxx=mxx.max(px); mxy=mxy.max(py); }
+            let s = 22.0 / (mxx-mnx).max(mxy-mny).max(1e-3);
+            let (bx, by) = ((mnx+mxx)*0.5, (mny+mxy)*0.5);
+            let mp = |px: f32, py: f32| v((px-bx)*s, (py-by)*s);
+            for sp in &greys { p.add(egui::Shape::line(sp.iter().map(|&(px,py)| mp(px,py)).collect(), gp)); }
+            for sp in &cys   { p.add(egui::Shape::line(sp.iter().map(|&(px,py)| mp(px,py)).collect(), cyp)); }
         }
         // §4.19 Change layer — 3 rhombus plates: top CY, middle grey, bottom dashed.
         GlyphKind::ChangeLayer => {
@@ -24005,15 +24088,28 @@ fn draw_cmd_glyph(
             let bp = [v(-8.0,6.0),v(0.0,9.0),v(8.0,6.0),v(0.0,3.0),v(-8.0,6.0)];
             for w in bp.windows(2) { dash(w[0], w[1], gp); }
         }
-        // §4.20 Erase — angled eraser; body grey, tip = fill grey + CY stroke.
-        // (Approximation of eraser.svg §5 — refine to the exact trace.)
+        // §4.20/§5 Erase — EXACT trace of eraser.svg: tip = fill grey + CY stroke;
+        // body + detail lines = grey. Auto-fit to ±11.
         GlyphKind::Erase => {
-            let rot = |x: f32, y: f32| { let a = (-45f32).to_radians();
-                v(x*a.cos() - y*a.sin(), x*a.sin() + y*a.cos()) };
-            p.add(egui::Shape::line(
-                vec![rot(-9.0,-3.5), rot(9.0,-3.5), rot(9.0,3.5), rot(-9.0,3.5), rot(-9.0,-3.5)], gp));
-            p.add(egui::Shape::convex_polygon(
-                vec![rot(-9.0,-3.5), rot(-4.0,-3.5), rot(-4.0,3.5), rot(-9.0,3.5)], g, cyp));
+            let tip = svg_subpaths("M283.2,419.9 l-12,12 c-0.8,0.8 -1.2,1.8 -1.2,2.9 c0,1.1 0.4,2.1 1.2,2.9 l0,0 l7.7,7.7 h17 l6.4,-6.4 L283.2,419.9 z");
+            let body = svg_subpaths("M304.1,440.8 l20.1,-20.1 c0.8,-0.8 1.2,-1.8 1.2,-2.9 s-0.4,-2.1 -1.2,-2.9 l0,0 l-16.9,-16.9 c-0.8,-0.8 -1.8,-1.2 -2.9,-1.2 s-2.1,0.4 -2.9,1.2 l0,0 l-20.1,20.1");
+            let details = [((298.6,445.5),(324.7,445.5)),((302.8,429.7),(317.0,415.8)),
+                           ((302.1,439.1),(304.0,441.0)),((283.1,420.1),(281.2,418.2))];
+            let mut all: Vec<(f32,f32)> = Vec::new();
+            for sp in tip.iter().chain(body.iter()) { all.extend_from_slice(sp); }
+            for (a, bpt) in &details { all.push(*a); all.push(*bpt); }
+            let (mut mnx, mut mny, mut mxx, mut mxy) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+            for &(px,py) in &all { mnx=mnx.min(px); mny=mny.min(py); mxx=mxx.max(px); mxy=mxy.max(py); }
+            let s = 15.4 / (mxx-mnx).max(mxy-mny).max(1e-3);   // ~30% smaller (§4.20 owner)
+            let (bx, by) = ((mnx+mxx)*0.5, (mny+mxy)*0.5);
+            let mp = |px: f32, py: f32| v((px-bx)*s, (py-by)*s);
+            for sp in &tip {
+                p.add(egui::Shape::Path(egui::epaint::PathShape {
+                    points: sp.iter().map(|&(px,py)| mp(px,py)).collect(),
+                    closed: true, fill: g, stroke: cyp.into() }));
+            }
+            for sp in &body { p.add(egui::Shape::line(sp.iter().map(|&(px,py)| mp(px,py)).collect(), gp)); }
+            for (a, bpt) in &details { seg(mp(a.0,a.1), mp(bpt.0,bpt.1), gp); }
         }
         GlyphKind::Dist => {
             // ruler-style: line with tick marks + arrowheads
@@ -24067,20 +24163,22 @@ fn draw_cmd_glyph(
             seg(v(2.0,5.0), v(7.0,0.0), gp);
             p.circle_filled(v(-9.0,9.0), 2.0 * scale, cy);   // base point
         }
-        // §4.22 Insert block — grey block + inner mark + CY insertion crosshair.
+        // §4.22 Insert block — SAME 18×18 box as Make block; inner mark; CY
+        // insertion crosshair near the base corner (-8,8).
         GlyphKind::Insert => {
-            rectst(-7.0,-7.0, 7.0,7.0, gp);
-            p.add(egui::Shape::line(vec![v(-4.0,4.0), v(0.0,-3.0), v(4.0,4.0)], gp));
-            seg(v(-11.0,7.0), v(-3.0,7.0), cyp);   // crosshair H
-            seg(v(-7.0,3.0), v(-7.0,11.0), cyp);   // crosshair V
+            rectst(-9.0,-9.0, 9.0,9.0, gp);
+            p.add(egui::Shape::line(vec![v(-5.0,5.0), v(0.0,-4.0), v(5.0,5.0)], gp));
+            seg(v(-11.0,8.0), v(-5.0,8.0), cyp);   // crosshair H
+            seg(v(-8.0,5.0), v(-8.0,11.0), cyp);   // crosshair V
         }
-        // §4.23 Explode — 4 grey DASHED sides + 4 CY outward corner arrows.
+        // §4.23 Explode — grey DASHED box sides (±7) + LONG CY outward arrows
+        // (near-centre ±3 → ±8.6, heads at ±10.4).
         GlyphKind::Explode => {
-            dash(v(-6.0,-8.0), v(6.0,-8.0), gp); dash(v(-6.0,8.0), v(6.0,8.0), gp);
-            dash(v(-8.0,-6.0), v(-8.0,6.0), gp); dash(v(8.0,-6.0), v(8.0,6.0), gp);
+            dash(v(-7.0,-7.0), v(7.0,-7.0), gp); dash(v(-7.0,7.0), v(7.0,7.0), gp);
+            dash(v(-7.0,-7.0), v(-7.0,7.0), gp); dash(v(7.0,-7.0), v(7.0,7.0), gp);
             for (sx, sy) in [(1.0_f32,1.0_f32), (-1.0,1.0), (1.0,-1.0), (-1.0,-1.0)] {
-                seg(v(6.5*sx,6.5*sy), v(9.2*sx,9.2*sy), cyp);
-                ahead(v(9.2*sx,9.2*sy), sx, sy, cy);
+                seg(v(3.0*sx,3.0*sy), v(8.6*sx,8.6*sy), cyp);
+                ahead(v(10.4*sx,10.4*sy), sx, sy, cy);
             }
         }
     }
