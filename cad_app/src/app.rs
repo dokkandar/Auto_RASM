@@ -11757,7 +11757,7 @@ impl CadApp {
                                     }
                                 }
                                 HitGlyph::Method { cmd, key } =>
-                                    draw_method_glyph(&p, gc, cmd, key, g_pen, g_ink,
+                                    draw_method_glyph(&p, gc, cmd, key, g_pen, g_ink, g_ink,
                                         icon_box / GLYPH_BOX_METHOD),
                             }
                             // Name + `(CODE)` — §5 colour marker. Current method =
@@ -11951,7 +11951,7 @@ impl CadApp {
                     // tags the rail so a Draw icon can't drop onto Modify.
                     let resp = rail_icon_btn(ui, active, &tip_owned, |p, c, pen, ink| {
                         if let Some(k) = &last_m {
-                            draw_method_glyph(p, c, cmd, k, pen, ink, 1.0);
+                            draw_method_glyph(p, c, cmd, k, pen, ink, ink, 1.0);
                         } else {
                             let dot = |q| { p.circle_filled(q, 1.6, ink); };
                             match icon {
@@ -12037,7 +12037,7 @@ impl CadApp {
                                             }
                                             let gc = egui::pos2(rect.left() + 24.0, rect.center().y);
                                             let pen = egui::Stroke::new(1.4, txt);
-                                            draw_method_glyph(&rp, gc, cmd, key, pen, txt, 1.0);
+                                            draw_method_glyph(&rp, gc, cmd, key, pen, txt, txt, 1.0);
                                             rp.text(egui::pos2(rect.left() + 40.0, rect.center().y),
                                                 egui::Align2::LEFT_CENTER,
                                                 format!("{} ({})", full, short),
@@ -12510,7 +12510,8 @@ impl CadApp {
         let mut toggle_add: Option<egui::Rect> = None;
         let mut header_bottom = 0.0_f32;   // header's bottom edge (§2 flyout anchor)
         let mut header_left = 0.0_f32;
-        let mut new_body_h = self.draw_rail_body_h;
+        let mut rail_rect = egui::Rect::NOTHING;
+        let mut new_body_h = if is_draw { self.draw_rail_body_h } else { self.modify_rail_body_h };
 
         egui::SidePanel::left(if is_draw { "draw_rail_v" } else { "modify_rail_v" })
             .exact_width(rail_w)
@@ -12524,9 +12525,19 @@ impl CadApp {
 
                 // ---- Header strip (§2): zoom-rail height + tone, no title -------
                 let hdr = Rect::from_min_size(full.left_top(), vec2(full.width(), hdr_h));
-                p.rect(hdr, 0.0, hdr_fill, Stroke::new(1.0, hdr_brd));
+                p.rect_filled(hdr, 0.0, hdr_fill);   // §2: NO hairline — depth via shadow below
+                // Header casts a soft drop shadow onto the body (like the Dimension
+                // rail) — depth = shadow, not a 1px line (DRAW_RAIL §2, owner).
+                for i in 0..5 {
+                    let a = (66.0 * (1.0 - i as f32 / 5.0)).max(8.0) as u8;
+                    p.rect_filled(Rect::from_min_max(
+                        pos2(full.left(), hdr.bottom() + i as f32),
+                        pos2(full.right(), hdr.bottom() + i as f32 + 1.0)),
+                        egui::Rounding::ZERO, Color32::from_black_alpha(a));
+                }
                 header_bottom = hdr.bottom();   // §2 header flyouts drop from here
                 header_left = hdr.left();
+                rail_rect = full;               // §1 drop shadow (right full-height + bottom)
                 // `+` (left) — semi-bold, ~30% smaller than a glyph, press state.
                 let plus_c = pos2(hdr.left() + 13.0, hdr.center().y);
                 let plus_r = Rect::from_center_size(plus_c, vec2(20.0, 20.0));
@@ -12587,7 +12598,7 @@ impl CadApp {
                         // Method-bearing commands render their REMEMBERED method glyph.
                         match (&last_m, icon) {
                             (Some(k), _) if !methods.is_empty() =>
-                                draw_method_glyph(&p, gc, cmd, k, pen, ink, 1.3),
+                                draw_method_glyph(&p, gc, cmd, k, pen, ink, accent, 1.3),   // RAIL → cyan
                             (_, crate::command::IconId::DrawGlyph(s))   => draw_draw_glyph(&p, gc, s, pen, dot, ink, 1.0),
                             (_, crate::command::IconId::ModifyGlyph(kk)) => draw_cmd_glyph(&p, gc, kk, pen, dot, ink, accent, 1.0),
                         }
@@ -12645,6 +12656,16 @@ impl CadApp {
                 }
             });
         if is_draw { self.draw_rail_body_h = new_body_h; } else { self.modify_rail_body_h = new_body_h; }
+
+        // §1 raised drop shadow — the SAME `paint_rail_shadow` the canvas rails use
+        // (soft bands on the RIGHT edge full-height + BOTTOM). Painted on a
+        // Middle-order layer so it falls onto the canvas / the seam with the next
+        // rail (the panel painter would clip it).
+        if rail_rect.is_finite() {
+            let shadow_p = ctx.layer_painter(
+                egui::LayerId::new(egui::Order::Middle, egui::Id::new((salt, "rail_shadow"))));
+            paint_rail_shadow(&shadow_p, rail_rect, 6);
+        }
 
         // §7 apply the reorder (mutates the rail's own layout state).
         if let Some((from, to)) = reorder {
@@ -12901,8 +12922,8 @@ impl CadApp {
                     if rr.hovered() { p.rect_filled(row, 0.0, band); }
                     let gc = pos2(row.left() + 12.0 + 10.0, row.center().y);
                     // 15% smaller glyph + zoom/dim-rail stroke thinness (§ owner).
-                    draw_method_glyph(&p, gc, cmd, key, Stroke::new(RAIL_ICON_STROKE, ink), ink,
-                        20.0 / GLYPH_BOX_METHOD * 0.85);
+                    draw_method_glyph(&p, gc, cmd, key, Stroke::new(RAIL_ICON_STROKE, ink), ink, ink,
+                        20.0 / GLYPH_BOX_METHOD * 0.85);   // flyout → grey
                     let col = if current == Some(key.as_str()) { cyan } else { ink };
                     p.text(pos2(row.left() + 12.0 + 20.0 + 14.0, row.center().y),
                            Align2::LEFT_CENTER, label_of(full, code), font.clone(), col);
@@ -22633,18 +22654,22 @@ fn draw_draw_glyph(
         egui::Rect::from_two_pos(v(x0, y0), v(x1, y1)),
         egui::Rounding::same(1.2 * scale), egui::Color32::TRANSPARENT, pen);
     match id {
-        // Selection = a FILLED cursor (the only solid glyph): light fill + thin
-        // dark outline. ZERO pick-nodes. Concave path → PathShape fill (a convex
-        // hull fill would blob the tail notch). Centred to the envelope (§3.1 #9).
+        // Selection = a FILLED cursor traced from selection.svg (§3.1): filled
+        // arrow polygon, fill rail-grey #C2CAD2, NO stroke, NO nodes. Concave →
+        // PathShape fill. Auto-fit to the envelope.
         "pointer" => {
-            let pts = vec![v(-6.0, -9.0), v(-6.0, 7.0), v(-1.8, 3.2), v(1.0, 9.0),
-                           v(3.3, 8.0), v(0.6, 2.4), v(6.0, 2.0)];
-            p.add(egui::Shape::Path(egui::epaint::PathShape {
-                points: pts,
-                closed: true,
-                fill: egui::Color32::from_rgb(0xE6, 0xEA, 0xEE),
-                stroke: egui::Stroke::new(0.9, egui::Color32::from_rgb(0x34, 0x41, 0x4B)).into(),
-            }));
+            let raw = [(274.1_f32, 391.9_f32), (274.1, 450.9), (292.5, 430.8), (319.7, 429.4)];
+            let (mut mnx, mut mny, mut mxx, mut mxy) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+            for &(px, py) in &raw { mnx=mnx.min(px); mny=mny.min(py); mxx=mxx.max(px); mxy=mxy.max(py); }
+            let ss = 15.4 / (mxx-mnx).max(mxy-mny).max(1e-3);   // ~30% smaller (§3.1 owner); uniform
+            let (bx, by) = ((mnx+mxx)*0.5, (mny+mxy)*0.5);
+            let q: Vec<egui::Pos2> = raw.iter().map(|&(px,py)| v((px-bx)*ss, (py-by)*ss)).collect();
+            // Concave quad (notch at pt[2]) → fill as two triangles over the
+            // internal diagonal 0–2 so the exact shape renders (a single concave
+            // path fill can blob the notch).
+            let grey = egui::Color32::from_rgb(0xC2, 0xCA, 0xD2);
+            p.add(egui::Shape::convex_polygon(vec![q[0], q[1], q[2]], grey, egui::Stroke::NONE));
+            p.add(egui::Shape::convex_polygon(vec![q[0], q[2], q[3]], grey, egui::Stroke::NONE));
         }
         "line"    => { seg(v(-9.0, 9.0), v(9.0, -9.0)); node(-9.0, 9.0); node(9.0, -9.0); }
         "pline"   => { poly(vec![v(-11.0, 6.0), v(-4.0, -6.0), v(3.0, 3.0), v(11.0, -8.0)]);
@@ -23180,7 +23205,7 @@ fn paint_menu_icon(p: &egui::Painter, gc: egui::Pos2, ibox: f32, icon: &MenuIcon
         MenuIcon::Draw(s) => draw_draw_glyph(p, gc, s, pen, dot, ink, ibox / GLYPH_BOX_DRAW),
         MenuIcon::Cmd(k)  => draw_cmd_glyph(p, gc, *k, pen, dot, ink, ink, ibox / GLYPH_BOX_CMD),
         MenuIcon::Method(cmd, key) =>
-            draw_method_glyph(p, gc, cmd, key, pen, ink, ibox / GLYPH_BOX_METHOD),
+            draw_method_glyph(p, gc, cmd, key, pen, ink, ink, ibox / GLYPH_BOX_METHOD),
         MenuIcon::Qat(act) =>
             paint_qat_icon(p, egui::Rect::from_center_size(gc, egui::vec2(ibox, ibox)), *act, ink),
         MenuIcon::Check(on) => {
@@ -23682,12 +23707,16 @@ mod rect_tests {
 /// flyout size. `cmd`+`key` select the variant; falls back to nothing if
 /// unknown (caller then draws the base command glyph).
 fn draw_method_glyph(p: &egui::Painter, c: egui::Pos2, cmd: &str, key: &str,
-                     pen: egui::Stroke, ink: egui::Color32, scale: f32) {
+                     pen: egui::Stroke, ink: egui::Color32, accent: egui::Color32, scale: f32) {
     // `scale` maps the fn's natural box (`GLYPH_BOX_METHOD`) to the caller's icon
     // box (§4/§7). Rail passes 1.0; palette/menus pass `icon_box / natural`.
+    // ACCENT (the pick-node / source-cell colour) is context-driven — the RAIL
+    // passes cyan, the flyout/menus pass grey (= ink). A method-aware rail glyph
+    // is still a rail glyph, so it keeps the accent (DRAW_RAIL §4 / MODIFY §2.1).
     use std::f32::consts::{PI, TAU};
     let v = |dx: f32, dy: f32| egui::pos2(c.x + dx * scale, c.y + dy * scale);
-    let d = |q: egui::Pos2| p.circle_filled(q, 1.5 * scale.max(0.8), ink);
+    let d = |q: egui::Pos2| p.circle_filled(q, 1.5 * scale.max(0.8), accent);
+    let acp = egui::Stroke::new(pen.width, accent);   // accent stroke
     match cmd {
         "circle" => {
             let r = 7.0;
@@ -23735,17 +23764,18 @@ fn draw_method_glyph(p: &egui::Painter, c: egui::Pos2, cmd: &str, key: &str,
                 _ => {}
             }
         }
-        // Array — Rectangular (2×2 grid) vs Polar (ring of nodes).
+        // Array — Rectangular (2×2 grid, source cell accent) vs Polar (ring + accent centre).
         "array" => match key {
             "polar" => {
-                p.circle_stroke(c, 8.0, pen);
+                p.circle_stroke(c, 8.0 * scale, pen);
                 for i in 0..6 { let a = i as f32 / 6.0 * std::f32::consts::TAU;
-                    d(v(8.0 * a.cos(), 8.0 * a.sin())); }
-                d(c);
+                    p.circle_filled(v(8.0 * a.cos(), 8.0 * a.sin()), 1.3 * scale.max(0.8), pen.color); }
+                d(c);   // centre node = accent
             }
             _ => {
-                for (gx, gy) in [(-7.0, -7.0), (1.0, -7.0), (-7.0, 1.0), (1.0, 1.0)] {
-                    p.rect_stroke(egui::Rect::from_min_max(v(gx, gy), v(gx + 5.0, gy + 5.0)), 0.0, pen);
+                for (i, (gx, gy)) in [(-7.0, -7.0), (1.0, -7.0), (-7.0, 1.0), (1.0, 1.0)].iter().enumerate() {
+                    let st = if i == 0 { acp } else { pen };   // source (top-left) = accent
+                    p.rect_stroke(egui::Rect::from_min_max(v(*gx, *gy), v(gx + 5.0, gy + 5.0)), 0.0, st);
                 }
             }
         },
