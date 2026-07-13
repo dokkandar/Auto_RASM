@@ -14,6 +14,37 @@
 
 ---
 
+## Entry 024 — HATCH: unified two-step commit (designate → adjust → Apply/Enter)
+
+- **Date:** 2026-07-13
+- **Area:** `cad_app/src/app.rs` — `arm_hatch_method` (rewritten), new
+  `commit_hatch` + `hatch_add_to_boundary`, `apply_pick_point_hatch` →
+  `designate_pick_point` (cheap-path + trace-worker terminals now designate, not
+  commit), the pick-point canvas-click handler, the empty-Enter cascade, and an
+  **Apply** button in `hatch_panel_body`.
+- **Owner feedback (supersedes part of #021):** in Select you could tweak params
+  live, but Pick **committed on the first click** (no chance to adjust), and it
+  was **unclear how to finish** — Enter did nothing (the plain pickfirst
+  selection never armed a selection *session*, so `finalise_selection` was a
+  no-op) and clicking away lost the preview without ever committing.
+- **New model (owner-approved "unified two-step"):** both methods only
+  **DESIGNATE** a boundary into `self.selection` and show the live preview — they
+  do NOT commit. Select = click objects (pickfirst counts); Pick point = click
+  inside region(s), accumulating (cheap path synchronously; the async trace
+  worker now adds its materialised boundary to the selection instead of pushing a
+  hatch). Params stay adjustable, the preview updates live, and **Apply (button)
+  or Enter** commits `apply_hatch` (undo via its own snapshot), then clears the
+  boundary and keeps the panel open for another. **Esc** cancels.
+- **Supersedes:** #021's "click = apply / pick-point stays armed / commit on
+  click." The live-preview render + no-confirm-panel from #021 stand.
+- **Risk:** medium — reworks the pick-point terminals + Enter cascade + async
+  worker tail. Cheap path + Select are robust; the async-trace designate leaves
+  its invisible boundary polyline in the doc if the user cancels (harmless, and
+  now unselectable per #022). Build green.
+- **Status:** implemented, builds green, awaiting owner verification.
+
+---
+
 ## Entry 023 — HATCH: closed splines are valid boundaries
 
 - **Date:** 2026-07-13

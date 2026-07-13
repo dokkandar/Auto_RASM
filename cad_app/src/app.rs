@@ -7291,36 +7291,27 @@ impl CadApp {
                     cad_kernel::HatchPattern::Pattern { name, .. } => name.clone(),
                 };
                 let n_loops = handles.len();
-                let mut d = cad_kernel::DObject::from(cad_kernel::Hatch {
-                    boundary_handles: handles,
-                    pattern: worker.pattern.clone(),
-                });
-                d.style = cad_kernel::Style::on_layer(worker.active_layer);
-                self.doc.push(d);
+                let _ = pattern_label;
+                // HATCH_DIALOG §5 — DESIGNATE (don't commit): the synthetic
+                // boundary polylines are already in the doc (invisible). Add them
+                // to the boundary selection so the live preview shows; Apply /
+                // Enter commits. Drop the worker's pre-materialise snapshot — the
+                // commit (apply_hatch) takes its own.
+                self.hatch_preview_snap = None;
+                for h in &handles {
+                    if let Some(ix) = self.doc.index_of_handle(*h) {
+                        if !self.selection.contains(&ix) { self.selection.push(ix); }
+                    }
+                }
                 self.gpu_dirty = true;
                 self.index_dirty = true;
-                self.hatch_last_idx = Some(self.doc.dobjects.len() - 1);
+                let n = self.selection.len();
                 self.history.push(format!(
-                    "  + hatch ({}): traced boundary, {} loop(s) materialised (async)",
-                    pattern_label, n_loops));
-                self.dump_hatch_state();
-                // HATCH_DIALOG §5 — LIVE flow: no confirm panel. Commit the
-                // traced fill and promote the pre-hatch snapshot to the undo
-                // stack; pick-point stays ARMED for the next region.
-                if let Some(snap) = self.hatch_preview_snap.take() {
-                    if self.undo_stack.len() >= UNDO_STACK_CAP { self.undo_stack.remove(0); }
-                    self.undo_stack.push(snap);
-                    self.redo_stack.clear();
-                }
-                if self.hatch_pick_point_armed {
-                    let style = self.current_hatch_pattern().0
-                        .unwrap_or_else(|| "SOLID".to_string());
-                    self.set_prompt(format!(
-                        "hatch ({}): click another region OR Enter to finish  [Esc=cancel]",
-                        style));
-                } else {
-                    self.clear_prompt();
-                }
+                    "  hatch: traced boundary ({} loop(s)) added — Apply / Enter to fill",
+                    n_loops));
+                self.set_prompt(format!(
+                    "hatch: {} region(s) — click another, adjust params, then Apply / Enter  [Esc=cancel]",
+                    n));
             }
             HatchWorkerResult::Failure { reason, log_lines } => {
                 for line in log_lines { self.hatch_dbg(line); }
@@ -7336,28 +7327,16 @@ impl CadApp {
                     self.hatch_dbg(format!(
                         "  fallback → CHEAP PATH outer #{} ({}) + {} island(s)",
                         idx, kind, islands.len()));
-                    // Restore the pending pattern so apply_hatch picks it up.
-                    if let Some(sess) = self.hatch_pick_point_session.clone() {
-                        self.pending_hatch_pattern = sess;
-                    }
-                    self.selection = std::iter::once(idx).chain(islands).collect();
-                    self.apply_hatch();
-                    self.selection.clear();
+                    // §5 designate (don't commit) — add to the boundary selection.
+                    self.hatch_add_to_boundary(std::iter::once(idx).chain(islands));
                 } else {
                     self.history.push(
                         "  ! hatch pick-point: no closed boundary contains the click".into());
                 }
-                // Restore prompt if session armed
-                if self.hatch_pick_point_armed {
-                    let style = self.hatch_pick_point_session.as_ref()
-                        .and_then(|(n, _, _)| n.clone())
-                        .unwrap_or_else(|| "SOLID".to_string());
-                    self.set_prompt(format!(
-                        "hatch ({}): click another region OR Enter to finish  [Esc=cancel]",
-                        style));
-                } else {
-                    self.clear_prompt();
-                }
+                let n = self.selection.len();
+                self.set_prompt(format!(
+                    "hatch: {} region(s) — click another, adjust params, then Apply / Enter  [Esc=cancel]",
+                    n));
             }
             HatchWorkerResult::Cancelled { log_lines } => {
                 for line in log_lines { self.hatch_dbg(line); }
@@ -7368,7 +7347,22 @@ impl CadApp {
         }
     }
 
-    fn apply_pick_point_hatch(&mut self, seed: Vec2) -> bool {
+    /// Add dobject indices to the hatch boundary selection (dedup), for the
+    /// §5 pick-point DESIGNATE step. Never commits — the live preview shows the
+    /// accumulated boundary and Apply / Enter commits.
+    fn hatch_add_to_boundary(&mut self, idxs: impl IntoIterator<Item = usize>) {
+        for i in idxs {
+            if i < self.doc.dobjects.len() && !self.selection.contains(&i) {
+                self.selection.push(i);
+            }
+        }
+        self.selected = None;
+    }
+
+    /// §5 Pick-point DESIGNATE — resolve the closed region under `seed` (cheap
+    /// path, else async trace) and ADD it to the boundary selection for preview.
+    /// It does NOT commit; Apply / Enter does. (Was `apply_pick_point_hatch`.)
+    fn designate_pick_point(&mut self, seed: Vec2) -> bool {
         // === Viewport scope ===
         // Restrict EVERY hatch operation to the dobjects whose bbox
         // overlaps the current viewport — at 400k+ dobjects, iterating
@@ -7545,9 +7539,8 @@ impl CadApp {
                         "  → CHEAP PATH chose smallest containing dobject #{} ({}), 0 auto-islands",
                         idx, kind));
                 }
-                self.selection = std::iter::once(idx).chain(islands).collect();
-                self.apply_hatch();
-                self.selection.clear();
+                // §5 designate (don't commit) — add to the boundary selection.
+                self.hatch_add_to_boundary(std::iter::once(idx).chain(islands));
                 return true;
             }
         } else if multiple {
@@ -8589,39 +8582,83 @@ impl CadApp {
         hatch_section_header(ui, "PARAMETER");
         ui.add_space(8.0);
         self.hatch_parameter_section(ui);
+
+        // ── §5 Apply — the clear COMMIT action (also Enter). Greyed when no
+        //    boundary is designated yet.
+        ui.add_space(14.0);
+        let has_boundary = !self.selection.is_empty();
+        let (rect, resp) = ui.allocate_exact_size(
+            egui::vec2(ui.available_width(), 30.0), egui::Sense::click());
+        let p = ui.painter_at(rect);
+        let (fill, txt) = if has_boundary {
+            let f = if resp.hovered() { tc::ACCENT }
+                    else { tc::ACCENT.gamma_multiply(0.88) };
+            (f, tc::ON_ACCENT)
+        } else {
+            (tc::SURFACE_2, tc::TEXT_DISABLED)
+        };
+        p.rect_filled(rect, 6.0, fill);
+        let label = if has_boundary {
+            format!("Apply  ({} boundary)", self.selection.len())
+        } else { "Apply".to_string() };
+        p.text(rect.center(), egui::Align2::CENTER_CENTER, label,
+            crate::theme::typ::body_strong(), txt);
+        if has_boundary && resp.clicked() { self.commit_hatch(); }
+        if has_boundary && resp.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        ui.add_space(2.0);
+        ui.label(egui::RichText::new("Enter = Apply · Esc = cancel")
+            .font(crate::theme::typ::hint()).color(tc::TEXT_MUTED));
     }
 
-    /// Arm the chosen boundary method (§2/§5): remember it (cyan state), stash
-    /// the current pattern/scale/angle, and start the matching canvas flow —
-    /// Select → boundary-dobject selection; Pick point → interior-click mode.
+    /// Choose the boundary INPUT method (§2/§5, unified two-step). This only sets
+    /// the mode + prompt — it never commits. The boundary lands in `self.selection`
+    /// (Select = click objects; Pick point = click inside regions), the live
+    /// preview shows it, params stay adjustable, and **Apply / Enter** commits.
     fn arm_hatch_method(&mut self, m: HatchMethod) {
         self.hatch_method = m;
-        let pattern = if self.hatch_dialog_solid { None }
-                      else { Some(self.hatch_dialog_name.clone()) };
-        self.pending_hatch_pattern =
-            (pattern.clone(), self.hatch_dialog_scale, self.hatch_dialog_angle);
-        let style = pattern.as_deref().unwrap_or("SOLID").to_string();
         match m {
             HatchMethod::Select => {
-                if self.selection.is_empty() {
-                    self.begin_selection(SelectMode::ForSelect);
-                    self.queued_op = QueuedOp::Hatch;
-                    self.set_prompt(format!(
-                        "hatch ({}): pick CLOSED boundary dobject(s), Enter to fill  [Esc=cancel]",
-                        style));
+                // Plain selection IS the boundary — clicking objects selects them
+                // (pickfirst) and the preview shows. Disarm pick-point.
+                self.hatch_pick_point_armed = false;
+                self.hatch_pick_point_session = None;
+                let n = self.selection.len();
+                self.set_prompt(if n > 0 {
+                    format!("hatch: {} boundary object(s) — adjust params, then Apply / Enter  [Esc=cancel]", n)
                 } else {
-                    self.apply_hatch();
-                }
+                    "hatch: click closed boundary object(s) — adjust params, then Apply / Enter  [Esc=cancel]".to_string()
+                });
             }
             HatchMethod::PickPoint => {
                 self.hatch_pick_point_armed = true;
-                self.hatch_pick_point_session =
-                    Some((pattern, self.hatch_dialog_scale, self.hatch_dialog_angle));
-                self.set_prompt(format!(
-                    "hatch ({}): click inside closed region(s); Enter to finish  [Esc=cancel]",
-                    style));
+                self.set_prompt(
+                    "hatch: click inside closed region(s) to add them — adjust params, then Apply / Enter  [Esc=cancel]".to_string());
             }
         }
+    }
+
+    /// Commit the previewed hatch (§5) — build one hatch from the current
+    /// boundary selection with the panel's live params, then clear the boundary
+    /// so the preview stops. The panel stays open for another hatch. Called by
+    /// the Apply button and by Enter.
+    fn commit_hatch(&mut self) {
+        if self.selection.is_empty() {
+            self.set_prompt(
+                "hatch: no boundary yet — Select object(s) or Pick a region first  [Esc=cancel]".to_string());
+            return;
+        }
+        self.pending_hatch_pattern = self.current_hatch_pattern();
+        self.apply_hatch();
+        self.selection.clear();
+        self.selected = None;
+        self.set_prompt(match self.hatch_method {
+            HatchMethod::Select =>
+                "hatch applied — select another boundary, or Esc to close".to_string(),
+            HatchMethod::PickPoint =>
+                "hatch applied — click another region, or Esc to close".to_string(),
+        });
     }
 
     /// §3 HATCH STYLE grid — every `.pat` pattern (plus SOLID) as RECTANGULAR
@@ -25256,13 +25293,21 @@ impl eframe::App for CadApp {
         // Sits at the top of the cascade so it consumes Enter before
         // any of the other handlers (which might re-run the last
         // command, etc.).
+        // HATCH panel (§5 unified two-step) — Enter COMMITS the previewed hatch
+        // (the current boundary selection), then the panel stays open for another.
+        // Consumes Enter so it never re-runs the last command. No boundary yet →
+        // just a reminder prompt.
+        if trigger && cmd_is_empty && self.hatch_dialog_open {
+            if space_now { self.cmd.clear(); }
+            self.commit_hatch();
+            return;
+        }
+        // Safety: pick-point armed without the panel (shouldn't happen) — end it.
         if trigger && cmd_is_empty && self.hatch_pick_point_armed {
             self.hatch_pick_point_armed = false;
             self.hatch_pick_point_session = None;
             self.pending_hatch_pattern = (None, 1.0, 0.0);
             self.clear_prompt();
-            self.hatch_dbg("pick-point session ended via Enter");
-            self.history.push("  hatch pick-point session ended".into());
             if space_now { self.cmd.clear(); }
             return;
         }
@@ -27564,35 +27609,22 @@ impl eframe::App for CadApp {
                         return;
                     }
 
-                    // Hatch pick-point — consumes the click before any
-                    // other handler. BPOLY-style pipeline: tries a
-                    // self-closed containing dobject first; falls
-                    // through to ray-cast + boundary trace + island
-                    // detect + materialise if needed.
-                    //
-                    // Session stays ARMED across clicks: each pick
-                    // creates one hatch, then we re-fill
-                    // pending_hatch_pattern from the session snapshot
-                    // and update the prompt for the next pick.
-                    // Enter / Esc ends the session.
+                    // Hatch pick-point (§5 unified two-step) — a click DESIGNATES
+                    // the region under the cursor into the boundary selection (it
+                    // does NOT commit). BPOLY-style pipeline: a self-closed
+                    // containing dobject first; else ray-cast + boundary trace +
+                    // island detect + materialise. The live preview then shows on
+                    // the accumulated boundary; **Apply / Enter** commits, Esc
+                    // cancels. Clicks accumulate regions (multi-region hatch).
                     if self.hatch_pick_point_armed {
                         self.hatch_dbg(format!(
-                            "pick-point click at world ({:.3}, {:.3})",
+                            "pick-point designate at world ({:.3}, {:.3})",
                             world.x, world.y));
-                        // Live params from the panel at the moment of the click
-                        // (§5) — so mid-session pattern/scale/angle tweaks apply.
-                        self.pending_hatch_pattern = self.current_hatch_pattern();
-                        self.apply_pick_point_hatch(world);
-                        // Stay armed for the next region; refresh the prompt
-                        // (the cheap path finished synchronously; the trace path
-                        // refreshes its own prompt when the worker lands).
-                        if self.hatch_pick_point_armed {
-                            let style = self.current_hatch_pattern().0
-                                .unwrap_or_else(|| "SOLID".to_string());
-                            self.set_prompt(format!(
-                                "hatch ({}): click another region OR Enter to finish  [Esc=cancel]",
-                                style));
-                        }
+                        self.designate_pick_point(world);
+                        let n = self.selection.len();
+                        self.set_prompt(format!(
+                            "hatch: {} region(s) — click another, adjust params, then Apply / Enter  [Esc=cancel]",
+                            n));
                         return;
                     }
 
