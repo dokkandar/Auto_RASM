@@ -200,6 +200,21 @@ branch `windows-ui-session-2026-06-20`.
 > filled-triangle arrowhead**. Normalized to centre `(303.5,421)`, fit to the ±11
 > envelope. The arches are STROKED, not filled — filling a thin crescent
 > mis-triangulates into an oversized blob (⚠ §5).
+>
+> **Inspector header → rail-style + left/right dockable, 2026-07-13 (`2718203`,
+> owner-verified).** ONLY the header changed (type pill/sections/fields
+> untouched). New `DockConfig.rail_header` flag routes the Inspector to a
+> `rail_header_band()` (dock.rs): `#34414B` band at the rail header height (30),
+> NO bottom hairline (soft drop shadow onto the body), title in the menu-bar
+> CATEGORY font (`TextStyle::Button`), right-end grip → right-click → single-row
+> **"Close"** flyout, **× dropped**; the whole band stays the drag handle. The
+> shared `header_band()` (chrome + ×) still serves the Command palette/history.
+> **Dockable RIGHT (default) or LEFT** via new `DockConfig.alt_region`: the host
+> honors the stored edge and re-docks the float to whichever allowed edge it's
+> near; a left-dock lands between the Modify rail and the canvas. New
+> `paint_panel_shadow` casts the canvas-facing edge shadow (left+bottom when
+> docked right, right+bottom when docked left). *(Supersedes `WORKSPACE_SYSTEM`
+> "Inspector=Right".)*
 
 For deep detail, follow the links into the topic docs (indexed in §12). This doc
 is the map, not the territory.
@@ -315,14 +330,20 @@ Implementation: `cad_app/src/dock.rs`.
   is the active `const`. To swap engines, add another `impl DockHost` and
   repoint `HOST` — **call sites don't change.**
 - `DockConfig` describes a panel: `id`, `title`, `badge` (header chip),
-  `dock_region` (**each panel docks to exactly ONE edge** — Inspector=Right,
-  command bar=Bottom, rails=Left), size/min/max, `resizable`, `flush_body`
-  (panel paints its own padding), `float_w`, `float_max_h_frac`.
-- Behavior: drag the header out → floats; drag to the panel's allowed edge and
+  `dock_region` (primary edge) + `alt_region` (optional 2nd allowed edge —
+  **Inspector = Right *or* Left**, §7; command bar=Bottom, rails=Left),
+  `rail_header` (rail-style vs chrome header — see below), size/min/max,
+  `resizable`, `flush_body` (panel paints its own padding), `float_w`,
+  `float_max_h_frac`.
+- Behavior: drag the header out → floats; drag to an allowed edge and
   **release** → docks (docking only on release, never mid-drag, so a panel never
-  grabs the wrong side). Undock lifts the float clear of the edge.
-- `header_band()` is the ONE chrome header shared by every bar (title + type
-  pill + × close, whole-band drag).
+  grabs the wrong side). Undock lifts the float clear of the edge. When docked
+  the host honors the STORED edge among the allowed set.
+- `header_band()` is the ONE chrome header shared by the Command palette/history
+  (title + × close, whole-band drag). `rail_header_band()` is the **rail-style**
+  header (`DockConfig.rail_header=true`, Inspector only): `#34414B` band, no
+  hairline (soft shadow onto the body), title in the menu-bar CATEGORY font,
+  right-end grip → right-click → single-row "Close", **no ×**.
 
 Full rationale/spec: [WORKSPACE_SYSTEM.md](WORKSPACE_SYSTEM.md).
 
