@@ -24118,20 +24118,46 @@ fn draw_cmd_glyph(
                 }
             }
         }
-        // §4.18/§5 Match properties — EXACT trace of match property.svg:
-        // bristle-head curves = CY, handle/cap/ferrule = grey. Auto-fit to ±11.
+        // §4.18/§5 Match properties — NEW artwork (match property brush.svg,
+        // 2026-07-12; REPLACES the old bristle brush). Composite: brush HEAD =
+        // CY (6 subpaths); handle/cap + ferrule + the two corner-bracket squares
+        // + the two arches (arrow shaft + top sweep) = grey STROKE; only the
+        // arrowhead is a genuine grey FILL triangle. Normalize to centre
+        // (303.5,421), fit whole composite to envelope ±11 (keeps it centred).
         GlyphKind::MatchProps => {
-            let cys = svg_subpaths("M269.1,428.7 c-3.3,4.8 -5.1,10.5 -5.1,16.4 c0,1.2 0.1,2.4 0.2,3.5 M285.8,421.9 c-1.1,-0.2 -2.2,-0.3 -3.2,-0.3 c-5.4,0 -10.4,2.7 -13.5,7.1 M271.2,443.5 c6.2,-2 11.5,-6 15.3,-11.3 M264.2,448.6 c1.2,0.1 2.4,0.2 3.5,0.2 c5.9,0 11.6,-1.8 16.4,-5.1 M284.2,443.7 c4.4,-3.1 7.1,-8.1 7.1,-13.5 c0,-1.1 -0.1,-2.2 -0.3,-3.2");
-            let greys = svg_subpaths("M285.7,421.9 l5,5.3 M285.7,421.9 l25.4,-29 M311.2,392.9 h19.2 M290.8,427.2 l39.6,-34.3 M289.3,417.9 l5.5,5.8");
-            let mut all: Vec<(f32,f32)> = Vec::new();
-            for sp in cys.iter().chain(greys.iter()) { all.extend_from_slice(sp); }
-            let (mut mnx, mut mny, mut mxx, mut mxy) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
-            for &(px,py) in &all { mnx=mnx.min(px); mny=mny.min(py); mxx=mxx.max(px); mxy=mxy.max(py); }
-            let s = 22.0 / (mxx-mnx).max(mxy-mny).max(1e-3);
-            let (bx, by) = ((mnx+mxx)*0.5, (mny+mxy)*0.5);
-            let mp = |px: f32, py: f32| v((px-bx)*s, (py-by)*s);
-            for sp in &greys { p.add(egui::Shape::line(sp.iter().map(|&(px,py)| mp(px,py)).collect(), gp)); }
-            for sp in &cys   { p.add(egui::Shape::line(sp.iter().map(|&(px,py)| mp(px,py)).collect(), cyp)); }
+            let head = svg_subpaths("M303.9,409.6 c-2.9,-3.2 -7.1,-5 -11.4,-5 c-6.7,0 -12.6,4.3 -14.7,10.6  M277.8,415.1 c-1,3 -1.5,6.2 -1.5,9.4 c0,0.4 0,0.8 0,1.2  M267.1,439.3 c5.5,-2 9.2,-7.2 9.2,-13 c0,-0.2 0,-0.4 0,-0.5  M305.7,431.4 c1.9,-2.9 2.9,-6.3 2.9,-9.8 c0,-4.5 -1.7,-8.8 -4.7,-12.1  M267.1,439.3 c4.6,3.1 10,4.8 15.5,4.8 c9.4,0 18.1,-4.8 23.1,-12.7  M285.9,436.6 c7.5,-1.3 13.6,-6.5 16,-13.7");
+            let handle = svg_subpaths("M339.7,366 c-16.3,10.1 -29.8,24 -39.4,40.5  M306,412.4 c16.6,-9.5 30.6,-23.1 40.8,-39.3  M347,372.6 c0.5,-0.8 0.7,-1.7 0.7,-2.6 c0,-2.8 -2.2,-5 -5,-5 c-0.9,0 -1.8,0.3 -2.6,0.7");
+            let shaft = svg_subpaths("M337,457.8 c4.2,-4.5 7.7,-9.7 10.2,-15.4 c2.5,-5.7 4,-11.8 4.5,-18.1 c0.4,-6.2 -0.2,-12.6 -1.9,-18.6 c-1.7,-6.1 -4.5,-11.8 -8.1,-17 c3.8,5 6.8,10.8 8.7,16.8 c1.9,6.1 2.8,12.5 2.6,18.9 c-0.2,6.4 -1.6,12.8 -4,18.7 c-2.4,6 -5.8,11.6 -10.1,16.4 L337,457.8 z  M322.1,373.2 c-7.4,-4 -15.7,-6.3 -24.2,-6.6 c-8.5,-0.3 -17.1,1.4 -24.8,5 c7.6,-3.9 16.2,-6 24.8,-6 c8.6,-0.1 17.3,1.9 25.1,5.8 L322.1,373.2 z");
+            let ferrule = [(304.9_f32,399.1_f32),(313.5,407.7)];
+            let sq_br = [(346.3_f32,462.0_f32),(346.3,478.6),(320.3,478.6),(320.3,450.9),(332.6,450.9)];
+            let sq_tl = [(282.8_f32,377.1_f32),(282.8,393.7),(256.8,393.7),(256.8,366.0),(269.1,366.0)];
+            let arrowhead = [(336.1_f32,461.1_f32),(349.5,458.2),(335.6,447.4)];
+            // Fit about the fixed centre (303.5,421): scale so the widest
+            // half-extent lands at ±11 (total envelope 22, as the other glyphs).
+            let (cx0, cy0) = (303.5_f32, 421.0_f32);
+            let mut half = 1e-3_f32;
+            {
+                let mut acc = |px: f32, py: f32| { half = half.max((px-cx0).abs()).max((py-cy0).abs()); };
+                for sp in head.iter().chain(handle.iter()).chain(shaft.iter()) { for &(px,py) in sp { acc(px,py); } }
+                for &(px,py) in ferrule.iter().chain(sq_br.iter()).chain(sq_tl.iter()).chain(arrowhead.iter()) { acc(px,py); }
+            }
+            let s = 11.0 / half;
+            let mp = |px: f32, py: f32| v((px-cx0)*s, (py-cy0)*s);
+            // The two arches (arrow shaft + top sweep) are STROKED, not filled:
+            // filling a thin crescent mis-triangulates into an oversized blob
+            // (⚠ §5). svg_subpaths already flattened the cubics, so tracing the
+            // outline as a thin grey line keeps them inside the envelope.
+            for sp in &shaft {
+                p.add(egui::Shape::line(sp.iter().map(|&(px,py)| mp(px,py)).collect(), gp));
+            }
+            // Only the arrowhead is a genuine filled grey triangle.
+            p.add(egui::Shape::convex_polygon(
+                arrowhead.iter().map(|&(px,py)| mp(px,py)).collect(), g, Stroke::NONE));
+            for sp in &handle { p.add(egui::Shape::line(sp.iter().map(|&(px,py)| mp(px,py)).collect(), gp)); }
+            seg(mp(ferrule[0].0,ferrule[0].1), mp(ferrule[1].0,ferrule[1].1), gp);
+            p.add(egui::Shape::line(sq_br.iter().map(|&(px,py)| mp(px,py)).collect(), gp));
+            p.add(egui::Shape::line(sq_tl.iter().map(|&(px,py)| mp(px,py)).collect(), gp));
+            for sp in &head { p.add(egui::Shape::line(sp.iter().map(|&(px,py)| mp(px,py)).collect(), cyp)); }
         }
         // §4.19 Change layer — 3 rhombus plates: top CY, middle grey, bottom dashed.
         GlyphKind::ChangeLayer => {
