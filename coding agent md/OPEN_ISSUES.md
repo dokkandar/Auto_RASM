@@ -4,7 +4,19 @@ A living list of bugs that are NOT fully fixed and jobs not finished. Updated as
 work progresses. Ask any time and I'll give you the current list.
 
 Branch: `windows-ui-session-2026-06-20`
-Last updated: 2026-07-01
+Last updated: 2026-07 (Modify rail complete)
+
+## 🔧 TOOL-LAYER FOLLOW-UP — Polar array geometry (command-line exception)
+- **Polar array is a UI-only stub — NOT complete.** The Modify rail's Array
+  method flyout (MODIFY_RAIL §2) offers **Rectangular + Polar** and remembers the
+  pick, but `dispatch_method("array", …)` currently runs the **base
+  (rectangular) `array` command for BOTH** methods. Picking **"Polar" does NOT
+  build a circular pattern yet** — the rail glyph/flyout just record the choice.
+  - **Done:** the whole UI (triangle → flyout → method persistence → dispatch).
+  - **Remaining (engine):** the actual polar-array CONSTRUCTION in the array
+    command/tool — count, center point, fill angle, rotate-items option. That's a
+    parser/`run_command`/tool-state change → falls under the command-line
+    exception, so **log it in `KERNEL_EDITS.md`** when built.
 
 ## ⏸ HELD — come back to fix (dock/panel polish, revisit together)
 - **Inspector dock resize won't stick.** When a dobject is selected, dragging

@@ -170,8 +170,11 @@ branch `windows-ui-session-2026-06-20`.
 > traces** of the owner SVGs via a small `svg_subpaths` parser (auto-fit). Cyan is
 > **rail-only** — a new `accent` param on `draw_cmd_glyph` greys the whole glyph in
 > the picker/menus/palette. **Fillet + Array** show the method triangle → flyout;
-> Array = **Rectangular + Polar** (Polar *geometry* is a separate tool-layer task —
-> both currently dispatch the base `array` command). Applied to BOTH rails:
+> Array = **Rectangular + Polar** — but the Polar *geometry* is a **UI-only stub**:
+> picking "Polar" records the method yet still dispatches the **base rectangular
+> array**, so it does NOT build a circular pattern yet. The construction is a
+> tool-layer follow-up (command-line exception → `KERNEL_EDITS.md`); tracked in
+> `OPEN_ISSUES.md`. Applied to BOTH rails:
 > **Close rail fully hides** (no stub; reopen from the View/Tools toggle),
 > hover-only band, **even 2-column split** (`ceil(n/2)` → 23 = 12/11). No
 > parser/run_command/tool edits.
