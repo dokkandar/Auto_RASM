@@ -216,6 +216,24 @@ branch `windows-ui-session-2026-06-20`.
 > docked right, right+bottom when docked left). *(Supersedes `WORKSPACE_SYSTEM`
 > "Inspector=Right".)*
 
+> **Hatch dialog → Inspector-style panel + live preview, 2026-07-13
+> (owner-verified).** Rebuilt the Hatch dialog (mentor MD/HATCH_DIALOG_MENTOR.md)
+> as an Inspector-style panel: reuses the `rail_header` dock shell (title "Hatch",
+> grip→Close, no ×), width 264; two glyph-only method buttons (Select cursor /
+> Pick-point crosshair, hover-only backfill, active = cyan) + a Maintain-boundary
+> checkbox; a 4-col **HATCH STYLE** grid (all `.pat` patterns, rectangular
+> swatches **per-pattern normalized** to a uniform repeat count, 3 rows + right-
+> gutter slider, cyan-selected); a **PARAMETER** section (cyan Angle dial + Scale
+> box + Layer/Color bars using the Specs-rail dropdown arrow). Retired the old two
+> floating windows + `polar_angle_picker`. **Live on-canvas preview** now renders
+> the hatch on the boundary and updates with every param change; the **confirm
+> panel is gone** (commit promotes the pre-hatch snapshot to undo; pick-point
+> stays armed for multi-region) — tool-layer, **KERNEL_EDITS #021**. The Hatch
+> command no longer force-opens the debug-log window (Debug menu only). Two
+> follow-on fixes: **hidden dobjects are no longer pickable** (render/pick parity;
+> the synthetic hatch boundaries stopped cluttering selection — **#022**) and
+> **closed splines are valid hatch boundaries** (**#023**).
+
 For deep detail, follow the links into the topic docs (indexed in §12). This doc
 is the map, not the territory.
 

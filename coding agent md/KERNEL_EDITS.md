@@ -14,6 +14,102 @@
 
 ---
 
+## Entry 023 — HATCH: closed splines are valid boundaries
+
+- **Date:** 2026-07-13
+- **Area:** `cad_app/src/app.rs` — new `spline_is_effectively_closed` helper;
+  `closed_dobject_polygon`, `resolve_hatch_loops`, `apply_hatch` boundary
+  decisions, the two pick-point containment scans
+  (`collect_closed_containing_scoped`, `find_smallest_containing_closed_scoped`),
+  the island-candidate scan (`collect_islands_inside_scoped`), and the live-
+  preview boundary check (`render_hatch_live_preview`).
+- **Symptom (owner):** selecting a **closed spline** and running Hatch did
+  nothing — no fill, no preview.
+- **Cause:** every hatch boundary path accepted only closed **Polyline / Circle /
+  Ellipse**; `Geom::Spline` fell through to "not a closed boundary", so it was
+  never turned into a loop.
+- **Change:** a spline counts as a closed boundary when it has ≥3 control points
+  and its first ≈ last control point (`< 1e-3`; the CAD "Close" appends the first
+  control point). Such splines are now tessellated via the kernel's
+  `Spline::tessellate(64)` into the loop polygon (with the duplicate closing
+  sample dropped) — the SAME polygon the renderer/PIP tests use, so fill, hover
+  preview, and containment all agree. Works for Select and Pick-point (incl.
+  spline islands).
+- **Risk:** low — additive geom arms mirroring the Polyline/Circle/Ellipse cases;
+  reuses existing tessellation + PIP. Build green.
+- **Status:** implemented, builds green, awaiting owner verification.
+
+---
+
+## Entry 022 — SELECTION: hidden dobjects are no longer pickable (render/pick parity)
+
+- **Date:** 2026-07-13
+- **Area:** `cad_app/src/app.rs` — `nearest_entity_under` (click hit-test: main
+  candidate loop + Hatch-fill fallback) and `add_window_selection` (window/crossing
+  candidate loop).
+- **Symptom (owner session dump):** clicking / window-selecting picked
+  **invisible** dobjects — specifically the **synthetic hatch-boundary polylines**
+  the trace path materialises with `style.visible = false`. A crossing window over
+  one hatched region selected 5 stacked such boundaries `[3,7,9,11,13]`; single
+  clicks landed on invisible dobjects the user couldn't see.
+- **Root cause:** the render loop skips `!style.visible`
+  (`if !e.style.visible || !layers.renders(...) { continue }`), but the SELECTION
+  hit-tests (`nearest_entity_under`, `add_window_selection`) did **not** — so
+  hidden dobjects were pickable though never drawn. A render/pick inconsistency.
+- **Change:** both selection paths now `continue` on `!style.visible` (individual
+  visibility only — layer on/off/frozen selection behaviour is unchanged). You can
+  no longer click- or window-select what isn't rendered.
+- **Related:** the *count* of these invisible boundaries was amplified by Entry
+  021 (pick-point stays armed → repeated clicks stack hatches, each trace hatch
+  leaving one synthetic boundary). The armed-vs-one-shot behaviour is a separate
+  design question raised with the owner; this entry only fixes selectability.
+- **Risk:** low–medium — narrow guard (individual `visible` flag) in the two pick
+  paths; matches the render rule exactly. Build green.
+- **Status:** implemented, builds green, awaiting owner verification.
+
+---
+
+## Entry 021 — HATCH: live on-canvas preview + no confirm panel (panel-driven)
+
+- **Date:** 2026-07-13
+- **Area:** `cad_app/src/app.rs` — `apply_hatch` tail, the async trace worker
+  `Success` tail (`poll_hatch_worker`), the `QueuedOp::Hatch` Enter arm, the
+  pick-point canvas-click handler, plus two new methods (`current_hatch_pattern`,
+  `render_hatch_live_preview`) and one overlay call in the canvas paint.
+- **Request (HATCH_DIALOG_MENTOR §5, owner made it REQUIRED):** the rebuilt
+  Hatch panel must show a **live preview on the boundary** that updates when ANY
+  parameter changes (pattern / scale / angle / colour); **click = apply, Esc =
+  cancel**; **remove the post-apply confirm-preview panel.**
+- **Changes:**
+  - **Live preview (`render_hatch_live_preview`)** — a non-mutating canvas
+    overlay drawn every frame while the Hatch panel is open, over the current
+    boundary: the **selection** (Select mode) or the smallest closed region under
+    the cursor + auto-islands (Pick-point mode, cheap path). It builds a throwaway
+    `Hatch` from the panel's live pattern/scale/angle/colour and reuses
+    `render_hatch_fill` — so the preview and the eventual commit can't disagree.
+  - **No confirm panel** — `apply_hatch` and the trace-worker `Success` branch no
+    longer set `hatch_confirm_open`; instead they **promote the pre-hatch
+    `hatch_preview_snap` onto `undo_stack`** (exactly what the old Confirm button
+    did) so a single Ctrl+Z reverts the fill. Pick-point **stays armed** across
+    clicks (removed the pause-on-apply), so each click hatches the next region.
+  - **Live params at commit** — Enter (Select) and each pick-point click set
+    `pending_hatch_pattern = current_hatch_pattern()` first, so mid-session
+    tweaks are honoured.
+- **Scope note / partial:** the pick-point **preview** covers the *cheap path*
+  (a click inside a closed dobject) — the async **trace path** (boundaries formed
+  by chained open primitives) is NOT previewed on hover, but it still hatches
+  correctly on click. Extending the hover preview to traced boundaries (extracting
+  a non-mutating resolver from the async worker) is a follow-up. Preview uses
+  full-doc `find_smallest_containing_closed_scoped(None)`; on very large docs a
+  viewport-scoped variant would be cheaper (follow-up).
+- **Risk:** medium — touches the shared hatch commit/undo path and the async
+  worker tail. Mitigated: undo now goes through the same snapshot the confirm
+  path promoted; the confirm panel code is simply never opened (left in place,
+  inert). Build green.
+- **Status:** implemented, builds green, awaiting owner verification.
+
+---
+
 ## Entry 020 — SPLINE: live-prompt Close / Undo sub-commands (like PLINE)
 
 - **Date:** 2026-07-09

@@ -938,6 +938,11 @@ fn current_hint(tool: Tool, arc_method: ArcMethod, n: usize) -> &'static str {
     }
 }
 
+/// Which boundary method the Hatch panel currently has armed
+/// (HATCH_DIALOG §2). Drives the cyan "active" state on the two glyph buttons.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum HatchMethod { Select, PickPoint }
+
 pub struct CadApp {
     doc:           Document,
     intersections: Vec<Vec2>,
@@ -1208,6 +1213,12 @@ pub struct CadApp {
     hatch_dialog_name:  String,     // catalog name when solid==false
     hatch_dialog_scale: f64,
     hatch_dialog_angle: f64,
+    /// HATCH_DIALOG (rebuilt as an Inspector-style panel): the armed boundary
+    /// method (§2), the Maintain-boundary flag (§2, default ON), and the panel's
+    /// dock state (Inspector shell — floats by default, dockable L/R).
+    hatch_method: HatchMethod,
+    hatch_maintain_boundary: bool,
+    hatch_dialog_dock_state: crate::dock::DockState,
     /// "Click inside a region to hatch it" mode — armed by the
     /// dialog's "Pick Point" button. Next pointer-mode click runs the
     /// smallest-containing-closed-dobject search, hatches it, and —
@@ -3014,6 +3025,10 @@ impl Default for CadApp {
             hatch_dialog_name:  "ANSI31".into(),
             hatch_dialog_scale: 1.0,
             hatch_dialog_angle: 0.0,
+            hatch_method: HatchMethod::Select,
+            hatch_maintain_boundary: true,
+            hatch_dialog_dock_state:
+                crate::dock::DockState::Floating(egui::pos2(720.0, 96.0)),
             hatch_pick_point_armed: false,
             hatch_pick_point_session: None,
             hatch_confirm_open: false,
@@ -5991,6 +6006,8 @@ impl CadApp {
                 self.pedit_start();
             }
             QueuedOp::Hatch => {
+                // Live params from the panel at commit time (§5).
+                self.pending_hatch_pattern = self.current_hatch_pattern();
                 self.apply_hatch();
             }
             QueuedOp::Array => {
@@ -6086,6 +6103,9 @@ impl CadApp {
                 }
                 Geom::Ellipse(e) => {
                     Some(tessellate_ellipse_loop(e, 64))
+                }
+                Geom::Spline(s) if spline_is_effectively_closed(s) => {
+                    Some(closed_dobject_polygon(&d.geom))
                 }
                 _ => None,
             };
@@ -6485,6 +6505,9 @@ impl CadApp {
                     let v = dvec.dot(e.v_hat()) / b;
                     u * u + v * v < 1.0
                 }
+                Geom::Spline(s) if spline_is_effectively_closed(s) => {
+                    point_in_polygon(world, closed_dobject_polygon(&d.geom))
+                }
                 _ => false,
             };
             if !contains { continue; }
@@ -6664,6 +6687,7 @@ impl CadApp {
             let is_candidate = match &d.geom {
                 Geom::Polyline(p) => polyline_is_effectively_closed(p),
                 Geom::Circle(_) | Geom::Ellipse(_) => true,
+                Geom::Spline(s) => spline_is_effectively_closed(s),
                 _ => false,
             };
             if !is_candidate { continue; }
@@ -6735,6 +6759,9 @@ impl CadApp {
                     let u = d.dot(e.u_hat()) / a;
                     let v = d.dot(e.v_hat()) / b;
                     u * u + v * v < 1.0
+                }
+                Geom::Spline(s) if spline_is_effectively_closed(s) => {
+                    point_in_polygon(world, closed_dobject_polygon(&d.geom))
                 }
                 _ => false,
             };
@@ -6847,6 +6874,66 @@ impl CadApp {
             prop, val, changed));
     }
 
+    /// The hatch pattern/scale/angle currently configured in the Hatch panel
+    /// (HATCH_DIALOG). Solid → `None` name. Read live for both the on-canvas
+    /// preview and the commit, so the two never disagree.
+    fn current_hatch_pattern(&self) -> (Option<String>, f64, f64) {
+        let name = if self.hatch_dialog_solid { None }
+                   else { Some(self.hatch_dialog_name.clone()) };
+        (name, self.hatch_dialog_scale, self.hatch_dialog_angle)
+    }
+
+    /// HATCH_DIALOG §5 — LIVE preview of the pending hatch, drawn on the canvas
+    /// over whatever boundary is currently resolvable (the selection in Select
+    /// mode, or the closed region under the cursor in Pick-point mode). Rebuilt
+    /// every frame from the panel state, so pattern / scale / angle / colour
+    /// changes update it instantly. Non-mutating overlay — it never commits.
+    fn render_hatch_live_preview(&self, painter: &egui::Painter, rect: egui::Rect) {
+        if !self.hatch_dialog_open { return; }
+        let mut handles: Vec<cad_kernel::Handle> = Vec::new();
+        if !self.selection.is_empty() {
+            // Select mode: the closed boundary dobjects currently selected.
+            for &idx in &self.selection {
+                if let Some(d) = self.doc.dobjects.get(idx) {
+                    let closed = matches!(&d.geom, Geom::Circle(_) | Geom::Ellipse(_))
+                        || matches!(&d.geom, Geom::Polyline(p)
+                            if polyline_is_effectively_closed(p))
+                        || matches!(&d.geom, Geom::Spline(s)
+                            if spline_is_effectively_closed(s));
+                    if closed { handles.push(d.handle); }
+                }
+            }
+        } else if self.hatch_pick_point_armed {
+            // Pick-point mode: the smallest closed region under the cursor
+            // (cheap path) + its auto-islands. Traced (multi-primitive)
+            // boundaries aren't previewed — they still hatch on click.
+            if let Some(cur) = painter.ctx().input(|i| i.pointer.hover_pos()) {
+                if rect.contains(cur) {
+                    let seed = self.s2w(cur, rect);
+                    if let Some(idx) = self.find_smallest_containing_closed_scoped(seed, None) {
+                        if let Some(d) = self.doc.dobjects.get(idx) { handles.push(d.handle); }
+                        for j in self.collect_islands_inside_scoped(idx, seed, None) {
+                            if let Some(d) = self.doc.dobjects.get(j) { handles.push(d.handle); }
+                        }
+                    }
+                }
+            }
+        }
+        if handles.is_empty() { return; }
+        let (name, scale, angle) = self.current_hatch_pattern();
+        let pattern = match name {
+            None    => cad_kernel::HatchPattern::Solid,
+            Some(n) => cad_kernel::HatchPattern::Pattern {
+                name: n.to_ascii_uppercase(), scale, angle_deg: angle },
+        };
+        let temp = cad_kernel::Hatch { boundary_handles: handles, pattern };
+        // Preview colour = the live draw colour, slightly translucent so it
+        // reads as a preview and tracks the panel's Color bar.
+        let base = self.resolve_color32(self.doc.current_color, self.doc.layers.active);
+        let col = egui::Color32::from_rgba_unmultiplied(base.r(), base.g(), base.b(), 165);
+        self.render_hatch_fill(painter, rect, &temp, col);
+    }
+
     fn apply_hatch(&mut self) {
         self.hatch_dbg(format!(
             "apply_hatch() entry — selection.len() = {}, idx = {:?}",
@@ -6879,6 +6966,9 @@ impl CadApp {
                 }
                 Geom::Circle(_) | Geom::Ellipse(_) => {
                     decisions.push((idx, kind, Some(d.handle), None));
+                }
+                Geom::Spline(s) if spline_is_effectively_closed(s) => {
+                    decisions.push((idx, kind, Some(d.handle), Some(s.control_points.len())));
                 }
                 _ => decisions.push((idx, kind, None, None)),
             }
@@ -6975,25 +7065,17 @@ impl CadApp {
                 } else { String::new() },
             ));
         }
-        // PAUSE any active pick-point session — otherwise the next
-        // canvas click would stack another hatch before the user gets
-        // to see/confirm the current one. The panel's "+ Pick Point"
-        // button re-arms the session for the next region.
-        if self.hatch_pick_point_armed {
-            self.hatch_pick_point_armed = false;
-            self.hatch_dbg(
-                "  pick-point session paused — confirm panel open".to_string());
+        // HATCH_DIALOG §5 — LIVE flow: no confirm panel. The fill is committed
+        // on the spot; promote the pre-hatch snapshot onto the undo stack so a
+        // single Ctrl+Z reverts it. Pick-point stays ARMED so the next canvas
+        // click hatches the next region (the panel drives params live).
+        if let Some(snap) = self.hatch_preview_snap.take() {
+            if self.undo_stack.len() >= UNDO_STACK_CAP { self.undo_stack.remove(0); }
+            self.undo_stack.push(snap);
+            self.redo_stack.clear();
         }
-        // Pop the confirmation panel so the user can decide next steps
-        // (Confirm / Discard / Change pattern/Scale / + Pick Point / + Dobject)
-        // without having to retype `hatch`. Prompt mirrors the panel.
-        self.hatch_confirm_open = true;
-        self.set_prompt(
-            "hatch preview ready — Confirm(c)/Discard(d)/Change(ch)/+Point(p)/+Dobject(D) — type in cmd OR click panel buttons".to_string());
-        // Auto-dump after each apply so the log captures bbox + line-
-        // count diagnostics for the new hatch without making the user
-        // press the button. Only logs when the debug window is open
-        // (no-op otherwise via hatch_dbg).
+        // Auto-dump after each apply so the (Debug-menu) log captures bbox +
+        // line-count diagnostics. No-op unless the debug window is open.
         self.dump_hatch_state();
     }
 
@@ -7222,18 +7304,23 @@ impl CadApp {
                     "  + hatch ({}): traced boundary, {} loop(s) materialised (async)",
                     pattern_label, n_loops));
                 self.dump_hatch_state();
-                // PAUSE any active pick-point session and open the confirm
-                // panel — otherwise consecutive clicks would stack hatches
-                // before the user gets to confirm or discard the first one.
-                // The panel's "+ Pick Point" button re-arms the session.
-                if self.hatch_pick_point_armed {
-                    self.hatch_pick_point_armed = false;
-                    self.hatch_dbg(
-                        "  pick-point session paused — confirm panel open".to_string());
+                // HATCH_DIALOG §5 — LIVE flow: no confirm panel. Commit the
+                // traced fill and promote the pre-hatch snapshot to the undo
+                // stack; pick-point stays ARMED for the next region.
+                if let Some(snap) = self.hatch_preview_snap.take() {
+                    if self.undo_stack.len() >= UNDO_STACK_CAP { self.undo_stack.remove(0); }
+                    self.undo_stack.push(snap);
+                    self.redo_stack.clear();
                 }
-                self.hatch_confirm_open = true;
-                self.set_prompt(
-                    "hatch preview ready — Confirm(c)/Discard(d)/Change(ch)/+Point(p)/+Dobject(D) — type in cmd OR click panel buttons".to_string());
+                if self.hatch_pick_point_armed {
+                    let style = self.current_hatch_pattern().0
+                        .unwrap_or_else(|| "SOLID".to_string());
+                    self.set_prompt(format!(
+                        "hatch ({}): click another region OR Enter to finish  [Esc=cancel]",
+                        style));
+                } else {
+                    self.clear_prompt();
+                }
             }
             HatchWorkerResult::Failure { reason, log_lines } => {
                 for line in log_lines { self.hatch_dbg(line); }
@@ -7642,6 +7729,13 @@ impl CadApp {
         let mut changed = 0usize;
         for i in &cands {
             let i = *i;
+            // Match the render loop: an individually-hidden dobject (e.g. a
+            // synthetic hatch-boundary polyline) is invisible, so it must not be
+            // window-selectable either.
+            if !self.doc.dobjects[i].style.visible {
+                if verdicts.len() < 20 { verdicts.push(format!("#{}: hidden → skip", i)); }
+                continue;
+            }
             // BlockRefs resolve their real extent through the block table
             // (the kernel bbox is just the insertion point).
             let (emin, emax) = match &self.doc.dobjects[i].geom {
@@ -8403,267 +8497,112 @@ impl CadApp {
         let _ = (id, ctx, resp);
     }
 
+    /// HATCH_DIALOG — the hatch attributes as an **Inspector-style panel**
+    /// (mentor MD/HATCH_DIALOG_MENTOR.md). Reuses the Inspector dock shell +
+    /// rail-style header (`rail_header`). Sections: two method glyph buttons
+    /// (§2), a Maintain-boundary checkbox (§2), the HATCH STYLE grid (§3), and
+    /// the 2-column PARAMETER section (§4). NO preview box — the hatch previews
+    /// live on the canvas boundary; a canvas click confirms, Esc cancels (§5).
+    /// (Replaces the old two floating windows — attributes + pattern library.)
     fn render_hatch_dialog(&mut self, ctx: &egui::Context) {
         if !self.hatch_dialog_open { return; }
+        let cfg = crate::dock::DockConfig {
+            id: "hatch", title: "Hatch", badge: None,
+            // Inspector-style: floats by default, dockable Right or Left (§1/§7).
+            dock_region: crate::dock::DockRegion::Right,
+            alt_region: Some(crate::dock::DockRegion::Left),
+            rail_header: true,                       // §1 rail-style header
+            size: 264.0, min: 264.0, max: 340.0,     // §1 width 264
+            resizable: false, flush_body: true, float_w: 264.0, float_max_h_frac: 0.9,
+        };
+        let mut state = self.hatch_dialog_dock_state;
         let mut open = true;
-        let mut clicked_dobjects   = false;
-        let mut clicked_pick_point = false;
-        // ============ COMBINED FLOATING WINDOW ============
-        // Single floating window with a 3-row horizontal thumbnail
-        // strip at the TOP and Preview + Hatch Parameters BELOW.
-        // No anchor, no fixed pos — fully draggable. Initial position
-        // centred. Thumbnails fill column-by-column (top→bottom, then
-        // next column) so adding new patterns just appends more columns
-        // to the right; the strip scrolls horizontally if it overflows
-        // the visible area.
-        let screen = ctx.screen_rect();
-        let win_w = 1100.0_f32;
-        let win_h = 620.0_f32;
-        let default_pos = egui::pos2(
-            screen.center().x - win_w * 0.5,
-            screen.center().y - win_h * 0.5);
-        let accent = egui::Color32::from_rgb(255, 80, 80);
-        let thumb_w   = 112.0_f32;
-        let thumb_h   = 64.0_f32;
-        let cell_w    = thumb_w + 6.0;
-        let cell_h    = thumb_h + 22.0;
-        let rows      = 3_usize;
-        egui::Window::new("Choose Hatch Attributes")
-            .id(egui::Id::new("hatch_dialog"))
-            .open(&mut open)
-            .default_size(egui::vec2(win_w, win_h))
-            .default_pos(default_pos)
-            .resizable(false)
-            .collapsible(true)
-            .show(ctx, |ui| {
-                // ============ TOP: 3-row thumbnail strip ============
-                ui.horizontal(|ui| {
-                    ui.heading("Pattern");
-                    ui.add_space(12.0);
-                    ui.checkbox(&mut self.hatch_dialog_solid, "Solid Fill");
-                });
-                ui.add_space(4.0);
-                ui.add_enabled_ui(!self.hatch_dialog_solid, |ui| {
-                    egui::ScrollArea::horizontal()
-                        .id_salt("hatch_thumb_scroll")
-                        .max_width(win_w - 32.0)
-                        .auto_shrink([false, true])
-                        .show(ui, |ui| {
-                            let names: Vec<&str> =
-                                cad_kernel::patterns::PATTERN_NAMES
-                                    .iter()
-                                    .copied()
-                                    .filter(|n| *n != "SOLID")
-                                    .collect();
-                            let n_cols = names.len().div_ceil(rows).max(1);
-                            let total_w =
-                                (n_cols as f32) * cell_w + 4.0;
-                            let total_h = (rows as f32) * cell_h + 4.0;
-                            let (alloc_rect, _) =
-                                ui.allocate_exact_size(
-                                    egui::vec2(total_w, total_h),
-                                    egui::Sense::hover());
-                            let origin = alloc_rect.left_top();
-                            // Column-major fill: ANSI31, ANSI32, ANSI33
-                            // go down COL 0; ANSI37, CROSS, NET down COL 1
-                            // — keeps related patterns vertically grouped.
-                            for (i, name) in names.iter().enumerate() {
-                                let col = i / rows;
-                                let row = i % rows;
-                                let cell_origin = origin
-                                    + egui::vec2(
-                                        col as f32 * cell_w,
-                                        row as f32 * cell_h);
-                                let thumb_rect = egui::Rect::from_min_size(
-                                    cell_origin,
-                                    egui::vec2(thumb_w, thumb_h));
-                                let label_pos = egui::pos2(
-                                    cell_origin.x + thumb_w * 0.5,
-                                    cell_origin.y + thumb_h + 11.0);
-                                let resp = ui.interact(
-                                    thumb_rect,
-                                    egui::Id::new(("hatch_thumb", i)),
-                                    egui::Sense::click());
-                                let selected =
-                                    self.hatch_dialog_name == *name;
-                                let bg = if selected {
-                                    egui::Color32::from_rgb(30, 60, 110)
-                                } else {
-                                    egui::Color32::from_rgb(18, 22, 28)
-                                };
-                                let border = if selected {
-                                    egui::Color32::from_rgb(120, 180, 255)
-                                } else if resp.hovered() {
-                                    egui::Color32::from_rgb(150, 160, 175)
-                                } else {
-                                    egui::Color32::from_rgb(70, 80, 95)
-                                };
-                                let bw = if selected { 2.0 } else { 1.0 };
-                                let p = ui.painter();
-                                p.rect_filled(thumb_rect, 3.0, bg);
-                                p.rect_stroke(thumb_rect, 3.0,
-                                    egui::Stroke::new(bw, border));
-                                let pad = 6.0_f32;
-                                let inner = egui::Rect::from_min_max(
-                                    thumb_rect.left_top()
-                                        + egui::vec2(pad, pad),
-                                    thumb_rect.right_bottom()
-                                        - egui::vec2(pad, pad));
-                                paint_pattern_preview(
-                                    p, inner, name, 1.0, 0.0,
-                                    accent, 3.2, 1.4);
-                                let label_col = if selected {
-                                    egui::Color32::from_rgb(180, 210, 255)
-                                } else {
-                                    egui::Color32::from_rgb(200, 210, 220)
-                                };
-                                p.text(label_pos,
-                                    egui::Align2::CENTER_CENTER,
-                                    *name,
-                                    crate::theme::typ::body(),
-                                    label_col);
-                                if resp.clicked() {
-                                    self.hatch_dialog_name =
-                                        (*name).to_string();
-                                }
-                            }
-                        });
-                });
-                ui.add_space(6.0);
-                ui.separator();
-                ui.add_space(6.0);
-                // ============ BOTTOM: preview LEFT, parameters RIGHT ============
-                ui.horizontal(|ui| {
-                    // ----- Preview -----
-                    ui.vertical(|ui| {
-                        ui.heading("Preview");
-                        let (rect, _resp) = ui.allocate_exact_size(
-                            egui::vec2(260.0, 260.0), egui::Sense::hover());
-                        let p = ui.painter_at(rect);
-                        p.rect_filled(rect, 0.0,
-                            egui::Color32::from_rgb(18, 22, 28));
-                        p.rect_stroke(rect, 0.0,
-                            egui::Stroke::new(1.0,
-                                egui::Color32::from_rgb(70, 80, 95)));
-                        let pad = 18.0_f32;
-                        let bound = egui::Rect::from_min_max(
-                            rect.left_top()  + egui::vec2(pad, pad),
-                            rect.right_bottom() - egui::vec2(pad, pad));
-                        if self.hatch_dialog_solid {
-                            p.rect_filled(bound, 0.0, accent);
-                        } else {
-                            paint_pattern_preview(
-                                &p, bound,
-                                &self.hatch_dialog_name,
-                                self.hatch_dialog_scale.max(0.05),
-                                self.hatch_dialog_angle.to_radians(),
-                                accent, 10.0, 1.0);
-                        }
-                        let c = rect.center();
-                        let mk = egui::Stroke::new(1.0,
-                            egui::Color32::from_rgb(80, 90, 105));
-                        p.line_segment([egui::pos2(c.x - 8.0, c.y),
-                                        egui::pos2(c.x + 8.0, c.y)], mk);
-                        p.line_segment([egui::pos2(c.x, c.y - 8.0),
-                                        egui::pos2(c.x, c.y + 8.0)], mk);
-                    });
-                    ui.separator();
-                    // ----- Hatch Parameters (RIGHT side of bottom row) -----
-                    ui.vertical(|ui| {
-                        ui.heading("Hatch Parameters");
-                        ui.add_space(8.0);
-                        ui.horizontal(|ui| {
-                            ui.label("Scale:");
-                            ui.add_space(4.0);
-                            ui.spacing_mut().slider_width = 160.0;
-                            ui.add(egui::Slider::new(
-                                    &mut self.hatch_dialog_scale, 0.05..=20.0)
-                                .logarithmic(true)
-                                .show_value(false));
-                            ui.add_space(4.0);
-                            ui.add(egui::DragValue::new(
-                                    &mut self.hatch_dialog_scale)
-                                .speed(0.01)
-                                .range(0.05..=100.0)
-                                .min_decimals(3)
-                                .max_decimals(3));
-                        });
-                        ui.add_space(10.0);
-                        ui.horizontal(|ui| {
-                            ui.vertical(|ui| {
-                                ui.label("Angle:");
-                                ui.add_space(80.0);
-                            });
-                            polar_angle_picker(ui,
-                                &mut self.hatch_dialog_angle, 120.0);
-                            ui.add_space(10.0);
-                            ui.vertical(|ui| {
-                                ui.add_space(54.0);
-                                ui.add(egui::DragValue::new(
-                                        &mut self.hatch_dialog_angle)
-                                    .speed(1.0)
-                                    .range(-360.0..=360.0)
-                                    .suffix("°"));
-                            });
-                        });
-                    });
-                });
-                ui.add_space(8.0);
-                ui.separator();
-                ui.horizontal(|ui| {
-                    ui.with_layout(
-                        egui::Layout::right_to_left(egui::Align::Center),
-                        |ui|
-                    {
-                        if ui.button("Cancel")
-                            .on_hover_text("Discard these choices and close the dialog")
-                            .clicked()
-                        {
-                            self.hatch_dialog_open = false;
-                            self.hatch_dialog_edit_mode = false;
-                            self.hatch_dbg("dialog cancelled".to_string());
-                            self.clear_prompt();
-                        }
-                        if ui.button("OK")
-                            .on_hover_text("Save these attributes; pick boundary via Select Objects or Pick Point next")
-                            .clicked() { clicked_dobjects = true; }
-                        ui.separator();
-                        if ui.button("◉ Pick Point")
-                            .on_hover_text("Click inside a closed region — the app finds the smallest containing closed dobject and hatches it")
-                            .clicked() { clicked_pick_point = true; }
-                        if ui.button("☐ Select Objects")
-                            .on_hover_text("Select boundary dobjects (closed polylines / circles / ellipses), Enter to fill")
-                            .clicked() { clicked_dobjects = true; }
-                    });
-                });
-            });
-        // X close button → dismiss (no commit, no follow-up state).
+        crate::dock::HOST.show(ctx, &cfg, &mut state, &mut open, |ui, _cap| {
+            // flush_body → paint our own 16px side padding (§1/§6).
+            egui::Frame::none()
+                .inner_margin(egui::Margin { left: 16.0, right: 16.0, top: 12.0, bottom: 14.0 })
+                .show(ui, |ui| { self.hatch_panel_body(ui); });
+        });
+        self.hatch_dialog_dock_state = state;
+        // Grip → "Close" (or float close-box) — close the panel and cancel any
+        // armed boundary pick. The hatch itself confirms on the canvas (§5).
         if !open {
             self.hatch_dialog_open = false;
-            self.hatch_dbg("dialog dismissed via X close".to_string());
+            self.hatch_dialog_edit_mode = false;
+            self.hatch_pick_point_armed = false;
+            self.hatch_pick_point_session = None;
             self.clear_prompt();
-            return;
         }
-        if clicked_dobjects || clicked_pick_point {
-            self.hatch_dialog_open = false;
-            let pattern = if self.hatch_dialog_solid {
-                None
-            } else {
-                Some(self.hatch_dialog_name.clone())
-            };
-            self.pending_hatch_pattern = (
-                pattern.clone(),
-                self.hatch_dialog_scale,
-                self.hatch_dialog_angle,
-            );
-            let style = pattern.as_deref().unwrap_or("SOLID").to_string();
-            self.hatch_dbg(format!(
-                "dialog committed: pattern={}, scale={:.3}, angle={:.2}",
-                style, self.hatch_dialog_scale, self.hatch_dialog_angle));
-            if clicked_dobjects {
-                self.hatch_dbg(format!(
-                    "  Dobject/s button — selection.len() = {}",
-                    self.selection.len()));
+    }
+
+    /// The Hatch panel's body (HATCH_DIALOG §2–§4). Method glyphs, Maintain-
+    /// boundary, style grid, and the parameter section, in the Inspector's
+    /// visual language.
+    fn hatch_panel_body(&mut self, ui: &mut egui::Ui) {
+        use crate::theme::color as tc;
+        let cyan = tc::ACCENT;
+        let grey = tc::TEXT_MUTED;
+        let cw = ui.available_width();
+
+        // ── §2 method row — two glyph-only buttons, name BENEATH, hover-only
+        //    backfill (~18–20), active method = cyan glyph + cyan name ───────
+        let btn_w = cw * 0.5;
+        let method = self.hatch_method;
+        let mut arm: Option<HatchMethod> = None;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            for (m, name) in [(HatchMethod::Select, "Select"),
+                              (HatchMethod::PickPoint, "Pick point")] {
+                let (rect, resp) = ui.allocate_exact_size(
+                    egui::vec2(btn_w, 46.0), egui::Sense::click());
+                let active = method == m;
+                let col = if active { cyan } else { grey };
+                let p = ui.painter_at(rect);
+                let gc = egui::pos2(rect.center().x, rect.top() + 15.0);
+                if resp.hovered() {          // §2 background ONLY on hover (~18)
+                    p.rect_filled(egui::Rect::from_center_size(gc, egui::vec2(20.0, 20.0)),
+                        4.0, tc::SURFACE_3);
+                }
+                match m {
+                    HatchMethod::Select    => hatch_select_glyph(&p, gc, col),
+                    HatchMethod::PickPoint => hatch_pick_glyph(&p, gc, col),
+                }
+                p.text(egui::pos2(rect.center().x, rect.top() + 34.0),
+                    egui::Align2::CENTER_CENTER, name, crate::theme::typ::caption(), col);
+                if resp.clicked() { arm = Some(m); }
+            }
+        });
+        if let Some(m) = arm { self.arm_hatch_method(m); }
+
+        ui.add_space(6.0);
+        // ── §2 Maintain boundary — own row, default ON ─────────────────────
+        hatch_checkbox_row(ui, &mut self.hatch_maintain_boundary, "Maintain boundary");
+
+        ui.add_space(12.0);
+        // ── §3 HATCH STYLE ─────────────────────────────────────────────────
+        hatch_section_header(ui, "HATCH STYLE");
+        ui.add_space(6.0);
+        self.hatch_style_grid(ui);
+
+        ui.add_space(12.0);
+        // ── §4 PARAMETER ──────────────────────────────────────────────────
+        hatch_section_header(ui, "PARAMETER");
+        ui.add_space(8.0);
+        self.hatch_parameter_section(ui);
+    }
+
+    /// Arm the chosen boundary method (§2/§5): remember it (cyan state), stash
+    /// the current pattern/scale/angle, and start the matching canvas flow —
+    /// Select → boundary-dobject selection; Pick point → interior-click mode.
+    fn arm_hatch_method(&mut self, m: HatchMethod) {
+        self.hatch_method = m;
+        let pattern = if self.hatch_dialog_solid { None }
+                      else { Some(self.hatch_dialog_name.clone()) };
+        self.pending_hatch_pattern =
+            (pattern.clone(), self.hatch_dialog_scale, self.hatch_dialog_angle);
+        let style = pattern.as_deref().unwrap_or("SOLID").to_string();
+        match m {
+            HatchMethod::Select => {
                 if self.selection.is_empty() {
                     self.begin_selection(SelectMode::ForSelect);
                     self.queued_op = QueuedOp::Hatch;
@@ -8673,18 +8612,11 @@ impl CadApp {
                 } else {
                     self.apply_hatch();
                 }
-            } else {
+            }
+            HatchMethod::PickPoint => {
                 self.hatch_pick_point_armed = true;
-                // Remember the pattern for the whole pick-point session
-                // so successive clicks all use it (apply_hatch consumes
-                // pending_hatch_pattern; we re-fill it after each click).
-                self.hatch_pick_point_session = Some((
-                    pattern.clone(),
-                    self.hatch_dialog_scale,
-                    self.hatch_dialog_angle,
-                ));
-                self.hatch_dbg(
-                    "  Pick Point button — armed canvas click (persistent until Enter)".to_string());
+                self.hatch_pick_point_session =
+                    Some((pattern, self.hatch_dialog_scale, self.hatch_dialog_angle));
                 self.set_prompt(format!(
                     "hatch ({}): click inside closed region(s); Enter to finish  [Esc=cancel]",
                     style));
@@ -8692,135 +8624,119 @@ impl CadApp {
         }
     }
 
-    /// Hatch Pattern Library — a SEPARATE floating window that opens
-    /// alongside the attributes dialog. Holds just the thumbnail grid:
-    /// 3 columns wide, scrollable vertically, room for a 3 × 9 layout
-    /// (27 patterns) and beyond. Clicking a thumbnail sets
-    /// `hatch_dialog_name` so the attributes dialog's preview reflects
-    /// the choice instantly.
-    ///
-    /// Kept separate from the attributes dialog because nested egui
-    /// layouts (ScrollArea inside vertical inside horizontal) had
-    /// recurring sizing-pass bugs that hid rows beyond the first one.
-    /// A standalone window owns its own root layout pass and renders
-    /// every thumbnail deterministically.
-    fn render_hatch_pattern_library(&mut self, ctx: &egui::Context) {
-        if !self.hatch_dialog_open { return; }
-        let accent = egui::Color32::from_rgb(255, 80, 80);
-        let thumb_w   = 112.0_f32;
-        let thumb_h   = 64.0_f32;
-        let cell_w    = thumb_w + 6.0;
-        let cell_h    = thumb_h + 22.0;
-        let cols      = 3_usize;
-        let win_w     = (cell_w * cols as f32) + 24.0;          // 360
-        let win_h     = 600.0_f32;                              // ~6 rows visible
-        // Position the library to the LEFT of the centred attributes
-        // dialog. The attributes dialog is 440 wide, anchored centre;
-        // its left edge is at (screen_w - 440)/2. Place the library
-        // immediately left of that with a small gap.
-        let screen = ctx.screen_rect();
-        let attr_left = (screen.width() - 440.0) * 0.5 + screen.left();
-        let lib_pos = egui::pos2(attr_left - win_w - 12.0, screen.top() + 80.0);
-        let mut open = true;
-        egui::Window::new("Hatch Pattern Library")
-            .id(egui::Id::new("hatch_pattern_library"))
-            .open(&mut open)
-            .default_size(egui::vec2(win_w, win_h))
-            .resizable(false)
-            .collapsible(true)
-            // Float freely — user can drag anywhere. `default_pos` only
-            // applies the FIRST time the window appears; after that
-            // egui remembers the user's chosen position.
-            .default_pos(lib_pos)
-            .show(ctx, |ui| {
-                ui.label(egui::RichText::new(
-                    "Click a thumbnail to choose the pattern")
-                    .small()
-                    .weak());
-                ui.add_space(4.0);
-                egui::ScrollArea::vertical()
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        // Manual grid: compute the absolute screen
-                        // position for every cell using `ui.cursor()`
-                        // + advance manually. This bypasses egui's
-                        // wrap/grid sizing entirely.
-                        let names: Vec<&str> = cad_kernel::patterns::PATTERN_NAMES
-                            .iter()
-                            .copied()
-                            .filter(|n| *n != "SOLID")
-                            .collect();
-                        let n_rows = (names.len() + cols - 1) / cols;
-                        let total_h = (n_rows as f32) * cell_h + 4.0;
-                        let (alloc_rect, _) = ui.allocate_exact_size(
-                            egui::vec2(cell_w * cols as f32, total_h),
-                            egui::Sense::hover());
-                        let origin = alloc_rect.left_top();
-                        for (i, name) in names.iter().enumerate() {
-                            let col = i % cols;
-                            let row = i / cols;
-                            let cell_origin = origin
-                                + egui::vec2(col as f32 * cell_w,
-                                             row as f32 * cell_h);
-                            let thumb_rect = egui::Rect::from_min_size(
-                                cell_origin, egui::vec2(thumb_w, thumb_h));
-                            let label_pos = egui::pos2(
-                                cell_origin.x + thumb_w * 0.5,
-                                cell_origin.y + thumb_h + 11.0);
-                            let resp = ui.interact(
-                                thumb_rect,
-                                egui::Id::new(("hatch_thumb", i)),
-                                egui::Sense::click());
-                            let selected = self.hatch_dialog_name == *name;
-                            let bg = if selected {
-                                egui::Color32::from_rgb(30, 60, 110)
-                            } else {
-                                egui::Color32::from_rgb(18, 22, 28)
-                            };
-                            let border = if selected {
-                                egui::Color32::from_rgb(120, 180, 255)
-                            } else if resp.hovered() {
-                                egui::Color32::from_rgb(150, 160, 175)
-                            } else {
-                                egui::Color32::from_rgb(70, 80, 95)
-                            };
-                            let bw = if selected { 2.0 } else { 1.0 };
-                            let p = ui.painter();
-                            p.rect_filled(thumb_rect, 3.0, bg);
-                            p.rect_stroke(thumb_rect, 3.0,
-                                egui::Stroke::new(bw, border));
-                            let pad = 6.0_f32;
-                            let inner = egui::Rect::from_min_max(
-                                thumb_rect.left_top()
-                                    + egui::vec2(pad, pad),
-                                thumb_rect.right_bottom()
-                                    - egui::vec2(pad, pad));
-                            paint_pattern_preview(
-                                p, inner, name, 1.0, 0.0,
-                                accent, 3.2, 1.4);
-                            let label_col = if selected {
-                                egui::Color32::from_rgb(180, 210, 255)
-                            } else {
-                                egui::Color32::from_rgb(200, 210, 220)
-                            };
-                            p.text(label_pos,
-                                egui::Align2::CENTER_CENTER,
-                                *name,
-                                crate::theme::typ::body(),
-                                label_col);
-                            if resp.clicked() {
-                                self.hatch_dialog_name = (*name).to_string();
+    /// §3 HATCH STYLE grid — every `.pat` pattern (plus SOLID) as RECTANGULAR
+    /// swatches, 4 columns, 3 rows visible with a right-edge scrollbar. Selected
+    /// = 2px cyan border; names beneath at Inspector text size.
+    fn hatch_style_grid(&mut self, ui: &mut egui::Ui) {
+        use crate::theme::color as tc;
+        let names: Vec<&str> = cad_kernel::patterns::PATTERN_NAMES.iter().copied().collect();
+        let cols = 4usize;
+        let col_gap = 6.0f32;
+        let name_h = 14.0f32;
+        let sw_h = 36.0f32;                 // §3 rectangular (~48×36)
+        let cell_h = sw_h + name_h + 6.0;   // swatch + name + gap
+        egui::ScrollArea::vertical()
+            .id_salt("hatch_style_grid")
+            .max_height(cell_h * 3.0)       // §3 max 3 rows visible
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                // §3 fix: reserve a right gutter so the (floating) scrollbar
+                // never overlaps the last swatch column — the grid ends first.
+                let avail = (ui.available_width() - 12.0).max(8.0);
+                let sw_w = ((avail - col_gap * (cols as f32 - 1.0)) / cols as f32).max(8.0);
+                let rows = names.len().div_ceil(cols);
+                let (alloc, _) = ui.allocate_exact_size(
+                    egui::vec2(avail, rows as f32 * cell_h), egui::Sense::hover());
+                let origin = alloc.left_top();
+                for (i, name) in names.iter().enumerate() {
+                    let col = i % cols; let row = i / cols;
+                    let cell = origin + egui::vec2(
+                        col as f32 * (sw_w + col_gap), row as f32 * cell_h);
+                    let sw_rect = egui::Rect::from_min_size(cell, egui::vec2(sw_w, sw_h));
+                    let resp = ui.interact(sw_rect,
+                        egui::Id::new(("hatch_sw", i)), egui::Sense::click());
+                    let is_solid = *name == "SOLID";
+                    let selected = if is_solid { self.hatch_dialog_solid }
+                        else { !self.hatch_dialog_solid && self.hatch_dialog_name == *name };
+                    let p = ui.painter();
+                    p.rect_filled(sw_rect, 2.0, tc::SURFACE_0);
+                    let inner = sw_rect.shrink(5.0);
+                    if is_solid {
+                        p.rect_filled(inner, 0.0, tc::TEXT_SECONDARY);
+                    } else {
+                        // §3 fix: normalize each swatch to ~the same repeat count
+                        // (a thumbnail of the pattern, not its drawing-scale
+                        // density) so the grid reads as one uniform family.
+                        paint_pattern_preview(p, inner, name, 1.0, 0.0,
+                            tc::TEXT_SECONDARY, hatch_swatch_ppu(name, inner), 1.2);
+                    }
+                    let (bw, bc) = if selected { (2.0, tc::ACCENT) } else { (1.0, tc::BORDER) };
+                    p.rect_stroke(sw_rect, 2.0, egui::Stroke::new(bw, bc));
+                    let name_col = if selected { tc::ACCENT } else { tc::TEXT_MUTED };
+                    p.text(egui::pos2(sw_rect.center().x, sw_rect.bottom() + name_h * 0.5 + 1.0),
+                        egui::Align2::CENTER_CENTER, *name,
+                        crate::theme::typ::caption(), name_col);
+                    if resp.clicked() {
+                        if is_solid { self.hatch_dialog_solid = true; }
+                        else { self.hatch_dialog_solid = false;
+                               self.hatch_dialog_name = (*name).to_string(); }
+                    }
+                }
+            });
+    }
+
+    /// §4 PARAMETER — 2 columns. Col 1: cyan angle DIAL. Col 2 (8px gaps):
+    /// Scale value box, then a Layer bar and a Color bar (no labels, category-
+    /// style dropdown arrow). Layer + Color are editable here.
+    fn hatch_parameter_section(&mut self, ui: &mut egui::Ui) {
+        use crate::theme::color as tc;
+        let active = self.doc.layers.active;
+        let lname = self.doc.layers.get(active)
+            .map(|l| l.name.clone()).unwrap_or_else(|| "0".into());
+        let lcolor = self.resolve_color32(Color::ByLayer, active);
+        let ccolor = self.resolve_color32(self.doc.current_color, active);
+        let clabel = match self.doc.current_color {
+            Color::ByLayer => "By Layer".to_string(),
+            Color::ByBlock => "By Block".to_string(),
+            Color::Aci(i)  => format!("ACI {}", i),
+            c @ Color::TrueColorRef(_) => { let cc = self.resolve_color32(c, active);
+                format!("#{:02X}{:02X}{:02X}", cc.r(), cc.g(), cc.b()) }
+        };
+        let layer_list: Vec<(u32, String)> = self.doc.layers.layers.iter().enumerate()
+            .map(|(i, l)| (i as u32, l.name.clone())).collect();
+        let mut set_active: Option<u32> = None;
+        let mut open_color = false;
+        ui.horizontal_top(|ui| {
+            // col 1 — angle dial
+            hatch_angle_dial(ui, &mut self.hatch_dialog_angle, 96.0);
+            ui.add_space(8.0);
+            // col 2 — scale / layer / color, 8px vertical gaps (§4)
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 8.0;
+                ui.label(egui::RichText::new("Scale")
+                    .font(crate::theme::typ::caption()).color(tc::TEXT_MUTED));
+                ui.add(egui::DragValue::new(&mut self.hatch_dialog_scale)
+                    .speed(0.01).range(0.05..=100.0).max_decimals(2));
+                // Layer bar (no label) — click → layer popup.
+                let lr = hatch_spec_bar(ui, lcolor, &lname);
+                let lid = egui::Id::new("hatch_layer_popup");
+                if lr.clicked() { ui.memory_mut(|m| m.toggle_popup(lid)); }
+                egui::popup_below_widget(ui, lid, &lr,
+                    egui::PopupCloseBehavior::CloseOnClick, |ui| {
+                        ui.set_min_width(150.0);
+                        for (lid, nm) in &layer_list {
+                            if ui.selectable_label(*lid == active, nm).clicked() {
+                                set_active = Some(*lid);
                             }
                         }
                     });
+                // Color bar (no label) — click → ACI wheel on current color.
+                let crr = hatch_spec_bar(ui, ccolor, &clabel);
+                if crr.clicked() { open_color = true; }
             });
-        if !open {
-            // Closing the library also closes the attributes dialog
-            // — they're a pair.
-            self.hatch_dialog_open  = false;
-            self.hatch_dialog_edit_mode = false;
-            self.clear_prompt();
-        }
+        });
+        if let Some(id) = set_active { self.doc.layers.active = id; }
+        if open_color { self.aci_pick_request = Some(AciPickRequest::CurrentColor); }
     }
 
     /// Post-apply confirmation panel. Opens after every successful
@@ -17764,7 +17680,9 @@ impl CadApp {
     /// `trim_dbg_session_start`. Does NOT clear the prior log — the
     /// user can hit 🗑 Clear themselves if they want a fresh slate.
     fn hatch_dbg_session_start(&mut self) {
-        self.hatch_debug_open = true;
+        // HATCH_DIALOG §7: do NOT auto-open the debug-log window — running Hatch
+        // must open ONLY the Hatch panel. The log lives behind the Debug menu
+        // ("Hatch Debug Log"); this only stamps a marker when it's already open.
         self.hatch_dbg(format!(
             "=== HATCH session START ===  doc.dobjects.len() = {}, selection.len() = {}",
             self.doc.dobjects.len(), self.selection.len()));
@@ -19871,6 +19789,11 @@ impl CadApp {
         };
         let mut best: Option<(usize, f64)> = None;
         for i in &cands {
+            // Selection must match what's rendered: an individually-hidden
+            // dobject (`style.visible == false`, e.g. a synthetic hatch-boundary
+            // polyline) is skipped by the render loop, so it must NOT be pickable
+            // either — you can't select what you can't see.
+            if !self.doc.dobjects[*i].style.visible { continue; }
             let d = self.doc.dobjects[*i].distance_to_point(w);
             if d < tol_world {
                 if best.map_or(true, |(_, bd)| d < bd) {
@@ -19890,6 +19813,7 @@ impl CadApp {
         let mut hatch_best: Option<(usize, f64)> = None;
         for i in 0..self.doc.dobjects.len() {
             let Geom::Hatch(h) = &self.doc.dobjects[i].geom else { continue; };
+            if !self.doc.dobjects[i].style.visible { continue; }   // hidden → not pickable
             let loops = self.resolve_hatch_loops(h);
             if loops.is_empty() { continue; }
             let inside = loops.iter().fold(false,
@@ -20861,83 +20785,154 @@ fn paint_pattern_preview(
     }
 }
 
-/// Polar angle dial — a circular widget for picking an angle in
-/// degrees. Click or drag anywhere inside to set the angle to the
-/// vector from centre to cursor (CCW from +X, screen-Y-inverted so 0°
-/// points RIGHT and 90° points UP).
-///
-/// Visual: outer ring + 12 tick marks (cardinals heavier) + cardinal
-/// labels + amber indicator line + tip dot. Numeric readout below.
-///
-/// `size` = pixel diameter (the widget allocates a square `size × (size
-/// + 32)` — extra 32 px for the readout).
-fn polar_angle_picker(ui: &mut egui::Ui, angle_deg: &mut f64, size: f32) -> egui::Response {
+// ── HATCH_DIALOG helpers (mentor MD/HATCH_DIALOG_MENTOR.md) ─────────────────
+
+/// §3 fix — per-pattern preview scale so every swatch reads as a THUMBNAIL of
+/// its pattern (roughly the same number of repeats), not at drawing density.
+/// Returns the `px_per_unit` to hand `paint_pattern_preview` so the pattern's
+/// characteristic length (min family spacing, or min tile period) spans the cell
+/// ~`REPEATS` times regardless of the pattern's native scale.
+fn hatch_swatch_ppu(name: &str, inner: egui::Rect) -> f32 {
+    use cad_kernel::patterns::Pattern;
+    const REPEATS: f32 = 3.5;                        // ~2–4 repeats per cell (§3)
+    let char_len = match cad_kernel::patterns::lookup(name) {
+        Pattern::Families(fams) => fams.iter()
+            .map(|f| f.spacing.abs())
+            .filter(|s| *s > 1e-6)
+            .fold(f64::INFINITY, f64::min),
+        Pattern::Tile { period_x, period_y, .. } =>
+            period_x.abs().min(period_y.abs()),
+    };
+    let char_len = if char_len.is_finite() && char_len > 1e-6 { char_len as f32 } else { 1.0 };
+    let cell_min = inner.width().min(inner.height()).max(1.0);
+    ((cell_min / REPEATS) / char_len).max(0.01)
+}
+
+/// §2 Select glyph — the draw-rail cursor (DRAW_RAIL §3.1 filled polygon),
+/// drawn in `col` (cyan when the method is active, grey otherwise). Concave
+/// quad → two triangles so the notch renders.
+fn hatch_select_glyph(p: &egui::Painter, c: egui::Pos2, col: egui::Color32) {
+    let raw = [(274.1_f32, 391.9_f32), (274.1, 450.9), (292.5, 430.8), (319.7, 429.4)];
+    let (mut mnx, mut mny, mut mxx, mut mxy) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+    for &(px, py) in &raw { mnx=mnx.min(px); mny=mny.min(py); mxx=mxx.max(px); mxy=mxy.max(py); }
+    let s = 15.4 / (mxx-mnx).max(mxy-mny).max(1e-3);
+    let (bx, by) = ((mnx+mxx)*0.5, (mny+mxy)*0.5);
+    let q: Vec<egui::Pos2> = raw.iter()
+        .map(|&(px,py)| c + egui::vec2((px-bx)*s, (py-by)*s)).collect();
+    p.add(egui::Shape::convex_polygon(vec![q[0], q[1], q[2]], col, egui::Stroke::NONE));
+    p.add(egui::Shape::convex_polygon(vec![q[0], q[2], q[3]], col, egui::Stroke::NONE));
+}
+
+/// §2 Pick-point glyph — a crosshair-with-dot inside a dashed region
+/// ("pick a point inside a boundary"), drawn in `col`.
+fn hatch_pick_glyph(p: &egui::Painter, c: egui::Pos2, col: egui::Color32) {
+    let st = egui::Stroke::new(1.0, col);
+    dashed_rect(p, egui::Rect::from_center_size(c, egui::vec2(16.0, 16.0)), st);
+    let a = 4.5_f32;
+    p.line_segment([egui::pos2(c.x - a, c.y), egui::pos2(c.x + a, c.y)], st);
+    p.line_segment([egui::pos2(c.x, c.y - a), egui::pos2(c.x, c.y + a)], st);
+    p.circle_filled(c, 1.7, col);
+}
+
+/// §2 Maintain-boundary style checkbox on its own row (16×16, r4, `accent`
+/// when on). Toggles `val`.
+fn hatch_checkbox_row(ui: &mut egui::Ui, val: &mut bool, label: &str) {
+    use crate::theme::color as tc;
+    let (rect, resp) = ui.allocate_exact_size(
+        egui::vec2(ui.available_width(), 20.0), egui::Sense::click());
+    if resp.clicked() { *val = !*val; }
+    let p = ui.painter_at(rect);
+    let box_r = egui::Rect::from_min_size(
+        egui::pos2(rect.left(), rect.center().y - 8.0), egui::vec2(16.0, 16.0));
+    if *val {
+        p.rect_filled(box_r, 4.0, tc::ACCENT);
+        let cc = box_r.center();
+        let st = egui::Stroke::new(2.0, tc::SURFACE_0);
+        p.line_segment([egui::pos2(cc.x-3.5, cc.y+0.5), egui::pos2(cc.x-1.0, cc.y+3.0)], st);
+        p.line_segment([egui::pos2(cc.x-1.0, cc.y+3.0), egui::pos2(cc.x+4.0, cc.y-3.0)], st);
+    } else {
+        p.rect_stroke(box_r, 4.0, egui::Stroke::new(1.0, tc::BORDER));
+    }
+    p.text(egui::pos2(box_r.right() + 8.0, rect.center().y), egui::Align2::LEFT_CENTER,
+        label, crate::theme::typ::body(), tc::TEXT_PRIMARY);
+}
+
+/// A collapsed-section-style caption header (`▼ TEXT`) + 1px divider, matching
+/// the Inspector section headers (§3/§4).
+fn hatch_section_header(ui: &mut egui::Ui, text: &str) {
+    use crate::theme::color as tc;
+    let (rect, _) = ui.allocate_exact_size(
+        egui::vec2(ui.available_width(), 18.0), egui::Sense::hover());
+    let p = ui.painter_at(rect);
+    let (cx, cy) = (rect.left() + 4.0, rect.center().y);
+    p.add(egui::Shape::convex_polygon(
+        vec![egui::pos2(cx-3.5, cy-2.0), egui::pos2(cx+3.5, cy-2.0), egui::pos2(cx, cy+2.5)],
+        tc::TEXT_MUTED, egui::Stroke::NONE));
+    p.text(egui::pos2(rect.left() + 16.0, cy), egui::Align2::LEFT_CENTER,
+        text, crate::theme::typ::caption(), tc::TEXT_MUTED);
+    p.line_segment([egui::pos2(rect.left(), rect.bottom()), egui::pos2(rect.right(), rect.bottom())],
+        egui::Stroke::new(1.0, tc::BORDER));
+}
+
+/// §4 A Layer / Color "bar" — surface-0 box (r4, border) with a color swatch
+/// at the left, `label` text, and the category-style dropdown arrow (`pp_arrow`).
+/// Returns the click response so the caller can open its picker.
+fn hatch_spec_bar(ui: &mut egui::Ui, swatch: egui::Color32, label: &str) -> egui::Response {
+    use crate::theme::color as tc;
+    let (rect, resp) = ui.allocate_exact_size(
+        egui::vec2(ui.available_width(), 24.0), egui::Sense::click());
+    let p = ui.painter_at(rect);
+    p.rect_filled(rect, 4.0, tc::SURFACE_0);
+    p.rect_stroke(rect, 4.0, egui::Stroke::new(1.0, tc::BORDER));
+    let sw = egui::Rect::from_min_size(
+        egui::pos2(rect.left() + 5.0, rect.center().y - 7.0), egui::vec2(14.0, 14.0));
+    p.rect_filled(sw, 2.0, swatch);
+    p.rect_stroke(sw, 2.0, egui::Stroke::new(1.0, tc::BORDER));
+    let _arrow = pp_arrow(&p, rect);   // §4 SAME arrow as the Specs-rail color box
+    p.text(egui::pos2(sw.right() + 8.0, rect.center().y), egui::Align2::LEFT_CENTER,
+        label, crate::theme::typ::body(), tc::TEXT_PRIMARY);
+    resp
+}
+
+/// §4 Angle DIAL (col 1) — dark disc (surface-0 + border), 12 ticks (cardinals
+/// heavier), a CYAN radial handle + centre dot at `angle_deg`, and the value
+/// (`0.0°`) beneath. Click/drag sets the angle from the cursor vector.
+fn hatch_angle_dial(ui: &mut egui::Ui, angle_deg: &mut f64, size: f32) -> egui::Response {
+    use crate::theme::color as tc;
     let (rect, response) = ui.allocate_exact_size(
-        egui::vec2(size, size + 32.0),
-        egui::Sense::click_and_drag());
+        egui::vec2(size, size + 20.0), egui::Sense::click_and_drag());
     let painter = ui.painter_at(rect);
-    let dial_rect = egui::Rect::from_min_size(
-        rect.left_top(), egui::vec2(size, size));
-    let centre = dial_rect.center();
-    let r = (size * 0.5) - 14.0;
-    // Backdrop + outer ring.
-    painter.circle_filled(centre, r,
-        egui::Color32::from_rgb(18, 22, 28));
-    painter.circle_stroke(centre, r,
-        egui::Stroke::new(1.5, egui::Color32::from_rgb(120, 130, 145)));
-    // 12 tick marks (every 30°), cardinals heavier.
+    let dial = egui::Rect::from_min_size(rect.left_top(), egui::vec2(size, size));
+    let centre = dial.center();
+    let r = size * 0.5 - 14.0;
+    painter.circle_filled(centre, r, tc::SURFACE_0);
+    painter.circle_stroke(centre, r, egui::Stroke::new(1.0, tc::BORDER));
     for k in 0..12 {
         let t = (k as f32) * std::f32::consts::TAU / 12.0;
-        let is_cardinal = k % 3 == 0;
-        let inner = r - if is_cardinal { 9.0 } else { 5.0 };
+        let card = k % 3 == 0;
+        let inner = r - if card { 8.0 } else { 4.0 };
         let p1 = centre + egui::vec2( inner * t.cos(), -inner * t.sin());
         let p2 = centre + egui::vec2( r     * t.cos(), -r     * t.sin());
-        let col = if is_cardinal {
-            egui::Color32::from_rgb(190, 200, 215)
-        } else {
-            egui::Color32::from_rgb(95, 105, 120)
-        };
-        let w = if is_cardinal { 1.4 } else { 0.9 };
-        painter.line_segment([p1, p2], egui::Stroke::new(w, col));
+        painter.line_segment([p1, p2], egui::Stroke::new(
+            if card { 1.2 } else { 0.8 },
+            if card { tc::TEXT_MUTED } else { tc::TEXT_DISABLED }));
     }
-    // Cardinal labels (0/90/180/270).
-    let lbl_r = r + 11.0;
-    let labels = [(0.0_f32, "0°"), (90.0, "90°"), (180.0, "180°"), (270.0, "270°")];
-    for (deg, txt) in labels {
-        let t = deg.to_radians();
-        let pos = centre + egui::vec2(lbl_r * t.cos(), -lbl_r * t.sin());
-        painter.text(pos, egui::Align2::CENTER_CENTER, txt,
-            egui::FontId::monospace(9.0),
-            egui::Color32::from_rgb(170, 185, 210));
-    }
-    // Indicator — amber line + dot at current angle.
     let theta = (*angle_deg as f32).to_radians();
     let tip = centre + egui::vec2(r * theta.cos(), -r * theta.sin());
-    painter.line_segment([centre, tip],
-        egui::Stroke::new(2.0, egui::Color32::from_rgb(255, 180, 80)));
-    painter.circle_filled(centre, 3.0,
-        egui::Color32::from_rgb(255, 180, 80));
-    painter.circle_filled(tip, 5.5,
-        egui::Color32::from_rgb(255, 180, 80));
-    painter.circle_stroke(tip, 5.5,
-        egui::Stroke::new(1.0, egui::Color32::from_rgb(20, 20, 20)));
-    // Capture click / drag — set angle from cursor vector.
+    painter.line_segment([centre, tip], egui::Stroke::new(2.0, tc::ACCENT));
+    painter.circle_filled(centre, 2.5, tc::ACCENT);
+    painter.circle_filled(tip, 4.0, tc::ACCENT);
     if response.dragged() || response.clicked() {
         if let Some(pos) = response.interact_pointer_pos() {
             let d = pos - centre;
-            // Screen Y grows DOWN; flip to math Y for CCW-from-+X angle.
             let mut deg = (-d.y).atan2(d.x).to_degrees() as f64;
             if deg < 0.0 { deg += 360.0; }
             *angle_deg = deg;
         }
     }
-    // Numeric readout under the dial.
-    painter.text(
-        egui::pos2(rect.center().x, rect.bottom() - 14.0),
-        egui::Align2::CENTER_CENTER,
-        format!("{:.1}°", *angle_deg),
-        crate::theme::typ::data_value(),
-        egui::Color32::from_rgb(220, 230, 240));
+    painter.text(egui::pos2(dial.center().x, rect.bottom() - 9.0),
+        egui::Align2::CENTER_CENTER, format!("{:.1}°", *angle_deg),
+        crate::theme::typ::data_value(), tc::TEXT_PRIMARY);
     response
 }
 
@@ -21032,6 +21027,17 @@ fn polyline_is_effectively_closed(p: &Polyline) -> bool {
     }
 }
 
+/// True if a spline should be treated as a closed loop for hatch purposes:
+/// ≥3 control points and its first and last control points coincide within
+/// `POLYLINE_EFFECTIVELY_CLOSED_EPS`. (The CAD "Close" appends the first control
+/// point so the curve returns to its start — so closed = first ≈ last cp.)
+fn spline_is_effectively_closed(s: &Spline) -> bool {
+    let n = s.control_points.len();
+    if n < 3 { return false; }
+    (s.control_points[0] - s.control_points[n - 1]).len()
+        < POLYLINE_EFFECTIVELY_CLOSED_EPS
+}
+
 /// Tessellate any single closed geometry to a vertex loop in world
 /// coords. Mirrors what `App::resolve_hatch_loops` does for one
 /// boundary, but on raw geometry rather than via handle resolution —
@@ -21070,6 +21076,16 @@ fn closed_dobject_polygon(g: &Geom) -> Vec<Vec2> {
         }
         Geom::Circle(c)  => tessellate_circle_loop(c.center, c.radius, 64),
         Geom::Ellipse(e) => tessellate_ellipse_loop(e, 64),
+        Geom::Spline(s) if spline_is_effectively_closed(s) => {
+            // Sample the NURBS curve; drop a duplicate closing sample so the
+            // polygon doesn't double-count its starting edge.
+            let mut v = s.tessellate(64);
+            if v.len() >= 2 {
+                let (f, l) = (v[0], v[v.len() - 1]);
+                if (f - l).len() < POLYLINE_EFFECTIVELY_CLOSED_EPS { v.pop(); }
+            }
+            v
+        }
         _ => Vec::new(),
     }
 }
@@ -27563,14 +27579,15 @@ impl eframe::App for CadApp {
                         self.hatch_dbg(format!(
                             "pick-point click at world ({:.3}, {:.3})",
                             world.x, world.y));
+                        // Live params from the panel at the moment of the click
+                        // (§5) — so mid-session pattern/scale/angle tweaks apply.
+                        self.pending_hatch_pattern = self.current_hatch_pattern();
                         self.apply_pick_point_hatch(world);
-                        // Restore the pattern for the next click in
-                        // this session; refresh the prompt so the user
-                        // knows we're still waiting for picks.
-                        if let Some(pat) = self.hatch_pick_point_session.clone() {
-                            self.pending_hatch_pattern = pat;
-                            let style = self.hatch_pick_point_session.as_ref()
-                                .and_then(|(n, _, _)| n.clone())
+                        // Stay armed for the next region; refresh the prompt
+                        // (the cheap path finished synchronously; the trace path
+                        // refreshes its own prompt when the worker lands).
+                        if self.hatch_pick_point_armed {
+                            let style = self.current_hatch_pattern().0
                                 .unwrap_or_else(|| "SOLID".to_string());
                             self.set_prompt(format!(
                                 "hatch ({}): click another region OR Enter to finish  [Esc=cancel]",
@@ -29181,6 +29198,9 @@ impl eframe::App for CadApp {
                 }
                 RenderMode::Apx => {}   // handled by the APX branch above (keeps the match exhaustive)
             } } // close `match self.render_mode` and outer `else` from APX branch
+            // HATCH_DIALOG §5 — live hatch preview on the boundary (mode-agnostic
+            // overlay; drawn on top of the committed geometry).
+            self.render_hatch_live_preview(&painter, rect);
             // Parametric DOF overlay: tint under-defined geometry blue and
             // fully-defined geometry black-ish, SolidWorks style. Reads the
             // per-handle map cached by render_param_panel earlier this frame.
