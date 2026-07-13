@@ -30,10 +30,19 @@ pub struct DockConfig<'a> {
     /// the Inspector uses it for the selected dobject's type ("Line"), per the
     /// design (type shows in the header, not as a field).
     pub badge: Option<&'a str>,
-    /// The ONE edge this panel may dock to. A panel never docks anywhere else,
-    /// so dragging it toward any other edge just leaves it floating (the command
-    /// bar docks only Bottom, the rails only Left, the Inspector only Right).
+    /// The primary / default edge this panel docks to. A panel docks here or to
+    /// `alt_region` (if set) and nowhere else; dragging it toward any other edge
+    /// just leaves it floating.
     pub dock_region: DockRegion,
+    /// An optional SECOND edge this panel may dock to (INSPECTOR_DESIGN §7 — the
+    /// Inspector docks Right *or* Left). `None` = single-edge (the historical
+    /// behaviour). The stored `DockState::Docked(region)` picks between them.
+    pub alt_region: Option<DockRegion>,
+    /// Render the header in the **rail style** (INSPECTOR_DESIGN §Header band):
+    /// `#34414B` band, no hairline (soft shadow instead), title in the menu-bar
+    /// CATEGORY font, right-end grip → right-click → "Close", no × button. When
+    /// false the shared chrome `header_band` (title + ×) is used.
+    pub rail_header: bool,
     /// Docked size on the variable axis (width for L/R, height for Bottom).
     pub size: f32,
     pub min: f32,
@@ -151,23 +160,137 @@ pub(crate) fn header_band(ui: &mut Ui, title: &str, badge: Option<&str>,
     HeaderBand { close_clicked, band, action_slot }
 }
 
+/// Rail-style header (INSPECTOR_DESIGN §Header band) — the Inspector's header,
+/// styled like the tool-rail header instead of the chrome `header_band`:
+/// `#34414B` band at the rail header height, NO bottom hairline (depth comes
+/// from a soft drop shadow onto the body), the title at panel-edge in the
+/// menu-bar CATEGORY font (egui `TextStyle::Button` — the File/Edit/Draw… size),
+/// and a right-end grip whose **right-click opens a single-row "Close" flyout**.
+/// No `×`. The whole band is the drag handle. Returns `(close_clicked, band)`.
+fn rail_header_band(ui: &mut Ui, cfg: &DockConfig) -> (bool, egui::Response) {
+    const RAIL_HEADER_H: f32 = 30.0;   // = app SPECS_TRAY_H (rail header height)
+    let edge = crate::theme::space::PANEL_EDGE;
+    let hdr_fill = crate::theme::color::BORDER;    // #34414B (rail-header tone)
+    let grip_col = crate::theme::color::SURFACE_1; // #1A2430
+    let w = ui.available_width();
+    let (rect, band) = ui.allocate_exact_size(
+        egui::vec2(w, RAIL_HEADER_H), Sense::click_and_drag());
+    // Paint into a rect a few px taller so the drop-shadow bands below the band
+    // aren't clipped by the header's own paint region.
+    let p = ui.painter_at(rect.expand2(egui::vec2(0.0, 8.0)));
+    p.rect_filled(rect, 0.0, hdr_fill);            // §Header: NO hairline
+    // Soft drop shadow onto the body — mirrors the tool-rail header (DRAW_RAIL §2).
+    for i in 0..5 {
+        let a = (66.0 * (1.0 - i as f32 / 5.0)).max(8.0) as u8;
+        p.rect_filled(Rect::from_min_max(
+            egui::pos2(rect.left(),  rect.bottom() + i as f32),
+            egui::pos2(rect.right(), rect.bottom() + i as f32 + 1.0)),
+            egui::Rounding::ZERO, Color32::from_black_alpha(a));
+    }
+    // Title — menu-bar CATEGORY font (TextStyle::Button), panel-edge, centered.
+    if !cfg.title.is_empty() {
+        let font = ui.style().text_styles.get(&egui::TextStyle::Button).cloned()
+            .unwrap_or_else(|| egui::FontId::proportional(14.0));
+        p.text(egui::pos2(rect.left() + edge, rect.center().y),
+            Align2::LEFT_CENTER, cfg.title, font, TEXT);
+    }
+    // Grip (right end) — 5 lines, 5×1.5px, #1A2430; right-click → Close flyout.
+    let grip_w = 5.0;
+    let grip_x = rect.right() - 5.0 - grip_w;
+    let total_h = 5.0 * 1.5 + 4.0 * 1.5;
+    let mut gy = rect.center().y - total_h * 0.5;
+    for _ in 0..5 {
+        p.rect_filled(Rect::from_min_size(
+            egui::pos2(grip_x, gy), egui::vec2(grip_w, 1.5)), 0.0, grip_col);
+        gy += 3.0;
+    }
+    let grip_r = Rect::from_min_size(
+        egui::pos2(grip_x - 2.0, rect.top()), egui::vec2(grip_w + 4.0, RAIL_HEADER_H));
+    let grip_resp = ui.interact(grip_r, ui.id().with((cfg.id, "hdr_grip")), Sense::click());
+    if band.hovered() && !grip_resp.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::Grab);
+    }
+    // Grip right-click → sticky single-row "Close" flyout (state in ctx memory).
+    let menu_id = Id::new((cfg.id, "hdr_grip_menu"));
+    let mut menu_open = ui.ctx().data(|d| d.get_temp::<bool>(menu_id).unwrap_or(false));
+    let just_opened = grip_resp.secondary_clicked();
+    if just_opened { menu_open = true; }
+    let mut close_clicked = false;
+    if menu_open {
+        let anchor = egui::pos2(grip_r.left(), rect.bottom() + 2.0);
+        let (clk, over) = close_flyout(ui.ctx(), Id::new((cfg.id, "hdr_grip_fly")), anchor);
+        if clk {
+            close_clicked = true; menu_open = false;
+        } else if !just_opened && !over
+            && ui.ctx().input(|i| i.pointer.any_pressed()) {
+            menu_open = false;
+        }
+    }
+    ui.ctx().data_mut(|d| d.insert_temp(menu_id, menu_open));
+    (close_clicked, band)
+}
+
+/// Single-row "Close" flyout dropped under the header grip — the docked-panel
+/// analog of the rail grip → "Close rail" (same normal-tone look: surface-3
+/// fill, 1px border, r4, soft shadow, hover band). Returns `(clicked, pointer_over)`.
+fn close_flyout(ctx: &Context, id: Id, anchor: Pos2) -> (bool, bool) {
+    let surf = crate::theme::color::SURFACE_3;
+    let brd  = border();
+    let band = crate::theme::color::SURFACE_2;   // hover band
+    let font = crate::theme::typ::body();
+    let label = "Close";
+    let pad_x = 12.0_f32;
+    let h = 26.0_f32;
+    let tw = ctx.fonts(|f| f.layout_no_wrap(label.to_owned(), font.clone(), TEXT)).size().x;
+    let w = tw + pad_x * 2.0;
+    let area = egui::Area::new(id)
+        .order(egui::Order::Foreground)
+        .fixed_pos(anchor)
+        .show(ctx, |ui| {
+            let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, h), Sense::click());
+            let p = ui.painter();
+            // soft drop shadow
+            p.rect_filled(rect.translate(egui::vec2(0.0, 2.0)).expand(1.0),
+                egui::Rounding::same(4.0), Color32::from_black_alpha(70));
+            p.rect(rect, egui::Rounding::same(4.0), surf, Stroke::new(1.0, brd));
+            if resp.hovered() {
+                p.rect_filled(rect.shrink(1.5), egui::Rounding::same(3.0), band);
+                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+            }
+            p.text(egui::pos2(rect.left() + pad_x, rect.center().y),
+                Align2::LEFT_CENTER, label, font.clone(), TEXT);
+            resp.clicked()
+        });
+    (area.inner, area.response.hovered())
+}
+
 /// Docked-panel header — drag the band out to undock. Returns
 /// `(close_clicked, undock_to)`.
 fn docked_header(ui: &mut Ui, cfg: &DockConfig) -> (bool, Option<Pos2>) {
-    let h = header_band(ui, cfg.title, cfg.badge, true);
-    let undock = if h.band.drag_started() {
-        h.band.interact_pointer_pos()
+    let (close_clicked, band) = if cfg.rail_header {
+        rail_header_band(ui, cfg)
+    } else {
+        let h = header_band(ui, cfg.title, cfg.badge, true);
+        (h.close_clicked, h.band)
+    };
+    let undock = if band.drag_started() {
+        band.interact_pointer_pos()
             .map(|p| egui::pos2((p.x - 130.0).max(0.0), (p.y - 12.0).max(48.0)))
     } else { None };
-    (h.close_clicked, undock)
+    (close_clicked, undock)
 }
 
 /// Floating-panel header — the band drags the window. Returns
 /// `(close_clicked, drag_delta, drag_released)`; the host docks only on release.
 fn float_header(ui: &mut Ui, cfg: &DockConfig) -> (bool, Vec2, bool) {
-    let h = header_band(ui, cfg.title, cfg.badge, true);
-    let delta = if h.band.dragged() { h.band.drag_delta() } else { Vec2::ZERO };
-    (h.close_clicked, delta, h.band.drag_stopped())
+    let (close_clicked, band) = if cfg.rail_header {
+        rail_header_band(ui, cfg)
+    } else {
+        let h = header_band(ui, cfg.title, cfg.badge, true);
+        (h.close_clicked, h.band)
+    };
+    let delta = if band.dragged() { band.drag_delta() } else { Vec2::ZERO };
+    (close_clicked, delta, band.drag_stopped())
 }
 
 /// COMMAND_BAR §2 chrome: render `body` with a full-height LEFT move-grip instead
@@ -189,9 +312,14 @@ impl DockHost for EguiDockHost {
 
         match *state {
             DockState::Docked(_) => {
-                // Always dock to the panel's one allowed edge, regardless of what
-                // the stored state says — a panel can't be docked anywhere else.
-                let region = cfg.dock_region;
+                // Dock to the STORED edge when it's one this panel allows
+                // (`dock_region` or `alt_region`); otherwise fall back to the
+                // primary. This lets the Inspector sit Left or Right (§7).
+                let region = match *state {
+                    DockState::Docked(r)
+                        if r == cfg.dock_region || Some(r) == cfg.alt_region => r,
+                    _ => cfg.dock_region,
+                };
                 let mut close = false;
                 let mut undock: Option<Pos2> = None;
                 let rect = match region {
@@ -300,15 +428,22 @@ impl DockHost for EguiDockHost {
                 // never grabs the wrong side and never re-docks mid-move.
                 let np = egui::pos2((pos.x + delta.x).max(0.0), (pos.y + delta.y).max(44.0));
                 let sr = ctx.screen_rect();
-                let near_edge = match cfg.dock_region {
+                let edge_near = |r: DockRegion| match r {
                     DockRegion::Right  => wr.right()  >= sr.right()  - 48.0,
                     DockRegion::Left   => wr.left()   <= sr.left()   + 48.0,
                     DockRegion::Bottom => wr.bottom() >= sr.bottom() - 48.0,
                 };
-                *state = if released && near_edge {
-                    DockState::Docked(cfg.dock_region)
-                } else {
-                    DockState::Floating(np)
+                // Dock to whichever allowed edge the panel's own edge is inside;
+                // the primary wins if both are somehow near. A panel docks to its
+                // `dock_region`/`alt_region` and nowhere else.
+                let dock_to = if edge_near(cfg.dock_region) {
+                    Some(cfg.dock_region)
+                } else if cfg.alt_region.is_some_and(edge_near) {
+                    cfg.alt_region
+                } else { None };
+                *state = match (released, dock_to) {
+                    (true, Some(r)) => DockState::Docked(r),
+                    _ => DockState::Floating(np),
                 };
                 wr
             }

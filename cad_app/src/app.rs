@@ -11349,7 +11349,12 @@ impl CadApp {
             // — it's a centered full-width capsule below it, painted in
             // `inspector_body`. So the shared header carries no badge here.
             id: "inspector", title: "Inspector", badge: None,
+            // §7: dockable RIGHT (default) or LEFT — the header is the drag handle.
             dock_region: crate::dock::DockRegion::Right,
+            alt_region: Some(crate::dock::DockRegion::Left),
+            // §Header band: rail-style header (#34414B, no hairline, category-font
+            // title, grip→right-click→Close, no ×).
+            rail_header: true,
             size: 264.0, min: 264.0, max: 520.0,
             // flush_body: the Inspector paints its own padding (panel-edge 16,
             // panel-header→content 24) per INSPECTOR_DESIGN §2.
@@ -11362,6 +11367,18 @@ impl CadApp {
         let rect = crate::dock::HOST.show(ctx, &cfg, &mut state, &mut open, |ui, cap| {
             self.inspector_body(ui, cap, pill.as_deref());
         });
+        // §Header band: when docked, the panel casts the rail's edge-facing drop
+        // shadow onto the canvas — the CANVAS-FACING vertical edge (LEFT when
+        // docked right, RIGHT when docked left) + bottom. Painted on a Middle
+        // layer so it falls onto the canvas (the panel painter would clip it).
+        if let crate::dock::DockState::Docked(region) = state {
+            if rect.is_finite() {
+                let shadow_p = ctx.layer_painter(egui::LayerId::new(
+                    egui::Order::Middle, egui::Id::new("inspector_edge_shadow")));
+                let on_left = region == crate::dock::DockRegion::Right;  // canvas is left
+                paint_panel_shadow(&shadow_p, rect, 6, on_left);
+            }
+        }
         self.raise_dock_after_show("Inspector", "inspector",
             matches!(state, crate::dock::DockState::Floating(_)), ctx);
         self.inspector_dock_state = state;
@@ -22974,6 +22991,37 @@ fn paint_rail_shadow(p: &egui::Painter, tray: egui::Rect, steps: i32) {
                 egui::pos2(tray.right() + d,       tray.top() + 1.0),
                 egui::pos2(tray.right() + d + 1.0, tray.bottom() + d + 1.0)),
             egui::Rounding::ZERO, col);
+    }
+}
+
+/// Drop shadow on the BOTTOM + one VERTICAL edge — for a panel that docks either
+/// side (the Inspector, §7). `on_left = true` shadows the LEFT edge (panel docked
+/// RIGHT, canvas on its left); `false` shadows the RIGHT edge (docked LEFT, canvas
+/// on its right). Same soft band gradient as [`paint_rail_shadow`]; `p` MUST be a
+/// Middle-order painter so the bands fall onto the canvas.
+fn paint_panel_shadow(p: &egui::Painter, tray: egui::Rect, steps: i32, on_left: bool) {
+    for i in 0..steps {
+        let t = 1.0 - i as f32 / steps as f32;
+        let a = (118.0 * t).max(14.0) as u8;
+        let col = egui::Color32::from_black_alpha(a);
+        let d = i as f32;
+        // bottom band.
+        p.rect_filled(
+            egui::Rect::from_min_max(
+                egui::pos2(tray.left(),  tray.bottom() + d),
+                egui::pos2(tray.right(), tray.bottom() + d + 1.0)),
+            egui::Rounding::ZERO, col);
+        // canvas-facing vertical band (just OUTSIDE the panel edge).
+        let vb = if on_left {
+            egui::Rect::from_min_max(
+                egui::pos2(tray.left() - d - 1.0, tray.top() + 1.0),
+                egui::pos2(tray.left() - d,       tray.bottom() + d + 1.0))
+        } else {
+            egui::Rect::from_min_max(
+                egui::pos2(tray.right() + d,       tray.top() + 1.0),
+                egui::pos2(tray.right() + d + 1.0, tray.bottom() + d + 1.0))
+        };
+        p.rect_filled(vb, egui::Rounding::ZERO, col);
     }
 }
 
