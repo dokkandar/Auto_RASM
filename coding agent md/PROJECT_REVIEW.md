@@ -191,6 +191,15 @@ branch `windows-ui-session-2026-06-20`.
 > border is replaced by a soft drop shadow on its canvas-facing edge via a new
 > `paint_top_shadow` helper (top-edge sibling of `paint_rail_shadow`), painted on a
 > Middle layer; no hairline between canvas and command bar.
+>
+> **Match-properties glyph — new brush artwork, 2026-07-13 (`b389d37`,
+> owner-verified).** Replaced the old bristle-brush trace with the
+> `match property brush.svg` composite (MODIFY_RAIL §5): **cyan brush head** (6
+> subpaths), **grey stroke** handle/cap/ferrule + two corner-bracket squares, two
+> **grey stroked arches** (arrow shaft + top sweep), and a genuine **grey
+> filled-triangle arrowhead**. Normalized to centre `(303.5,421)`, fit to the ±11
+> envelope. The arches are STROKED, not filled — filling a thin crescent
+> mis-triangulates into an oversized blob (⚠ §5).
 
 For deep detail, follow the links into the topic docs (indexed in §12). This doc
 is the map, not the territory.
