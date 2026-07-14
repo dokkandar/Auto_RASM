@@ -14,6 +14,43 @@
 
 ---
 
+## Entry 025 — HATCH: decoupled boundary set + live command-bar prompt
+
+- **Date:** 2026-07-14
+- **Area:** `cad_app/src/app.rs` — new `hatch_boundary` / `hatch_select_armed` /
+  `hatch_running` state; `arm_hatch_method`, `commit_hatch`, `cancel_hatch_panel`,
+  `hatch_add_to_boundary`, `hatch_toggle_boundary`, `hatch_prompt`; the canvas
+  click router (Select toggle / Pick designate), the run_command in-hatch
+  subcommand router (`select`/`pick`/`apply`/`u`) + the empty-Enter cascade + Esc
+  block; the command-bar `active_method`; selection hit-tests unchanged.
+  `cad_app/src/dock.rs` — `paint_close_flyout` (screen-space grip → Close click).
+- **Owner feedback (evolves #024):**
+  - The hatch boundary must be **decoupled from general selection** — fed ONLY by
+    the dialog's armed method (Select toggles a dobject, Pick adds a region) or a
+    **pickfirst** selection captured at open. Other commands' selection must never
+    become a hatch boundary, and the box can stay open alongside them.
+  - **Apply keeps the box OPEN**; **Esc EXITS the command** (clears the live
+    prompt + boundary, disarms) but leaves the box open; the box closes **only**
+    from the grip → **Close** (which was broken on the floating panel — fixed with
+    screen-space click detection).
+  - **`U` / undo** pops the last designated boundary (caught before the global
+    command-internal-undo, which would otherwise do a doc undo).
+  - **Live command-bar prompt** per the COMMAND_BAR rule: a **HATCH** chip +
+    `[Select / Pick / Undo / Apply]` clickable keywords (routed back through
+    run_command), armed method in accent, live boundary count. Driven by a
+    `hatch_running` flag so the empty-Enter/repeat-last machinery can't clear it.
+  - A method is **armed by default** on open (picking active immediately); the
+    **last-used method persists** to the next run (default Pick point). The prompt
+    text reflects the active method ("select boundary dobject(s)" vs "click inside
+    a boundary region").
+- **Supersedes** #024's "designate into `self.selection` / Apply closes" — the
+  live-preview render + no-confirm-panel + closed-spline (#023) all stand.
+- **Risk:** medium — reworks the hatch input routing + command-bar prompt + the
+  empty-Enter cascade guard. Selection hit-tests untouched. Build green.
+- **Status:** implemented, builds green, **owner-verified** (2026-07-14).
+
+---
+
 ## Entry 024 — HATCH: unified two-step commit (designate → adjust → Apply/Enter)
 
 - **Date:** 2026-07-13

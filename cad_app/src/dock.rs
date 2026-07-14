@@ -211,6 +211,9 @@ fn rail_header_band(ui: &mut Ui, cfg: &DockConfig) -> (bool, egui::Response) {
         ui.ctx().set_cursor_icon(CursorIcon::Grab);
     }
     // Grip right-click → sticky single-row "Close" flyout (state in ctx memory).
+    // Click detection is done in SCREEN space (pointer released over the flyout
+    // rect) rather than via the nested Area's own click — the latter proved
+    // unreliable for the FLOATING panel (owner: "close flyout doesn't function").
     let menu_id = Id::new((cfg.id, "hdr_grip_menu"));
     let mut menu_open = ui.ctx().data(|d| d.get_temp::<bool>(menu_id).unwrap_or(false));
     let just_opened = grip_resp.secondary_clicked();
@@ -218,22 +221,26 @@ fn rail_header_band(ui: &mut Ui, cfg: &DockConfig) -> (bool, egui::Response) {
     let mut close_clicked = false;
     if menu_open {
         let anchor = egui::pos2(grip_r.left(), rect.bottom() + 2.0);
-        let (clk, over) = close_flyout(ui.ctx(), Id::new((cfg.id, "hdr_grip_fly")), anchor);
-        if clk {
-            close_clicked = true; menu_open = false;
-        } else if !just_opened && !over
-            && ui.ctx().input(|i| i.pointer.any_pressed()) {
-            menu_open = false;
+        let fly_rect = paint_close_flyout(ui.ctx(), Id::new((cfg.id, "hdr_grip_fly")), anchor);
+        let pointer = ui.ctx().input(|i| i.pointer.hover_pos());
+        let over = pointer.is_some_and(|pp| fly_rect.contains(pp));
+        let released = ui.ctx().input(|i| i.pointer.primary_released());
+        let pressed  = ui.ctx().input(|i| i.pointer.any_pressed());
+        if over && released {
+            close_clicked = true; menu_open = false;          // clicked "Close"
+        } else if !just_opened && !over && pressed {
+            menu_open = false;                                // click-away dismiss
         }
     }
     ui.ctx().data_mut(|d| d.insert_temp(menu_id, menu_open));
     (close_clicked, band)
 }
 
-/// Single-row "Close" flyout dropped under the header grip — the docked-panel
-/// analog of the rail grip → "Close rail" (same normal-tone look: surface-3
-/// fill, 1px border, r4, soft shadow, hover band). Returns `(clicked, pointer_over)`.
-fn close_flyout(ctx: &Context, id: Id, anchor: Pos2) -> (bool, bool) {
+/// Paint the single-row "Close" flyout under the header grip (surface-3 fill,
+/// 1px border, r4, soft shadow, hover band) and RETURN its screen rect so the
+/// caller can do robust screen-space click detection. (Rendering only — the
+/// nested Area's own click was unreliable on floating panels.)
+fn paint_close_flyout(ctx: &Context, id: Id, anchor: Pos2) -> Rect {
     let surf = crate::theme::color::SURFACE_3;
     let brd  = border();
     let band = crate::theme::color::SURFACE_2;   // hover band
@@ -243,25 +250,24 @@ fn close_flyout(ctx: &Context, id: Id, anchor: Pos2) -> (bool, bool) {
     let h = 26.0_f32;
     let tw = ctx.fonts(|f| f.layout_no_wrap(label.to_owned(), font.clone(), TEXT)).size().x;
     let w = tw + pad_x * 2.0;
-    let area = egui::Area::new(id)
+    let rect = Rect::from_min_size(anchor, egui::vec2(w, h));
+    let over = ctx.input(|i| i.pointer.hover_pos()).is_some_and(|pp| rect.contains(pp));
+    egui::Area::new(id)
         .order(egui::Order::Foreground)
         .fixed_pos(anchor)
         .show(ctx, |ui| {
-            let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, h), Sense::click());
             let p = ui.painter();
-            // soft drop shadow
             p.rect_filled(rect.translate(egui::vec2(0.0, 2.0)).expand(1.0),
                 egui::Rounding::same(4.0), Color32::from_black_alpha(70));
             p.rect(rect, egui::Rounding::same(4.0), surf, Stroke::new(1.0, brd));
-            if resp.hovered() {
+            if over {
                 p.rect_filled(rect.shrink(1.5), egui::Rounding::same(3.0), band);
                 ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
             }
             p.text(egui::pos2(rect.left() + pad_x, rect.center().y),
                 Align2::LEFT_CENTER, label, font.clone(), TEXT);
-            resp.clicked()
         });
-    (area.inner, area.response.hovered())
+    rect
 }
 
 /// Docked-panel header — drag the band out to undock. Returns
