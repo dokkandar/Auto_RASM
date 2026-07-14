@@ -233,6 +233,20 @@ branch `windows-ui-session-2026-06-20`.
 > follow-on fixes: **hidden dobjects are no longer pickable** (render/pick parity;
 > the synthetic hatch boundaries stopped cluttering selection — **#022**) and
 > **closed splines are valid hatch boundaries** (**#023**).
+>
+> **Hatch interaction model, 2026-07-14 (`86ba2de`, owner-verified).** The flow
+> matured through review (**KERNEL_EDITS #024→#025**): the boundary is a dedicated
+> set **decoupled from general selection** — fed only by the dialog's armed method
+> (Select toggles a dobject, Pick adds a region) or a **pickfirst** selection at
+> open — so other commands never leak in and the box coexists with them. A method
+> is **armed by default** on open (last-used persists; default Pick point).
+> **Apply keeps the box open**; **Esc exits the command** (clears the live prompt +
+> boundary) but leaves the box open; the box closes **only** from the grip →
+> Close. A **live command-bar prompt** shows a HATCH chip + clickable
+> `[Select / Pick / Undo / Apply]` keywords (armed method accented, live count),
+> driven by a `hatch_running` flag. Known deferred: the even-odd scanline can drop
+> pattern lines that pass exactly through boundary vertices (rotating the angle
+> fills them) — a separate geometry fix.
 
 For deep detail, follow the links into the topic docs (indexed in §12). This doc
 is the map, not the territory.
