@@ -23,6 +23,15 @@ Coding-agent living docs (I keep these current):
 - `OPEN_ISSUES.md` — living open-issues tracker.
 - `SETTINGS.md` — living reference for the variable/settings system.
 - `MERGE_HANDOFF_FOR_DOKKANDAR.md` — co-dev merge handoff.
+- `INSPECTOR_UI_REFERENCE.md` — consolidated Inspector panel spec + tokens
+  (shared panel template), a coding-agent → mentor reference for finalizing the
+  type-specific panels (Hatch next).
+- `DIALOG_UI_TEMPLATE.md` — the finalized **Hatch dialog** as the reusable
+  **dialog design base** (report + reusable components + rules) for the rest of
+  the dialogue boxes; a coding-agent → mentor handoff.
+- `TEXT_DIALOG_DESIGN.md` — owner-approved layout + parameters for the **Text**
+  editor dialog (Style / Parameter / Paragraph-tools / content), on the dialog
+  template; to build. Notes compactness + the functional-vs-stubbed scope.
 
 Also here: the project/architecture references and guides (ARCHITECTURE,
 COMMAND_LINE, COMMAND_SYSTEM, THEME_SYSTEM, WORKSPACE_SYSTEM, PANEL_SYSTEM,

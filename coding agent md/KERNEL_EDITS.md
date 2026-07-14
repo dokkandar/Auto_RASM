@@ -14,6 +14,46 @@
 
 ---
 
+## Entry 026 — TEXT: dockable editor panel replaces the "Enter text" popup
+
+- **Date:** 2026-07-14
+- **Area:** `cad_app/src/app.rs` — the TEXT command flow + the panel.
+  - **`Command::Text` handler:** the interactive (`text`, no string arg) path now
+    OPENS the dockable Text panel and seeds it (sticky style, height = `env.TxHt`,
+    oblique from style); the prompt becomes "click anchor to place the text". The
+    scripted `text "Hello"` quick-path (pending_text → commit on click) is
+    UNCHANGED.
+  - **`(Tool::Text, 1)` click:** interactive path no longer opens a popup — it
+    just sets `text_input_dialog_anchor` on the already-open panel and focuses the
+    content box (re-opens+seeds only if the panel was somehow closed). Scripted
+    quick-path unchanged.
+  - **Panel state machine:** `render_text_input_dialog` is now an Inspector-style
+    dock (`DockConfig{ id:"text", rail_header, collapsible, dock R/alt L, 276 }`)
+    rendered AFTER the left rails (so a LEFT-dock lands between rails and canvas).
+    Apply/Enter → `commit_text_dialog` places one Text dobject per non-empty line
+    (stacked by 1.5×height) then STAYS OPEN and re-arms (`text_draft =
+    WaitingForPosition`, anchor cleared) for the next anchor click; Esc / grip →
+    Close end the command (`close_text_dialog`). New helpers `commit_text_line`
+    (carries `h_align`), `seed_text_dialog_from_style`.
+  - The cmd-line body-capture fallback (`WaitingForString` while
+    `text_input_dialog_open`) already defers to the dialog — untouched.
+- **Why command-layer:** the panel is the command's I/O surface, so wiring it
+  required editing the TEXT tool-state transitions (this log's purpose).
+- **New state:** `text_dialog_dock_state`, `text_dialog_oblique_deg`,
+  `text_dialog_halign` (reuses the existing `text_input_dialog_*` fields for
+  anchor/body/style/height + the auto-select-newest-style machinery).
+- **Scope (default, pending owner confirm):** functional = Style/New/Set-current,
+  Font (standard/monospace, writes style), Height, Oblique (writes style), Layer,
+  Color, alignment **L/C/R** (→ `Text.h_align`). Stubbed (visible, disabled) =
+  Variant, Line-spacing, Tracking, lists, Justify, abc-underline, Spell-check, @,
+  find, Edit-Dictionary. Content is single-line-per-`\n` (true MTEXT = future
+  kernel work).
+- **Risk:** low-medium — only the TEXT command/tool path changed; kernel Text
+  creation reuses the existing `add_dobject` path. `cargo check` green.
+- **Status:** implemented, builds green; **awaiting owner test.**
+
+---
+
 ## Entry 025 — HATCH: decoupled boundary set + live command-bar prompt
 
 - **Date:** 2026-07-14

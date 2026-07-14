@@ -193,3 +193,46 @@ now MATCH the doc:
   several; the grip flyout is far from its trigger so hover-out doesn't apply).
 - Still-open reconciliation from §6b: confirm the doc reflects **hover-only band**
   (no persistent active band) and the **0.75 glyph stroke** (match canvas rails).
+
+---
+
+## 7. 2026-07-14 — INSPECTOR UI consolidated reference (for finalizing type panels)
+
+- New file: **`INSPECTOR_UI_REFERENCE.md`** (this folder) — a single-page,
+  rendered-to-spec consolidation of `mentor MD/INSPECTOR_DESIGN_MENTOR.md` + the
+  shipped `theme.rs` tokens. It gathers the **shared panel template** (shell,
+  rail-style header, type pill, sections, row anatomy, specialized renderers,
+  coordinate block) and the full token set (colours / type scale / spacing /
+  radius / states) in one place.
+- **Why now:** we're about to **finalize the Hatch dialog** UI, and most of it is
+  common with the Inspector. The reference's §12 lists exactly what the Hatch
+  dialog **reuses verbatim** (shell, rail header, section style, row anatomy,
+  Layer/Color bars, tokens) vs. what is **hatch-specific** and still an open mentor
+  decision (method row, Maintain-boundary, HATCH STYLE grid, PARAMETER block,
+  Apply button — how they sit on the template).
+- **Ask for the mentor:** treat this as the reconciled Inspector baseline; the
+  Hatch-specific `§6 type-section` decisions (spacing, whether the hatch groups
+  become proper collapsible sections, method-row styling) are the next spec.
+- No `mentor MD/` files were edited (mentor-owned). Authority remains
+  `INSPECTOR_DESIGN_MENTOR.md`.
+
+---
+
+## 8. 2026-07-14 — HATCH DIALOG finalized → **dialog design base**
+
+- New file: **`DIALOG_UI_TEMPLATE.md`** (this folder). The Hatch dialog is
+  finalized and owner-approved; it establishes a **reusable dialog template** on
+  top of the Inspector panel (`INSPECTOR_UI_REFERENCE.md`). The doc has: a **report**
+  of what shipped, the **reusable components** (shell + rail header with a new
+  collapse-chevron minimise; `pp_section` collapsible groups; the unclipped-border
+  value box; the spec-bar dropdown; method glyph buttons; the angle dial with the
+  outer signed cyan sweep-arc + centred editable value; the half-round Apply
+  button; the live command-bar prompt), the worked Hatch layout, the behaviours
+  (decoupled selection, default/persistent method, Apply/Esc keep-open, grip →
+  Close, minimise), and **design rules for the next dialogs**.
+- **Ask for the mentor:** adopt `DIALOG_UI_TEMPLATE.md` as the **base spec for the
+  rest of the dialogue boxes** (owner's intent) — future dialogs reuse these
+  components; only the per-dialog content differs. If the mentor wants this as an
+  authoritative `mentor MD/…_MENTOR.md`, it can lift it from here.
+- Behavioural changes it depends on are logged in `KERNEL_EDITS #021–#025`; no
+  `mentor MD/` files were edited.

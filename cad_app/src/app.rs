@@ -1674,6 +1674,16 @@ pub struct CadApp {
     /// frame, the dialog committed a new style — auto-select it in
     /// the text input dialog. Sentinel `usize::MAX` = not armed.
     text_input_dialog_style_count_before: usize,
+    /// Dockable Text editor dialog (TEXT_DIALOG_DESIGN.md) — the Inspector-
+    /// style panel that replaces the old floating "Enter text" popup. Reuses
+    /// the `text_input_dialog_*` fields above for anchor / body / style / height
+    /// / auto-select machinery; these three carry the extra dialog state.
+    text_dialog_dock_state: crate::dock::DockState,
+    /// Oblique (italic shear) in DEGREES — mirrors the selected style's
+    /// `TextStyle.oblique` (radians); edits write back to that style.
+    text_dialog_oblique_deg: f64,
+    /// Horizontal alignment for placed text (Parameter → align toggles).
+    text_dialog_halign: cad_kernel::TextHAlign,
     /// Session Recorder — captures every user action / state transition
     /// / doc mutation when armed. OFF by default; user pushes Start in
     /// the Recorder window before a debug session. See
@@ -3129,6 +3139,10 @@ impl Default for CadApp {
             text_input_dialog_height:   0.0,
             text_input_dialog_style_id: cad_kernel::TextStyleTable::STANDARD,
             text_input_dialog_style_count_before: usize::MAX,
+            text_dialog_dock_state:
+                crate::dock::DockState::Floating(egui::pos2(720.0, 96.0)),
+            text_dialog_oblique_deg: 0.0,
+            text_dialog_halign: cad_kernel::TextHAlign::Left,
             dbg: crate::dbg_recorder::DbgRecorder::default(),
             dbg_window_open: false,
             dbg_note_buf:    String::new(),
@@ -5462,9 +5476,25 @@ impl CadApp {
                         string, self.env.TxHt));
                 } else {
                     self.pending_text = None;
-                    self.set_prompt(format!(
-                        "text: click anchor, then type the string  (H for height={}, Esc cancels)",
-                        self.env.TxHt));
+                    // Open the dockable Text editor panel (TEXT_DIALOG_DESIGN.md).
+                    // It stays open across placements; the first canvas click sets
+                    // the anchor, then the user types + Apply. Seed style/height/
+                    // oblique from the sticky style so the panel opens configured.
+                    self.text_input_dialog_open   = true;
+                    self.text_input_dialog_anchor = None;
+                    self.text_input_dialog_focus  = true;
+                    self.text_input_dialog_buf.clear();
+                    if (self.text_input_dialog_style_id as usize)
+                        >= self.doc.text_styles.len()
+                    {
+                        self.text_input_dialog_style_id =
+                            cad_kernel::TextStyleTable::STANDARD;
+                    }
+                    self.text_input_dialog_height = self.env.TxHt.max(1e-3);
+                    let sid = self.text_input_dialog_style_id;
+                    self.seed_text_dialog_from_style(sid);
+                    self.set_prompt(
+                        "text: click anchor to place the text  [Esc cancels]".to_string());
                 }
             }
             Ok(Command::Dim) => {
@@ -8546,6 +8576,8 @@ impl CadApp {
             dock_region: crate::dock::DockRegion::Right,
             alt_region: Some(crate::dock::DockRegion::Left),
             rail_header: true,                       // §1 rail-style header
+            collapsible: true,                       // header chevron → minimise
+
             size: 264.0, min: 264.0, max: 340.0,     // §1 width 264
             resizable: false, flush_body: true, float_w: 264.0, float_max_h_frac: 0.9,
         };
@@ -8605,7 +8637,10 @@ impl CadApp {
                 }
                 match m {
                     HatchMethod::Select    => hatch_select_glyph(&p, gc, col),
-                    HatchMethod::PickPoint => hatch_pick_glyph(&p, gc, col),
+                    // §2 (owner): the crosshair stays grey; only the centre dot
+                    // goes accent when Pick point is the active method.
+                    HatchMethod::PickPoint => hatch_pick_glyph(&p, gc, grey,
+                        if active { cyan } else { grey }),
                 }
                 p.text(egui::pos2(rect.center().x, rect.top() + 34.0),
                     egui::Align2::CENTER_CENTER, name, crate::theme::typ::caption(), col);
@@ -8614,28 +8649,24 @@ impl CadApp {
         });
         if let Some(m) = arm { self.arm_hatch_method(m); }
 
-        ui.add_space(6.0);
-        // ── §2 Maintain boundary — own row, default ON ─────────────────────
-        hatch_checkbox_row(ui, &mut self.hatch_maintain_boundary, "Maintain boundary");
-
-        ui.add_space(12.0);
-        // ── §3 HATCH STYLE ─────────────────────────────────────────────────
-        hatch_section_header(ui, "HATCH STYLE");
-        ui.add_space(6.0);
-        self.hatch_style_grid(ui);
-
-        ui.add_space(12.0);
-        // ── §4 PARAMETER ──────────────────────────────────────────────────
-        hatch_section_header(ui, "PARAMETER");
         ui.add_space(8.0);
-        self.hatch_parameter_section(ui);
+        // ── §3 HATCH STYLE · §4 PARAMETER — collapsible Inspector sections
+        //    (chevron toggles; divider above each). ──────────────────────────
+        pp_section(ui, "hatch_style_sec", "HATCH STYLE", true, true, |ui| {
+            self.hatch_style_grid(ui);
+        });
+        pp_section(ui, "hatch_param_sec", "PARAMETER", true, true, |ui| {
+            self.hatch_parameter_section(ui);
+        });
 
         // ── §5 Apply — the clear COMMIT action (also Enter). Greyed when no
         //    boundary is designated yet.
         ui.add_space(14.0);
         let has_boundary = !self.hatch_boundary.is_empty();
+        // Height = a value box (24); HALF-round (radius 12 → pill ends) so it
+        // reads as the primary action.
         let (rect, resp) = ui.allocate_exact_size(
-            egui::vec2(ui.available_width(), 30.0), egui::Sense::click());
+            egui::vec2(ui.available_width(), 24.0), egui::Sense::click());
         let p = ui.painter_at(rect);
         let (fill, txt) = if has_boundary {
             let f = if resp.hovered() { tc::ACCENT }
@@ -8644,7 +8675,7 @@ impl CadApp {
         } else {
             (tc::SURFACE_2, tc::TEXT_DISABLED)
         };
-        p.rect_filled(rect, 6.0, fill);
+        p.rect_filled(rect, 12.0, fill);
         let label = if has_boundary {
             format!("Apply  ({} boundary)", self.hatch_boundary.len())
         } else { "Apply".to_string() };
@@ -8654,9 +8685,12 @@ impl CadApp {
         if has_boundary && resp.hovered() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
-        ui.add_space(2.0);
-        ui.label(egui::RichText::new("Enter = Apply · Esc = cancel")
-            .font(crate::theme::typ::hint()).color(tc::TEXT_MUTED));
+        ui.add_space(4.0);
+        // hint — centered under the button.
+        let (hr, _) = ui.allocate_exact_size(
+            egui::vec2(ui.available_width(), 14.0), egui::Sense::hover());
+        ui.painter().text(hr.center(), egui::Align2::CENTER_CENTER,
+            "Enter = Apply · Esc = cancel", crate::theme::typ::hint(), tc::TEXT_MUTED);
     }
 
     /// The Hatch panel's live command-bar prompt (COMMAND_BAR live-prompt rule):
@@ -8764,8 +8798,9 @@ impl CadApp {
         let cols = 4usize;
         let col_gap = 6.0f32;
         let name_h = 14.0f32;
+        let name_gap = 6.0f32;              // swatch → name gap (owner: more room)
         let sw_h = 36.0f32;                 // §3 rectangular (~48×36)
-        let cell_h = sw_h + name_h + 6.0;   // swatch + name + gap
+        let cell_h = sw_h + name_h + name_gap + 10.0;   // + row gap (owner: more space)
         egui::ScrollArea::vertical()
             .id_salt("hatch_style_grid")
             .max_height(cell_h * 3.0)       // §3 max 3 rows visible
@@ -8797,14 +8832,16 @@ impl CadApp {
                     } else {
                         // §3 fix: normalize each swatch to ~the same repeat count
                         // (a thumbnail of the pattern, not its drawing-scale
-                        // density) so the grid reads as one uniform family.
-                        paint_pattern_preview(p, inner, name, 1.0, 0.0,
+                        // density). Clip to `inner` so patterns with circles
+                        // (CONCENTRIC) don't spill past the swatch backfill.
+                        let cp = p.with_clip_rect(inner);
+                        paint_pattern_preview(&cp, inner, name, 1.0, 0.0,
                             tc::TEXT_SECONDARY, hatch_swatch_ppu(name, inner), 1.2);
                     }
                     let (bw, bc) = if selected { (2.0, tc::ACCENT) } else { (1.0, tc::BORDER) };
                     p.rect_stroke(sw_rect, 2.0, egui::Stroke::new(bw, bc));
                     let name_col = if selected { tc::ACCENT } else { tc::TEXT_MUTED };
-                    p.text(egui::pos2(sw_rect.center().x, sw_rect.bottom() + name_h * 0.5 + 1.0),
+                    p.text(egui::pos2(sw_rect.center().x, sw_rect.bottom() + name_gap + name_h * 0.5),
                         egui::Align2::CENTER_CENTER, *name,
                         crate::theme::typ::caption(), name_col);
                     if resp.clicked() {
@@ -8837,18 +8874,35 @@ impl CadApp {
             .map(|(i, l)| (i as u32, l.name.clone())).collect();
         let mut set_active: Option<u32> = None;
         let mut open_color = false;
+        let cap = |t: &str| egui::RichText::new(t)
+            .font(crate::theme::typ::caption()).color(tc::TEXT_MUTED);
+        let col_gap = 8.0;
+        let col_w = ((ui.available_width() - col_gap) / 2.0).floor();
         ui.horizontal_top(|ui| {
-            // col 1 — angle dial
-            hatch_angle_dial(ui, &mut self.hatch_dialog_angle, 96.0);
-            ui.add_space(8.0);
-            // col 2 — scale / layer / color, 8px vertical gaps (§4)
+            ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
+            // col 1 — Angle subsection: dial + centred editable value.
             ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing.y = 8.0;
-                ui.label(egui::RichText::new("Scale")
-                    .font(crate::theme::typ::caption()).color(tc::TEXT_MUTED));
-                ui.add(egui::DragValue::new(&mut self.hatch_dialog_scale)
-                    .speed(0.01).range(0.05..=100.0).max_decimals(2));
-                // Layer bar (no label) — click → layer popup.
+                ui.set_width(col_w);
+                ui.label(cap("Angle"));
+                ui.add_space(4.0);
+                // Dial height = col-2's three stacked fields (Scale + Layer +
+                // Color = 3×24 + 2×8) so the dial BOTTOM aligns with the Color
+                // bar bottom. Square, centred in the column.
+                let ds = (3.0 * PP_ROW_H + 2.0 * 8.0).min(col_w);
+                ui.horizontal(|ui| {
+                    ui.add_space(((col_w - ds) * 0.5).max(0.0));
+                    hatch_angle_dial(ui, &mut self.hatch_dialog_angle, ds);
+                });
+            });
+            ui.add_space(col_gap);
+            // col 2 — Scale subsection + Layer + Color.
+            ui.vertical(|ui| {
+                ui.set_width(col_w);
+                ui.label(cap("Scale"));
+                ui.add_space(4.0);
+                hatch_num_box(ui, col_w, &mut self.hatch_dialog_scale, 0.01, 0.05..=100.0, "");
+                ui.add_space(8.0);
+                // Layer bar — click → layer popup.
                 let lr = hatch_spec_bar(ui, lcolor, &lname);
                 let lid = egui::Id::new("hatch_layer_popup");
                 if lr.clicked() { ui.memory_mut(|m| m.toggle_popup(lid)); }
@@ -8861,7 +8915,8 @@ impl CadApp {
                             }
                         }
                     });
-                // Color bar (no label) — click → ACI wheel on current color.
+                ui.add_space(8.0);
+                // Color bar — click → ACI wheel on the current colour.
                 let crr = hatch_spec_bar(ui, ccolor, &clabel);
                 if crr.clicked() { open_color = true; }
             });
@@ -10064,12 +10119,15 @@ impl CadApp {
     /// anchor so the dialog reads as "type your text HERE". The cmd-
     /// line path stays alive in parallel for power users — but only
     /// when this dialog is closed.
+    /// The dockable Text editor panel (TEXT_DIALOG_DESIGN.md) — an Inspector-
+    /// style dialog on the shared dialog template (`DIALOG_UI_TEMPLATE.md`).
+    /// Replaces the old floating "Enter text" popup. Reuses the
+    /// `text_input_dialog_*` state; the panel stays open across placements
+    /// (Apply commits + re-arms for the next anchor click; grip → Close /
+    /// Esc end the command).
     fn render_text_input_dialog(&mut self, ctx: &egui::Context) {
         if !self.text_input_dialog_open { return; }
-        // Auto-select-newest: if "+ New…" armed the count sentinel and
-        // a new style has since been added, pick it. Disarm whether the
-        // count grew or not (Cancel from the style dialog leaves count
-        // unchanged) so we don't keep watching forever.
+        // Auto-select-newest style after "+ New…" (same machinery as before).
         if self.text_input_dialog_style_count_before != usize::MAX
             && self.text_style_dialog.is_none()
         {
@@ -10077,160 +10135,500 @@ impl CadApp {
             if now > self.text_input_dialog_style_count_before {
                 let new_id = (now - 1) as u32;
                 self.text_input_dialog_style_id = new_id;
-                if let Some(s) = self.doc.text_styles.get(new_id) {
-                    if s.default_height > 1e-9 {
-                        self.text_input_dialog_height = s.default_height;
-                    }
-                }
+                self.seed_text_dialog_from_style(new_id);
             }
             self.text_input_dialog_style_count_before = usize::MAX;
         }
-        // Anchor the window near the canvas position the user clicked
-        // — but only on the FIRST frame after open (signaled by the
-        // same `focus` flag that requests TextEdit focus). After that,
-        // the user is free to drag the window anywhere; we don't
-        // override their position every frame.
-        let initial_pos = match (self.text_input_dialog_anchor,
-                                 self.canvas_screen_rect) {
-            (Some(world), Some(rect)) => {
-                let p = self.w2s(world, rect);
-                Some(egui::pos2(p.x + 12.0, p.y + 12.0))
-            }
-            _ => None,
+        // Dialog-template shell: rail header, collapsible, dockable R/L, ~276.
+        let cfg = crate::dock::DockConfig {
+            id: "text", title: "Text", badge: None,
+            dock_region: crate::dock::DockRegion::Right,
+            alt_region: Some(crate::dock::DockRegion::Left),
+            rail_header: true,
+            collapsible: true,
+            size: 276.0, min: 276.0, max: 340.0,
+            resizable: false, flush_body: true, float_w: 276.0, float_max_h_frac: 0.9,
         };
-        let mut open      = true;
-        let mut do_ok     = false;
-        let mut do_cancel = false;
-        // Snapshot style choices for the combo. We can't borrow
-        // self.doc while the window closure also borrows &mut self —
-        // hand the closure a Vec of (id, name) pairs.
-        let style_choices: Vec<(u32, String)> = self.doc.text_styles.styles
-            .iter().enumerate()
-            .map(|(i, s)| (i as u32, s.name.clone()))
-            .collect();
-        let mut window = egui::Window::new("Enter text")
-            .id(egui::Id::new("text_input_dialog"))
-            .open(&mut open)
-            .resizable(true)
-            .collapsible(false)
-            .movable(true)
-            .default_width(340.0);
-        // Force position only on the just-opened frame so the dialog
-        // appears AT the click anchor. After that we drop .current_pos
-        // and egui remembers the user's drags.
-        if self.text_input_dialog_focus {
-            if let Some(p) = initial_pos {
-                window = window.current_pos(p);
-            }
+        let mut state = self.text_dialog_dock_state;
+        let mut open = true;
+        crate::dock::HOST.show(ctx, &cfg, &mut state, &mut open, |ui, _cap| {
+            egui::Frame::none()
+                .inner_margin(egui::Margin { left: 14.0, right: 14.0, top: 12.0, bottom: 14.0 })
+                .show(ui, |ui| { self.text_dialog_body(ui); });
+        });
+        self.text_dialog_dock_state = state;
+        // Grip → Close fully shuts the panel and ends the TEXT command.
+        if !open { self.close_text_dialog(true); }
+    }
+
+    /// Seed the panel's Height + Oblique from a text style (on open / style
+    /// pick / after "+ New…"). Height only overrides when the style forces one.
+    fn seed_text_dialog_from_style(&mut self, id: u32) {
+        if let Some(s) = self.doc.text_styles.get(id) {
+            if s.default_height > 1e-9 { self.text_input_dialog_height = s.default_height; }
+            self.text_dialog_oblique_deg = s.oblique.to_degrees();
         }
-        window.show(ctx, |ui| {
-            ui.label(egui::RichText::new(
-                "Type your text. Enter commits, Esc cancels. Drag the title bar to move.")
-                .small().weak());
-            ui.add_space(6.0);
-            let edit = egui::TextEdit::singleline(&mut self.text_input_dialog_buf)
-                .desired_width(320.0)
-                .hint_text("text...");
-            let resp = ui.add(edit);
-            if self.text_input_dialog_focus {
-                resp.request_focus();
-                self.text_input_dialog_focus = false;
+    }
+
+    /// Close the Text panel and (optionally) end the TEXT command.
+    fn close_text_dialog(&mut self, end_command: bool) {
+        self.text_input_dialog_open = false;
+        self.text_input_dialog_buf.clear();
+        self.text_input_dialog_anchor = None;
+        self.text_input_dialog_focus = false;
+        if end_command {
+            self.text_draft = TextDraftState::Off;
+            self.tool = Tool::None;
+            self.clear_prompt();
+        }
+    }
+
+    /// Body of the dockable Text dialog: STYLE / PARAMETER / PARAGRAPH-TOOLS
+    /// sections, then the Apply button, the "Write here" content box, and the
+    /// Enter/Esc hint. Also drives Apply(Enter) / Esc keyboard handling.
+    fn text_dialog_body(&mut self, ui: &mut egui::Ui) {
+        use crate::theme::color as tc;
+        // Snapshot style list once (owned, so the section closures can also
+        // borrow &mut self without aliasing self.doc).
+        let styles: Vec<(u32, String)> = self.doc.text_styles.styles.iter()
+            .enumerate().map(|(i, s)| (i as u32, s.name.clone())).collect();
+        let sid = self.text_input_dialog_style_id;
+        let cur = self.doc.text_styles.get(sid).cloned()
+            .unwrap_or_else(cad_kernel::TextStyle::standard);
+
+        // ── §1 STYLE ─────────────────────────────────────────────────────
+        pp_section(ui, "text_style_sec", "STYLE", true, false, |ui| {
+            self.text_style_section(ui, &styles, sid, &cur);
+        });
+        // ── §2 PARAMETER ─────────────────────────────────────────────────
+        pp_section(ui, "text_param_sec", "PARAMETER", true, true, |ui| {
+            self.text_parameter_section(ui, sid);
+        });
+        // ── §3 PARAGRAPH / TOOLS ─────────────────────────────────────────
+        pp_section(ui, "text_para_sec", "PARAGRAPH / TOOLS", true, true, |ui| {
+            self.text_paragraph_section(ui);
+        });
+        // Divider closes the paragraph section (before Apply).
+        pp_divider(ui);
+
+        // ── Apply — half-round pill, centred, ~60% width ─────────────────
+        ui.add_space(12.0);
+        let ready = self.text_input_dialog_anchor.is_some()
+            && !self.text_input_dialog_buf.trim().is_empty();
+        let aw = (ui.available_width() * 0.6).floor();
+        let mut do_apply = false;
+        ui.horizontal(|ui| {
+            ui.add_space(((ui.available_width() - aw) * 0.5).max(0.0));
+            let (rect, resp) = ui.allocate_exact_size(egui::vec2(aw, 24.0), egui::Sense::click());
+            let p = ui.painter_at(rect);
+            let (fill, txt) = if ready {
+                let f = if resp.hovered() { tc::ACCENT } else { tc::ACCENT.gamma_multiply(0.88) };
+                (f, tc::ON_ACCENT)
+            } else { (tc::SURFACE_2, tc::TEXT_DISABLED) };
+            p.rect_filled(rect, 12.0, fill);
+            p.text(rect.center(), egui::Align2::CENTER_CENTER, "Apply",
+                crate::theme::typ::body_strong(), txt);
+            if ready && resp.clicked() { do_apply = true; }
+            if ready && resp.hovered() { ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
+        });
+
+        // ── Content box — "Write here" (multi-line; Shift+Enter = new line) ─
+        ui.add_space(10.0);
+        // Intercept keys BEFORE the widget so the multiline box doesn't swallow
+        // Enter. Gate on whether the box was focused LAST frame (stored from the
+        // response — reliable, unlike Memory::has_focus by id). Plain Enter →
+        // commit (consumed, so no stray newline); Shift+Enter → NOT consumed, so
+        // the widget inserts a real newline; Esc → cancel this entry, keep open.
+        let te_id = egui::Id::new("text_dialog_content_edit");
+        let focus_key = egui::Id::new("text_dialog_content_focused");
+        let was_focused = ui.data(|d| d.get_temp::<bool>(focus_key)).unwrap_or(false);
+        let commit_key = was_focused
+            && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
+        let esc = was_focused
+            && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+        let sf = ui.style().override_font_id.clone();
+        let sw = ui.visuals().widgets.clone();
+        {
+            let vis = ui.visuals_mut();
+            for st in [&mut vis.widgets.inactive, &mut vis.widgets.hovered, &mut vis.widgets.active] {
+                st.bg_fill = tc::SURFACE_0;
+                st.weak_bg_fill = tc::SURFACE_0;
+                st.bg_stroke = egui::Stroke::new(1.0, tc::BORDER);
+                st.fg_stroke.color = tc::TEXT_PRIMARY;
             }
-            ui.add_space(4.0);
-            // Style picker — pulls from doc.text_styles. Selecting a
-            // style with a non-zero default_height seeds the Height
-            // field below so the dialog reflects the style's choice.
-            // The "+ New…" button opens the standard TextStyleDialog
-            // (the same one the `style` command uses) so the user can
-            // create Title / Dimension / Drawing-Title / etc. without
-            // closing this dialog. After the new style commits, the
-            // combo picks it up automatically next frame.
-            let mut open_new_style = false;
-            ui.horizontal(|ui| {
-                ui.label("Style:");
-                let cur_name = style_choices.iter()
-                    .find(|(i, _)| *i == self.text_input_dialog_style_id)
-                    .map(|(_, n)| n.clone())
-                    .unwrap_or_else(|| "STANDARD".to_string());
-                egui::ComboBox::from_id_salt("text_input_dialog_style")
-                    .selected_text(cur_name)
-                    .show_ui(ui, |ui| {
-                        for (id, name) in &style_choices {
-                            let prev = self.text_input_dialog_style_id;
-                            if ui.selectable_value(
-                                &mut self.text_input_dialog_style_id,
-                                *id, name).changed()
-                                && *id != prev
-                            {
-                                if let Some(s) = self.doc.text_styles.get(*id) {
-                                    if s.default_height > 1e-9 {
-                                        self.text_input_dialog_height = s.default_height;
-                                    }
-                                }
+            vis.extreme_bg_color = tc::SURFACE_0;
+            vis.widgets.inactive.rounding = egui::Rounding::same(crate::theme::radius::SM);
+        }
+        let edit = egui::TextEdit::multiline(&mut self.text_input_dialog_buf)
+            .id(te_id)
+            .desired_width(f32::INFINITY)
+            .desired_rows(3)
+            .hint_text("Write here");
+        let resp = ui.add_sized(egui::vec2(ui.available_width(), 72.0), edit);
+        ui.visuals_mut().widgets = sw;
+        ui.style_mut().override_font_id = sf;
+        // Store this frame's focus for next frame's key gate.
+        ui.data_mut(|d| d.insert_temp(focus_key, resp.has_focus()));
+        if self.text_input_dialog_focus {
+            resp.request_focus();
+            self.text_input_dialog_focus = false;
+        }
+        // Owner feature: clicking into the write box RE-RUNS the text command —
+        // re-arm the tool so the next canvas click sets an anchor (no need to
+        // retype `text`). Only when it isn't already the active tool.
+        if (resp.gained_focus() || resp.clicked()) && self.tool != Tool::Text {
+            self.tool = Tool::Text;
+            self.text_draft = TextDraftState::WaitingForPosition;
+            self.set_prompt(
+                "text: click anchor to place the text  [grip → Close to finish]".to_string());
+        }
+        if commit_key { do_apply = true; }
+
+        // ── Hint ─────────────────────────────────────────────────────────
+        ui.add_space(4.0);
+        let (hr, _) = ui.allocate_exact_size(
+            egui::vec2(ui.available_width(), 14.0), egui::Sense::hover());
+        ui.painter().text(hr.center(), egui::Align2::CENTER_CENTER,
+            "Enter = Save · Shift+Enter = line · Esc = clear", crate::theme::typ::hint(), tc::TEXT_MUTED);
+
+        if do_apply { self.commit_text_dialog(); }
+        else if esc {
+            // Cancel the current entry but DON'T close the box (owner). Re-arm
+            // for the next anchor click; only grip → Close ends the command.
+            self.text_input_dialog_buf.clear();
+            self.text_input_dialog_anchor = None;
+            self.text_draft = TextDraftState::WaitingForPosition;
+            self.tool = Tool::Text;
+            self.set_prompt(
+                "text: click anchor to place the text  [grip → Close to finish]".to_string());
+        }
+    }
+
+    /// §1 STYLE — two columns: three equal-width left dropdowns (Style / Font /
+    /// Variant) + a right column of New / Set-current pills over a live preview
+    /// box, bottom-aligned with the left column.
+    fn text_style_section(&mut self, ui: &mut egui::Ui,
+        styles: &[(u32, String)], sid: u32, cur: &cad_kernel::TextStyle)
+    {
+        use crate::theme::color as tc;
+        let cw = ui.available_width();
+        let gap = 8.0;
+        let lw = (cw * 0.46).floor();
+        let rw = cw - lw - gap;
+        let col_h = 3.0 * PP_ROW_H + 2.0 * 8.0;     // left column total height
+        let cur_name = styles.iter().find(|(i, _)| *i == sid).map(|(_, n)| n.clone())
+            .unwrap_or_else(|| "STANDARD".into());
+        let mut pick_style: Option<u32> = None;
+        let mut set_font: Option<String> = None;
+        let mut do_new = false;
+        let mut do_set_current = false;
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
+            // Left column — 3 equal boxes.
+            ui.vertical(|ui| {
+                ui.set_width(lw);
+                // Style dropdown.
+                let r = pp_dropdown_box(ui, lw, &cur_name, true);
+                let id = egui::Id::new("text_style_popup");
+                if r.clicked() { ui.memory_mut(|m| m.toggle_popup(id)); }
+                egui::popup_below_widget(ui, id, &r,
+                    egui::PopupCloseBehavior::CloseOnClick, |ui| {
+                        ui.set_min_width(lw.max(120.0));
+                        for (i, n) in styles {
+                            if ui.selectable_label(*i == sid, n).clicked() { pick_style = Some(*i); }
+                        }
+                    });
+                ui.add_space(8.0);
+                // Font dropdown (renderer supports these two today).
+                let fr = pp_dropdown_box(ui, lw, &cur.font_name, true);
+                let fid = egui::Id::new("text_font_popup");
+                if fr.clicked() { ui.memory_mut(|m| m.toggle_popup(fid)); }
+                egui::popup_below_widget(ui, fid, &fr,
+                    egui::PopupCloseBehavior::CloseOnClick, |ui| {
+                        ui.set_min_width(lw.max(120.0));
+                        for f in ["standard", "monospace"] {
+                            if ui.selectable_label(cur.font_name == f, f).clicked() {
+                                set_font = Some(f.to_string());
                             }
                         }
                     });
-                if ui.button("+ New…").on_hover_text(
-                    "Create a new text style (name, font, default height). \
-                     The new style will be auto-selected when you save it.")
-                    .clicked()
-                {
-                    open_new_style = true;
-                }
+                ui.add_space(8.0);
+                // Variant — STUB (Bold/Italic land with the font loader).
+                pp_dropdown_box(ui, lw, "Regular", false)
+                    .on_hover_text("Bold / Italic variants — coming with the font loader");
             });
-            if open_new_style && self.text_style_dialog.is_none() {
-                self.text_style_dialog = Some(TextStyleDialog::new_blank());
-                // Mark the count BEFORE the style dialog runs so that on
-                // a future frame, when count grows, we know which style
-                // was added and can auto-select it.
-                self.text_input_dialog_style_count_before =
-                    self.doc.text_styles.len();
-            }
-            ui.horizontal(|ui| {
-                ui.label("Height:");
-                ui.add(egui::DragValue::new(&mut self.text_input_dialog_height)
-                    .speed(0.05).range(1e-3..=1e6));
+            ui.add_space(gap);
+            // Right column — pills over preview.
+            ui.vertical(|ui| {
+                ui.set_width(rw);
+                // Pills sized to their OWN labels (not equal) so "Set current"
+                // sits properly inside its backfill; left-aligned in the row.
+                let neww = (ui.fonts(|f| f.layout_no_wrap("New".into(),
+                    crate::theme::typ::body(), tc::TEXT_PRIMARY).size().x) + 18.0).ceil();
+                let setw = (ui.fonts(|f| f.layout_no_wrap("Set current".into(),
+                    crate::theme::typ::body(), tc::TEXT_PRIMARY).size().x) + 18.0).ceil();
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(6.0, 0.0);
+                    if pp_pill(ui, neww, "New", true) { do_new = true; }
+                    if pp_pill(ui, setw, "Set current", false) { do_set_current = true; }
+                });
+                ui.add_space(8.0);
+                let ph = (col_h - PP_ROW_H - 8.0).max(24.0);
+                let (rect, _) = ui.allocate_exact_size(egui::vec2(rw, ph), egui::Sense::hover());
+                ui.painter().rect(rect, egui::Rounding::same(crate::theme::radius::SM),
+                    tc::SURFACE_0, egui::Stroke::new(1.0, tc::BORDER));
+                let p = ui.painter_at(rect);
+                let (letters, digits) = if cur.font_name == "monospace" {
+                    (egui::FontId::monospace(15.0), egui::FontId::monospace(12.0))
+                } else {
+                    (egui::FontId::proportional(15.0), egui::FontId::proportional(12.0))
+                };
+                // Two lines — letters over numerics.
+                p.text(egui::pos2(rect.center().x, rect.center().y - 9.0),
+                    egui::Align2::CENTER_CENTER, "AaBbCc", letters, tc::TEXT_PRIMARY);
+                p.text(egui::pos2(rect.center().x, rect.center().y + 9.0),
+                    egui::Align2::CENTER_CENTER, "0123456789", digits, tc::TEXT_MUTED);
             });
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                if ui.button("OK").clicked()     { do_ok = true; }
-                if ui.button("Cancel").clicked() { do_cancel = true; }
-            });
-            if resp.lost_focus()
-                && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                do_ok = true;
-            }
-            if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-                do_cancel = true;
-            }
         });
-        if !open { do_cancel = true; }
-
-        if do_ok {
-            let body     = self.text_input_dialog_buf.trim().to_string();
-            let anchor   = self.text_input_dialog_anchor;
-            let height   = self.text_input_dialog_height.max(1e-3);
-            let style_id = self.text_input_dialog_style_id;
-            self.text_input_dialog_open = false;
-            self.text_input_dialog_buf.clear();
-            self.text_input_dialog_anchor = None;
-            if body.is_empty() {
-                self.history.push("  text: cancelled (empty body)".into());
-            } else if let Some(pos) = anchor {
-                self.commit_text_at_with_style(pos, &body, height, style_id);
-            }
-            self.text_draft = TextDraftState::Off;
-            self.tool       = Tool::None;
-            self.clear_prompt();
-        } else if do_cancel {
-            self.text_input_dialog_open = false;
-            self.text_input_dialog_buf.clear();
-            self.text_input_dialog_anchor = None;
-            self.text_draft = TextDraftState::Off;
-            self.tool       = Tool::None;
-            self.clear_prompt();
-            self.history.push("  text: cancelled".into());
+        if let Some(i) = pick_style {
+            self.text_input_dialog_style_id = i;
+            self.seed_text_dialog_from_style(i);
         }
+        if let Some(f) = set_font {
+            if let Some(s) = self.doc.text_styles.styles.get_mut(sid as usize) { s.font_name = f; }
+        }
+        if do_new && self.text_style_dialog.is_none() {
+            self.text_style_dialog = Some(TextStyleDialog::new_blank());
+            self.text_input_dialog_style_count_before = self.doc.text_styles.len();
+        }
+        if do_set_current {
+            if cur.default_height > 1e-9 { self.env.TxHt = cur.default_height; let _ = self.env.save(); }
+            self.history.push(format!("  text: '{}' set current", cur_name));
+        }
+    }
+
+    /// §2 PARAMETER — Layer / Color spec bars, then Height / Line-spacing and
+    /// Oblique / Tracking (each = a small icon + a value box, two per row).
+    fn text_parameter_section(&mut self, ui: &mut egui::Ui, sid: u32) {
+        use crate::theme::color as tc;
+        let active = self.doc.layers.active;
+        let lname = self.doc.layers.get(active).map(|l| l.name.clone())
+            .unwrap_or_else(|| "0".into());
+        let lcolor = self.resolve_color32(Color::ByLayer, active);
+        let ccolor = self.resolve_color32(self.doc.current_color, active);
+        let clabel = match self.doc.current_color {
+            Color::ByLayer => "By Layer".to_string(),
+            Color::ByBlock => "By Block".to_string(),
+            Color::Aci(i)  => format!("ACI {}", i),
+            c @ Color::TrueColorRef(_) => { let cc = self.resolve_color32(c, active);
+                format!("#{:02X}{:02X}{:02X}", cc.r(), cc.g(), cc.b()) }
+        };
+        let layer_list: Vec<(u32, String)> = self.doc.layers.layers.iter()
+            .enumerate().map(|(i, l)| (i as u32, l.name.clone())).collect();
+        let mut set_active: Option<u32> = None;
+        let mut open_color = false;
+        let gap = 8.0;
+        let col_w = ((ui.available_width() - gap) / 2.0).floor();
+        let icon_w = 20.0;
+        let box_w = col_w - icon_w - 6.0;
+
+        // Row 1 — Layer | Color (functional spec bars, like Hatch).
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
+            ui.vertical(|ui| {
+                ui.set_width(col_w);
+                let lr = hatch_spec_bar(ui, lcolor, &lname);
+                let lid = egui::Id::new("text_layer_popup");
+                if lr.clicked() { ui.memory_mut(|m| m.toggle_popup(lid)); }
+                egui::popup_below_widget(ui, lid, &lr,
+                    egui::PopupCloseBehavior::CloseOnClick, |ui| {
+                        ui.set_min_width(150.0);
+                        for (i, n) in &layer_list {
+                            if ui.selectable_label(*i == active, n).clicked() { set_active = Some(*i); }
+                        }
+                    });
+            });
+            ui.add_space(gap);
+            ui.vertical(|ui| {
+                ui.set_width(col_w);
+                if hatch_spec_bar(ui, ccolor, &clabel).clicked() { open_color = true; }
+            });
+        });
+        ui.add_space(8.0);
+        // Row 2 — Height | Line spacing (stub).
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
+            ui.vertical(|ui| {
+                ui.set_width(col_w);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(6.0, 0.0);
+                    let (ir, _) = ui.allocate_exact_size(egui::vec2(icon_w, PP_ROW_H), egui::Sense::hover());
+                    text_height_glyph(&ui.painter_at(ir), ir, tc::TEXT_MUTED);
+                    let hr = hatch_num_box(ui, box_w, &mut self.text_input_dialog_height, 0.05, 1e-3..=1e6, "");
+                    if hr.changed() {
+                        // Memorize as the text-height sysvar so it persists across
+                        // placements and the next `text` run.
+                        self.env.TxHt = self.text_input_dialog_height.max(1e-3);
+                    }
+                    if hr.drag_stopped() || hr.lost_focus() { let _ = self.env.save(); }
+                });
+            });
+            ui.add_space(gap);
+            ui.vertical(|ui| {
+                ui.set_width(col_w);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(6.0, 0.0);
+                    let (ir, _) = ui.allocate_exact_size(egui::vec2(icon_w, PP_ROW_H), egui::Sense::hover());
+                    text_linespacing_glyph(&ui.painter_at(ir), ir, tc::TEXT_DISABLED);
+                    pp_value_static(ui, box_w, "Auto", false)
+                        .on_hover_text("Line spacing — arrives with multi-line (MTEXT)");
+                });
+            });
+        });
+        ui.add_space(8.0);
+        // Row 3 — Oblique (functional, edits the style) | Tracking (stub).
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
+            ui.vertical(|ui| {
+                ui.set_width(col_w);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(6.0, 0.0);
+                    let (ir, _) = ui.allocate_exact_size(egui::vec2(icon_w, PP_ROW_H), egui::Sense::hover());
+                    text_oblique_glyph(&ui.painter_at(ir), ir, tc::TEXT_MUTED);
+                    let r = hatch_num_box(ui, box_w, &mut self.text_dialog_oblique_deg, 0.5, -85.0..=85.0, "°");
+                    if r.changed() {
+                        let deg = self.text_dialog_oblique_deg;
+                        if let Some(s) = self.doc.text_styles.styles.get_mut(sid as usize) {
+                            s.oblique = deg.to_radians();
+                        }
+                    }
+                });
+            });
+            ui.add_space(gap);
+            ui.vertical(|ui| {
+                ui.set_width(col_w);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(6.0, 0.0);
+                    let (ir, _) = ui.allocate_exact_size(egui::vec2(icon_w, PP_ROW_H), egui::Sense::hover());
+                    text_tracking_glyph(&ui.painter_at(ir), ir, tc::TEXT_DISABLED);
+                    pp_value_static(ui, box_w, "Auto", false)
+                        .on_hover_text("Letter spacing — not in the kernel yet");
+                });
+            });
+        });
+        if let Some(id) = set_active { self.doc.layers.active = id; }
+        if open_color { self.aci_pick_request = Some(AciPickRequest::CurrentColor); }
+    }
+
+    /// §3 PARAGRAPH / TOOLS — list + alignment + abc toggles (alignment L/C/R
+    /// wired to `h_align`; the rest are UI stubs), then Spell-check / @ / find,
+    /// then Edit-Dictionary. Everything but alignment is visibly disabled.
+    fn text_paragraph_section(&mut self, ui: &mut egui::Ui) {
+        let sz = 26.0;
+        let ha = self.text_dialog_halign;
+        let mut set_ha: Option<cad_kernel::TextHAlign> = None;
+        // Row 1 — grouped toggles.
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(4.0, 0.0);
+            // Lists (stub).
+            pp_glyph_btn(ui, sz, false, false, |p, r, c| glyph_list(p, r, c, false))
+                .on_hover_text("Numbered list — not in the kernel yet");
+            pp_glyph_btn(ui, sz, false, false, |p, r, c| glyph_list(p, r, c, true))
+                .on_hover_text("Bulleted list — not in the kernel yet");
+            ui.add_space(6.0);
+            // Alignment (L / C / R functional; justify stub).
+            for (mode, al) in [(0u8, Some(cad_kernel::TextHAlign::Left)),
+                               (1,  Some(cad_kernel::TextHAlign::Center)),
+                               (2,  Some(cad_kernel::TextHAlign::Right)),
+                               (3,  None)] {
+                let active = matches!((al, ha),
+                    (Some(cad_kernel::TextHAlign::Left),   cad_kernel::TextHAlign::Left)   |
+                    (Some(cad_kernel::TextHAlign::Center), cad_kernel::TextHAlign::Center) |
+                    (Some(cad_kernel::TextHAlign::Right),  cad_kernel::TextHAlign::Right));
+                let enabled = al.is_some();
+                let resp = pp_glyph_btn(ui, sz, active, enabled,
+                    move |p, r, c| glyph_align(p, r, c, mode));
+                if enabled && resp.clicked() { set_ha = al; }
+                if !enabled { resp.on_hover_text("Justify — arrives with multi-line (MTEXT)"); }
+            }
+            ui.add_space(6.0);
+            // abc underline (stub).
+            pp_glyph_btn(ui, sz, false, false, glyph_abc)
+                .on_hover_text("Underline — not in the kernel yet");
+        });
+        ui.add_space(10.0);
+        // Row 2 — Spell check checkbox … @ · find.
+        ui.horizontal(|ui| {
+            pp_check_stub(ui, "Spell Check");
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(6.0, 0.0);
+                pp_glyph_btn(ui, sz, false, false, glyph_find)
+                    .on_hover_text("Find in text — not in the kernel yet");
+                pp_glyph_btn(ui, sz, false, false, |p, r, c| {
+                    p.text(r.center(), egui::Align2::CENTER_CENTER, "@",
+                        crate::theme::typ::body(), c);
+                }).on_hover_text("Insert field / symbol — not in the kernel yet");
+            });
+        });
+        ui.add_space(8.0);
+        // Row 3 — Edit Dictionary.
+        pp_check_stub(ui, "Edit Dictionary");
+        if let Some(al) = set_ha { self.text_dialog_halign = al; }
+    }
+
+    /// Commit the panel's text at the current anchor (one Text dobject per
+    /// non-empty line, stacked down by 1.5×height), then STAY OPEN and re-arm
+    /// for the next anchor click (place-multiple, per the dialog template).
+    fn commit_text_dialog(&mut self) {
+        let Some(pos) = self.text_input_dialog_anchor else {
+            self.set_prompt(
+                "text: click an anchor first, then type + Apply  [Esc cancels]".to_string());
+            return;
+        };
+        let body = self.text_input_dialog_buf.clone();
+        if body.trim().is_empty() { return; }
+        let height   = self.text_input_dialog_height.max(1e-3);
+        let style_id = self.text_input_dialog_style_id;
+        let halign   = self.text_dialog_halign;
+        let dy = height * 1.5;
+        let mut placed = 0usize;
+        for (i, line) in body.split('\n').enumerate() {
+            let t = line.trim_end();
+            if t.trim().is_empty() { continue; }
+            let p = Vec2::new(pos.x, pos.y - dy * (i as f64));
+            self.commit_text_line(p, t, height, style_id, halign);
+            placed += 1;
+        }
+        if placed == 0 { return; }
+        // Stay open: clear the body + anchor, wait for the next anchor click.
+        self.text_input_dialog_buf.clear();
+        self.text_input_dialog_anchor = None;
+        self.text_draft = TextDraftState::WaitingForPosition;
+        self.tool = Tool::Text;
+        self.set_prompt(
+            "text: click the next anchor, or grip → Close to finish  [Esc cancels]".to_string());
+    }
+
+    /// Place ONE Text dobject with an explicit horizontal alignment. Mirrors
+    /// `commit_text_at_with_style` but carries the panel's `h_align` choice.
+    fn commit_text_line(&mut self, pos: Vec2, string: &str, height: f64,
+        style_id: u32, halign: cad_kernel::TextHAlign)
+    {
+        if string.is_empty() || height <= 1e-9 { return; }
+        let style = if (style_id as usize) < self.doc.text_styles.len() {
+            style_id
+        } else { cad_kernel::TextStyleTable::STANDARD };
+        self.add_dobject(
+            Geom::Text(cad_kernel::Text {
+                position: pos,
+                height,
+                angle:   0.0,
+                text:    string.into(),
+                h_align: halign,
+                v_align: cad_kernel::TextVAlign::Baseline,
+                style,
+            }),
+            "canvas");
     }
 
     /// Floating Recorder window. Controls + live counters + buttons
@@ -11402,6 +11800,7 @@ impl CadApp {
             // §Header band: rail-style header (#34414B, no hairline, category-font
             // title, grip→right-click→Close, no ×).
             rail_header: true,
+            collapsible: false,
             size: 264.0, min: 264.0, max: 520.0,
             // flush_body: the Inspector paints its own padding (panel-edge 16,
             // panel-header→content 24) per INSPECTOR_DESIGN §2.
@@ -20261,30 +20660,33 @@ impl CadApp {
                 self.pending.clear();
                 let height = self.env.TxHt;
                 if let Some(string) = self.pending_text.take() {
+                    // Scripted quick path (`text "Hello"`) — commit at the click.
                     self.commit_text_at(pos, &string, height);
                     self.text_draft = TextDraftState::Off;
                     self.tool = Tool::None;
                 } else {
+                    // Interactive path: the dockable Text panel is already open
+                    // (opened when the command started). This click just sets the
+                    // anchor; the user types in the panel and presses Apply/Enter.
                     self.text_draft = TextDraftState::WaitingForString(pos);
-                    // Open the discoverable popup dialog at the anchor.
-                    // Cmd-line capture (set_prompt below) is kept as a
-                    // secondary path for power users who close the
-                    // dialog and type into the cmd line instead.
-                    self.text_input_dialog_open   = true;
-                    self.text_input_dialog_buf.clear();
                     self.text_input_dialog_anchor = Some(pos);
-                    self.text_input_dialog_focus  = true;
-                    self.text_input_dialog_height = height;
-                    // Seed style from the last selection (sticky across
-                    // texts); fall back to STANDARD if it's been deleted.
-                    if (self.text_input_dialog_style_id as usize)
-                        >= self.doc.text_styles.len()
-                    {
-                        self.text_input_dialog_style_id =
-                            cad_kernel::TextStyleTable::STANDARD;
+                    self.text_input_dialog_focus  = true;   // focus the content box
+                    if !self.text_input_dialog_open {
+                        // Robustness: if the panel was closed, re-open + seed it.
+                        self.text_input_dialog_open = true;
+                        self.text_input_dialog_buf.clear();
+                        self.text_input_dialog_height = height.max(1e-3);
+                        if (self.text_input_dialog_style_id as usize)
+                            >= self.doc.text_styles.len()
+                        {
+                            self.text_input_dialog_style_id =
+                                cad_kernel::TextStyleTable::STANDARD;
+                        }
+                        let sid = self.text_input_dialog_style_id;
+                        self.seed_text_dialog_from_style(sid);
                     }
                     self.set_prompt(
-                        "text: type in popup or cmd line, Enter to commit  [Esc cancels]".to_string());
+                        "text: type the text, then Apply (Enter)  ·  Shift+Enter = new line  [Esc cancels]".to_string());
                 }
             }
             (Tool::Point, 1) => {
@@ -20931,18 +21333,21 @@ fn paint_pattern_preview(
 /// ~`REPEATS` times regardless of the pattern's native scale.
 fn hatch_swatch_ppu(name: &str, inner: egui::Rect) -> f32 {
     use cad_kernel::patterns::Pattern;
-    const REPEATS: f32 = 3.5;                        // ~2–4 repeats per cell (§3)
-    let char_len = match cad_kernel::patterns::lookup(name) {
-        Pattern::Families(fams) => fams.iter()
+    // Line families read well at ~3.5 repeats; TILE patterns (BRICK / TILE /
+    // SQGRID / CONCENTRIC …) pack fine internal detail per cell, so they look
+    // too compact at that density — give them ~2 repeats so a couple of cells
+    // fill the swatch (owner).
+    let (char_len, repeats) = match cad_kernel::patterns::lookup(name) {
+        Pattern::Families(fams) => (fams.iter()
             .map(|f| f.spacing.abs())
             .filter(|s| *s > 1e-6)
-            .fold(f64::INFINITY, f64::min),
+            .fold(f64::INFINITY, f64::min), 3.5_f32),
         Pattern::Tile { period_x, period_y, .. } =>
-            period_x.abs().min(period_y.abs()),
+            (period_x.abs().min(period_y.abs()), 1.0_f32),   // ~1 cell → 2× larger (owner)
     };
     let char_len = if char_len.is_finite() && char_len > 1e-6 { char_len as f32 } else { 1.0 };
     let cell_min = inner.width().min(inner.height()).max(1.0);
-    ((cell_min / REPEATS) / char_len).max(0.01)
+    ((cell_min / repeats) / char_len).max(0.01)
 }
 
 /// §2 Select glyph — the draw-rail cursor (DRAW_RAIL §3.1 filled polygon),
@@ -20960,55 +21365,221 @@ fn hatch_select_glyph(p: &egui::Painter, c: egui::Pos2, col: egui::Color32) {
     p.add(egui::Shape::convex_polygon(vec![q[0], q[2], q[3]], col, egui::Stroke::NONE));
 }
 
-/// §2 Pick-point glyph — a crosshair-with-dot inside a dashed region
-/// ("pick a point inside a boundary"), drawn in `col`.
-fn hatch_pick_glyph(p: &egui::Painter, c: egui::Pos2, col: egui::Color32) {
-    let st = egui::Stroke::new(1.0, col);
-    dashed_rect(p, egui::Rect::from_center_size(c, egui::vec2(16.0, 16.0)), st);
-    let a = 4.5_f32;
+/// §2 Pick-point glyph (owner) — a plain crosshair: horizontal + vertical lines
+/// extended to ±8 (where the boundary square used to be), with a centre dot. No
+/// square. `line_col` = the crosshair (grey), `dot_col` = the centre (accent when
+/// Pick point is the active method, grey otherwise).
+fn hatch_pick_glyph(p: &egui::Painter, c: egui::Pos2,
+                    line_col: egui::Color32, dot_col: egui::Color32) {
+    let st = egui::Stroke::new(1.0, line_col);
+    let a = 8.0_f32;
     p.line_segment([egui::pos2(c.x - a, c.y), egui::pos2(c.x + a, c.y)], st);
     p.line_segment([egui::pos2(c.x, c.y - a), egui::pos2(c.x, c.y + a)], st);
-    p.circle_filled(c, 1.7, col);
+    p.circle_filled(c, 2.0, dot_col);
 }
 
-/// §2 Maintain-boundary style checkbox on its own row (16×16, r4, `accent`
-/// when on). Toggles `val`.
-fn hatch_checkbox_row(ui: &mut egui::Ui, val: &mut bool, label: &str) {
+// (hatch_checkbox_row + hatch_section_header removed — Maintain-boundary dropped,
+//  and the sections now use the shared collapsible `pp_section`.)
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Text-dialog reusable widgets (TEXT_DIALOG_DESIGN.md). All draw the Inspector
+// field look — surface-0 fill, UNCLIPPED 1px border (`painter_at` clips it),
+// radius SM, height PP_ROW_H — matching `hatch_num_box` / `hatch_spec_bar`.
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// A dropdown box (no swatch): label at the left + the solid ▼ arrow. Greyed
+/// (text-disabled, no click) when `enabled` is false.
+fn pp_dropdown_box(ui: &mut egui::Ui, w: f32, text: &str, enabled: bool) -> egui::Response {
     use crate::theme::color as tc;
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, PP_ROW_H),
+        if enabled { egui::Sense::click() } else { egui::Sense::hover() });
+    ui.painter().rect(rect, egui::Rounding::same(crate::theme::radius::SM),
+        tc::SURFACE_0, egui::Stroke::new(1.0, tc::BORDER));
+    let p = ui.painter_at(rect);
+    pp_arrow(&p, rect);
+    let col = if enabled { tc::TEXT_PRIMARY } else { tc::TEXT_DISABLED };
+    // Clip the label so a long name doesn't run under the arrow.
+    let cl = p.with_clip_rect(egui::Rect::from_min_max(
+        rect.min, egui::pos2(rect.right() - 16.0, rect.bottom())));
+    cl.text(egui::pos2(rect.left() + 8.0, rect.center().y), egui::Align2::LEFT_CENTER,
+        text, crate::theme::typ::body(), col);
+    if enabled && resp.hovered() { ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
+    resp
+}
+
+/// A static (read-only) value box — surface-0 field with left-aligned text in
+/// the Mono data font. Used for STUB fields (`Auto`); greyed when disabled.
+fn pp_value_static(ui: &mut egui::Ui, w: f32, text: &str, enabled: bool) -> egui::Response {
+    use crate::theme::color as tc;
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, PP_ROW_H), egui::Sense::hover());
+    ui.painter().rect(rect, egui::Rounding::same(crate::theme::radius::SM),
+        tc::SURFACE_0, egui::Stroke::new(1.0, tc::BORDER));
+    let col = if enabled { tc::TEXT_PRIMARY } else { tc::TEXT_DISABLED };
+    ui.painter_at(rect).text(egui::pos2(rect.left() + 8.0, rect.center().y),
+        egui::Align2::LEFT_CENTER, text, crate::theme::typ::data_value(), col);
+    resp
+}
+
+/// A pill button (New / Set current): rounded box, accent outline+text when
+/// `accent`, else neutral. Returns whether it was clicked.
+fn pp_pill(ui: &mut egui::Ui, w: f32, label: &str, accent: bool) -> bool {
+    use crate::theme::color as tc;
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, PP_ROW_H), egui::Sense::click());
+    let hov = resp.hovered();
+    let border = if accent { tc::ACCENT } else { tc::BORDER };
+    let fill = if hov { tc::SURFACE_2 } else { tc::SURFACE_0 };
+    ui.painter().rect(rect, egui::Rounding::same(crate::theme::radius::SM), fill,
+        egui::Stroke::new(1.0, border));
+    let col = if accent { tc::ACCENT } else { tc::TEXT_PRIMARY };
+    ui.painter_at(rect).text(rect.center(), egui::Align2::CENTER_CENTER, label,
+        crate::theme::typ::body(), col);
+    if hov { ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
+    resp.clicked()
+}
+
+/// A square glyph toggle/button: `sz`×`sz`, surface-3 backfill when `active`,
+/// faint surface-2 on hover. The glyph is painted by `draw(painter, rect,
+/// color)` where color = accent (active) / muted (idle) / disabled. Returns the
+/// response (the caller decides what a click does).
+fn pp_glyph_btn(ui: &mut egui::Ui, sz: f32, active: bool, enabled: bool,
+    draw: impl FnOnce(&egui::Painter, egui::Rect, egui::Color32)) -> egui::Response
+{
+    use crate::theme::color as tc;
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(sz, sz),
+        if enabled { egui::Sense::click() } else { egui::Sense::hover() });
+    let hov = resp.hovered() && enabled;
+    if active { ui.painter().rect_filled(rect, crate::theme::radius::SM, tc::SURFACE_3); }
+    else if hov { ui.painter().rect_filled(rect, crate::theme::radius::SM, tc::SURFACE_2); }
+    let col = if !enabled { tc::TEXT_DISABLED }
+              else if active { tc::ACCENT } else { tc::TEXT_MUTED };
+    draw(&ui.painter_at(rect), rect, col);
+    if hov { ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
+    resp
+}
+
+/// A disabled (stub) checkbox row: empty box + label, greyed. For Spell Check /
+/// Edit Dictionary until those features exist.
+fn pp_check_stub(ui: &mut egui::Ui, label: &str) -> egui::Response {
+    use crate::theme::color as tc;
+    let galley = ui.fonts(|f| f.layout_no_wrap(label.to_owned(),
+        crate::theme::typ::body(), tc::TEXT_DISABLED));
+    let bw = 15.0;
     let (rect, resp) = ui.allocate_exact_size(
-        egui::vec2(ui.available_width(), 20.0), egui::Sense::click());
-    if resp.clicked() { *val = !*val; }
-    let p = ui.painter_at(rect);
+        egui::vec2(bw + 8.0 + galley.size().x, 18.0), egui::Sense::hover());
     let box_r = egui::Rect::from_min_size(
-        egui::pos2(rect.left(), rect.center().y - 8.0), egui::vec2(16.0, 16.0));
-    if *val {
-        p.rect_filled(box_r, 4.0, tc::ACCENT);
-        let cc = box_r.center();
-        let st = egui::Stroke::new(2.0, tc::SURFACE_0);
-        p.line_segment([egui::pos2(cc.x-3.5, cc.y+0.5), egui::pos2(cc.x-1.0, cc.y+3.0)], st);
-        p.line_segment([egui::pos2(cc.x-1.0, cc.y+3.0), egui::pos2(cc.x+4.0, cc.y-3.0)], st);
-    } else {
-        p.rect_stroke(box_r, 4.0, egui::Stroke::new(1.0, tc::BORDER));
-    }
-    p.text(egui::pos2(box_r.right() + 8.0, rect.center().y), egui::Align2::LEFT_CENTER,
-        label, crate::theme::typ::body(), tc::TEXT_PRIMARY);
+        egui::pos2(rect.left(), rect.center().y - bw * 0.5), egui::vec2(bw, bw));
+    ui.painter().rect(box_r, egui::Rounding::same(crate::theme::radius::SM),
+        tc::SURFACE_0, egui::Stroke::new(1.0, tc::BORDER));
+    ui.painter().galley(egui::pos2(box_r.right() + 8.0,
+        rect.center().y - galley.size().y * 0.5), galley, tc::TEXT_DISABLED);
+    resp.on_hover_text("Not in the kernel yet")
 }
 
-/// A collapsed-section-style caption header (`▼ TEXT`) + 1px divider, matching
-/// the Inspector section headers (§3/§4).
-fn hatch_section_header(ui: &mut egui::Ui, text: &str) {
-    use crate::theme::color as tc;
-    let (rect, _) = ui.allocate_exact_size(
-        egui::vec2(ui.available_width(), 18.0), egui::Sense::hover());
-    let p = ui.painter_at(rect);
-    let (cx, cy) = (rect.left() + 4.0, rect.center().y);
-    p.add(egui::Shape::convex_polygon(
-        vec![egui::pos2(cx-3.5, cy-2.0), egui::pos2(cx+3.5, cy-2.0), egui::pos2(cx, cy+2.5)],
-        tc::TEXT_MUTED, egui::Stroke::NONE));
-    p.text(egui::pos2(rect.left() + 16.0, cy), egui::Align2::LEFT_CENTER,
-        text, crate::theme::typ::caption(), tc::TEXT_MUTED);
-    p.line_segment([egui::pos2(rect.left(), rect.bottom()), egui::pos2(rect.right(), rect.bottom())],
-        egui::Stroke::new(1.0, tc::BORDER));
+// ── Text-dialog parameter/tool glyphs (painter primitives; `c` = colour) ─────
+
+/// Height — a large `A` with a small `A` (cap-height marker).
+fn text_height_glyph(p: &egui::Painter, r: egui::Rect, c: egui::Color32) {
+    let cy = r.center().y;
+    p.text(egui::pos2(r.left() + 5.0, cy), egui::Align2::LEFT_CENTER,
+        "A", egui::FontId::proportional(15.0), c);
+    p.text(egui::pos2(r.right() - 4.0, cy + 2.0), egui::Align2::RIGHT_CENTER,
+        "A", egui::FontId::proportional(9.0), c);
+}
+
+/// Line spacing — two stacked bars with a small vertical double-arrow.
+fn text_linespacing_glyph(p: &egui::Painter, r: egui::Rect, c: egui::Color32) {
+    let s = egui::Stroke::new(1.2, c);
+    let x0 = r.left() + 8.0; let x1 = r.right() - 3.0;
+    let cy = r.center().y;
+    p.line_segment([egui::pos2(x0, cy - 5.0), egui::pos2(x1, cy - 5.0)], s);
+    p.line_segment([egui::pos2(x0, cy + 5.0), egui::pos2(x1, cy + 5.0)], s);
+    // vertical double-arrow on the left
+    let ax = r.left() + 4.0;
+    p.line_segment([egui::pos2(ax, cy - 5.0), egui::pos2(ax, cy + 5.0)], s);
+    p.line_segment([egui::pos2(ax, cy - 5.0), egui::pos2(ax - 2.0, cy - 2.5)], s);
+    p.line_segment([egui::pos2(ax, cy - 5.0), egui::pos2(ax + 2.0, cy - 2.5)], s);
+    p.line_segment([egui::pos2(ax, cy + 5.0), egui::pos2(ax - 2.0, cy + 2.5)], s);
+    p.line_segment([egui::pos2(ax, cy + 5.0), egui::pos2(ax + 2.0, cy + 2.5)], s);
+}
+
+/// Oblique — an upright `O` and a leaning slash, with a gap so the slash never
+/// touches the O (owner note).
+fn text_oblique_glyph(p: &egui::Painter, r: egui::Rect, c: egui::Color32) {
+    let cy = r.center().y;
+    p.text(egui::pos2(r.left() + 3.0, cy), egui::Align2::LEFT_CENTER,
+        "O", egui::FontId::proportional(13.0), c);
+    let s = egui::Stroke::new(1.4, c);
+    let x = r.right() - 4.0;
+    p.line_segment([egui::pos2(x - 2.5, cy + 5.0), egui::pos2(x + 1.5, cy - 5.0)], s);
+}
+
+/// Tracking — `ab` over a horizontal double-arrow (letter spacing).
+fn text_tracking_glyph(p: &egui::Painter, r: egui::Rect, c: egui::Color32) {
+    let cx = r.center().x; let cy = r.center().y;
+    p.text(egui::pos2(cx, cy - 4.0), egui::Align2::CENTER_CENTER,
+        "ab", egui::FontId::proportional(9.0), c);
+    let s = egui::Stroke::new(1.1, c);
+    let x0 = r.left() + 4.0; let x1 = r.right() - 4.0; let y = cy + 5.0;
+    p.line_segment([egui::pos2(x0, y), egui::pos2(x1, y)], s);
+    p.line_segment([egui::pos2(x0, y), egui::pos2(x0 + 2.5, y - 2.0)], s);
+    p.line_segment([egui::pos2(x0, y), egui::pos2(x0 + 2.5, y + 2.0)], s);
+    p.line_segment([egui::pos2(x1, y), egui::pos2(x1 - 2.5, y - 2.0)], s);
+    p.line_segment([egui::pos2(x1, y), egui::pos2(x1 - 2.5, y + 2.0)], s);
+}
+
+/// List — three text lines with bullet dots (`bullet`) or numbered ticks.
+fn glyph_list(p: &egui::Painter, r: egui::Rect, c: egui::Color32, bullet: bool) {
+    let s = egui::Stroke::new(1.2, c);
+    let mx = r.left() + 6.0;
+    let x0 = r.left() + 11.0; let x1 = r.right() - 6.0;
+    for (k, dy) in [(-6.0_f32), 0.0, 6.0].iter().enumerate() {
+        let y = r.center().y + dy;
+        if bullet { p.circle_filled(egui::pos2(mx, y), 1.3, c); }
+        else {
+            // small numeral tick
+            p.line_segment([egui::pos2(mx, y - 2.0), egui::pos2(mx, y + 2.0)], s);
+        }
+        let _ = k;
+        p.line_segment([egui::pos2(x0, y), egui::pos2(x1, y)], s);
+    }
+}
+
+/// Alignment — four text lines ragged per `mode` (0=L, 1=C, 2=R, 3=justify).
+fn glyph_align(p: &egui::Painter, r: egui::Rect, c: egui::Color32, mode: u8) {
+    let s = egui::Stroke::new(1.2, c);
+    let full_l = r.left() + 5.0; let full_r = r.right() - 5.0; let full = full_r - full_l;
+    let widths = [full, full * 0.6, full * 0.85, full * 0.5];
+    for (k, dy) in [(-6.0_f32), -2.0, 2.0, 6.0].iter().enumerate() {
+        let y = r.center().y + dy;
+        // last line of justify is short/left; others full
+        let w = if mode == 3 { if k == 3 { full * 0.6 } else { full } } else { widths[k] };
+        let (x0, x1) = match mode {
+            0 => (full_l, full_l + w),               // left
+            1 => (r.center().x - w * 0.5, r.center().x + w * 0.5), // center
+            2 => (full_r - w, full_r),               // right
+            _ => (full_l, full_l + w),               // justify
+        };
+        p.line_segment([egui::pos2(x0, y), egui::pos2(x1, y)], s);
+    }
+}
+
+/// `abc` with an underline (stub toggle glyph).
+fn glyph_abc(p: &egui::Painter, r: egui::Rect, c: egui::Color32) {
+    let cx = r.center().x; let cy = r.center().y;
+    p.text(egui::pos2(cx, cy - 2.0), egui::Align2::CENTER_CENTER,
+        "abc", egui::FontId::proportional(11.0), c);
+    p.line_segment([egui::pos2(cx - 8.0, cy + 6.0), egui::pos2(cx + 8.0, cy + 6.0)],
+        egui::Stroke::new(1.2, c));
+}
+
+/// Find — a magnifier with a small `a` inside the lens.
+fn glyph_find(p: &egui::Painter, r: egui::Rect, c: egui::Color32) {
+    let lens = egui::pos2(r.center().x - 1.5, r.center().y - 1.5);
+    let rad = 6.0;
+    p.circle_stroke(lens, rad, egui::Stroke::new(1.3, c));
+    p.text(lens, egui::Align2::CENTER_CENTER, "a", egui::FontId::proportional(8.0), c);
+    p.line_segment([lens + egui::vec2(rad * 0.7, rad * 0.7),
+                    lens + egui::vec2(rad * 1.5, rad * 1.5)], egui::Stroke::new(1.6, c));
 }
 
 /// §4 A Layer / Color "bar" — surface-0 box (r4, border) with a color swatch
@@ -21017,10 +21588,13 @@ fn hatch_section_header(ui: &mut egui::Ui, text: &str) {
 fn hatch_spec_bar(ui: &mut egui::Ui, swatch: egui::Color32, label: &str) -> egui::Response {
     use crate::theme::color as tc;
     let (rect, resp) = ui.allocate_exact_size(
-        egui::vec2(ui.available_width(), 24.0), egui::Sense::click());
+        egui::vec2(ui.available_width(), PP_ROW_H), egui::Sense::click());
+    // Box (fill + border) with the UNCLIPPED ui painter — `painter_at(rect)`
+    // clips a boundary stroke to its inner half, so the 1px border showed only
+    // faintly (it looked "covered by the fill"). Matches the Inspector `pp_box`.
+    ui.painter().rect(rect, egui::Rounding::same(crate::theme::radius::SM),
+        tc::SURFACE_0, egui::Stroke::new(1.0, tc::BORDER));
     let p = ui.painter_at(rect);
-    p.rect_filled(rect, 4.0, tc::SURFACE_0);
-    p.rect_stroke(rect, 4.0, egui::Stroke::new(1.0, tc::BORDER));
     let sw = egui::Rect::from_min_size(
         egui::pos2(rect.left() + 5.0, rect.center().y - 7.0), egui::vec2(14.0, 14.0));
     p.rect_filled(sw, 2.0, swatch);
@@ -21031,46 +21605,106 @@ fn hatch_spec_bar(ui: &mut egui::Ui, swatch: egui::Color32, label: &str) -> egui
     resp
 }
 
-/// §4 Angle DIAL (col 1) — dark disc (surface-0 + border), 12 ticks (cardinals
-/// heavier), a CYAN radial handle + centre dot at `angle_deg`, and the value
-/// (`0.0°`) beneath. Click/drag sets the angle from the cursor vector.
+/// §4 Angle DIAL (col 1) — a tick ring (0° at the right, CCW positive) with an
+/// OUTER cyan sweep arc from 0° to `angle_deg` (round-capped, per
+/// `angle indicator.svg`), and the value CENTRED inside the ring as an editable
+/// field (same text specs as the Scale value — Mono 12, primary; no box). Type
+/// to edit, or drag the ring to set the angle by direction.
 fn hatch_angle_dial(ui: &mut egui::Ui, angle_deg: &mut f64, size: f32) -> egui::Response {
     use crate::theme::color as tc;
     let (rect, response) = ui.allocate_exact_size(
-        egui::vec2(size, size + 20.0), egui::Sense::click_and_drag());
+        egui::vec2(size, size), egui::Sense::click_and_drag());
     let painter = ui.painter_at(rect);
-    let dial = egui::Rect::from_min_size(rect.left_top(), egui::vec2(size, size));
-    let centre = dial.center();
-    let r = size * 0.5 - 14.0;
-    painter.circle_filled(centre, r, tc::SURFACE_0);
-    painter.circle_stroke(centre, r, egui::Stroke::new(1.0, tc::BORDER));
-    for k in 0..12 {
-        let t = (k as f32) * std::f32::consts::TAU / 12.0;
-        let card = k % 3 == 0;
-        let inner = r - if card { 8.0 } else { 4.0 };
-        let p1 = centre + egui::vec2( inner * t.cos(), -inner * t.sin());
-        let p2 = centre + egui::vec2( r     * t.cos(), -r     * t.sin());
-        painter.line_segment([p1, p2], egui::Stroke::new(
-            if card { 1.2 } else { 0.8 },
-            if card { tc::TEXT_MUTED } else { tc::TEXT_DISABLED }));
+    let c = rect.center();
+    let r = size * 0.5 - 6.0;                       // tick outer radius
+    // 24 ticks — cardinals (0/90/180/270) longest + brightest, 45s medium.
+    for i in 0..24 {
+        let a = (i as f32) * 15.0;
+        let card = i % 6 == 0; let mid = i % 3 == 0;
+        let inr = r - if card { 9.0 } else if mid { 7.0 } else { 5.0 };
+        let t = a.to_radians(); let (co, si) = (t.cos(), t.sin());
+        painter.line_segment(
+            [c + egui::vec2(inr*co, -inr*si), c + egui::vec2(r*co, -r*si)],
+            egui::Stroke::new(if card { 1.1 } else { 0.7 },
+                if card { tc::TEXT_MUTED } else { tc::TEXT_DISABLED }));
     }
-    let theta = (*angle_deg as f32).to_radians();
-    let tip = centre + egui::vec2(r * theta.cos(), -r * theta.sin());
-    painter.line_segment([centre, tip], egui::Stroke::new(2.0, tc::ACCENT));
-    painter.circle_filled(centre, 2.5, tc::ACCENT);
-    painter.circle_filled(tip, 4.0, tc::ACCENT);
-    if response.dragged() || response.clicked() {
-        if let Some(pos) = response.interact_pointer_pos() {
-            let d = pos - centre;
-            let mut deg = (-d.y).atan2(d.x).to_degrees() as f64;
-            if deg < 0.0 { deg += 360.0; }
-            *angle_deg = deg;
+    // Outer cyan sweep arc 0° → angle, SIGNED (CCW for +, CW for −), round-capped.
+    let ar = r + 3.0;
+    let end = (*angle_deg as f32).clamp(-360.0, 360.0);
+    if end.abs() > 0.5 {
+        let n = ((end.abs() / 6.0).ceil() as usize).max(2);
+        let pts: Vec<egui::Pos2> = (0..=n).map(|k| {
+            let a = (end * k as f32 / n as f32).to_radians();
+            c + egui::vec2(ar*a.cos(), -ar*a.sin())
+        }).collect();
+        painter.add(egui::Shape::line(pts, egui::Stroke::new(4.0, tc::ACCENT)));
+        let er = end.to_radians();
+        painter.circle_filled(c + egui::vec2(ar, 0.0), 2.0, tc::ACCENT);
+        painter.circle_filled(c + egui::vec2(ar*er.cos(), -ar*er.sin()), 2.0, tc::ACCENT);
+    }
+    // Centred editable value — same text specs as the Scale value (Mono 12,
+    // primary), no box; frameless DragValue.
+    let vr = egui::Rect::from_center_size(c, egui::vec2((size*0.72).min(60.0), 18.0));
+    let saved_font = ui.style().override_font_id.clone();
+    let saved_widgets = ui.visuals().widgets.clone();
+    ui.style_mut().override_font_id = Some(crate::theme::typ::data_value());
+    {
+        let vis = ui.visuals_mut();
+        for st in [&mut vis.widgets.inactive, &mut vis.widgets.hovered, &mut vis.widgets.active] {
+            st.weak_bg_fill = egui::Color32::TRANSPARENT;
+            st.bg_fill = egui::Color32::TRANSPARENT;
+            st.bg_stroke = egui::Stroke::NONE;
+            st.fg_stroke.color = tc::TEXT_PRIMARY;
         }
     }
-    painter.text(egui::pos2(dial.center().x, rect.bottom() - 9.0),
-        egui::Align2::CENTER_CENTER, format!("{:.1}°", *angle_deg),
-        crate::theme::typ::data_value(), tc::TEXT_PRIMARY);
+    let vresp = ui.put(vr, egui::DragValue::new(angle_deg)
+        .speed(0.5).max_decimals(1).suffix("°").range(-360.0..=360.0));
+    ui.style_mut().override_font_id = saved_font;
+    ui.visuals_mut().widgets = saved_widgets;
+    // Ring drag/click sets the angle by direction — SIGNED (−180..180) so it goes
+    // both ways and accepts negatives (e.g. -45°).
+    if (response.dragged() || response.clicked()) && !vresp.hovered() {
+        if let Some(pos) = response.interact_pointer_pos() {
+            let d = pos - c;
+            if d.length() > size * 0.22 {
+                *angle_deg = (-d.y).atan2(d.x).to_degrees() as f64;
+            }
+        }
+    }
     response
+}
+
+/// An Inspector-style numeric value box (§6 field: surface-0 fill, 1px border,
+/// radius 4, Mono 12) sized `w × 24`, editable (type or drag). Matches
+/// `pp_num_field` but with a caller-set speed / range / suffix (the hatch Scale
+/// wants finer speed + a clamp than the Inspector default).
+fn hatch_num_box(ui: &mut egui::Ui, w: f32, v: &mut f64,
+                 speed: f64, range: std::ops::RangeInclusive<f64>, suffix: &str)
+                 -> egui::Response {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(w, PP_ROW_H), egui::Sense::hover());
+    ui.painter().rect(rect, egui::Rounding::same(crate::theme::radius::SM),
+        PP_BG_LO, egui::Stroke::new(1.0, PP_BORDER));
+    let pad = crate::theme::space::INPUT_PAD;
+    let inner = egui::Rect::from_min_size(
+        egui::pos2(rect.left() + pad, rect.center().y - 8.0),
+        egui::vec2((rect.width() - 2.0 * pad).max(10.0), 16.0));
+    let sf = ui.style().override_font_id.clone();
+    let sw = ui.visuals().widgets.clone();
+    ui.style_mut().override_font_id = Some(crate::theme::typ::data_value());
+    {
+        let vis = ui.visuals_mut();
+        for st in [&mut vis.widgets.inactive, &mut vis.widgets.hovered, &mut vis.widgets.active] {
+            st.weak_bg_fill = egui::Color32::TRANSPARENT;
+            st.bg_fill = egui::Color32::TRANSPARENT;
+            st.bg_stroke = egui::Stroke::NONE;
+            st.fg_stroke.color = PP_TEXT;
+        }
+    }
+    let r = ui.put(inner, egui::DragValue::new(v)
+        .speed(speed).range(range).max_decimals(2).suffix(suffix));
+    ui.style_mut().override_font_id = sf;
+    ui.visuals_mut().widgets = sw;
+    r
 }
 
 fn point_in_polygon<I: IntoIterator<Item = Vec2>>(p: Vec2, verts: I) -> bool {
@@ -26487,10 +27121,8 @@ impl eframe::App for CadApp {
         // Renders only when a call site has set `aci_pick_request`.
         self.render_aci_picker_window(ctx);
 
-        // ---- floating: Hatch attributes dialog -------------------------
-        // Modal-ish (resizable=false, collapsible=false), opens when
-        // bare `hatch` is typed; closes on OK / Cancel / X.
-        self.render_hatch_dialog(ctx);
+        // (Hatch dialog moved below — rendered AFTER the left rails so a
+        //  LEFT-dock lands between the Draw/Modify rails and the canvas.)
         self.render_text_style_dialog(ctx);
         self.render_dim_style_manager(ctx);
         self.render_wall_style_manager(ctx);
@@ -26502,7 +27134,8 @@ impl eframe::App for CadApp {
         self.render_raster_editor(ctx);
         self.render_param_panel(ctx);   // parametric MODE constraint panel
         self.render_dim_style_dialog(ctx);
-        self.render_text_input_dialog(ctx);
+        // (Text dialog moved below — rendered AFTER the left rails so a
+        //  LEFT-dock lands between the Draw/Modify rails and the canvas.)
         self.render_dbg_recorder_window(ctx);
         // FRAME-END STATE POLL — capture every transition that wasn't
         // explicitly wired. Tools, state machines, window open/close,
@@ -26820,6 +27453,12 @@ impl eframe::App for CadApp {
         if self.info_panel_open {
             self.render_info_panel(ctx);
         }
+        // Hatch dialog — rendered AFTER the rails so a LEFT-dock stacks to their
+        // RIGHT (between the Draw/Modify rails and the canvas), like the Inspector.
+        self.render_hatch_dialog(ctx);
+        // Text editor dialog — same reason: rendered after the rails so a
+        // LEFT-dock stacks between the Draw/Modify rails and the canvas.
+        self.render_text_input_dialog(ctx);
         // Command palette (Phase 7) — registry-driven; also handles Ctrl+Shift+P.
         self.render_command_palette(ctx);
         self.render_menu_flyouts(ctx);  // generalized top-level dropdown flyouts (§9)
