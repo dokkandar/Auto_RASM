@@ -29937,7 +29937,15 @@ impl eframe::App for CadApp {
                         let is_offset_src = matches!(
                             self.offset_state,
                             OffsetState::WaitingForSide(_, oi) if oi == i);
-                        if in_selection || is_fillet_first || is_chamfer_first || is_offset_src {
+                        // WP6.5: a basket (window/crossing) HATCH must fall THROUGH to
+                        // `render_hatch_fill` below (drawn in the highlight colour) — a
+                        // hatch has no stroke outline, so the dashed overlay here draws
+                        // nothing, and without this it showed NO selection highlight even
+                        // though it WAS selected (Del still removed it). Non-hatch basket
+                        // members keep the pulsing dashed overlay.
+                        if (in_selection || is_fillet_first || is_chamfer_first || is_offset_src)
+                            && !matches!(e.geom, Geom::Hatch(_))
+                        {
                             let (r, g, b) = resolve_color(
                                 e.style.color, e.style.layer, &self.doc.layers,
                                 &self.doc.truecolors);
@@ -29954,7 +29962,10 @@ impl eframe::App for CadApp {
                             drawn += 1;
                             continue;
                         }
-                        let color = if self.selected == Some(i) {
+                        // WP6.5: `|| in_selection` so a basket-selected hatch (which now
+                        // falls through the branch above) is drawn by `render_hatch_fill`
+                        // in the highlight colour, matching the pointer-select path.
+                        let color = if self.selected == Some(i) || in_selection {
                             egui::Color32::from_rgb(255, 200, 80)
                         } else if snap_source == Some(i) {
                             egui::Color32::from_rgb(120, 240, 255)

@@ -14,6 +14,34 @@
 
 ---
 
+## Entry 031 — WP6.5: basket/window-selected HATCH now shows the selection highlight
+
+- **Date:** 2026-07-15. **Area:** `cad_app/src/app.rs` central paint loop.
+  Selection/render parity. Pre-existing gap surfaced by hatch-copy testing — NOT a
+  merge regression.
+- **Bug:** a hatch selected via window/crossing (into `self.selection`) rendered
+  with NO highlight though it was selected (Del removed it). The basket branch
+  (`if in_selection || is_fillet_first || is_chamfer_first || is_offset_src`)
+  rendered each member with `draw_dobject` + `draw_dobject_dashed` then `continue`d
+  — but a `Geom::Hatch` has no stroke outline so both draw nothing, and the branch
+  skipped the hatch's own `render_hatch_fill` below. Only the single-pick path
+  (`self.selected == Some(i)`) routed a hatch to `render_hatch_fill` in the
+  highlight colour, and `add_window_selection` sets `self.selected = None`.
+- **Fix (two minimal edits, both in that loop):**
+  1. Basket condition → `&& !matches!(e.geom, Geom::Hatch(_))` so a basket hatch
+     falls THROUGH to the hatch renderer instead of the no-op dashed overlay.
+  2. `let color = if self.selected == Some(i) || in_selection` so the fall-through
+     hatch is drawn by `render_hatch_fill` in the highlight colour (255,200,80).
+- **Untouched:** the non-hatch basket path (keeps the pulsing dashed overlay — a
+  non-hatch still `continue`s out before the colour line) and the pointer-select
+  path (already correct).
+- **Risk:** low — hatch-only render branch; `cargo build --release` 0 errors.
+- **Status:** implemented, release build green. Runtime verify handed to owner
+  (window-select a hatch + a copied one → highlight; pointer-select still
+  highlights; Del still removes; unselected hatch fills normally).
+
+---
+
 ## Entry 030 — WP6.4: extension tracking (EXT/OTRACK) + draw-commit fix [merge]
 
 - **Date:** 2026-07-15. **Source:** dokkandar `eb8259c` + `dd9e74e`, brought via
