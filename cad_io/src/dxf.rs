@@ -418,6 +418,32 @@ fn build_entity(kind: &str, fields: &[(i32, String)], doc: &Document) -> Option<
             location: Vec2::new(get_f(10)?, get_f(20)?),
             style: 0, size: 0.0,
         }),
+        "TEXT" => {
+            // Mirror the TEXT writer (~write side): 10/20 = insertion point,
+            // 40 = height, 1 = the string, 50 = rotation DEGREES, 72 = HAlign
+            // (0/1/2 = Left/Center/Right). Code 1 is textual, so read it straight
+            // off `fields` (get_f/get_i are numeric-only). Text style (code 7) and
+            // vertical alignment aren't emitted by the writer → default STANDARD /
+            // Baseline. NOTE: an exported DIMENSION is written as a TEXT entity, so
+            // it round-trips back here as a Text dobject carrying its label — the
+            // intended v1 behaviour (no Dimension reconstruction in this slice).
+            let text = fields.iter().find(|(c, _)| *c == 1)
+                .map(|(_, v)| v.clone()).unwrap_or_default();
+            let h_align = match get_i(72).unwrap_or(0) {
+                1 => cad_kernel::TextHAlign::Center,
+                2 => cad_kernel::TextHAlign::Right,
+                _ => cad_kernel::TextHAlign::Left,
+            };
+            Geom::Text(cad_kernel::Text {
+                position: Vec2::new(get_f(10)?, get_f(20)?),
+                height:   get_f(40)?,
+                angle:    get_f(50).unwrap_or(0.0).to_radians(),
+                text,
+                h_align,
+                v_align:  cad_kernel::TextVAlign::Baseline,
+                style:    cad_kernel::TextStyleTable::STANDARD,
+            })
+        }
         "LWPOLYLINE" => {
             let count = get_i(90).unwrap_or(0) as usize;
             let flags = get_i(70).unwrap_or(0);
@@ -944,6 +970,32 @@ mod tests {
         if let Geom::Point(p) = &back.dobjects[0].geom {
             assert!((p.location.x - 1.0).abs() < 1e-9);
         } else { panic!(); }
+    }
+
+    #[test]
+    fn text_round_trip() {
+        // WP1.8: TEXT must survive export→import (was dropped — no reader arm).
+        // Non-zero angle + non-Left alignment exercise codes 50 and 72.
+        let mut doc = Document::default();
+        doc.push(DObject::new(Geom::Text(cad_kernel::Text {
+            position: Vec2::new(3.0, -1.5),
+            height:   0.42,
+            angle:    30.0_f64.to_radians(),
+            text:     "Hello DXF".into(),
+            h_align:  cad_kernel::TextHAlign::Right,
+            v_align:  cad_kernel::TextVAlign::Baseline,
+            style:    cad_kernel::TextStyleTable::STANDARD,
+        })));
+        let back = round_trip(&doc);
+        assert_eq!(back.dobjects.len(), 1, "text was dropped on import");
+        if let Geom::Text(t) = &back.dobjects[0].geom {
+            assert_eq!(t.text, "Hello DXF");
+            assert!((t.height - 0.42).abs() < 1e-9);
+            assert!((t.position.x - 3.0).abs() < 1e-9);
+            assert!((t.position.y + 1.5).abs() < 1e-9);
+            assert!((t.angle - 30.0_f64.to_radians()).abs() < 1e-6);
+            assert_eq!(t.h_align, cad_kernel::TextHAlign::Right);
+        } else { panic!("expected Text, got a different geom"); }
     }
 
     #[test]
