@@ -11,4 +11,9 @@ target-docker/
 # Local build / install logs captured during dev iteration (not source).
 *.log
 
+# Runtime crash artifacts (written by the app / a launcher on a crash/hang).
+# Never source — must not be committed.
+crashlog.txt
+panic_log.txt
+
 .git_commit_msg.txt

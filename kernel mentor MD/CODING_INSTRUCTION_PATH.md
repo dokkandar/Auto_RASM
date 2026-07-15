@@ -463,6 +463,17 @@ Batch these after the above; each is small and independent.
 
 ## PHASE 6 — dokkandar fork sync (3 changes) — see `DOKKANDAR_MERGE_SPEC.md`
 
+> **STATUS 2026-07-15 — IMPLEMENTED (commits `126a4af` → `452131d` → `ade57a0`,
+> local, not pushed) + MENTOR-REVIEWED.** Merge clean (0 conflicts), grep-gate == 6,
+> release build 0 errors, 187 kernel tests pass. Kernel-scope spot-checks done:
+> `Document::push` is a correct pure-append; `stamp_fresh_style` keeps the
+> full-default guard so an explicitly-styled hatch/copy is not clobbered; the
+> derived paths (join/offset/…) inherit source style so removing push's active-layer
+> inherit is AutoCAD-correct, not a regression; **WP2.3 ellipse-arc mirror math
+> verified correct** (reflection anti-commutes with perp ⇒ negate both start+sweep);
+> WP1.6 polyline bulge matches the Wall arm. **Remaining: owner runtime checklist
+> (`DOKKANDAR_MERGE_SPEC.md` §6) — GUI-driven, cannot be verified statically.**
+
 Three changes live only on `dokkandar/Auto_RASM`; verified **absent** from our
 tree. Full wiring + the SAFE merge procedure (never resolve `app.rs` wholesale) is
 in **`DOKKANDAR_MERGE_SPEC.md`**. Severity is high enough that WP6.1/WP6.2 should
@@ -484,6 +495,50 @@ run alongside Phase 1, not after Phase 4.
 - **WP6.4 — extension tracking (EXT/OTRACK) + draw-commit fix** [LOG]: keep the
   `1e-6` phantom-index guard; fix BOTH shadowed `click_world` bindings (ideally
   collapse to one resolver). Independent.
+
+## PHASE 6b — post-merge runtime findings (owner testing, 2026-07-15)
+
+### WP6.5 — Basket/window-selected HATCH shows no selection highlight [LOG] · HIGH · CONFIRMED
+- **Source:** owner runtime test #2 (mentor-diagnosed in source).
+- **Symptom:** select a hatch by **window/crossing** (or any multi-select into the
+  basket) → the hatch does **not** render highlighted, yet it IS selected (Del
+  deletes it). Selecting the same hatch by **pointer-click** highlights correctly.
+  More visible after copy/mirror/rotate because that leaves the result in the
+  basket (`self.selection`) with no single primary (`self.selected`).
+- **Root cause (render/pick parity, sibling to KERNEL_EDITS #022):** in the central
+  paint loop, the **basket branch** `app.rs:29940`
+  (`if in_selection || is_fillet_first || …`) renders members via `draw_dobject` +
+  `draw_dobject_dashed` and `continue`s — but **a Hatch has no stroke outline**, so
+  those draw nothing useful, and the branch skips the dedicated
+  `render_hatch_fill` at `app.rs:29972-29973`. Only the **single-pick** path
+  (`self.selected == Some(i)`, `app.rs:29957`) routes a hatch to `render_hatch_fill`
+  (in the orange highlight colour). `add_window_selection` populates
+  `self.selection` and sets `self.selected = None` (`app.rs:7834`), so a
+  window-selected hatch never reaches the fill-highlight path. Del works because it
+  operates on `self.selection`.
+- **Fix (instruction):** make the basket branch route hatches to the hatch
+  renderer. Minimal, reuses existing code:
+  1. At `app.rs:29940`, exclude hatches from the pulse-dashed branch — add
+     `&& !matches!(e.geom, Geom::Hatch(_))` to the condition so a basket hatch falls
+     through.
+  2. At `app.rs:29957`, change the highlight-colour test from
+     `if self.selected == Some(i)` to
+     `if self.selected == Some(i) || in_selection` so the fall-through hatch is
+     drawn by `render_hatch_fill` in the highlight colour.
+  Preserves pointer-select (unchanged) and non-hatch basket members (still get the
+  pulsing dashed overlay). Optional nicety: give the highlighted hatch fill a pulse
+  tint for parity with the dashed pulse on other members.
+- **Verify:** window/crossing-select a hatch (alone, and a copied one) → it renders
+  in the selection-highlight colour; pointer-select still highlights; Del still
+  works. Regression-check a normal (unselected) hatch still fills normally.
+- **[LOG]** — selection/render behaviour; log in `KERNEL_EDITS.md`.
+
+### RESOLVED — copy vs current-specs semantics (owner test #1)
+**Owner confirmed 2026-07-15: a COPY must PRESERVE the source's properties**
+(new DRAWs still take current specs). That is exactly what §5/WP6.1 already
+implements — **no change needed.** Owner test #1's "copy stayed red" was a
+mis-ordered test (current colour set *before* drawing, so the source was already
+red → the copy preserved red correctly). WP6.1 stands as shipped.
 
 ## PHASE 5 — Documentation reconciliation
 

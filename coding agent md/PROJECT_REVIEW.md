@@ -14,6 +14,14 @@
 > lands on ray, array-guard) is handed to the owner. **Not pushed** (owner pushes).
 > Also parked locally (pre-merge WIP): dock-stacking Phase 1 + Text-dialog issues
 > (see `TEXT_DIALOG_ISSUES_FOR_MENTOR.md`).
+>
+> **2026-07-15 — cleanup (pushed):** removed the temporary panic hook from
+> `cad_app/src/main.rs` (crash logging, if ever wanted, belongs in
+> `dbg_recorder`, not an ad-hoc `main.rs` hook); **`kernel mentor MD/` is now
+> git-tracked** so the mentor's review trail (CODING_INSTRUCTION_PATH,
+> KERNEL_REVIEW_FINDINGS, DOKKANDAR_MERGE_SPEC, the `*_PROMPT.md` handoffs)
+> persists on clone/merge; `crashlog.txt` + `panic_log.txt` added to
+> `.gitignore` as runtime artifacts.
 
 Read this first. It is a status + orientation brief so another agent can pick up
 the project without re-discovering everything. It states **what the project is,
