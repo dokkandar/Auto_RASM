@@ -1080,7 +1080,12 @@ mod tests {
             ..Layer::layer_zero()
         });
         doc.layers.active = walls;
-        doc.push(Circle { center: Vec2::ZERO, radius: 5.0 }.into());
+        // WP6.1: push is a pure append now — it no longer inherits the active
+        // layer, so the dobject must be placed on WALLS explicitly (was relying
+        // on the removed inheritance).
+        let mut circ: DObject = Circle { center: Vec2::ZERO, radius: 5.0 }.into();
+        circ.style.layer = walls;
+        doc.push(circ);
         let back = round_trip(&doc);
         // Layer must round-trip
         let id = back.layers.find("WALLS").expect("WALLS layer not preserved");
