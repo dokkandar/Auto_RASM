@@ -701,20 +701,48 @@ fn card_lock_vec(v: Vec2) -> Vec2 {
 }
 
 /// An acquired object-snap TRACKING anchor (AutoCAD EXT / OTRACK). Set when
-/// an END snap on a line fires during a point-pick; the cursor then tracks
-/// the collinear ray from `origin` along `dir` so a new segment CONTINUES
-/// the touched line ("get the endpoint, move, it extends the line"). The
-/// analog of CARD's H/V lock, but the lock axis is the line's own direction.
+/// an END snap fires during a point-pick; the cursor then tracks that
+/// dobject's own extension path so a new point CONTINUES the touched shape
+/// ("get the endpoint, move, it extends"). The analog of CARD's H/V lock,
+/// but the lock path is the shape's own continuation:
+///   - a LINE extends along its collinear ray,
+///   - an ARC extends along its own circle, through the gap it doesn't cover.
 #[derive(Clone, Copy, Debug)]
-struct TrackAnchor {
-    /// The acquired endpoint — ray origin, world space.
-    origin: Vec2,
-    /// Unit OUTWARD extension direction (points away from the segment body,
-    /// i.e. the direction that continues the line past the endpoint).
-    dir: Vec2,
+enum TrackAnchor {
+    /// Collinear extension of a LINE — the ray from `origin` along `dir`.
+    Linear {
+        /// The acquired endpoint — ray origin, world space.
+        origin: Vec2,
+        /// Unit OUTWARD direction (away from the segment body — the direction
+        /// that continues the line past the endpoint).
+        dir: Vec2,
+    },
+    /// Circular extension of an ARC — continue along the arc's underlying
+    /// circle from the acquired endpoint, sweeping AWAY from the arc body
+    /// through the `gap` (= TAU − sweep) the arc does not cover.
+    Circular {
+        /// The acquired endpoint, world space.
+        origin: Vec2,
+        center: Vec2,
+        radius: f64,
+        /// Angle of `origin` on the circle, normalised to [0, TAU).
+        origin_angle: f64,
+        /// True = continuation runs CCW from `origin_angle` (we acquired the
+        /// arc's END); false = CW (we acquired its START).
+        ccw: bool,
+        /// Angular length of the continuation region (TAU − sweep_angle).
+        gap: f64,
+    },
 }
 
 impl TrackAnchor {
+    /// The acquired endpoint, whichever variant this is.
+    fn origin(&self) -> Vec2 {
+        match *self {
+            TrackAnchor::Linear { origin, .. } | TrackAnchor::Circular { origin, .. } => origin,
+        }
+    }
+
     /// Build from a line's two endpoints and the endpoint that was snapped.
     /// `dir` points outward from the segment (away from the far end), so the
     /// ray continues the line. Returns None for a degenerate (zero-length)
@@ -734,17 +762,186 @@ impl TrackAnchor {
         let d = origin - other;
         let l = d.len();
         if l < EPS { return None; }
-        Some(TrackAnchor { origin, dir: d * (1.0 / l) })
+        Some(TrackAnchor::Linear { origin, dir: d * (1.0 / l) })
     }
 
-    /// Project `raw` onto the OUTWARD extension ray when it's within `tol`
-    /// (perpendicular) of the ray AND on the outward side. Returns the foot
-    /// on the ray, else None (cursor isn't tracking the extension this frame).
+    /// Build from an arc and the endpoint that was snapped. The extension runs
+    /// along the arc's own circle, away from the arc body:
+    ///   - snapped the END (angle `start+sweep`) → continue CCW,
+    ///   - snapped the START (angle `start`)     → continue CW.
+    /// Returns None for a zero-radius arc, a full circle (no gap to extend
+    /// into), or a snap point that isn't actually this arc's endpoint (same
+    /// phantom-index guard as `from_line_end`).
+    fn from_arc_end(snapped: Vec2, arc: &cad_kernel::Arc) -> Option<TrackAnchor> {
+        use std::f64::consts::TAU;
+        if arc.radius < EPS { return None; }
+        let gap = TAU - arc.sweep_angle;
+        if gap <= 1e-9 { return None; }             // full circle — nothing to extend into
+        let (start_pt, end_pt) = arc.endpoints();
+        // Which end did we land on? That decides the sweep direction.
+        let (origin, origin_angle, ccw) = if snapped.dist(end_pt) <= snapped.dist(start_pt) {
+            (end_pt, arc.start_angle + arc.sweep_angle, true)
+        } else {
+            (start_pt, arc.start_angle, false)
+        };
+        if snapped.dist(origin) > 1e-6 { return None; }   // phantom-index guard
+        Some(TrackAnchor::Circular {
+            origin, center: arc.center, radius: arc.radius,
+            origin_angle: origin_angle.rem_euclid(TAU), ccw, gap,
+        })
+    }
+
+    /// Project `raw` onto the extension path when the cursor is within `tol`
+    /// of it AND inside the continuation region. Returns the foot on the path,
+    /// else None (not tracking this frame).
     fn project(&self, raw: Vec2, tol: f64) -> Option<Vec2> {
-        let along = (raw - self.origin).dot(self.dir);
-        if along <= 0.0 { return None; }              // only continue outward
-        let foot = self.origin + self.dir * along;
-        if raw.dist(foot) <= tol { Some(foot) } else { None }
+        match *self {
+            TrackAnchor::Linear { origin, dir } => {
+                let along = (raw - origin).dot(dir);
+                if along <= 0.0 { return None; }      // only continue outward
+                let foot = origin + dir * along;
+                if raw.dist(foot) <= tol { Some(foot) } else { None }
+            }
+            TrackAnchor::Circular { center, radius, origin_angle, ccw, gap, .. } => {
+                let d = raw - center;
+                let rc = d.len();
+                if rc < EPS { return None; }
+                // Radial distance to the circle is the "perpendicular" miss here.
+                if (rc - radius).abs() > tol { return None; }
+                // Angular distance travelled from the anchor in the continuation
+                // direction. Past `gap` means we've wrapped onto the arc BODY —
+                // that's the shape itself, not its extension.
+                let ac = d.angle();
+                let delta = if ccw { (ac - origin_angle).rem_euclid(std::f64::consts::TAU) }
+                            else    { (origin_angle - ac).rem_euclid(std::f64::consts::TAU) };
+                if delta <= 1e-9 || delta > gap { return None; }
+                Some(center + Vec2::new(ac.cos(), ac.sin()) * radius)
+            }
+        }
+    }
+
+    /// Signed sweep (radians) from the anchor to `foot` along a Circular
+    /// extension — what the dashed guide arc should draw. None for Linear.
+    fn sweep_to(&self, foot: Vec2) -> Option<f64> {
+        match *self {
+            TrackAnchor::Linear { .. } => None,
+            TrackAnchor::Circular { center, origin_angle, ccw, .. } => {
+                let ac = (foot - center).angle();
+                let delta = if ccw { (ac - origin_angle).rem_euclid(std::f64::consts::TAU) }
+                            else    { (origin_angle - ac).rem_euclid(std::f64::consts::TAU) };
+                Some(if ccw { delta } else { -delta })
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod track_anchor_tests {
+    use super::*;
+    use std::f64::consts::{PI, TAU};
+
+    /// Quarter/other arc centred at the origin, radius 10.
+    fn arc(start: f64, sweep: f64) -> cad_kernel::Arc {
+        cad_kernel::Arc {
+            center: Vec2::new(0.0, 0.0), radius: 10.0,
+            start_angle: start, sweep_angle: sweep,
+        }
+    }
+
+    #[test]
+    fn arc_end_acquires_ccw_continuation() {
+        // Arc 0°→90°; acquiring the END (90°) continues CCW into the 270° gap.
+        let a = arc(0.0, PI / 2.0);
+        let (_s, e) = a.endpoints();
+        match TrackAnchor::from_arc_end(e, &a).expect("end acquires") {
+            TrackAnchor::Circular { ccw, origin_angle, gap, .. } => {
+                assert!(ccw, "acquiring the END must continue CCW");
+                assert!((origin_angle - PI / 2.0).abs() < 1e-9);
+                assert!((gap - (TAU - PI / 2.0)).abs() < 1e-9);
+            }
+            _ => panic!("expected Circular"),
+        }
+    }
+
+    #[test]
+    fn arc_start_acquires_cw_continuation() {
+        let a = arc(0.0, PI / 2.0);
+        let (s, _e) = a.endpoints();
+        match TrackAnchor::from_arc_end(s, &a).expect("start acquires") {
+            TrackAnchor::Circular { ccw, origin_angle, .. } => {
+                assert!(!ccw, "acquiring the START must continue CW");
+                assert!(origin_angle.abs() < 1e-9);
+            }
+            _ => panic!("expected Circular"),
+        }
+    }
+
+    #[test]
+    fn arc_tracks_cursor_in_the_gap_onto_its_own_circle() {
+        // Acquire END (90°); cursor near 180° is in the gap and near the circle.
+        let a = arc(0.0, PI / 2.0);
+        let (_s, e) = a.endpoints();
+        let t = TrackAnchor::from_arc_end(e, &a).unwrap();
+        let cursor = Vec2::new(-9.5, 0.3);                 // r≈9.50, θ≈180°
+        let foot = t.project(cursor, 1.0).expect("in-gap cursor near circle tracks");
+        assert!((foot.len() - 10.0).abs() < 1e-9, "foot must lie ON the circle");
+        assert!((foot.angle() - cursor.angle()).abs() < 1e-9, "foot is the radial projection");
+    }
+
+    #[test]
+    fn arc_does_not_track_on_its_own_body() {
+        // 45° is ON the arc — that's the shape, not its extension.
+        let a = arc(0.0, PI / 2.0);
+        let (_s, e) = a.endpoints();
+        let t = TrackAnchor::from_arc_end(e, &a).unwrap();
+        let on_body = Vec2::new(10.0 * (PI / 4.0).cos(), 10.0 * (PI / 4.0).sin());
+        assert!(t.project(on_body, 1.0).is_none());
+    }
+
+    #[test]
+    fn arc_does_not_track_off_the_circle() {
+        let a = arc(0.0, PI / 2.0);
+        let (_s, e) = a.endpoints();
+        let t = TrackAnchor::from_arc_end(e, &a).unwrap();
+        assert!(t.project(Vec2::new(-3.0, 0.0), 1.0).is_none(), "radius 3 vs 10 — too far");
+    }
+
+    #[test]
+    fn full_circle_arc_has_no_extension() {
+        let a = arc(0.0, TAU);
+        let (_s, e) = a.endpoints();
+        assert!(TrackAnchor::from_arc_end(e, &a).is_none(), "no gap to extend into");
+    }
+
+    #[test]
+    fn arc_sweep_to_foot_is_signed_by_direction() {
+        let a = arc(0.0, PI / 2.0);
+        let (_s, e) = a.endpoints();
+        let t = TrackAnchor::from_arc_end(e, &a).unwrap();
+        let foot = Vec2::new(-10.0, 0.0);                  // 180°, one quarter CCW of 90°
+        let sweep = t.sweep_to(foot).expect("Circular yields a sweep");
+        assert!((sweep - PI / 2.0).abs() < 1e-9, "CCW continuation → positive sweep");
+    }
+
+    #[test]
+    fn line_extends_outward_only() {
+        // Line (0,0)→(10,0), acquire (10,0): the ray continues +X.
+        let t = TrackAnchor::from_line_end(
+            Vec2::new(10.0, 0.0), Vec2::new(0.0, 0.0), Vec2::new(10.0, 0.0)).unwrap();
+        let foot = t.project(Vec2::new(15.0, 0.2), 1.0).expect("outward tracks");
+        assert!((foot - Vec2::new(15.0, 0.0)).len() < 1e-9);
+        assert!(t.project(Vec2::new(5.0, 0.2), 1.0).is_none(), "inward (over the body) must not track");
+        assert!(t.sweep_to(foot).is_none(), "Linear has no sweep");
+    }
+
+    #[test]
+    fn end_acquire_rejects_a_non_endpoint_snap() {
+        // The phantom/block slice-local `dobject` index can collide with a real
+        // doc index; the guard rejects a point that isn't actually an endpoint.
+        assert!(TrackAnchor::from_line_end(
+            Vec2::new(3.0, 3.0), Vec2::new(0.0, 0.0), Vec2::new(10.0, 0.0)).is_none());
+        let a = arc(0.0, PI / 2.0);
+        assert!(TrackAnchor::from_arc_end(Vec2::new(3.0, 3.0), &a).is_none());
     }
 }
 
@@ -1746,6 +1943,12 @@ pub struct CadApp {
     /// GestureClassification. Without this the drag distance reads 0
     /// (egui clears press_origin by release time).
     dbg_press_pos:       Option<(f32, f32, Vec2)>,
+    /// egui UI scale, cached per frame from the Context so the recorder's
+    /// state poll (`dbg_watched_now`, which has no `ctx`) can watch it.
+    /// `dbg_ui_zoom` = `ctx.zoom_factor()` (what Ctrl +/- moves);
+    /// `dbg_ui_ppp` = `ctx.pixels_per_point()` (native display scale × zoom).
+    dbg_ui_zoom:         f32,
+    dbg_ui_ppp:          f32,
     dbg_press_hit:       Option<usize>,
     dbg_press_sel:       Vec<usize>,
     /// Captured at release; promoted to GestureClassification once the
@@ -3188,6 +3391,8 @@ impl Default for CadApp {
             dbg_note_buf:    String::new(),
             dbg_last_watched: None,
             dbg_press_pos:       None,
+            dbg_ui_zoom:         1.0,
+            dbg_ui_ppp:          1.0,
             dbg_press_hit:       None,
             dbg_press_sel:       Vec::new(),
             dbg_pending_gesture: None,
@@ -9985,6 +10190,11 @@ impl CadApp {
                 self.env.OfsDis, self.env.FltRad, self.env.TrmMd,
                 self.env.EdgMod, self.env.GrpEnb, self.env.LodAnc,
                 self.env.UcsIcn),
+            // Cached each frame from the egui Context (this fn has no `ctx`).
+            ui_scale: format!(
+                "zoom={:.2}x ppp={:.2} (native={:.2})",
+                self.dbg_ui_zoom, self.dbg_ui_ppp,
+                if self.dbg_ui_zoom.abs() > 1e-6 { self.dbg_ui_ppp / self.dbg_ui_zoom } else { 0.0 }),
         }
     }
 
@@ -26627,6 +26837,12 @@ impl eframe::App for CadApp {
         // handlers in the canvas update have now had their turn, so
         // we can read the resulting selection/state delta + classify.
         self.dbg_emit_pending_gesture();
+        // Cache the UI scale for the poll below (dbg_watched_now has no ctx).
+        // Ctrl +/- moves zoom_factor; the OS text-size setting canNOT (winit
+        // never reports GTK/Qt text scaling) — recording both makes that
+        // difference visible instead of guessable.
+        self.dbg_ui_zoom = ctx.zoom_factor();
+        self.dbg_ui_ppp  = ctx.pixels_per_point();
         self.dbg_poll_state();
         // Auto-cadence doc snapshot — fires AFTER the per-frame UI
         // has had its turn so any mutations are already recorded.
@@ -27334,7 +27550,8 @@ impl eframe::App for CadApp {
                             .and_then(|i| self.doc.dobjects.get(i))
                             .and_then(|d| match &d.geom {
                                 Geom::Line(l) => TrackAnchor::from_line_end(h.point, l.a, l.b),
-                                _ => None,   // v1: line endpoints only
+                                Geom::Arc(a)  => TrackAnchor::from_arc_end(h.point, a),
+                                _ => None,   // pline/ellipse ends: not yet
                             })
                         {
                             self.track_anchor = Some(anchor);
@@ -29717,38 +29934,62 @@ impl eframe::App for CadApp {
                 }
             }
 
-            // EXTENSION TRACKING guide: when no direct osnap fires but the
-            // cursor is tracking an acquired line's collinear ray, draw a
-            // dashed guide from the acquired endpoint through the tracked
-            // foot, plus a small "✛" marker at the foot — the visual cue that
-            // the click will land on the line's extension. Skipped when a
-            // direct snap_hit is present (that marker wins).
-            if snap_hit.is_none() {
-                if let (Some(t), Some(cur)) = (self.track_anchor, resp.hover_pos()) {
-                    let raw = self.s2w(cur, rect);
-                    if let Some(foot) = t.project(
-                        raw, self.env.SpTGSZ as f64 / (self.scale as f64).max(1e-6))
-                    {
-                        let time  = ctx.input(|i| i.time) as f32;
-                        let phase = time * 60.0;
-                        let a = (0.55 + 0.35 * (time * 4.0).sin()).clamp(0.25, 0.95);
-                        let trk_col = egui::Color32::from_rgba_unmultiplied(
-                            120, 235, 140, (a * 255.0) as u8);
-                        let os = self.w2s(t.origin, rect);
-                        let fs = self.w2s(foot, rect);
-                        draw_dashed_line(&painter, os, fs, 7.0, 4.0, phase,
-                            egui::Stroke::new(1.2, trk_col));
-                        // "✛" at the acquired endpoint (acquisition marker)…
-                        let mk = egui::Color32::from_rgb(120, 235, 140);
-                        painter.line_segment([os + egui::vec2(-4.0, 0.0), os + egui::vec2(4.0, 0.0)],
-                            egui::Stroke::new(1.4, mk));
-                        painter.line_segment([os + egui::vec2(0.0, -4.0), os + egui::vec2(0.0, 4.0)],
-                            egui::Stroke::new(1.4, mk));
-                        // …and a hollow square at the tracked foot (where the click lands).
-                        painter.rect_stroke(
-                            egui::Rect::from_center_size(fs, egui::vec2(9.0, 9.0)),
-                            0.0, egui::Stroke::new(1.4, mk));
+            // EXTENSION TRACKING display. Two independent layers:
+            //
+            //  1. ACQUIRED marker — drawn WHENEVER an anchor is held, even if
+            //     the cursor is nowhere near the extension path. Without this
+            //     the user acquires a point and sees NOTHING, so they can't
+            //     tell what (or whether) anything got acquired. AutoCAD keeps
+            //     a persistent "+" on an acquired point for exactly this
+            //     reason. Dim while idle, bright once tracking engages.
+            //  2. ENGAGED guide — the dashed continuation path from the
+            //     acquired endpoint to the tracked foot + a square at the foot
+            //     (where the click will land). A LINE extends along its ray
+            //     (dashed straight); an ARC extends along its own circle
+            //     (dashed arc). Skipped when a direct snap_hit is present —
+            //     that marker wins.
+            if let Some(t) = self.track_anchor {
+                let time  = ctx.input(|i| i.time) as f32;
+                let phase = time * 60.0;
+                let os    = self.w2s(t.origin(), rect);
+                // Is tracking live this frame?
+                let engaged: Option<Vec2> = if snap_hit.is_some() { None } else {
+                    resp.hover_pos().and_then(|cur| t.project(
+                        self.s2w(cur, rect),
+                        self.env.SpTGSZ as f64 / (self.scale as f64).max(1e-6)))
+                };
+                // ---- layer 1: the acquired "✛" (always) --------------------
+                let mk = if engaged.is_some() {
+                    egui::Color32::from_rgb(120, 235, 140)              // bright — live
+                } else {
+                    egui::Color32::from_rgb(120, 235, 140).gamma_multiply(0.45)  // dim — held
+                };
+                let r = if engaged.is_some() { 5.0 } else { 4.0 };
+                painter.line_segment([os + egui::vec2(-r, 0.0), os + egui::vec2(r, 0.0)],
+                    egui::Stroke::new(1.4, mk));
+                painter.line_segment([os + egui::vec2(0.0, -r), os + egui::vec2(0.0, r)],
+                    egui::Stroke::new(1.4, mk));
+                // ---- layer 2: the engaged continuation guide ---------------
+                if let Some(foot) = engaged {
+                    let a = (0.55 + 0.35 * (time * 4.0).sin()).clamp(0.25, 0.95);
+                    let trk_col = egui::Color32::from_rgba_unmultiplied(
+                        120, 235, 140, (a * 255.0) as u8);
+                    let trk_stroke = egui::Stroke::new(1.2, trk_col);
+                    let fs = self.w2s(foot, rect);
+                    match (t, t.sweep_to(foot)) {
+                        // ARC: dash along the arc's own circle, anchor → foot.
+                        (TrackAnchor::Circular { center, radius, origin_angle, .. }, Some(sweep)) => {
+                            draw_dashed_arc(&painter, rect, self,
+                                center, radius, origin_angle, sweep,
+                                7.0, 4.0, phase, trk_stroke);
+                        }
+                        // LINE: straight dashed ray, anchor → foot.
+                        _ => draw_dashed_line(&painter, os, fs, 7.0, 4.0, phase, trk_stroke),
                     }
+                    // Hollow square at the tracked foot (where the click lands).
+                    painter.rect_stroke(
+                        egui::Rect::from_center_size(fs, egui::vec2(9.0, 9.0)),
+                        0.0, egui::Stroke::new(1.4, mk));
                 }
             }
 

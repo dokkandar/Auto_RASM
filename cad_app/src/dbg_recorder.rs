@@ -640,6 +640,17 @@ pub struct WatchedState {
     /// Persisted SYSVARs we want to see flip live. Cherry-picked —
     /// not every byte of `env` (would flood the timeline).
     pub sysvar_summary:      String,
+    /// egui UI scale: `zoom_factor` (what Ctrl +/- changes) and the
+    /// resulting `pixels_per_point` (native display scale × zoom).
+    /// Pre-formatted because `WatchedState` derives `Eq` and f32 isn't.
+    ///
+    /// Why this is watched: the OS "text size" / GNOME text-scaling-factor
+    /// is a GTK/Qt setting that winit never reports, so it CANNOT move
+    /// these numbers — an egui app is deaf to it. Recording both makes the
+    /// difference visible: if Ctrl +/- logs no change here, the shortcut
+    /// never reached egui (something consumed it); if zoom moves but the
+    /// UI doesn't, the problem is downstream in painting.
+    pub ui_scale:            String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
@@ -746,6 +757,10 @@ pub fn diff_watched(
     diff_field!("queued_op",           queued_op);
     diff_field!("armed_window_inside", armed_window_inside);
     diff_field!("window_first",        window_first);
+    // UI scale (Ctrl +/- zoom, display scale). A change logged here proves
+    // egui received the zoom; NO event while the user presses Ctrl +/- means
+    // the shortcut never got through.
+    diff_field!("ui_scale",            ui_scale);
     if prev.grip_drag != curr.grip_drag {
         rec.push(DbgEvent::StateChange {
             state_name: "grip_drag".into(),
