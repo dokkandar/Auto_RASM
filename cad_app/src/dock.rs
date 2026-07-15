@@ -496,6 +496,82 @@ impl DockHost for EguiDockHost {
     }
 }
 
+// ─────────────────────────────────────────────────────────────────────────────
+// Docked-panel STACKING (DIALOG_STANDARD_MENTOR §1b). Each side (L/R) holds an
+// ORDERED stack of panels rendered as self-contained cards in ONE column. The
+// caller (app) owns the loop — it iterates its per-side order and calls
+// `dock_card` for each — so each panel body can borrow `&mut self` in turn
+// (one at a time), which a single multi-body closure could not.
+// Phase 1: stack + 8px gaps + collapse-in-place + overflow scroll.
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// Outcome of one card: whether grip→Close fired, and the header band Response
+/// (used by later phases for reorder / undock drag).
+pub struct CardResult {
+    pub close: bool,
+    pub band: egui::Response,
+}
+
+/// Render ONE panel as a card inside a docked column: its rail header (title +
+/// collapse chevron + grip→Close) over `body`, wrapped in a surface-1 card with
+/// a 1px border and a soft drop shadow. Collapsed (chevron) → header only. The
+/// card fills `width`. Returns `CardResult`.
+pub fn dock_card(ui: &mut Ui, cfg: &DockConfig, width: f32,
+                 body: impl FnOnce(&mut Ui)) -> CardResult {
+    let mut close = false;
+    let mut band: Option<egui::Response> = None;
+    egui::Frame::none()
+        .fill(BG)
+        .stroke(Stroke::new(1.0, border()))
+        .rounding(egui::Rounding::same(6.0))
+        .shadow(egui::epaint::Shadow {
+            offset: egui::vec2(0.0, 4.0), blur: 14.0, spread: 0.0,
+            color: Color32::from_black_alpha(90) })
+        .show(ui, |ui| {
+            ui.set_width(width);
+            ui.set_max_width(width);
+            // rail header (edge-to-edge inside the card — the card owns the width).
+            let (c, b) = rail_header_band(ui, cfg);
+            close = c; band = Some(b);
+            let collapsed = cfg.collapsible && ui.ctx().data(|d|
+                d.get_temp::<bool>(Id::new((cfg.id, "collapsed"))).unwrap_or(false));
+            if !collapsed {
+                if cfg.flush_body {
+                    body(ui);
+                } else {
+                    egui::Frame::none()
+                        .inner_margin(egui::Margin::symmetric(10.0, 8.0))
+                        .show(ui, |ui| body(ui));
+                }
+            }
+        });
+    CardResult { close, band: band.unwrap() }
+}
+
+/// Open a docked COLUMN on `region` (Left/Right), `width` wide, and run `add`
+/// (the caller's card loop) inside a top→bottom vertical scroll area so an
+/// over-tall stack scrolls instead of overrunning the viewport. Returns the
+/// column's outer rect.
+pub fn dock_column(ctx: &Context, region: DockRegion, width: f32,
+                   add: impl FnOnce(&mut Ui)) -> Rect {
+    let frame = egui::Frame::none().fill(crate::theme::color::SURFACE_0)
+        .inner_margin(egui::Margin::symmetric(8.0, 8.0));
+    let side = Id::new(("dockcol", if region == DockRegion::Right { "R" } else { "L" }));
+    let sp = if region == DockRegion::Right {
+        egui::SidePanel::right(side)
+    } else {
+        egui::SidePanel::left(side)
+    };
+    sp.exact_width(width + 16.0)      // + the 8px symmetric column margins
+        .resizable(false)
+        .frame(frame)
+        .show(ctx, |ui| {
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .show(ui, |ui| { add(ui); });
+        }).response.rect
+}
+
 /// The active docking engine. Replace this (and add an `impl DockHost`) to swap
 /// the underlying engine app-wide.
 pub const HOST: EguiDockHost = EguiDockHost;

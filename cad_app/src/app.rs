@@ -1103,6 +1103,10 @@ pub struct CadApp {
     /// unified dock host (see dock.rs). Drag the header out to float; drag the
     /// float to an edge to re-dock.
     inspector_dock_state: crate::dock::DockState,
+    /// Docked-panel STACK ORDER (DIALOG_STANDARD §1b). A single global order over
+    /// the dockable dialog panels; each side's column = this order filtered to the
+    /// panels docked+open on that side. Reorder (Phase 2) mutates this Vec.
+    dock_order: Vec<&'static str>,
     /// One-shot: when true, the next Properties-panel render records the
     /// pixel geometry of every element into the session recorder, then
     /// clears the flag. Activated from the recorder window.
@@ -2942,6 +2946,7 @@ impl Default for CadApp {
             pens_window_open:    false,
             info_window_open:    false,
             inspector_dock_state: crate::dock::DockState::Docked(crate::dock::DockRegion::Right),
+            dock_order: vec!["inspector", "hatch", "text"],
             props_layout_capture: false,
             ui_inspect:          false,
             ui_inspect_log:      Vec::new(),
@@ -5476,6 +5481,10 @@ impl CadApp {
                         string, self.env.TxHt));
                 } else {
                     self.pending_text = None;
+                    // Dockable command dialogs are MUTUALLY EXCLUSIVE — close the
+                    // Hatch panel before opening Text (two open at once caused a
+                    // hang; see TEXT_DIALOG_DESIGN.md). No-op if it isn't open.
+                    if self.hatch_dialog_open { self.close_hatch_dialog(); }
                     // Open the dockable Text editor panel (TEXT_DIALOG_DESIGN.md).
                     // It stays open across placements; the first canvas click sets
                     // the anchor, then the user types + Apply. Seed style/height/
@@ -5777,6 +5786,9 @@ impl CadApp {
                 if pattern.is_none() && (scale - 1.0).abs() < 1e-9
                     && angle_deg.abs() < 1e-9
                 {
+                    // Mutually exclusive with the Text panel (see above) — close
+                    // it before opening Hatch so the two never coexist.
+                    if self.text_input_dialog_open { self.close_text_dialog(true); }
                     self.hatch_dialog_open = true;
                     self.hatch_running = true;
                     // Pickfirst — a selection made BEFORE running `hatch` seeds
@@ -8583,25 +8595,37 @@ impl CadApp {
         };
         let mut state = self.hatch_dialog_dock_state;
         let mut open = true;
-        crate::dock::HOST.show(ctx, &cfg, &mut state, &mut open, |ui, _cap| {
-            // flush_body → paint our own 16px side padding (§1/§6).
-            egui::Frame::none()
-                .inner_margin(egui::Margin { left: 16.0, right: 16.0, top: 12.0, bottom: 14.0 })
-                .show(ui, |ui| { self.hatch_panel_body(ui); });
-        });
+        // DOCKED panels are drawn by `render_dock_columns` (shared per-side
+        // column, DIALOG_STANDARD §1b); this per-panel path draws only the
+        // FLOATING case + handles the float→dock drag transition.
+        if matches!(state, crate::dock::DockState::Floating(_)) {
+            crate::dock::HOST.show(ctx, &cfg, &mut state, &mut open, |ui, _cap| {
+                // flush_body → paint our own 16px side padding (§1/§6).
+                egui::Frame::none()
+                    .inner_margin(egui::Margin { left: 16.0, right: 16.0, top: 12.0, bottom: 14.0 })
+                    .show(ui, |ui| { self.hatch_panel_body(ui); });
+            });
+        }
         self.hatch_dialog_dock_state = state;
         // Grip → "Close" fully shuts the panel and drops any un-applied boundary
         // (the ONLY close path — Apply and Esc leave the box open, per owner).
         if !open {
-            self.hatch_dialog_open = false;
-            self.hatch_running = false;
-            self.hatch_dialog_edit_mode = false;
-            self.hatch_select_armed = false;
-            self.hatch_pick_point_armed = false;
-            self.hatch_pick_point_session = None;
-            self.hatch_boundary.clear();
-            self.clear_prompt();
+            self.close_hatch_dialog();
         }
+    }
+
+    /// Fully shut the Hatch panel (grip → Close path, and when another dockable
+    /// command dialog opens — the two are mutually exclusive so they never
+    /// coexist). Drops any un-applied boundary + the live prompt.
+    fn close_hatch_dialog(&mut self) {
+        self.hatch_dialog_open = false;
+        self.hatch_running = false;
+        self.hatch_dialog_edit_mode = false;
+        self.hatch_select_armed = false;
+        self.hatch_pick_point_armed = false;
+        self.hatch_pick_point_session = None;
+        self.hatch_boundary.clear();
+        if self.current_prompt.starts_with("hatch:") { self.clear_prompt(); }
     }
 
     /// The Hatch panel's body (HATCH_DIALOG §2–§4). Method glyphs, Maintain-
@@ -10151,11 +10175,25 @@ impl CadApp {
         };
         let mut state = self.text_dialog_dock_state;
         let mut open = true;
-        crate::dock::HOST.show(ctx, &cfg, &mut state, &mut open, |ui, _cap| {
-            egui::Frame::none()
-                .inner_margin(egui::Margin { left: 14.0, right: 14.0, top: 12.0, bottom: 14.0 })
-                .show(ui, |ui| { self.text_dialog_body(ui); });
-        });
+        // Dialogue-box height RULE: cap the body at (canvas height − 300px); if the
+        // content is taller, it scrolls. Keeps a tall dialog from overrunning the
+        // canvas. `canvas_screen_rect` is the drawing area; fall back to the window.
+        let canvas_h = self.canvas_screen_rect.map(|r| r.height())
+            .unwrap_or_else(|| ctx.screen_rect().height());
+        let max_body_h = (canvas_h - 300.0).max(200.0);
+        // DOCKED → drawn by `render_dock_columns`; here only the FLOATING case.
+        if matches!(state, crate::dock::DockState::Floating(_)) {
+            crate::dock::HOST.show(ctx, &cfg, &mut state, &mut open, |ui, _cap| {
+                egui::Frame::none()
+                    .inner_margin(egui::Margin { left: 14.0, right: 14.0, top: 12.0, bottom: 14.0 })
+                    .show(ui, |ui| {
+                        egui::ScrollArea::vertical()
+                            .max_height(max_body_h)
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| { self.text_dialog_body(ui); });
+                    });
+            });
+        }
         self.text_dialog_dock_state = state;
         // Grip → Close fully shuts the panel and ends the TEXT command.
         if !open { self.close_text_dialog(true); }
@@ -10211,10 +10249,19 @@ impl CadApp {
         // Divider closes the paragraph section (before Apply).
         pp_divider(ui);
 
-        // ── Apply — half-round pill, centred, ~60% width ─────────────────
+        // Content-box focus stored LAST frame — drives the Apply-enabled gate
+        // (owner #6: Apply turns on as soon as you click the box). Refreshed after
+        // the box renders below.
+        let te_id = egui::Id::new("text_dialog_content_edit");
+        let focus_key = egui::Id::new("text_dialog_content_focused");
+        let was_focused = ui.data(|d| d.get_temp::<bool>(focus_key)).unwrap_or(false);
+
+        // ── Apply — the ONLY commit (owner #3). Enter / Space / Shift+Enter just
+        //    edit text; nothing but this button places the text. Enabled once an
+        //    anchor is set AND the box is focused or already has text (owner #6).
         ui.add_space(12.0);
         let ready = self.text_input_dialog_anchor.is_some()
-            && !self.text_input_dialog_buf.trim().is_empty();
+            && (was_focused || !self.text_input_dialog_buf.trim().is_empty());
         let aw = (ui.available_width() * 0.6).floor();
         let mut do_apply = false;
         ui.horizontal(|ui| {
@@ -10232,20 +10279,10 @@ impl CadApp {
             if ready && resp.hovered() { ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
         });
 
-        // ── Content box — "Write here" (multi-line; Shift+Enter = new line) ─
+        // ── Content box — a PLAIN multi-line editor. Enter / Shift+Enter insert a
+        //    new line, Space inserts a space (owner #4); NO key commits or clears
+        //    the text (owner #3/#5). Only the Apply button places it.
         ui.add_space(10.0);
-        // Intercept keys BEFORE the widget so the multiline box doesn't swallow
-        // Enter. Gate on whether the box was focused LAST frame (stored from the
-        // response — reliable, unlike Memory::has_focus by id). Plain Enter →
-        // commit (consumed, so no stray newline); Shift+Enter → NOT consumed, so
-        // the widget inserts a real newline; Esc → cancel this entry, keep open.
-        let te_id = egui::Id::new("text_dialog_content_edit");
-        let focus_key = egui::Id::new("text_dialog_content_focused");
-        let was_focused = ui.data(|d| d.get_temp::<bool>(focus_key)).unwrap_or(false);
-        let commit_key = was_focused
-            && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
-        let esc = was_focused
-            && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
         let sf = ui.style().override_font_id.clone();
         let sw = ui.visuals().widgets.clone();
         {
@@ -10267,8 +10304,11 @@ impl CadApp {
         let resp = ui.add_sized(egui::vec2(ui.available_width(), 72.0), edit);
         ui.visuals_mut().widgets = sw;
         ui.style_mut().override_font_id = sf;
-        // Store this frame's focus for next frame's key gate.
-        ui.data_mut(|d| d.insert_temp(focus_key, resp.has_focus()));
+        // Store this frame's focus for next frame's Apply gate. Read has_focus()
+        // FIRST — egui's Context is one RwLock, so calling has_focus() (a read)
+        // INSIDE data_mut() (a write) self-deadlocks the whole app (HANG).
+        let content_focused = resp.has_focus();
+        ui.data_mut(|d| d.insert_temp(focus_key, content_focused));
         if self.text_input_dialog_focus {
             resp.request_focus();
             self.text_input_dialog_focus = false;
@@ -10282,26 +10322,15 @@ impl CadApp {
             self.set_prompt(
                 "text: click anchor to place the text  [grip → Close to finish]".to_string());
         }
-        if commit_key { do_apply = true; }
 
         // ── Hint ─────────────────────────────────────────────────────────
         ui.add_space(4.0);
         let (hr, _) = ui.allocate_exact_size(
             egui::vec2(ui.available_width(), 14.0), egui::Sense::hover());
         ui.painter().text(hr.center(), egui::Align2::CENTER_CENTER,
-            "Enter = Save · Shift+Enter = line · Esc = clear", crate::theme::typ::hint(), tc::TEXT_MUTED);
+            "Click Apply to place the text", crate::theme::typ::hint(), tc::TEXT_MUTED);
 
         if do_apply { self.commit_text_dialog(); }
-        else if esc {
-            // Cancel the current entry but DON'T close the box (owner). Re-arm
-            // for the next anchor click; only grip → Close ends the command.
-            self.text_input_dialog_buf.clear();
-            self.text_input_dialog_anchor = None;
-            self.text_draft = TextDraftState::WaitingForPosition;
-            self.tool = Tool::Text;
-            self.set_prompt(
-                "text: click anchor to place the text  [grip → Close to finish]".to_string());
-        }
     }
 
     /// §1 STYLE — two columns: three equal-width left dropdowns (Style / Font /
@@ -11767,28 +11796,108 @@ impl CadApp {
     //   2. Multi-Dobject selection (`self.selection`) → summary counts +
     //      bulk-edit layer / visibility / color.
 
+    /// The Inspector header type chip ("Line", "Line (3)", "Mixed (n)", or none).
+    /// Shared by the floating render and the docked-column dispatch.
+    fn inspector_badge_text(&self) -> Option<String> {
+        let mut t: Vec<usize> = if !self.selection.is_empty() { self.selection.clone() }
+            else if let Some(i) = self.selected { vec![i] } else { Vec::new() };
+        t.retain(|&i| i < self.doc.dobjects.len());
+        let cap1 = |s: &str| { let mut c = s.chars();
+            c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str())
+                .unwrap_or_default() };
+        if t.is_empty() { None }
+        else if t.len() == 1 {
+            self.doc.dobjects.get(t[0]).map(|d| cap1(dobject_kind_name(&d.geom)))
+        } else if self.targets_uniform_tag(&t).is_some() {
+            self.doc.dobjects.get(t[0])
+                .map(|d| format!("{} ({})", cap1(dobject_kind_name(&d.geom)), t.len()))
+        } else { Some(format!("Mixed ({})", t.len())) }
+    }
+
+    // ── Docked-panel STACKING (DIALOG_STANDARD §1b) — Phase 1 ────────────────
+    /// True when panel `id` is OPEN and docked to `region`.
+    fn dock_panel_open_docked(&self, id: &str, region: crate::dock::DockRegion) -> bool {
+        use crate::dock::DockState::Docked;
+        match id {
+            "inspector" => self.info_window_open && self.inspector_dock_state == Docked(region),
+            "hatch"     => self.hatch_dialog_open && self.hatch_dialog_dock_state == Docked(region),
+            "text"      => self.text_input_dialog_open && self.text_dialog_dock_state == Docked(region),
+            _ => false,
+        }
+    }
+
+    /// The `DockConfig` for a dockable dialog panel (used by the column cards).
+    fn dock_cfg(&self, id: &'static str) -> crate::dock::DockConfig<'static> {
+        use crate::dock::{DockConfig, DockRegion};
+        let base = |id, title, collapsible, w: f32, maxw: f32| DockConfig {
+            id, title, badge: None,
+            dock_region: DockRegion::Right, alt_region: Some(DockRegion::Left),
+            rail_header: true, collapsible,
+            size: w, min: w, max: maxw,
+            resizable: false, flush_body: true, float_w: w, float_max_h_frac: 0.9,
+        };
+        match id {
+            "inspector" => base("inspector", "Inspector", false, 264.0, 520.0),
+            "hatch"     => base("hatch", "Hatch", true, 264.0, 340.0),
+            _           => base("text", "Text", true, 276.0, 340.0),
+        }
+    }
+
+    /// Render a docked panel's body inside its card (one at a time — borrow-safe).
+    fn dispatch_dock_body(&mut self, id: &str, ui: &mut egui::Ui) {
+        match id {
+            "inspector" => { let pill = self.inspector_badge_text();
+                             self.inspector_body(ui, None, pill.as_deref()); }
+            "hatch"     => self.hatch_panel_body(ui),
+            "text"      => self.text_dialog_body(ui),
+            _ => {}
+        }
+    }
+
+    /// Grip → Close for a docked panel.
+    fn close_dock_panel(&mut self, id: &str) {
+        match id {
+            "inspector" => self.info_window_open = false,
+            "hatch"     => self.close_hatch_dialog(),
+            "text"      => self.close_text_dialog(true),
+            _ => {}
+        }
+    }
+
+    /// Render each side's docked-panel COLUMN (stacked cards). Called after the
+    /// rails so a LEFT column lands between the rails and the canvas. Each side's
+    /// members = `dock_order` filtered to panels open+docked there.
+    fn render_dock_columns(&mut self, ctx: &egui::Context) {
+        use crate::dock::DockRegion;
+        for region in [DockRegion::Right, DockRegion::Left] {
+            let members: Vec<&'static str> = self.dock_order.iter().copied()
+                .filter(|id| self.dock_panel_open_docked(id, region)).collect();
+            if members.is_empty() { continue; }
+            crate::dock::dock_column(ctx, region, 264.0, |ui| {
+                let n = members.len();
+                for (i, id) in members.iter().enumerate() {
+                    let cfg = self.dock_cfg(id);
+                    let w = ui.available_width();
+                    let res = crate::dock::dock_card(ui, &cfg, w, |ui| {
+                        self.dispatch_dock_body(id, ui);
+                    });
+                    if res.close { self.close_dock_panel(id); }
+                    if i + 1 < n { ui.add_space(8.0); }   // 8px gap between cards
+                }
+            });
+        }
+    }
+
     fn render_info_panel(&mut self, ctx: &egui::Context) {
         if !self.info_window_open { return; }
+        // Docked panels are drawn by `render_dock_columns` (the shared per-side
+        // column); this per-panel path now only draws the Inspector when FLOATING.
+        if !matches!(self.inspector_dock_state, crate::dock::DockState::Floating(_)) {
+            return;
+        }
         // Rendered through the UNIFIED dock host (dock.rs) — same docking
         // behaviour as every other dockable panel, and the engine is swappable.
-        // Type chip for the header (per the design: the dobject type shows in the
-        // header, not as a field). Single = "Line"; uniform many = "Line (3)";
-        // mixed = "Mixed (n)"; empty = none.
-        let badge_txt: Option<String> = {
-            let mut t: Vec<usize> = if !self.selection.is_empty() { self.selection.clone() }
-                else if let Some(i) = self.selected { vec![i] } else { Vec::new() };
-            t.retain(|&i| i < self.doc.dobjects.len());
-            let cap1 = |s: &str| { let mut c = s.chars();
-                c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str())
-                    .unwrap_or_default() };
-            if t.is_empty() { None }
-            else if t.len() == 1 {
-                self.doc.dobjects.get(t[0]).map(|d| cap1(dobject_kind_name(&d.geom)))
-            } else if self.targets_uniform_tag(&t).is_some() {
-                self.doc.dobjects.get(t[0])
-                    .map(|d| format!("{} ({})", cap1(dobject_kind_name(&d.geom)), t.len()))
-            } else { Some(format!("Mixed ({})", t.len())) }
-        };
+        let badge_txt: Option<String> = self.inspector_badge_text();
         let cfg = crate::dock::DockConfig {
             // INSPECTOR_DESIGN_MENTOR §2: the type pill is no longer in the header
             // — it's a centered full-width capsule below it, painted in
@@ -20673,6 +20782,7 @@ impl CadApp {
                     self.text_input_dialog_focus  = true;   // focus the content box
                     if !self.text_input_dialog_open {
                         // Robustness: if the panel was closed, re-open + seed it.
+                        if self.hatch_dialog_open { self.close_hatch_dialog(); }
                         self.text_input_dialog_open = true;
                         self.text_input_dialog_buf.clear();
                         self.text_input_dialog_height = height.max(1e-3);
@@ -27450,6 +27560,11 @@ impl eframe::App for CadApp {
         self.render_draw_rail(ctx);       // NEW vertical Draw rail (leftmost)
         self.render_modify_rail(ctx);     // NEW vertical Modify rail (next)
         self.render_command_rails(ctx);   // reopen handles for collapsed rails
+        // Docked-panel COLUMNS (stacked cards, DIALOG_STANDARD §1b) — after the
+        // rails so a LEFT column lands between the rails and the canvas. Draws the
+        // DOCKED Inspector / Hatch / Text; the per-panel renders below draw only
+        // the FLOATING case.
+        self.render_dock_columns(ctx);
         if self.info_panel_open {
             self.render_info_panel(ctx);
         }

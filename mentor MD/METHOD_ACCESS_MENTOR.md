@@ -26,6 +26,19 @@ state machines are never modified.**
   method on ANY surface sets it, and it applies everywhere (`execute(id)` already
   reads it).
 
+### Method persistence — all entry paths (shipped 2026-07-08)
+
+- **The last-used method persists as the command's DEFAULT via EVERY entry path** —
+  the menu/rail flyout, the **command-bar pill method-chip**, and **typing** the command.
+  Not just the flyout. The **rail glyph follows** the current method.
+- **Typing the command STARTS in the last-used method** (e.g. typing `circle` begins in
+  the remembered method, not a fixed default).
+- **The command-bar pill accents the current method's chip** (cyan) — the pill is a live
+  method surface, consistent with the rail/menu cyan marker (§5). See
+  `COMMAND_BAR_MENTOR.md §5.2`.
+- **Last-defined VALUE also persists** as the default (e.g. circle **radius** `<r=…>`),
+  across every entry path — same rule as the method.
+
 ---
 
 ## 1. One canonical method source
@@ -86,12 +99,28 @@ match it** (rail update is a follow-up task — see backlog).
   flyouts. *(MD(8) was tried and reverted 2026-07-04.)*
 - **Rows:** same as the menu/palette — method-aware glyph in the **icon box (band − 6 =
   20)**, **icon→name gap 14**, label `Full Name (CODE)` UPPERCASE (§1), **current method
-  in cyan** (§5; no ●/□), full-width `surface-2` **hover**.
-- **Width:** hug the longest method line (§7).
-- **Fill / border:** popover `surface-3` + 1px `border`, per theme.
+  in cyan** (§5; no ●/□), full-width `surface-2` **hover**. The **construction glyph renders
+  ~15% smaller than its icon box** (owner change 2026-07) and uses the thin rail stroke
+  (`RAIL_ICON_STROKE` 0.75, `DRAW_RAIL §3.1`).
+- **Width — hug, equal padding, ZERO slack:**
+  `width = 12 (left pad) + 20 (icon box) + 14 (gap) + MEASURED width of the longest row
+  + 12 (right pad)`. The right edge is pinned to the **actually measured** longest line, so
+  the right pad starts immediately after it — **equal L/R pad, no gap** (superseded the old
+  estimate that left slack before the right edge).
+- **Fill / border / shadow:** popover `surface-3 #2A3744` + 1px `border #34414B` + a soft
+  drop shadow, **no pointer beak**.
+- **Anchor:** **top edge aligns to the trigger's top**, **2px** offset from it.
 
 Net: rail ▼ flyout and menu ▸ flyout are the same widget's look — same radius, icons,
 gap, label format, and cyan current-method marker.
+
+### 2.2 This is THE one flyout style — every popover uses it
+
+The tokens + sizing above are **canonical for all popovers**: the method flyout, the
+**rail hover name-tip**, the **rail right-click `Remove <Name>`** (danger red, text only),
+and the **Add-glyph picker** (`DRAW_RAIL_MENTOR.md`). A **single-line** popover (name-tip /
+Remove) is the same rule with **no icon column** → `12 + text + 12`. Do not invent ad-hoc
+tooltips/popovers — reuse this widget.
 
 ---
 

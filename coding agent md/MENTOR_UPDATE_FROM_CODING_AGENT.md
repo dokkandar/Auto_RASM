@@ -236,3 +236,29 @@ now MATCH the doc:
   authoritative `mentor MD/…_MENTOR.md`, it can lift it from here.
 - Behavioural changes it depends on are logged in `KERNEL_EDITS #021–#025`; no
   `mentor MD/` files were edited.
+
+---
+
+## 9. 2026-07-15 — TEXT DIALOG **blocked** → mentor to design the solution
+
+- New file: **`TEXT_DIALOG_ISSUES_FOR_MENTOR.md`** (this folder). The dockable
+  Text dialog is built and the fatal **hang is fixed** (egui single-`Context`
+  RwLock self-deadlock: `has_focus()` called inside `data_mut()` — now read
+  before the lock), but **6 owner issues remain after several coding iterations**,
+  and the **owner asked the mentor to design the fix** rather than keep patching.
+- The report gives, per issue, the owner's exact words → coding-agent findings →
+  code pointers → the decision needed. The six decisions:
+  1. **Header** — why Text's header isn't edge-to-edge while Hatch's is in BOTH
+     float + dock, even though both use `rail_header_band`; the one dock rule.
+  2. **Oblique/rotation/width** — canvas renderer uses `painter.text` which can't
+     shear/rotate glyphs; needs mesh-tessellation glyph-shear (CPU + GPU).
+  3. **Multi-line** — kernel `Text` is single-line ("Multi-line wants MText");
+     keep the stacked-Text workaround or add a real **MText** entity?
+  4. **Height rule** — "300px shorter than canvas + scroll" applied but reads as
+     too short; define the precise size/scroll rule (all dialogs or Text only?).
+  5. **Input ownership** — Enter still destroys the text (global command-line path
+     owns Enter when the box has focus); define "keys belong to the focused write
+     box; only Apply commits." Root of issues 3 + 5.
+  6. **Dialog model** — single active command-dialog + passive stacking, or full
+     docked stacking (`DIALOG_STANDARD_MENTOR.md §1b`)?
+- No `mentor MD/` files were edited. Coding paused pending the mentor's design.

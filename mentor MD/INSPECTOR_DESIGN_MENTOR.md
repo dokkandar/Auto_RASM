@@ -62,10 +62,21 @@ field styling, section dividers).
 
 - **Card:** fill `surface-1`, 1px `border`, radius 12. **Min width 264** (see §7).
   Side padding = panel-edge **16**.
-- **Header band (SHARED across all docked panels):** fill `chrome`, height **32**, 1px bottom hairline.
-  - **Title** — title (Geist 16/500), `text-primary`, at panel-edge (16) from left, vertically centered.
-  - **Close ×** — right, ~15px glyph, `text-muted`, brightens on hover. (Already in `header_band`; keep.)
-  - No type pill here anymore.
+- **Header band — RAIL-STYLE (revised 2026-07-12; ONLY the header changes, the rest of the
+  Inspector is unchanged):** adopt the **draw-rail header** look.
+  - **Fill `#34414B`** (the rail-header tone, was `chrome #223040`), **height ~32**
+    (= `SPECS_TRAY_H`, the rail header height).
+  - **Shadow, NOT a hairline** — drop the 1px bottom hairline; the header casts the **same
+    soft drop shadow** the draw-rail header uses onto the body (`DRAW_RAIL §1/§2`,
+    `paint_rail_shadow`). The whole panel also gets the rail's right/bottom (edge-facing) shadow.
+  - **Title** — kept, `text-primary`, at panel-edge (16) from left, vertically centered. **Text
+    size = the top menu-bar CATEGORY label size** (the File/Edit/Draw… labels — smaller than the
+    old 16; use the same font token as those labels).
+  - **Grip** — a standardized rail grip (5 lines, 5×1.5px, `#1A2430`) at the **right** end of
+    the header. **Right-click the grip → "Close"** (single-row flyout, normal tone — same as the
+    rail grip → Close rail). **No `×` button** (dropped — grip-right-click-close only).
+  - The header band is the **drag handle** (whole-band drag), as before.
+  - No type pill here (stays in its own row below, unchanged).
 - **Type pill row (below the header):**
   - **12px** from the header bottom to the pill; **12px** from the pill to the first section.
   - Pill = **full**-radius capsule spanning the **full content width** (edge-to-edge inside the 16px
@@ -159,8 +170,13 @@ type fields** — each is a separate mentor decision.
 
 ---
 
-## 7. Responsive
+## 7. Responsive & docking
 
+- **Dockable LEFT or RIGHT (revised 2026-07-12).** Default = **right** (as today). The header
+  band is the drag handle — dragging it lets the user dock the Inspector on the **left**,
+  **between the Modify rail and the canvas** (order L→R: Draw rail · Modify rail · **Inspector**
+  · canvas), or drop it back on the right. Drag-float / drag-dock-on-release, per the workspace
+  docking model. *(Was right-only; `WORKSPACE_SYSTEM` "Inspector=Right" is superseded for this.)*
 - **Minimum width 264.** The panel may be widened (docked resize / float).
 - On widen: the **label column stays 84**; the **value boxes and the preview bars stretch**.
   The linetype dash and lineweight bar stretch together and stay matched.

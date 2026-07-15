@@ -461,6 +461,30 @@ Batch these after the above; each is small and independent.
 
 ---
 
+## PHASE 6 — dokkandar fork sync (3 changes) — see `DOKKANDAR_MERGE_SPEC.md`
+
+Three changes live only on `dokkandar/Auto_RASM`; verified **absent** from our
+tree. Full wiring + the SAFE merge procedure (never resolve `app.rs` wholesale) is
+in **`DOKKANDAR_MERGE_SPEC.md`**. Severity is high enough that WP6.1/WP6.2 should
+run alongside Phase 1, not after Phase 4.
+
+- **WP6.1 — §5 current-specs stamp fix** [KERNEL, my scope]: `Document::push`
+  stamps current color/linetype/lineweight (+active layer) onto any fully-default
+  object, so default-styled **copies** get re-styled. **Do first** — Change #1
+  depends on it. **DECIDED: Fix A (owner, 2026-07-15)** — make `push` dumb (no
+  stamp, no active-layer inherit); apply current-* + active-layer only at the
+  app-layer fresh-draw commit (pairs with WP1.9). **Audit all `push`/`add_dobject`
+  call sites** and default derived/loaded paths to no-stamp. See
+  `DOKKANDAR_MERGE_SPEC.md` §4.
+- **WP6.2 — `duplicate_dobjects` hatch handle remap** [LOG]: add the primitive +
+  wire all 6 copy paths; **grep-count must be 6**. Fold WP1.6/WP2.3 mirror-winding
+  fixes into the `apply_mirror` path here. Depends on WP6.1.
+- **WP6.3 — array memory guard + APX auto-switch** [LOG]: OOM crash fix in
+  `generate_array`; route refusal through the WP0.4 channel. Independent.
+- **WP6.4 — extension tracking (EXT/OTRACK) + draw-commit fix** [LOG]: keep the
+  `1e-6` phantom-index guard; fix BOTH shadowed `click_world` bindings (ideally
+  collapse to one resolver). Independent.
+
 ## PHASE 5 — Documentation reconciliation
 
 - **WP5.1 Rewrite AGENTS.md against the real (single-binary, glow) tree.** Delete/
@@ -516,6 +540,10 @@ Batch these after the above; each is small and independent.
 | WP4.3 parser/NaN-cmp | M-P7, M-C3 | P2 |
 | WP4.4 DXF props + RSM hardening | F-Bugs §1 | P2/P3 |
 | WP4.5 transient hatch boundaries | KE #021/22/24 | P2 |
+| WP6.1 §5 current-specs stamp | dokkandar §5 (mentor-verified) | P0/HIGH kernel |
+| WP6.2 duplicate_dobjects hatch remap | dokkandar #1 | P0/HIGH |
+| WP6.3 array memory guard | dokkandar #2 | P0/HIGH |
+| WP6.4 extension tracking + commit fix | dokkandar #3/#4 | P1 |
 | WP5.1-5.3 docs | both | — |
 
 **Dropped on purpose:** farzad Perf #5 (already fixed — WP3.4 verify & close).

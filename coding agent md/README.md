@@ -32,6 +32,11 @@ Coding-agent living docs (I keep these current):
 - `TEXT_DIALOG_DESIGN.md` — owner-approved layout + parameters for the **Text**
   editor dialog (Style / Parameter / Paragraph-tools / content), on the dialog
   template; to build. Notes compactness + the functional-vs-stubbed scope.
+- `TEXT_DIALOG_ISSUES_FOR_MENTOR.md` — **handoff to the mentor**: the Text dialog
+  hang is fixed but 6 owner issues (header edge-to-edge, oblique render,
+  multi-line/MText, height rule, Enter/input-ownership, dialog model) remain;
+  owner asked the mentor to design the solution. Coding paused. (See
+  `MENTOR_UPDATE_FROM_CODING_AGENT.md §9`.)
 
 Also here: the project/architecture references and guides (ARCHITECTURE,
 COMMAND_LINE, COMMAND_SYSTEM, THEME_SYSTEM, WORKSPACE_SYSTEM, PANEL_SYSTEM,
