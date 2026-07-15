@@ -700,6 +700,54 @@ fn card_lock_vec(v: Vec2) -> Vec2 {
     if v.x.abs() >= v.y.abs() { Vec2::new(v.x, 0.0) } else { Vec2::new(0.0, v.y) }
 }
 
+/// An acquired object-snap TRACKING anchor (AutoCAD EXT / OTRACK). Set when
+/// an END snap on a line fires during a point-pick; the cursor then tracks
+/// the collinear ray from `origin` along `dir` so a new segment CONTINUES
+/// the touched line ("get the endpoint, move, it extends the line"). The
+/// analog of CARD's H/V lock, but the lock axis is the line's own direction.
+#[derive(Clone, Copy, Debug)]
+struct TrackAnchor {
+    /// The acquired endpoint — ray origin, world space.
+    origin: Vec2,
+    /// Unit OUTWARD extension direction (points away from the segment body,
+    /// i.e. the direction that continues the line past the endpoint).
+    dir: Vec2,
+}
+
+impl TrackAnchor {
+    /// Build from a line's two endpoints and the endpoint that was snapped.
+    /// `dir` points outward from the segment (away from the far end), so the
+    /// ray continues the line. Returns None for a degenerate (zero-length)
+    /// line.
+    fn from_line_end(snapped: Vec2, a: Vec2, b: Vec2) -> Option<TrackAnchor> {
+        // Pick whichever endpoint the snap landed on; the other end defines
+        // the inward direction, so outward = (endpoint - other).
+        let (origin, other) = if snapped.dist(a) <= snapped.dist(b) { (a, b) } else { (b, a) };
+        // Guard: the snapped point must ACTUALLY be this endpoint. An END hit
+        // sourced from the in-progress-polyline phantom or a block phantom
+        // carries a `dobject` index relative to its OWN slice (often Some(0)),
+        // which can collide with a real `doc.dobjects[0]`. If the looked-up
+        // line's endpoints aren't at the snap point, this isn't its endpoint —
+        // reject rather than acquire a bogus ray. (END returns the exact
+        // vertex, so a real hit matches to the bit.)
+        if snapped.dist(origin) > 1e-6 { return None; }
+        let d = origin - other;
+        let l = d.len();
+        if l < EPS { return None; }
+        Some(TrackAnchor { origin, dir: d * (1.0 / l) })
+    }
+
+    /// Project `raw` onto the OUTWARD extension ray when it's within `tol`
+    /// (perpendicular) of the ray AND on the outward side. Returns the foot
+    /// on the ray, else None (cursor isn't tracking the extension this frame).
+    fn project(&self, raw: Vec2, tol: f64) -> Option<Vec2> {
+        let along = (raw - self.origin).dot(self.dir);
+        if along <= 0.0 { return None; }              // only continue outward
+        let foot = self.origin + self.dir * along;
+        if raw.dist(foot) <= tol { Some(foot) } else { None }
+    }
+}
+
 /// Collect the defining endpoints of a (cut-edge) geom — used to build the
 /// opening region a block cuts into host geometry.
 fn edge_endpoints(g: &Geom, out: &mut Vec<Vec2>) {
@@ -1309,6 +1357,11 @@ pub struct CadApp {
     /// Enter/Space uses this point — so a new line/arc/circle/… continues from
     /// where the previous command ended.
     last_point:    Option<Vec2>,
+    /// Acquired object-snap TRACKING anchor (AutoCAD EXT / OTRACK). Set when
+    /// an END snap on a line fires during a point-pick; the cursor then
+    /// tracks the collinear ray so a new segment CONTINUES the touched line.
+    /// Auto-cleared when no point-pick phase is active.
+    track_anchor:  Option<TrackAnchor>,
     pending:       Vec<Vec2>,
     /// First point of the active LINE chain, kept so the `Close` sub-command
     /// can connect the last endpoint back to it. `None` when no chain is open
@@ -2998,6 +3051,7 @@ impl Default for CadApp {
             selected:      None,
             tool:          Tool::None,
             last_point:    None,
+            track_anchor:  None,
             arc_method:    ArcMethod::ThreePoints,
             arc_picker_open: false,
             pending:       Vec::new(),
@@ -14778,9 +14832,10 @@ impl CadApp {
         let v = dest - base;
         self.snapshot_doc();
         let start = self.doc.dobjects.len();
-        let clones: Vec<DObject> = self.clipboard_dobjects.iter()
-            .map(|d| DObject::with_style(d.geom.translated(v), d.style))
-            .collect();
+        // Fresh handles + hatch boundary remap: a pasted hatch whose
+        // boundary was also on the clipboard re-links to the PASTED
+        // boundary, not the source still in the document.
+        let clones = duplicate_dobjects(&self.clipboard_dobjects, |g| g.translated(v));
         let n = clones.len();
         for nd in clones {
             self.doc.push(nd);
@@ -19525,15 +19580,10 @@ impl CadApp {
     fn apply_copy(&mut self, v: Vec2) {
         if v.x.abs() < EPS && v.y.abs() < EPS { return; }
         self.snapshot_doc();
-        let copies: Vec<DObject> = self.selection.iter()
-            .filter_map(|&i| self.doc.dobjects.get(i))
-            .map(|d| {
-                let g = d.geom.translated(v);
-                let mut new = DObject::new(g);
-                new.style = d.style;
-                new
-            })
+        let sources: Vec<DObject> = self.selection.iter()
+            .filter_map(|&i| self.doc.dobjects.get(i).cloned())
             .collect();
+        let copies = duplicate_dobjects(&sources, |g| g.translated(v));
         let n = copies.len();
         for c in copies { self.doc.push(c); }
         self.selection_prev = self.selection.clone();
@@ -19573,14 +19623,10 @@ impl CadApp {
             return;
         }
         self.snapshot_doc();
-        let copies: Vec<DObject> = self.selection.iter().filter_map(|&i| {
-            self.doc.dobjects.get(i).map(|d| {
-                let mut copy = d.clone();
-                copy.geom = copy.geom.rotated(pivot, angle);
-                copy.handle = cad_kernel::next_handle();
-                copy
-            })
-        }).collect();
+        let sources: Vec<DObject> = self.selection.iter()
+            .filter_map(|&i| self.doc.dobjects.get(i).cloned())
+            .collect();
+        let copies = duplicate_dobjects(&sources, |g| g.rotated(pivot, angle));
         let n = copies.len();
         for c in copies { self.doc.push(c); }
         self.history.push(format!(
@@ -19619,14 +19665,10 @@ impl CadApp {
             return;
         }
         self.snapshot_doc();
-        let copies: Vec<DObject> = self.selection.iter().filter_map(|&i| {
-            self.doc.dobjects.get(i).map(|d| {
-                let mut copy = d.clone();
-                copy.geom = copy.geom.scaled(pivot, factor);
-                copy.handle = cad_kernel::next_handle();
-                copy
-            })
-        }).collect();
+        let sources: Vec<DObject> = self.selection.iter()
+            .filter_map(|&i| self.doc.dobjects.get(i).cloned())
+            .collect();
+        let copies = duplicate_dobjects(&sources, |g| g.scaled(pivot, factor));
         let n = copies.len();
         for c in copies { self.doc.push(c); }
         self.history.push(format!(
@@ -19646,14 +19688,10 @@ impl CadApp {
         self.snapshot_doc();
         let n = self.selection.len();
         if keep_original {
-            let copies: Vec<DObject> = self.selection.iter()
-                .filter_map(|&i| self.doc.dobjects.get(i))
-                .map(|d| {
-                    let mut new = DObject::new(d.geom.mirrored(a, b));
-                    new.style = d.style;
-                    new
-                })
+            let sources: Vec<DObject> = self.selection.iter()
+                .filter_map(|&i| self.doc.dobjects.get(i).cloned())
                 .collect();
+            let copies = duplicate_dobjects(&sources, |g| g.mirrored(a, b));
             for c in copies { self.doc.push(c); }
             self.selection_prev = self.selection.clone();
             self.selection.clear();
@@ -20443,9 +20481,20 @@ impl CadApp {
         p
     }
 
+    /// Extension-tracking projection: if a `track_anchor` is acquired and the
+    /// raw world cursor is near its outward ray, return the point on the ray.
+    /// The aperture matches the snap target size (`SpTGSZ` px → world), so the
+    /// tracking "grabs" the extension with the same feel as an osnap. None
+    /// when no anchor, or the cursor isn't near the ray this frame.
+    fn track_project(&self, raw: Vec2) -> Option<Vec2> {
+        let t = self.track_anchor?;
+        let tol = self.env.SpTGSZ as f64 / (self.scale as f64).max(1e-6);
+        t.project(raw, tol)
+    }
+
     /// World position of the cursor with all current constraints applied
-    /// in priority order: osnap > CARD > grid-snap > raw. Used both
-    /// for click-capture and for live-preview rendering so the user
+    /// in priority order: osnap > extension-tracking > CARD > grid-snap > raw.
+    /// Used both for click-capture and for live-preview rendering so the user
     /// sees exactly what the click will produce.
     fn cursor_world_constrained(
         &self,
@@ -20454,7 +20503,9 @@ impl CadApp {
         snap_hit: Option<Vec2>,
     ) -> Option<Vec2> {
         if let Some(w) = snap_hit { return Some(w); }    // osnap wins
-        screen_pos.map(|p| self.apply_constraints(self.s2w(p, rect)))
+        let raw = self.s2w(screen_pos?, rect);
+        if let Some(w) = self.track_project(raw) { return Some(w); } // extension track
+        Some(self.apply_constraints(raw))
     }
 
     /// Find the dobject nearest to a world point, within `tol_world`. Uses the
@@ -20961,13 +21012,42 @@ impl CadApp {
         let cells = cols * rows;
         let new_dobjects = cells.saturating_sub(1) * sources.len();
 
+        // APX (Approximate) render draws each dobject as one dot, so it
+        // makes even a huge array RENDER fast, but it can't shrink STORAGE:
+        // N dobjects cost N × size_of::<DObject>() of RAM regardless of the
+        // render mode, so past the memory budget we refuse (document
+        // untouched) instead of allocating into an out-of-memory abort.
+        let per = std::mem::size_of::<DObject>().max(1);
+        let mem_ceiling = ARRAY_MEM_BUDGET_BYTES / per;
+        if new_dobjects > mem_ceiling {
+            self.history.push(format!(
+                "  ! array DROPPED — {}×{} × {} src = {} new dobjects ≈ {} MB exceeds the {} MB memory budget. Reduce the grid (APX speeds rendering, not storage).",
+                cols, rows, sources.len(), new_dobjects,
+                new_dobjects.saturating_mul(per) / (1024 * 1024),
+                ARRAY_MEM_BUDGET_BYTES / (1024 * 1024)));
+            return;
+        }
+        // Heavy but memory-safe → switch render to APX so the result draws
+        // fast (one dot per dobject) instead of bogging the CPU/GPU paths.
+        // (The FPS watchdog would do this anyway on the next slow frame;
+        // doing it up-front avoids even one stalled frame.)
+        if new_dobjects > ARRAY_APX_THRESHOLD && self.render_mode != RenderMode::Apx {
+            self.set_render_mode(RenderMode::Apx);
+            self.history.push(format!(
+                "  ⚡ large array ({} new dobjects) — render switched to APX for speed",
+                new_dobjects));
+        }
+
         self.doc.dobjects.reserve(new_dobjects);
         for r in 0..rows {
             for c in 0..cols {
                 if r == 0 && c == 0 { continue; }   // skip the source cell
                 let off = Vec2::new(c as f64 * dx, r as f64 * dy);
-                for s in &sources {
-                    self.doc.dobjects.push(s.translated(off));
+                // Fresh handles + per-cell hatch boundary remap, so each
+                // cell's hatch resolves to ITS OWN copied boundary (not the
+                // source) and copies never collide handles.
+                for d in duplicate_dobjects(&sources, |g| g.translated(off)) {
+                    self.doc.dobjects.push(d);
                 }
             }
         }
@@ -20981,6 +21061,41 @@ impl CadApp {
         ));
         self.ensure_index();
     }
+}
+
+/// Duplicate a set of dobjects with fresh handles, applying `xform` to
+/// each copy's geom. Critically, any **Hatch** whose `boundary_handles`
+/// point at another dobject IN THE SAME duplicated set is remapped to
+/// that dobject's NEW handle — so copying a hatch together with its
+/// boundary keeps the fill attached to the COPY, not the original.
+/// Boundary handles referencing a dobject *outside* the set are left
+/// intact (the copied hatch still resolves to the original boundary,
+/// AutoCAD's behaviour when you copy a hatch alone).
+///
+/// This is the single duplication primitive for copy / rotate-copy /
+/// scale-copy / mirror-copy / array. Without the remap, every copied
+/// hatch would resolve to the source boundary and render at the source
+/// location (the "hatch doesn't copy" bug).
+fn duplicate_dobjects(
+    sources: &[DObject],
+    xform: impl Fn(&Geom) -> Geom,
+) -> Vec<DObject> {
+    let mut hmap: HashMap<cad_kernel::Handle, cad_kernel::Handle> =
+        HashMap::with_capacity(sources.len());
+    let mut out: Vec<DObject> = Vec::with_capacity(sources.len());
+    for s in sources {
+        let nh = cad_kernel::next_handle();
+        hmap.insert(s.handle, nh);
+        out.push(DObject { geom: xform(&s.geom), style: s.style, handle: nh });
+    }
+    for d in &mut out {
+        if let Geom::Hatch(h) = &mut d.geom {
+            for bh in &mut h.boundary_handles {
+                if let Some(&nh) = hmap.get(bh) { *bh = nh; }
+            }
+        }
+    }
+    out
 }
 
 /// Short one-letter badge string for the active osnap kinds, shown on the
@@ -27990,6 +28105,33 @@ impl eframe::App for CadApp {
             let snap_hit: Option<SnapHit> = snap_candidates
                 .get(self.snap_cycle_index).copied();
 
+            // OBJECT-SNAP TRACKING acquisition (AutoCAD EXT / OTRACK):
+            // whenever an END snap on a LINE fires during a point-pick phase,
+            // remember its endpoint + outward direction. After the user moves
+            // off the endpoint (the END snap stops firing) the acquired ray
+            // persists, and `track_project` snaps the cursor onto the line's
+            // collinear extension so the next point CONTINUES the line.
+            // The anchor lives only while a point-pick phase is active — the
+            // moment the command/tool ends (`!snap_phase_active`) it clears,
+            // so no hunting every Esc / cancel site.
+            if snap_phase_active {
+                if let Some(h) = snap_hit {
+                    if h.kind == SnapKind::End {
+                        if let Some(anchor) = h.dobject
+                            .and_then(|i| self.doc.dobjects.get(i))
+                            .and_then(|d| match &d.geom {
+                                Geom::Line(l) => TrackAnchor::from_line_end(h.point, l.a, l.b),
+                                _ => None,   // v1: line endpoints only
+                            })
+                        {
+                            self.track_anchor = Some(anchor);
+                        }
+                    }
+                }
+            } else {
+                self.track_anchor = None;
+            }
+
             // Left-click handling:
             //   - if SELECT MODE is active: toggle dobject under cursor, or
             //     start / close a window-selection rectangle.
@@ -28450,10 +28592,13 @@ impl eframe::App for CadApp {
                     // for downstream branches that need it unconstrained
                     // (selection hit-test, intersect-click, etc.).
                     let world = self.s2w(pos, rect);
-                    // Priority for the captured POINT: osnap > CARD
-                    // > grid-snap > raw. Used wherever a click commits a
-                    // point (line endpoint, move base/dest, …).
+                    // Priority for the captured POINT: osnap > extension-track
+                    // > CARD > grid-snap > raw. Used wherever a click commits a
+                    // point (line endpoint, move base/dest, …). Extension track
+                    // lets a click LAND on the collinear extension of a line
+                    // whose endpoint was just acquired.
                     let click_world = snap_hit.map(|h| h.point)
+                        .or_else(|| self.track_project(world))
                         .unwrap_or_else(|| self.apply_constraints(world));
                     // Remember the last picked point during a draw tool/flow, so
                     // Enter/Space at the next command's first-point prompt
@@ -29209,12 +29354,16 @@ impl eframe::App for CadApp {
                                     self.history.push(
                                         "  ! snap missed — used raw click".into());
                                 }
-                                // Apply CARD + grid-snap (priority osnap >
-                                // CARD > grid > raw), same as the click_world
-                                // used for move/copy/etc. WITHOUT this the
-                                // committed draw point ignored CARD and grid
-                                // even though the live preview honoured them.
-                                self.apply_constraints(world)
+                                // Priority: osnap > extension-track > CARD >
+                                // grid > raw, IDENTICAL to the preview /
+                                // move/copy click_world. WITHOUT track_project
+                                // here, the committed draw point ignored
+                                // extension tracking (and, before, CARD/grid)
+                                // even though the live preview honoured it —
+                                // the click landed on the raw pointer, not the
+                                // tracked extension point.
+                                self.track_project(world)
+                                    .unwrap_or_else(|| self.apply_constraints(world))
                             }
                         };
                         if self.snap_override.is_some() {
@@ -30351,6 +30500,41 @@ impl eframe::App for CadApp {
                     if let Some((i, _)) = best {
                         draw_dobject(&painter, rect, self, &self.doc.dobjects[i].geom,
                                     egui::Color32::from_rgb(120, 240, 255));
+                    }
+                }
+            }
+
+            // EXTENSION TRACKING guide: when no direct osnap fires but the
+            // cursor is tracking an acquired line's collinear ray, draw a
+            // dashed guide from the acquired endpoint through the tracked
+            // foot, plus a small "✛" marker at the foot — the visual cue that
+            // the click will land on the line's extension. Skipped when a
+            // direct snap_hit is present (that marker wins).
+            if snap_hit.is_none() {
+                if let (Some(t), Some(cur)) = (self.track_anchor, resp.hover_pos()) {
+                    let raw = self.s2w(cur, rect);
+                    if let Some(foot) = t.project(
+                        raw, self.env.SpTGSZ as f64 / (self.scale as f64).max(1e-6))
+                    {
+                        let time  = ctx.input(|i| i.time) as f32;
+                        let phase = time * 60.0;
+                        let a = (0.55 + 0.35 * (time * 4.0).sin()).clamp(0.25, 0.95);
+                        let trk_col = egui::Color32::from_rgba_unmultiplied(
+                            120, 235, 140, (a * 255.0) as u8);
+                        let os = self.w2s(t.origin, rect);
+                        let fs = self.w2s(foot, rect);
+                        draw_dashed_line(&painter, os, fs, 7.0, 4.0, phase,
+                            egui::Stroke::new(1.2, trk_col));
+                        // "✛" at the acquired endpoint (acquisition marker)…
+                        let mk = egui::Color32::from_rgb(120, 235, 140);
+                        painter.line_segment([os + egui::vec2(-4.0, 0.0), os + egui::vec2(4.0, 0.0)],
+                            egui::Stroke::new(1.4, mk));
+                        painter.line_segment([os + egui::vec2(0.0, -4.0), os + egui::vec2(0.0, 4.0)],
+                            egui::Stroke::new(1.4, mk));
+                        // …and a hollow square at the tracked foot (where the click lands).
+                        painter.rect_stroke(
+                            egui::Rect::from_center_size(fs, egui::vec2(9.0, 9.0)),
+                            0.0, egui::Stroke::new(1.4, mk));
                     }
                 }
             }
@@ -33961,6 +34145,19 @@ fn draw_dobject_dashed(
 /// bounded, so the UI stays responsive and the mode badges remain clickable.
 const CPU_DRAW_BUDGET: usize = 20_000;
 
+/// Upper bound on RAM an array command may allocate for NEW dobjects before it
+/// is DROPPED — APX makes a huge array RENDER fast, but it can't shrink
+/// STORAGE (N dobjects cost N × size_of::<DObject>() of RAM regardless of
+/// render mode), so allocating past this risks an OOM crash, which is worse
+/// than a graceful refusal. The real ceiling is this budget ÷ the struct
+/// size at call time, so it tracks DObject's actual size.
+const ARRAY_MEM_BUDGET_BYTES: usize = 1_500_000_000;   // ~1.5 GB
+
+/// Above this many NEW dobjects, generating an array auto-switches the
+/// render to APX (one dot per dobject) so the result stays fast instead of
+/// bogging the CPU/GPU paths. Below it the current mode is kept.
+const ARRAY_APX_THRESHOLD: usize = 50_000;
+
 /// Max GENERATED primitives (segments + circles + fill/hole triangles) the
 /// hatch cache builds in ONE frame. A big paste/array of hatches builds over
 /// a few frames instead of freezing one; the left-corner note shows how many
@@ -34089,9 +34286,9 @@ fn ear_clip(poly: &[Vec2]) -> Vec<[Vec2; 3]> {
 }
 
 /// WORLD-space wall faces (left, right), each a LIST of pieces. World-space
-/// analog of `wall_face_screen_pts` (uses `cad_wall::solve_faces`), so GPU
-/// walls render identically to the CPU path. X-junction face splitting is a
-/// separate ext feature not ported here.
+/// analog of `wall_face_screen_pts`; both use the X-junction-aware
+/// `cad_wall::solve_face_segments` (dokkandar merge exception), so GPU walls
+/// render identically to the CPU path AND miter at junctions.
 fn wall_face_world_pts(
     app: &CadApp,
     w:   &cad_kernel::Wall,
@@ -34113,13 +34310,17 @@ fn wall_face_world_pts(
             .filter_map(|d| if let Geom::Wall(x) = &d.geom {
                 Some(x.clone()) } else { None })
             .collect();
-        match cad_wall::solve_faces(w, &walls) {
-            Some(f) => (
-                vec![vec![f.left.0, f.left.1]],
-                vec![vec![f.right.0, f.right.1]],
+        // dokkandar exception (per MERGE_HANDOFF): use the X-junction
+        // solve_face_segments (world-space, shared CPU/GPU) — more complete
+        // than HSI's solve_faces, so GPU walls miter at junctions too.
+        match cad_wall::solve_face_segments(w, &walls) {
+            Some((ls, rs)) => (
+                ls.iter().map(|(a, b)| vec![*a, *b]).collect(),
+                rs.iter().map(|(a, b)| vec![*a, *b]).collect(),
             ),
             None => match (w.left_line(), w.right_line()) {
-                (Some(l), Some(r)) => (vec![vec![l.a, l.b]], vec![vec![r.a, r.b]]),
+                (Some(l), Some(r)) =>
+                    (vec![vec![l.a, l.b]], vec![vec![r.a, r.b]]),
                 _ => (Vec::new(), Vec::new()),
             },
         }
