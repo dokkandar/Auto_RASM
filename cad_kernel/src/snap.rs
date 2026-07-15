@@ -233,11 +233,15 @@ pub fn find_all_snaps(
         } else {
             world_radius
         };
-        let cand_ents: Vec<usize> = match grid {
+        let mut cand_ents: Vec<usize> = match grid {
             Some(g) => g.query_near(cursor, dobject_search_r)
                         .into_iter().map(|u| u as usize).collect(),
             None    => (0..dobjects.len()).collect(),
         };
+        // P2: the grid's indices are from its BUILD-time count. If the doc shrank
+        // (delete-then-hover) the grid is stale, so drop any index past the
+        // current slice — else `dobjects[..]` panics in the INT + main loops below.
+        cand_ents.retain(|&i| i < dobjects.len());
         if cand_ents.is_empty() { continue; }
 
         if k == SnapKind::Int {
@@ -1022,6 +1026,26 @@ mod tests {
 
     fn close(p: Vec2, x: f64, y: f64) -> bool {
         approx_eq(p.x, x) && approx_eq(p.y, y)
+    }
+
+    // P2: a STALE spatial grid (built before the doc shrank — delete-then-hover)
+    // yields candidate indices past the current slice. `find_all_snaps`/`find_snap`
+    // must filter them, not index OOB and panic.
+    #[test]
+    fn stale_grid_indices_do_not_panic() {
+        let mut dobjects: Vec<DObject> = Vec::new();
+        for i in 0..6 {
+            dobjects.push(DObject::new(Geom::Circle(Circle {
+                center: Vec2::new(i as f64 * 0.1, 0.0), radius: 1.0,
+            })));
+        }
+        let grid = UniformGrid::build(&dobjects, 1.0);   // knows all 6
+        let shorter = &dobjects[..dobjects.len() - 2];   // doc "shrank" by 2
+        let all = SnapSet { end: true, mid: true, cen: true, qua: true,
+                            int: true, per: true, tan: true, nea: true };
+        // No panic on the OOB indices the stale grid returns.
+        let _ = find_all_snaps(Vec2::ZERO, 5.0, all, None, None, shorter, Some(&grid));
+        let _ = find_snap(Vec2::ZERO, 5.0, all, None, None, shorter, Some(&grid));
     }
 
     #[test]

@@ -598,6 +598,9 @@ impl Geom {
                 if a.radius < EPS { return Err("split: zero-radius arc"); }
                 let ang = ((at - a.center).angle() - a.start_angle)
                     .rem_euclid(std::f64::consts::TAU);
+                // G3: `f64::clamp` PANICS when min > max. For a near-zero sweep,
+                // `sweep_angle - EPS < EPS`, so bail before clamping.
+                if a.sweep_angle < 2.0 * EPS { return Err("split: arc too small to split"); }
                 let split = ang.clamp(EPS, a.sweep_angle - EPS);
                 Ok((Geom::Arc(Arc {
                     center: a.center, radius: a.radius,
@@ -611,6 +614,8 @@ impl Geom {
             Geom::EllipseArc(ea) => {
                 let t = ea.ellipse.nearest_param(at);
                 let local = (t - ea.start_param).rem_euclid(std::f64::consts::TAU);
+                // G3: same near-zero-sweep clamp panic as the Arc arm.
+                if ea.sweep_param < 2.0 * EPS { return Err("split: ellipse-arc too small to split"); }
                 let split = local.clamp(EPS, ea.sweep_param - EPS);
                 Ok((Geom::EllipseArc(EllipseArc {
                     ellipse: ea.ellipse,
@@ -800,4 +805,47 @@ fn circular_union(intervals: &[(f64, f64)]) -> (Vec<(f64, f64)>, bool) {
     let abs: Vec<(f64, f64)> = merged.into_iter()
         .map(|(rs, l)| ((origin + rs).rem_euclid(tau), l)).collect();
     (abs, false)
+}
+
+#[cfg(test)]
+mod split_at_g3_tests {
+    use super::*;
+
+    // G3: `f64::clamp` panics when min > max. A near-zero-sweep arc / ellipse-arc
+    // must return Err, not panic (reachable by splitting a degenerate curve).
+    #[test]
+    fn tiny_arc_split_errs_no_panic() {
+        let g = Geom::Arc(Arc {
+            center: Vec2::new(0.0, 0.0), radius: 5.0,
+            start_angle: 0.0, sweep_angle: 1e-10,
+        });
+        assert!(g.split_at(Vec2::new(5.0, 0.0)).is_err());
+    }
+
+    #[test]
+    fn tiny_ellipse_arc_split_errs_no_panic() {
+        let g = Geom::EllipseArc(EllipseArc {
+            ellipse: Ellipse {
+                center: Vec2::new(0.0, 0.0), major: Vec2::new(5.0, 0.0), ratio: 0.5,
+            },
+            start_param: 0.0, sweep_param: 1e-10,
+        });
+        assert!(g.split_at(Vec2::new(5.0, 0.0)).is_err());
+    }
+
+    #[test]
+    fn normal_arc_still_splits_into_two_summing_to_original() {
+        use std::f64::consts::PI;
+        let g = Geom::Arc(Arc {
+            center: Vec2::new(0.0, 0.0), radius: 5.0,
+            start_angle: 0.0, sweep_angle: PI,
+        });
+        let (a, b) = g.split_at(Vec2::new(0.0, 5.0)).expect("a PI arc must split");
+        let (sa, sb) = match (a, b) {
+            (Geom::Arc(a), Geom::Arc(b)) => (a.sweep_angle, b.sweep_angle),
+            _ => panic!("expected two arcs"),
+        };
+        assert!(sa > EPS && sb > EPS, "both halves must be non-degenerate");
+        assert!((sa + sb - PI).abs() < 1e-6, "sweeps must sum to the original");
+    }
 }
