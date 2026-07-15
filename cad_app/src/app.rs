@@ -1524,6 +1524,10 @@ pub struct CadApp {
     render_mode:  RenderMode,
     debug_open:   bool,
     gpu_renderer: StdArc<Mutex<GpuShapeRenderer>>,
+    /// One-shot guard so the GPU-init-failed → CPU auto-revert notice fires ONCE
+    /// (the GL-thread callback can't mutate self, so the main thread polls the
+    /// renderer's `init_error` each frame — GP4/WP1.7).
+    gpu_reverted_to_cpu: bool,
     gpu_dirty:    bool,
     /// Cached per-hatch WORLD-space render geometry, keyed by dobject handle.
     /// Hatch generation (pattern scanline-clip, solid ear-clip) is EXPENSIVE;
@@ -3127,6 +3131,7 @@ impl Default for CadApp {
             index_label: String::new(),
             render_mode:  RenderMode::Cpu,
             hatch_cache: HashMap::new(),
+            gpu_reverted_to_cpu: false,
             debug_open:   false,
             gpu_renderer: StdArc::new(Mutex::new(GpuShapeRenderer::default())),
             gpu_dirty:    true,
@@ -24618,6 +24623,25 @@ fn rail_flyout_items(cmd: &str) -> Vec<(String, String, String)> {
 }
 
 #[cfg(test)]
+mod gpu_failsoft_tests {
+    use super::*;
+
+    // GP4/WP1.7: if the GL-thread callback records a GPU init failure, the main
+    // thread must revert render_mode Gpu → Cpu, once.
+    #[test]
+    fn gpu_init_failure_reverts_to_cpu_once() {
+        let mut app = CadApp::default();
+        app.set_render_mode(RenderMode::Gpu);
+        assert_eq!(app.render_mode, RenderMode::Gpu);
+        // Simulate the GL thread recording an init failure on the shared renderer.
+        app.gpu_renderer.lock().unwrap().set_init_error_for_test("shader boom".into());
+        app.poll_gpu_failsoft();
+        assert_eq!(app.render_mode, RenderMode::Cpu, "GPU init failure must revert to CPU");
+        assert!(app.gpu_reverted_to_cpu, "revert guard must latch (fires once)");
+    }
+}
+
+#[cfg(test)]
 mod supersede_tests {
     use super::*;
 
@@ -25998,6 +26022,8 @@ impl eframe::App for CadApp {
         // (menus, dialogs, buttons, checkboxes, fields) reads the one teal-navy
         // theme. Also fixes square menu corners (menu_rounding = ZERO).
         crate::theme::apply(ctx);
+
+        self.poll_gpu_failsoft();   // GP4/WP1.7 — revert to CPU if GPU init failed
 
         // Menu-layout recorder: arm geometry capture for THIS whole frame and
         // reset the shared buffer BEFORE any panel/menu renders. Every menu that
@@ -29876,7 +29902,9 @@ impl eframe::App for CadApp {
                             egui_glow::CallbackFn::new(
                                 move |_info, gl_painter| {
                                     let gl = gl_painter.gl();
-                                    let mut r = renderer.lock().unwrap();
+                                    // Poison-tolerant: a panic in a prior callback
+                                    // must not abort every later frame (GP4/WP1.7).
+                                    let mut r = renderer.lock().unwrap_or_else(|e| e.into_inner());
                                     r.ensure_init(gl);
                                     r.render(gl, &[], &dots, &[], &[], &[], &view);
                                 },
@@ -30386,7 +30414,9 @@ impl eframe::App for CadApp {
                                 egui_glow::CallbackFn::new(
                                     move |_info, gl_painter| {
                                         let gl = gl_painter.gl();
-                                        let mut r = renderer.lock().unwrap();
+                                        // Poison-tolerant: a panic in a prior
+                                        // callback must not abort later frames.
+                                        let mut r = renderer.lock().unwrap_or_else(|e| e.into_inner());
                                         r.ensure_init(gl);
                                         r.render(gl, &fills, &circles, &arcs, &ellipses, &lines, &view);
                                     },
@@ -34449,6 +34479,25 @@ impl CadApp {
         self.render_mode = m;
         self.gpu_dirty = true;
         self.history.push(format!("  render mode → {:?}", m));
+    }
+
+    /// GP4/WP1.7 — GPU fail-soft. The GL-thread `PaintCallback` can't mutate self,
+    /// so it records any init failure (bad shader / GLES / GL<3.3) on the
+    /// renderer's `init_error`; the main thread polls it each frame and reverts to
+    /// CPU ONCE with a notice. `try_lock` so we never block the GL thread; a
+    /// poisoned lock still yields the flag. CPU renders everything → full recovery.
+    fn poll_gpu_failsoft(&mut self) {
+        if self.render_mode != RenderMode::Gpu || self.gpu_reverted_to_cpu { return; }
+        let gpu_failed = match self.gpu_renderer.try_lock() {
+            Ok(r) => r.init_failed(),
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner().init_failed(),
+            Err(std::sync::TryLockError::WouldBlock) => false,   // busy — retry next frame
+        };
+        if gpu_failed {
+            self.gpu_reverted_to_cpu = true;
+            self.set_render_mode(RenderMode::Cpu);
+            self.history.push("  ⚠ GPU renderer unavailable — switched to CPU".into());
+        }
     }
 
     /// If the dobject is a STROKED geom with a non-continuous linetype
