@@ -14,6 +14,38 @@
 
 ---
 
+## Entry 032 — WP6.5b: window/crossing selection of a HATCH used a degenerate bbox
+
+- **Date:** 2026-07-15. **Area:** `cad_app/src/app.rs` — `add_window_selection`
+  candidate test + new `resolved_hatch_bbox` helper. Selection parity. Surfaced by
+  testing the hatch-copy merge (follow-on to #031); pre-existing.
+- **Bug (from a session dump):** a Hatch's spatial-index bbox is **degenerate** —
+  `bbox=(0,0)→(0,0)` — because a `Hatch` stores only `boundary_handles`, no
+  geometry, so the kernel `bbox()` is a point at the origin. `add_window_selection`
+  used `dobjects[i].bbox()` for the inside/crossing test, so a hatch was "selected"
+  only when the window happened to cover the **origin**, not the hatch's real area:
+  crossing usually missed it, window sometimes caught it, and a hatch OUTSIDE the
+  window got highlighted (its `(0,0)` fell inside). Copied/rotated/mirrored hatches
+  had the same degenerate bbox → only pointer-pick (which resolves the boundary)
+  worked.
+- **Fix:** mirror the existing **BlockRef** arm (which already resolves its real
+  extent because the kernel bbox is just the insertion point). New
+  `resolved_hatch_bbox(&self, h)` unions the vertices of `resolve_hatch_loops(h)`
+  (the same boundary resolution the renderer uses); `add_window_selection` now
+  matches `Geom::Hatch(h) => self.resolved_hatch_bbox(h)`. `geom_enters_window`
+  already returns `true` for Hatch, so a correct bbox fixes BOTH inside and
+  crossing modes. Falls back to the kernel box if no boundary resolves.
+- **Note:** the spatial index (`UniformGrid::build`) still stores the kernel
+  (degenerate) bbox for Hatch/BlockRef, so a *fresh* index could exclude a hatch
+  far from the origin from the candidate set — but edits mark the index dirty
+  (candidates → all dobjects), which is the common path; matches the existing
+  BlockRef behaviour. A resolved-bbox index build is a larger follow-up if needed.
+- **Risk:** low — one match arm + a read-only helper reusing `resolve_hatch_loops`.
+  `cargo build --release` 0 errors.
+- **Status:** implemented, release build green. Runtime verify handed to owner.
+
+---
+
 ## Entry 031 — WP6.5: basket/window-selected HATCH now shows the selection highlight
 
 - **Date:** 2026-07-15. **Area:** `cad_app/src/app.rs` central paint loop.

@@ -7857,9 +7857,14 @@ impl CadApp {
                 continue;
             }
             // BlockRefs resolve their real extent through the block table
-            // (the kernel bbox is just the insertion point).
+            // (the kernel bbox is just the insertion point). A HATCH is the same
+            // case — it holds only boundary handles, so its kernel bbox is a
+            // degenerate point at the origin; resolve its extent from the boundary
+            // so window/crossing selection tests the hatch's ACTUAL area (was:
+            // "selected" only when the window happened to cover the origin).
             let (emin, emax) = match &self.doc.dobjects[i].geom {
                 Geom::BlockRef(br) => self.resolved_blockref_bbox(br),
+                Geom::Hatch(h)     => self.resolved_hatch_bbox(h),
                 _ => self.doc.dobjects[i].bbox(),
             };
             let bbox_inside = emin.x >= bbox_min.x && emax.x <= bbox_max.x
@@ -20611,6 +20616,25 @@ impl CadApp {
                 max.x = max.x.max(gmax.x); max.y = max.y.max(gmax.y);
             }
         }
+        (min, max)
+    }
+
+    /// Resolve a HATCH's world bbox from its boundary loops. A Hatch stores only
+    /// handle REFERENCES (no geometry of its own), so the kernel `bbox()` is
+    /// degenerate — a point at the origin. Window/crossing selection needs the
+    /// resolved extent, exactly like `resolved_blockref_bbox`. Falls back to the
+    /// kernel (degenerate) box only if no boundary resolves.
+    fn resolved_hatch_bbox(&self, h: &cad_kernel::Hatch) -> (Vec2, Vec2) {
+        let loops = self.resolve_hatch_loops(h);
+        let mut min = Vec2::new(f64::INFINITY, f64::INFINITY);
+        let mut max = Vec2::new(f64::NEG_INFINITY, f64::NEG_INFINITY);
+        for lp in &loops {
+            for v in lp {
+                min.x = min.x.min(v.x); min.y = min.y.min(v.y);
+                max.x = max.x.max(v.x); max.y = max.y.max(v.y);
+            }
+        }
+        if min.x > max.x { return h.bbox(); }   // no boundary resolved
         (min, max)
     }
 
