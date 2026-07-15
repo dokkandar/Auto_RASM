@@ -1,5 +1,14 @@
 # Command Line & Mouse Click/Drag Rules — Reference
 
+> ⚠️ **Part A (Command Line) is SUPERSEDED by `COMMAND_LINE_FOR_3D_AGENT.md`** — use that
+> file instead. Part A contained an error (it claimed there is no Space-as-Enter;
+> **Space IS Enter** — verified at `app.rs:12706` and `app.rs:25710`), and it pre-dates
+> the HSI command-bar rework (live prompt in the pill, sub-command chips,
+> one-command-at-a-time dispatch).
+>
+> **Part B (the Click/Drag Rule) is still current** and is not duplicated elsewhere —
+> that half remains the reference.
+
 **Purpose:** a code-referenced description of the **current** command-line and
 mouse-gesture behaviour, so the 3D agent can reproduce the same feel. Two halves:
 
@@ -22,11 +31,13 @@ mouse-gesture behaviour, so the 3D agent can reproduce the same feel. Two halves
 Every typed submission goes through **one function**:
 `cad_app/src/app.rs:3207 — fn run_command(&mut self, raw: &str)`
 
-- The command-line widget is a normal `egui::TextEdit`; it submits when
-  `resp.lost_focus() && Key::Enter` (pattern at `cad_app/src/app.rs:10924`), handing
+- The command-line widget is a normal `egui::TextEdit`; it submits on Enter, handing
   the buffer to `run_command`.
-- There is **no Space-as-Enter** in this codebase (that's a different project). Enter
-  submits; empty Enter repeats the last command / advances a flow.
+- ❌ **CORRECTION — the line below was WRONG.** ~~There is no Space-as-Enter in this
+  codebase (that's a different project).~~ **Space IS Enter**: it submits a non-empty
+  line (`app.rs:12706`) and acts as Enter on an empty one (`app.rs:25710`), both gated
+  by `in_text_body` so Space stays a literal space while typing a TEXT body/height.
+  See `COMMAND_LINE_FOR_3D_AGENT.md` §3.
 - After a canvas click steals focus, `self.refocus_cmd = true` puts the caret back in
   the command line so typing keeps working.
 
