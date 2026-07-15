@@ -340,13 +340,6 @@ fn text_button(ui: &mut egui::Ui, text: &str, size: f32) -> egui::Response {
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
-/// A menu section heading — readable caption size + a legible muted token
-/// (the old `.small()` at ~9px was too small/low-contrast to read).
-fn menu_heading(ui: &mut egui::Ui, text: &str) {
-    ui.label(egui::RichText::new(text).font(crate::theme::typ::caption())
-        .color(crate::theme::color::TEXT_SECONDARY));
-}
-
 /// A 1px full-width divider line in the panel border colour.
 fn pp_divider(ui: &mut egui::Ui) {
     let w = ui.available_width();
@@ -530,21 +523,59 @@ const ALL_ARC_METHODS: &[ArcMethod] = &[
     ArcMethod::Continue,
 ];
 
-/// Build an axis-aligned rectangle (CLOSED 4-vertex Polyline) from two
-/// opposite corners. Vertices are emitted CCW-ish in corner order; `closed`
-/// makes the 4th→1st edge implicit. Mirrors AutoCAD RECTANG (one LWPOLYLINE).
-fn rect_polyline(a: Vec2, b: Vec2) -> Geom {
-    let v = |x: f64, y: f64| PolyVertex { pos: Vec2::new(x, y), bulge: 0.0 };
-    Geom::Polyline(Polyline {
-        vertices: vec![
-            v(a.x, a.y),
-            v(b.x, a.y),
-            v(b.x, b.y),
-            v(a.x, b.y),
+/// Build a rectangle polyline from opposite corners applying a corner STYLE
+/// (fillet / chamfer) and a constant pen WIDTH. A non-zero fillet radius always
+/// rounds the corners; non-zero chamfer distances always cut them (owner
+/// decision — no trim/no-trim option). Always a single CLOSED polyline. See
+/// KERNEL_EDITS #013.
+fn rect_polyline_styled(a: Vec2, b: Vec2, corner: RectCorner, width: f64) -> Geom {
+    let xmin = a.x.min(b.x); let xmax = a.x.max(b.x);
+    let ymin = a.y.min(b.y); let ymax = a.y.max(b.y);
+    let w = xmax - xmin; let h = ymax - ymin;
+    let v = |x: f64, y: f64, bulge: f64| PolyVertex { pos: Vec2::new(x, y), bulge };
+    let verts: Vec<PolyVertex> = match corner {
+        RectCorner::Fillet(r) if r > 1e-9 => {
+            let r = r.min(w * 0.5).min(h * 0.5);
+            // tan(22.5°): the bulge of a quarter-circle (90°) fillet arc. CCW
+            // from bottom-left; the arc's START vertex carries the bulge
+            // (positive = CCW, which rounds the corner outward).
+            const B: f64 = 0.414_213_562_373_095_1;
+            vec![
+                v(xmin + r, ymin, 0.0),
+                v(xmax - r, ymin, B),
+                v(xmax, ymin + r, 0.0),
+                v(xmax, ymax - r, B),
+                v(xmax - r, ymax, 0.0),
+                v(xmin + r, ymax, B),
+                v(xmin, ymax - r, 0.0),
+                v(xmin, ymin + r, B),
+            ]
+        }
+        RectCorner::Chamfer(d1, d2) if d1 > 1e-9 || d2 > 1e-9 => {
+            let d1 = d1.min(w).min(h);
+            let d2 = d2.min(w).min(h);
+            // At each CCW corner cut from d1 BACK along the incoming edge to d2
+            // FORWARD along the outgoing edge (all straight, bulge 0).
+            vec![
+                v(xmin + d2, ymin, 0.0),
+                v(xmax - d1, ymin, 0.0),
+                v(xmax, ymin + d2, 0.0),
+                v(xmax, ymax - d1, 0.0),
+                v(xmax - d2, ymax, 0.0),
+                v(xmin + d1, ymax, 0.0),
+                v(xmin, ymax - d2, 0.0),
+                v(xmin, ymin + d1, 0.0),
+            ]
+        }
+        // Square — sharp corners (also when radius / distance is zero).
+        _ => vec![
+            v(xmin, ymin, 0.0), v(xmax, ymin, 0.0),
+            v(xmax, ymax, 0.0), v(xmin, ymax, 0.0),
         ],
-        closed: true,
-        widths: Vec::new(),
-    })
+    };
+    // Closed polyline: one (start,end) width per segment == vertex count.
+    let widths = if width > 1e-9 { vec![(width, width); verts.len()] } else { Vec::new() };
+    Geom::Polyline(Polyline { vertices: verts, closed: true, widths })
 }
 
 /// Explode a polyline (a rectangle is just a closed polyline) into its
@@ -926,7 +957,7 @@ fn current_hint(tool: Tool, arc_method: ArcMethod, n: usize) -> &'static str {
     match (tool, n) {
         (Tool::None,   _) => "select a tool above, or type a command below",
         (Tool::Line,   0) => "line: click first point",
-        (Tool::Line,   _) => "line: click next point — connected segments    [Esc ends]",
+        (Tool::Line,   _) => "line: click next point  or [Close/Undo]",
         (Tool::Wall,   0) => "wall: click first point of the run   (t = thickness)  [Esc exits]",
         (Tool::Wall,   _) => "wall: click next point; corners auto-join.  t = thickness · Enter ends run  [Esc cancels]",
         (Tool::Text,   _) => "text: click anchor position    [Esc cancels]",
@@ -942,18 +973,23 @@ fn current_hint(tool: Tool, arc_method: ArcMethod, n: usize) -> &'static str {
         (Tool::EllipseArc, 3) => "ell.arc: click START point on the ellipse",
         (Tool::EllipseArc, _) => "ell.arc: click END point on the ellipse (CCW)    [Esc cancels]",
         (Tool::Point, _) => "point: click to place    [Esc cancels]",
-        (Tool::Rectangle, 0) => "rectangle: click FIRST corner    [Esc cancels]",
-        (Tool::Rectangle, _) => "rectangle: click OPPOSITE corner — or type  width height  (e.g. 5 3)    [Esc cancels]",
-        (Tool::Polyline, 0) => "polyline: click first vertex    [Esc cancels]",
+        (Tool::Rectangle, 0) => "rectangle: click FIRST corner  or [Dimension / Fillet / Chamfer / Width]",
+        (Tool::Rectangle, _) => "rectangle: click OPPOSITE corner — or type  width height  or [Dimension]",
+        (Tool::Polyline, 0) => "polyline: click first vertex",
         (Tool::Polyline, 1) => "polyline: click next vertex; Enter finishes (open); 'c' Enter closes",
         (Tool::Polyline, _) => "polyline: keep clicking vertices; Enter finishes (open); 'c' Enter closes",
-        (Tool::Spline,   0) => "spline: click first control point    [Esc cancels]",
-        (Tool::Spline,   1) => "spline: click next control point",
-        (Tool::Spline,   2) => "spline: click next control point (Enter finishes after ≥3 ctrls)",
-        (Tool::Spline,   _) => "spline: keep clicking control points; Enter finishes (open)",
+        (Tool::Spline,   0) => "spline: click first control point",
+        (Tool::Spline,   1) => "spline: click next control point  [Undo]",
+        (Tool::Spline,   2) => "spline: click next control point  [Undo]",
+        (Tool::Spline,   _) => "spline: click next control point  [Close / Undo]",
         (Tool::Arc,    _) => arc_method.hint(n),
     }
 }
+
+/// Which boundary method the Hatch panel currently has armed
+/// (HATCH_DIALOG §2). Drives the cyan "active" state on the two glyph buttons.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum HatchMethod { Select, PickPoint }
 
 pub struct CadApp {
     doc:           Document,
@@ -1029,6 +1065,17 @@ pub struct CadApp {
     /// (vertical strip). Corner docks pin position but leave size
     /// content-driven.
     docked_window_pos: HashMap<&'static str, DockState>,
+    /// §10 menu-launch anchor: window-id → the screen pos a menu item wants the
+    /// panel to FIRST open at (adjacent to the launching row). Applied as
+    /// `default_pos` in `apply_dock_pos`, so it only governs the first open /
+    /// no-remembered-position case — once the user moves the panel, egui's own
+    /// remembered geometry wins (WORKSPACE §5).
+    menu_launch_anchor: HashMap<&'static str, egui::Pos2>,
+    /// §10 bring-to-front: window-ids to raise above other panels this frame (a
+    /// menu just toggled them ON). Consumed (removed) when the window renders and
+    /// gets `move_to_top`'d — so it fires once on open regardless of render order,
+    /// and regardless of whether the panel uses a remembered position.
+    raise_windows: Vec<&'static str>,
     /// Accumulated hold-time on each docked window's title bar. Once
     /// it reaches `DOCK_UNDOCK_HOLD_SEC` (~200 ms), the dock state is
     /// cleared and the window goes back to free positioning so the
@@ -1071,15 +1118,32 @@ pub struct CadApp {
     /// Open/closed state for each dockable Window panel. Default true
     /// for the most-used panels. Toggled from the Tools menu.
     cmd_window_open:     bool,
+    /// COMMAND_BAR §9 — the F1 "Command history" floating dialog (full scrollable
+    /// log). The pill itself stays a fixed 3 lines; this is where you scroll older.
+    cmd_history_open:    bool,
     /// Screen rect of the top menu-bar panel (updated each frame). Used to
     /// keep a hover-opened category menu open while the pointer is still over
     /// its button, and close it once the pointer leaves both bar and popup.
     menubar_rect:        egui::Rect,
-    /// Command-bar docking state (docked region vs floating), driven by the
-    /// unified dock host (see dock.rs) — the same engine the Inspector uses.
-    /// Defaults to floating lower-left; drag its header to an edge to dock
-    /// (Bottom = the AutoCAD-style command strip), drag out to float again.
-    cmd_dock_state:      crate::dock::DockState,
+    /// SPECS RAIL (SPEC_RAIL_MENTOR) — the current-spec boxes after Help.
+    /// `specs_rail_open` = whole-rail visibility (Tools toggle); `specs_box_order`
+    /// = the reorderable box order (§6); `specs_box_shown[SpecsBox::idx]` = per-box
+    /// show/hide (§5 right-click). Session state.
+    specs_rail_open:     bool,
+    specs_box_order:     Vec<SpecsBox>,
+    specs_box_shown:     [bool; 4],
+    /// CANVAS RAILS (CANVAS_RAIL_MENTOR) — icon-rails locked into a TOP dock at
+    /// the canvas top, side-by-side in `canvas_rail_order` (drag a whole rail to
+    /// reorder). `zoom_rail_open` = the Zoom rail's Tools toggle (persisted
+    /// `env.ZmRail`); `zoom_icons` = its icon set/order (session; Reset restores
+    /// `ZoomIcon::default_set()`). Position is derived from the dock, not stored.
+    zoom_rail_open:      bool,
+    zoom_icons:          Vec<ZoomIcon>,
+    /// Dimension rail (§6b) — open flag (persisted `env.DmRail`) + its icon
+    /// set/order (session; Reset restores `DimIcon::default_set()`).
+    dim_rail_open:       bool,
+    dim_icons:           Vec<DimIcon>,
+    canvas_rail_order:   Vec<CanvasRail>,
     layers_window_open:  bool,
     pens_window_open:    bool,
     info_window_open:    bool,
@@ -1102,6 +1166,25 @@ pub struct CadApp {
     /// Left command rails (Phase 1): which are shown + the last-invoked
     /// command name for the active-icon highlight.
     draw_rail_open:      bool,
+    /// NEW draw rail: grip right-click "Close rail" flyout open (§2/§10).
+    draw_rail_grip_menu: bool,
+    /// NEW draw rail: open method flyout — (command dispatch, glyph band rect for
+    /// anchoring), set by clicking a glyph's corner triangle (§4).
+    draw_rail_method_menu: Option<(String, egui::Rect)>,
+    /// NEW draw rail: right-click "Remove <Name>" flyout — (id, name, band) (§6).
+    draw_rail_remove_menu: Option<(crate::command::CommandId, String, egui::Rect)>,
+    /// NEW draw rail: `+` Add-glyph picker open, with the header `+` rect for
+    /// anchoring the flyout (§9).
+    draw_rail_add_menu: Option<egui::Rect>,
+    /// NEW draw rail: last-frame body height (below the header), to decide 1-vs-2
+    /// columns a frame ahead so the panel width stays stable (§8).
+    draw_rail_body_h: f32,
+    /// NEW modify rail: same interactive state as the draw rail, separate keys.
+    modify_rail_grip_menu: bool,
+    modify_rail_method_menu: Option<(String, egui::Rect)>,
+    modify_rail_remove_menu: Option<(crate::command::CommandId, String, egui::Rect)>,
+    modify_rail_add_menu: Option<egui::Rect>,
+    modify_rail_body_h: f32,
     modify_rail_open:    bool,
     /// Rail docking state (docked Left vs floating), driven by the unified dock
     /// host (dock.rs) — the SAME engine as the Inspector and command bar. Rails
@@ -1137,6 +1220,25 @@ pub struct CadApp {
     palette_sel:         usize,
     /// One-shot: request focus on the search box the frame after opening.
     palette_focus:       bool,
+    /// Palette window position — `None` until first dragged (then it's user-
+    /// placed and persists for the session). Dragging the Floating header band
+    /// moves it (§3.1).
+    palette_pos:         Option<egui::Pos2>,
+    /// Open flyout STACK (§9) — frame 0 spawned by a menubar row's ▸, deeper frames
+    /// by a flyout row's ▸ (nesting). Rendered at the top level so it survives the
+    /// parent dropdown closing (MENU_DROPDOWN §2.1); opens on HOVER, closes after a
+    /// short delay once the pointer leaves the whole stack. Empty = nothing open.
+    menu_flyouts:        Vec<FlyFrame>,
+    /// Set true each frame the pointer is over an arrow (by the menu) or the
+    /// flyout (by `render_menu_flyouts`); drives the hover stay-open + close delay.
+    menu_flyout_hot:     bool,
+    /// `ctx.input().time` when the pointer left both the arrow and the flyout —
+    /// the flyout closes `MENU_FLYOUT_CLOSE_DELAY` seconds later (travel tolerance).
+    menu_flyout_leave_t: Option<f64>,
+    /// A right-click-spawned flyout (e.g. the command-bar grip menu) is STICKY —
+    /// it ignores the hover-leave close and stays until an item is clicked, a
+    /// click lands outside it, or Esc.
+    menu_flyout_sticky:  bool,
     /// Per-command **preferred method** (dispatch token → method key), session
     /// level. Set by a command's ▼ flyout; APPLIED by `execute(id)` so every
     /// surface (menu, rail, palette, shortcut) runs the remembered method. The
@@ -1159,6 +1261,26 @@ pub struct CadApp {
     hatch_dialog_name:  String,     // catalog name when solid==false
     hatch_dialog_scale: f64,
     hatch_dialog_angle: f64,
+    /// HATCH_DIALOG (rebuilt as an Inspector-style panel): the armed boundary
+    /// method (§2), the Maintain-boundary flag (§2, default ON), and the panel's
+    /// dock state (Inspector shell — floats by default, dockable L/R).
+    hatch_method: HatchMethod,
+    hatch_maintain_boundary: bool,
+    hatch_dialog_dock_state: crate::dock::DockState,
+    /// The hatch panel's OWN boundary set (dobject indices), decoupled from the
+    /// general `self.selection` (owner design): it is fed ONLY by (1) the
+    /// dialog's armed methods — Select toggles objects, Pick point adds regions —
+    /// or (2) a pickfirst selection captured when `hatch` opens. Other commands'
+    /// selection never touches it, so the panel can stay open alongside them.
+    hatch_boundary: Vec<usize>,
+    /// Select method armed (dialog): canvas clicks toggle objects in
+    /// `hatch_boundary` instead of doing normal selection.
+    hatch_select_armed: bool,
+    /// The hatch COMMAND is running (drives the live command-bar prompt / HATCH
+    /// chip). True while engaged; **Esc exits the command** (sets this false +
+    /// clears the prompt) while leaving the box open. The box itself closes only
+    /// from the grip → Close.
+    hatch_running: bool,
     /// "Click inside a region to hatch it" mode — armed by the
     /// dialog's "Pick Point" button. Next pointer-mode click runs the
     /// smallest-containing-closed-dobject search, hatches it, and —
@@ -1237,6 +1359,15 @@ pub struct CadApp {
     /// Auto-cleared when no point-pick phase is active.
     track_anchor:  Option<TrackAnchor>,
     pending:       Vec<Vec2>,
+    /// First point of the active LINE chain, kept so the `Close` sub-command
+    /// can connect the last endpoint back to it. `None` when no chain is open
+    /// (LINE commits each segment as its own dobject, so `pending` only ever
+    /// holds the current anchor — the start point would otherwise be lost).
+    line_chain_start: Option<Vec2>,
+    /// Last radius used to draw a circle — offered as the default at the CIRCLE
+    /// radius step (`<r=…>`, empty Enter accepts it). Session-scoped, like the
+    /// `command_method` method memory. `None` until the first circle is drawn.
+    last_circle_radius: Option<f64>,
     /// Per-segment bulge for the polyline tool. `pending_bulges[i]` is the
     /// AutoCAD bulge (tan(theta/4)) of the segment from `pending[i]` to
     /// `pending[i+1]`, so it's always one shorter than `pending` while
@@ -1542,6 +1673,11 @@ pub struct CadApp {
     /// Smart-dim drafting state. Drives the 2/3-click flow for the
     /// `dim` command; sub-kind auto-decided at the first click.
     dim_draft:      DimDraftState,
+    /// Dimension-type override for the running `dim` command. `Auto` =
+    /// click-decides (historic); a typed keyword (horizontal/vertical/
+    /// aligned/radius/diameter) forces the next dim's type. Sticky across
+    /// the looping command; reset to `Auto` when `dim` (re)starts.
+    dim_force:      DimForce,
     /// When `text "Hello"` is run inline, the string is captured here so
     /// the next click commits Text without re-prompting for the body.
     pending_text:   Option<String>,
@@ -1657,6 +1793,24 @@ pub struct CadApp {
     /// At each step, empty input keeps the current value. Inline
     /// `d 2 3` / `d 2,3` / `d1=2 d2=3` bypasses both steps.
     chamfer_dist_wait: ChamferDistWait,
+
+    // ---- RECTANGLE sub-command options (COMMAND_LINE / KERNEL_EDITS #013) ----
+    /// Corner style applied to the next rectangle(s): Square / Fillet / Chamfer.
+    /// Persists across rectangles until changed (AutoCAD RECTANG memory).
+    /// Active corner treatment (which of the two value sets below is applied).
+    rect_mode: RectMode,
+    /// Persisted fillet radius (0 = none). Kept even while chamfer is active so
+    /// the value survives switching modes (owner request).
+    rect_fillet: f64,
+    /// Persisted chamfer distances (d1, d2). Kept even while fillet is active.
+    rect_cham: (f64, f64),
+    /// Constant pen WIDTH for the rectangle outline (polyline width). 0 = thin.
+    rect_width: f64,
+    /// Active sub-command value entry (Dimension / Fillet / Chamfer / Width).
+    rect_sub: RectSub,
+    /// Dimension sub-command: locked L×W for the NEXT rectangle. One-shot —
+    /// consumed the moment that rectangle is drawn.
+    rect_dim: Option<(f64, f64)>,
 
     // ---- Slice M.1 / M.2: trim / extend (two-basket) ----
     trim_state:   TrimState,
@@ -2309,6 +2463,50 @@ pub enum DimDraftKind {
     Diameter { center: Vec2, on_circle: Vec2 },
 }
 
+/// Dimension-TYPE override for the running `dim` command (AutoCAD DIM
+/// sub-options). `Auto` = the historic behaviour: the kind is decided by
+/// what the first click hits (circle/arc → radius, else aligned). Typing a
+/// keyword while `dim` is active forces the next dimension's type instead;
+/// the choice is sticky across the looping command until changed or Esc.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum DimForce { Auto, Horizontal, Vertical, Aligned, Radius, Diameter }
+
+impl DimForce {
+    /// Parse a typed dim sub-command keyword (short or long form).
+    /// Returns `None` when the token isn't a dim mode keyword so the
+    /// caller falls through to the normal parser.
+    fn from_keyword(t: &str) -> Option<DimForce> {
+        match t.trim().to_ascii_lowercase().as_str() {
+            "auto"                      => Some(DimForce::Auto),
+            "h" | "hor" | "horizontal"  => Some(DimForce::Horizontal),
+            "v" | "ver" | "vertical"    => Some(DimForce::Vertical),
+            "a" | "ali" | "aligned"     => Some(DimForce::Aligned),
+            "r" | "rad" | "radius"      => Some(DimForce::Radius),
+            "d" | "dia" | "diameter"    => Some(DimForce::Diameter),
+            _ => None,
+        }
+    }
+    fn label(self) -> &'static str {
+        match self {
+            DimForce::Auto       => "auto",
+            DimForce::Horizontal => "horizontal",
+            DimForce::Vertical   => "vertical",
+            DimForce::Aligned    => "aligned",
+            DimForce::Radius     => "radius",
+            DimForce::Diameter   => "diameter",
+        }
+    }
+    /// The LinearOrtho this force implies for a two-point linear dim
+    /// (`Aligned`/`Auto`/circle modes fall back to Aligned).
+    fn ortho(self) -> cad_kernel::LinearOrtho {
+        match self {
+            DimForce::Horizontal => cad_kernel::LinearOrtho::Horizontal,
+            DimForce::Vertical   => cad_kernel::LinearOrtho::Vertical,
+            _                    => cad_kernel::LinearOrtho::Aligned,
+        }
+    }
+}
+
 /// Captured-at-release scratch data used by the canvas update block to
 /// emit a single `GestureClassification` event AFTER the click handlers
 /// have had their chance to mutate selection/state. Promoted to the
@@ -2518,6 +2716,35 @@ pub enum ChamferState {
     WaitingForFirst(f64, f64),
     WaitingForSecond(f64, f64, usize, Vec2),
 }
+
+/// RECTANGLE corner STYLE, set by the Fillet / Chamfer sub-commands before the
+/// first corner is picked. `Square` = sharp corners (the default). The style
+/// persists across rectangles (AutoCAD RECTANG memory) until changed. See
+/// KERNEL_EDITS #013.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum RectCorner { Square, Fillet(f64), Chamfer(f64, f64) }
+
+/// Which corner treatment is ACTIVE (applied to the drawn rectangle). The
+/// fillet radius and the chamfer distances are stored SEPARATELY (see the
+/// `rect_fillet` / `rect_cham` fields) so switching modes never wipes the
+/// other's value — this flag just selects which set is used.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum RectMode { Square, Fillet, Chamfer }
+
+/// RECTANGLE sub-command value-entry state. `None` = normal corner picking; the
+/// rest capture the sub-command's value(s) typed (or chip-clicked) in the
+/// command line, returning to `None` when complete.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum RectSub {
+    None,
+    DimLen,                // Dimension: awaiting length
+    DimWid(f64),           // Dimension: awaiting width (length captured)
+    Fillet,                // awaiting fillet radius (applied immediately)
+    Chamfer1,              // awaiting first chamfer distance
+    Chamfer2(f64),         // d1 captured, awaiting second distance
+    Width,                 // awaiting pen width (type it, or click the 1st point)
+    WidthP2(Vec2),         // width by 2 points: 1st point picked, awaiting 2nd
+}
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum AlignState {
     Off,
@@ -2687,6 +2914,9 @@ pub enum AciPickRequest {
     WallStyleForm(WallColorSlot),
     /// Picker is editing the Block dialog's instance color.
     BlockForm,
+    /// Picker is setting the Specs-rail CURRENT color for new dobjects
+    /// (`doc.current_color`) — SPEC_RAIL_MENTOR §11, no-selection mode.
+    CurrentColor,
 }
 
 impl Default for CadApp {
@@ -2695,8 +2925,28 @@ impl Default for CadApp {
         // default rail lists as ids in canonical (array) order (Phase 3). One
         // source: the arrays → registry → item ids.
         let command_registry = crate::command::build(DRAW_CMDS, MODIFY_CMDS);
-        let draw_items   = command_registry.by_category(crate::command::CommandCategory::Draw);
-        let modify_items = command_registry.by_category(crate::command::CommandCategory::Modify);
+        // DRAW RAIL default order (mentor MD/DRAW_RAIL_MENTOR.md §3) — an explicit
+        // 14-tool set: drops `dim`, adds `polygon`, point/spline + hatch/text
+        // ordered per the spec. This is the rail's OWN layout state (persisted via
+        // env.DrwRlO below), not `by_category`.
+        // MODIFY RAIL default order = the MODIFY_CMDS 23-tool set (by_category).
+        let modify_default = command_registry.by_category(crate::command::CommandCategory::Modify);
+        // Load persisted settings ONCE so UI state that mirrors env (e.g. the
+        // Zoom rail's open flag + remembered position) can read it below.
+        let env = UserEnv::load();
+        // DRAW RAIL order: from the persisted `env.DrwRlO` (§7/§9), else the §3
+        // default. Ids not in the registry are dropped (forward-compatible).
+        let draw_items: Vec<crate::command::CommandId> =
+            draw_rail_order_decode(&env.DrwRlO)
+                .into_iter().filter(|id| command_registry.get(id).is_some()).collect();
+        let draw_items = if draw_items.is_empty() {
+            DRAW_RAIL_DEFAULT.iter().map(|s| s.to_string()).collect()
+        } else { draw_items };
+        // MODIFY RAIL order: from `env.ModRlO`, else the default (§7/§9).
+        let modify_items: Vec<crate::command::CommandId> =
+            draw_rail_order_decode(&env.ModRlO)
+                .into_iter().filter(|id| command_registry.get(id).is_some()).collect();
+        let modify_items = if modify_items.is_empty() { modify_default.clone() } else { modify_items };
         let mut s = Self {
             doc:           Document::default(),
             intersections: Vec::new(),
@@ -2712,14 +2962,25 @@ impl Default for CadApp {
             hatch_worker:        None,
             op_cancel:           StdArc::new(AtomicBool::new(false)),
             docked_window_pos:   HashMap::new(),
+            menu_launch_anchor:  HashMap::new(),
+            raise_windows:       Vec::new(),
             dock_undock_hold:    HashMap::new(),
             dock_dragging:       std::collections::HashSet::new(),
             canvas_screen_rect:  None,
             press_time:          None,
             press_pos:           None,
             cmd_window_open:     true,
+            cmd_history_open:    false,
             menubar_rect:        egui::Rect::NOTHING,
-            cmd_dock_state:      crate::dock::DockState::Floating(egui::pos2(360.0, 560.0)),
+            zoom_rail_open:      env.ZmRail,
+            zoom_icons:          ZoomIcon::default_set(),
+            dim_rail_open:       env.DmRail,
+            dim_icons:           DimIcon::default_set(),
+            canvas_rail_order:   canvas_rail_order_decode(&env.CnvRlO),
+            specs_rail_open:     true,
+            specs_box_order:     vec![SpecsBox::Layer, SpecsBox::Linetype,
+                                      SpecsBox::Color, SpecsBox::Pen],
+            specs_box_shown:     [true; 4],
             layers_window_open:  false,
             pens_window_open:    false,
             info_window_open:    false,
@@ -2728,6 +2989,16 @@ impl Default for CadApp {
             ui_inspect:          false,
             ui_inspect_log:      Vec::new(),
             draw_rail_open:      true,
+            draw_rail_grip_menu: false,
+            draw_rail_method_menu: None,
+            draw_rail_remove_menu: None,
+            draw_rail_add_menu:  None,
+            draw_rail_body_h:    560.0,
+            modify_rail_grip_menu: false,
+            modify_rail_method_menu: None,
+            modify_rail_remove_menu: None,
+            modify_rail_add_menu: None,
+            modify_rail_body_h:  560.0,
             modify_rail_open:    true,
             draw_rail_dock_state:   crate::dock::DockState::Docked(crate::dock::DockRegion::Left),
             modify_rail_dock_state: crate::dock::DockState::Docked(crate::dock::DockRegion::Left),
@@ -2742,6 +3013,11 @@ impl Default for CadApp {
             palette_query:        String::new(),
             palette_sel:          0,
             palette_focus:        false,
+            palette_pos:          None,
+            menu_flyouts:         Vec::new(),
+            menu_flyout_hot:      false,
+            menu_flyout_leave_t:  None,
+            menu_flyout_sticky:   false,
             command_method:    std::collections::HashMap::new(),
             dobjects_window_open: false,
             aci_picker:          {
@@ -2764,6 +3040,8 @@ impl Default for CadApp {
             arc_method:    ArcMethod::ThreePoints,
             arc_picker_open: false,
             pending:       Vec::new(),
+            line_chain_start: None,
+            last_circle_radius: None,
             pending_bulges: Vec::new(),
             pline_mode:    PlineMode::Line,
             pline_arc_sub: PlineArcSub::Normal,
@@ -2788,7 +3066,7 @@ impl Default for CadApp {
             snap_override:     None,
             snap_enabled:      SnapSet::defaults(),
             snap_window_open:  false,
-            env:               UserEnv::load(),
+            env:               env.clone(),
             settings_open:     false,
             settings_section:  String::new(),
             var_set_pending:   None,
@@ -2815,6 +3093,13 @@ impl Default for CadApp {
             hatch_dialog_name:  "ANSI31".into(),
             hatch_dialog_scale: 1.0,
             hatch_dialog_angle: 0.0,
+            hatch_method: HatchMethod::PickPoint,   // default; last-used persists
+            hatch_maintain_boundary: true,
+            hatch_dialog_dock_state:
+                crate::dock::DockState::Floating(egui::pos2(720.0, 96.0)),
+            hatch_boundary: Vec::new(),
+            hatch_select_armed: false,
+            hatch_running: false,
             hatch_pick_point_armed: false,
             hatch_pick_point_session: None,
             hatch_confirm_open: false,
@@ -2878,6 +3163,7 @@ impl Default for CadApp {
             draft_preview:  true,
             text_draft:     TextDraftState::Off,
             dim_draft:      DimDraftState::Off,
+            dim_force:      DimForce::Auto,
             pending_text:   None,
             text_waiting_height: false,
             wall_waiting_thickness: false,
@@ -2920,6 +3206,12 @@ impl Default for CadApp {
             chamfer_multiple: false,
             chamfer_poly_all: false,
             chamfer_dist_wait: ChamferDistWait::Off,
+            rect_mode: RectMode::Square,
+            rect_fillet: 0.0,
+            rect_cham: (0.0, 0.0),
+            rect_width: 0.0,
+            rect_sub: RectSub::None,
+            rect_dim: None,
             trim_state:     TrimState::Off,
             extend_state:   ExtendState::Off,
             pre_op_selection: Vec::new(),
@@ -3139,11 +3431,14 @@ impl CadApp {
                         self.intersections.clear();
                         self.index_dirty = true;
                         self.gpu_dirty = true;
+                        self.set_prompt(current_hint(
+                            Tool::Line, self.arc_method, self.pending.len()));
                         self.history.push("  line: removed last segment".into());
                     }
                     CmdUndo::Handled
                 } else if self.pending.pop().is_some() {
                     self.last_point = None;
+                    self.line_chain_start = None;
                     self.set_prompt(current_hint(Tool::Line, self.arc_method, 0));
                     self.history.push("  line: removed first point".into());
                     CmdUndo::Handled
@@ -3161,7 +3456,7 @@ impl CadApp {
             }
             Tool::Rectangle => {
                 if self.pending.pop().is_some() {
-                    self.set_prompt(current_hint(Tool::Rectangle, self.arc_method, 0));
+                    self.rect_set_prompt();
                     self.history.push("  rectangle: removed last corner".into());
                     CmdUndo::Handled
                 } else { CmdUndo::NothingLeft }
@@ -3170,6 +3465,8 @@ impl CadApp {
                 if self.pending.pop().is_some() {
                     self.pending_bulges.pop();
                     self.pending_widths.pop();
+                    self.set_prompt(current_hint(
+                        Tool::Spline, self.arc_method, self.pending.len()));
                     self.history.push("  spline: removed last point".into());
                     CmdUndo::Handled
                 } else { CmdUndo::NothingLeft }
@@ -3204,6 +3501,106 @@ impl CadApp {
     }
 
     #[track_caller]
+    /// Cancel whatever interactive command is currently running so a freshly
+    /// dispatched top-level command can supersede it (one command at a time).
+    /// Called from `run_command` right before the parser dispatch — see the
+    /// call site for why reaching that point means a genuinely NEW command.
+    /// Mirrors the Esc reset for these same command-mode fields, minus the
+    /// dialog / hatch / block / file teardown (not command-line state) and the
+    /// per-op history spam. ZOOM is deliberately absent: it is a transparent
+    /// view op that must survive across commands. See KERNEL_EDITS.md #002.
+    fn supersede_active_command(&mut self) {
+        // Nothing running → do nothing. Crucially this leaves a bare pickfirst
+        // selection untouched (no active session), so `select` then `move`
+        // keeps its selection.
+        let active = self.tool != Tool::None
+            || self.dim_draft != DimDraftState::Off
+            || self.text_draft != TextDraftState::Off
+            || self.select_mode != SelectMode::Off
+            || self.move_state != MoveState::Off
+            || self.copy_state != CopyState::Off
+            || self.paste_state != PasteState::Off
+            || self.rotate_state != RotateState::Off
+            || self.scale_state != ScaleState::Off
+            || self.mirror_state != MirrorState::Off
+            || self.matchprops_state != MatchPropsState::Off
+            || self.offset_state != OffsetState::Off
+            || self.dist_state != DistState::Off
+            || self.lengthen_state != LengthenState::Off
+            || self.break_state != BreakState::Off
+            || self.align_state != AlignState::Off
+            || self.fillet_state != FilletState::Off
+            || self.chamfer_state != ChamferState::Off
+            || self.stretch_state != StretchState::Off
+            || !matches!(self.trim_state, TrimState::Off)
+            || !matches!(self.extend_state, ExtendState::Off);
+        if !active { return; }
+
+        // KEEP an in-progress PLINE/SPLINE draft — commit it as an OPEN dobject
+        // before cancelling (same as Esc), so switching commands preserves what
+        // was already drawn instead of discarding it. No-op for other tools or a
+        // sub-minimum draft (drains pending on success). Must run BEFORE the
+        // tool/pending reset below (it reads self.tool + self.pending).
+        self.commit_active_draw();
+
+        // Draw / dim / text tool state (+ draft buffers).
+        self.tool = Tool::None;
+        self.pending.clear();
+        self.pending_bulges.clear();
+        self.pending_widths.clear();
+        self.line_chain_start = None;
+        // PLINE sub-mode state (so a cancelled pline restarts clean).
+        self.pline_mode = PlineMode::Line;
+        self.pline_arc_sub = PlineArcSub::Normal;
+        self.pline_dir_override = None;
+        self.pline_width_cap = PlineWidthCap::None;
+        // RECTANGLE: drop the in-progress sub-command + one-shot dimension lock.
+        // The corner STYLE + pen width persist as the current mode (AutoCAD).
+        self.rect_sub = RectSub::None;
+        self.rect_dim = None;
+        self.dim_draft = DimDraftState::Off;
+        self.text_draft = TextDraftState::Off;
+        self.pending_text = None;
+        self.text_waiting_height = false;
+        self.picking_source = false;
+        self.snap_override = None;
+
+        // Modify state machines (+ their companion flags).
+        self.move_state = MoveState::Off;
+        self.copy_state = CopyState::Off;
+        self.paste_state = PasteState::Off;
+        self.rotate_state = RotateState::Off; self.rotate_copy = false;
+        self.scale_state  = ScaleState::Off;  self.scale_copy  = false;
+        self.mirror_state = MirrorState::Off;
+        self.matchprops_state = MatchPropsState::Off;
+        self.offset_state = OffsetState::Off;
+        self.offset_erase = false; self.offset_layer_src = false; self.offset_applied_count = 0;
+        self.dist_state = DistState::Off;
+        self.lengthen_state = LengthenState::Off;
+        self.break_state = BreakState::Off;
+        self.align_state = AlignState::Off;
+        self.fillet_state = FilletState::Off;
+        self.fillet_multiple = false; self.fillet_waiting_radius = false; self.fillet_poly_all = false;
+        self.chamfer_state = ChamferState::Off;
+        self.chamfer_multiple = false; self.chamfer_poly_all = false;
+        self.chamfer_dist_wait = ChamferDistWait::Off;
+        self.stretch_state = StretchState::Off;
+        self.stretch_window_box = None;
+
+        // Trim / extend: drop the stashed-selection ghosts (same as Esc — only
+        // on cancel, never on a successful finalise).
+        let te = !matches!(self.trim_state, TrimState::Off)
+            || !matches!(self.extend_state, ExtendState::Off);
+        self.trim_state = TrimState::Off;
+        self.extend_state = ExtendState::Off;
+        if te { self.pre_op_selection.clear(); self.selection.clear(); }
+
+        // An active selection SESSION (a modify op mid-pick) is aborted too —
+        // this clears its basket + queued op. The early return above means a
+        // bare pickfirst selection (no session) never gets here.
+        if self.select_mode != SelectMode::Off { self.cancel_selection(); }
+    }
+
     fn run_command(&mut self, raw: &str) {
         // Echo the line into the history. A TOP-LEVEL command (typed at the
         // idle "command:" prompt) reads "command: circle"; a reply to an
@@ -3258,6 +3655,97 @@ impl CadApp {
             return;
         }
 
+        // ---- Dim sub-command: force the next dimension's TYPE ------------
+        // While the `dim` command is running, a typed keyword sets the
+        // dimension type instead of letting the first click decide:
+        //   horizontal/vertical/aligned/radius/diameter  (or h/v/a/r/d),
+        //   and `auto` to restore click-decides.
+        // Intercepted HERE — before the parser — because the cmd line does
+        // `mem::take(self.cmd)` on submit, so a later key-handler never sees
+        // the text (that's why the old post-parser flip was unreliable).
+        if self.tool == Tool::Dim {
+            if let Some(force) = DimForce::from_keyword(trimmed) {
+                self.dim_force = force;
+                // If we're already sitting on a picked circle/arc, flip the
+                // live draft to Radius/Diameter so the ghost updates at once.
+                if let DimDraftState::WaitingForDimLinePos { kind } = self.dim_draft.clone() {
+                    let flipped = match (&kind, force) {
+                        (DimDraftKind::Radius { center, on_circle }, DimForce::Diameter)
+                        | (DimDraftKind::Diameter { center, on_circle }, DimForce::Diameter) =>
+                            Some(DimDraftKind::Diameter { center: *center, on_circle: *on_circle }),
+                        (DimDraftKind::Radius { center, on_circle }, DimForce::Radius)
+                        | (DimDraftKind::Diameter { center, on_circle }, DimForce::Radius) =>
+                            Some(DimDraftKind::Radius { center: *center, on_circle: *on_circle }),
+                        _ => None,
+                    };
+                    if let Some(k) = flipped {
+                        self.dim_draft = DimDraftState::WaitingForDimLinePos { kind: k };
+                    }
+                }
+                self.history.push(format!("  dim: mode → {}", force.label()));
+                // Only rewrite the first-point prompt when we're waiting for
+                // the first click; leave mid-draft prompts alone.
+                if matches!(self.dim_draft, DimDraftState::WaitingForP1 | DimDraftState::Off) {
+                    self.set_prompt(match force {
+                        DimForce::Radius | DimForce::Diameter =>
+                            format!("dim [{}]: click a circle or arc  [Esc exits]", force.label()),
+                        DimForce::Horizontal | DimForce::Vertical | DimForce::Aligned =>
+                            format!("dim [{}]: click first point  [Esc exits]", force.label()),
+                        DimForce::Auto =>
+                            "dim: click first point (or a circle/arc for radius/diameter)  [Esc exits]"
+                            .to_string(),
+                    });
+                }
+                return;
+            }
+        }
+
+        // ---- LINE sub-command: Close --------------------------------------
+        // While a LINE chain is active, `c`/`close` connects the last endpoint
+        // back to the chain's first point and ends the run (the tool stays
+        // active for a fresh line). Intercepted here — before the parser — so
+        // `c` doesn't leak to the global Copy command, mirroring PLINE's Close.
+        // (`u`/`undo` is handled by the command-internal-undo block below.)
+        // See KERNEL_EDITS.md #005.
+        if self.tool == Tool::Line
+            && matches!(trimmed.to_ascii_lowercase().as_str(), "c" | "close")
+        {
+            self.line_close_chain();
+            return;
+        }
+
+        // ---- SPLINE sub-command: Close ------------------------------------
+        // Like PLINE: `c`/`close` closes the spline (curve returns to its first
+        // control point) and ENDS the command. Intercepted before the parser so
+        // `c` doesn't leak to Copy. `u`/`undo` is the command-internal-undo below
+        // (already pops a spline control point). See KERNEL_EDITS.md #020.
+        if self.tool == Tool::Spline
+            && matches!(trimmed.to_ascii_lowercase().as_str(), "c" | "close")
+        {
+            self.spline_close();
+            return;
+        }
+
+        // ---- In-hatch subcommands (live-prompt keywords) -----------------
+        // While the Hatch panel is open, its command-bar keywords route to the
+        // PANEL, not the global command line: Select / Pick arm a method, Undo
+        // pops the last designated boundary, Apply commits. (The panel is a live
+        // designation flow, not a `Tool`, so it must catch these before the
+        // command-internal-undo + parser below — else `u` would do a doc undo.)
+        if self.hatch_dialog_open {
+            match trimmed.to_ascii_lowercase().as_str() {
+                "select"             => { self.arm_hatch_method(HatchMethod::Select); return; }
+                "pick" | "pickpoint" => { self.arm_hatch_method(HatchMethod::PickPoint); return; }
+                "apply"              => { self.commit_hatch(); return; }
+                "u" | "undo" if !self.hatch_boundary.is_empty() => {
+                    self.hatch_boundary.pop();
+                    let p = self.hatch_prompt();
+                    self.set_prompt(p);
+                    return;
+                }
+                _ => {}
+            }
+        }
         // ---- Command-internal UNDO ("U" keyword) -------------------------
         // "u"/"undo" while a command is ACTIVE reverses only the last step of
         // THAT command (segment / vertex / pick / result). With nothing active
@@ -3292,8 +3780,20 @@ impl CadApp {
         // input there. Otherwise `circle`/`ci` STARTS the flow. Each prompt +
         // reply lands in `self.transcript`. See COMMAND_LINE.md.
         if self.cmd_flow.is_some() {
-            self.flow_input_text(trimmed);
-            return;
+            // A recognized command verb arriving mid-flow (typed, or a rail /
+            // menu glyph that calls run_command) means the user is SWITCHING
+            // commands — cancel the flow and let the input dispatch normally
+            // below. Coordinates, bare radius/diameter numbers, snap overrides
+            // and the flow's own sub-option keywords are replies and stay with
+            // the flow. Without this a command glyph clicked while a circle is
+            // armed-but-undrawn was swallowed as an invalid point. See
+            // KERNEL_EDITS.md #004.
+            if self.flow_input_is_command_switch(trimmed) {
+                self.flow_cancel();
+            } else {
+                self.flow_input_text(trimmed);
+                return;
+            }
         }
         if matches!(trimmed.to_ascii_lowercase().as_str(), "circle" | "ci")
             && self.select_mode == SelectMode::Off
@@ -3501,6 +4001,131 @@ impl CadApp {
             }
         }
 
+        // ---- Rectangle sub-commands (Dimension / Fillet / Chamfer / Width) ---
+        // Command-line UI for the RECTANGLE tool (KERNEL_EDITS #013). Pill chips
+        // inject their keyword exactly as typing it (both arrive here). Runs
+        // before the W×H entry + the main parser. Value entry for an active
+        // sub-command is intercepted first; then the sub-command keywords.
+        if self.tool == Tool::Rectangle {
+            let low = trimmed.trim().to_ascii_lowercase();
+            // (a) A sub-command KEYWORD always (re)starts that sub-command — even
+            // in the middle of another one — so a mistaken keypress is never
+            // trapped as the wrong value (e.g. typing `w` while a fillet radius
+            // is pending used to be eaten as the radius). Dimension is available
+            // before AND after the first corner; Fillet/Chamfer/Width only
+            // before it. Checked BEFORE value entry (below).
+            match low.as_str() {
+                "dimension" | "dim" | "d" => { self.rect_sub = RectSub::DimLen;   self.rect_set_prompt(); return; }
+                "fillet"  | "f" if self.pending.is_empty() => { self.rect_sub = RectSub::Fillet;   self.rect_set_prompt(); return; }
+                "chamfer" | "c" if self.pending.is_empty() => { self.rect_sub = RectSub::Chamfer1; self.rect_set_prompt(); return; }
+                "width"   | "w" if self.pending.is_empty() => { self.rect_sub = RectSub::Width;    self.rect_set_prompt(); return; }
+                _ => {}
+            }
+            // (b) A recognized COMMAND VERB typed mid-entry (e.g. `rectangle`,
+            // `line`, `circle`) abandons the half-finished sub-command so it
+            // dispatches normally instead of being eaten as a bad value — which
+            // otherwise left the command stuck asking for the width/radius.
+            // Numbers / x,y coordinates stay with the entry. Clearing rect_sub
+            // makes the value match below a no-op, so we fall through to the
+            // normal supersede + parser path.
+            if self.rect_sub != RectSub::None
+                && low.parse::<f64>().is_err()
+                && parse_xy(trimmed).is_none()
+                && cad_kernel::parser::parse(&low).is_ok()
+            {
+                self.rect_sub = RectSub::None;
+            }
+            // (c) Otherwise feed the input as the ACTIVE sub-command's value.
+            match self.rect_sub {
+                RectSub::DimLen => {
+                    match low.parse::<f64>() {
+                        Ok(l) if l.abs() >= EPS => self.rect_sub = RectSub::DimWid(l.abs()),
+                        Ok(_) => self.history.push("  ! length must be non-zero".into()),
+                        Err(_) => self.history.push("  ! enter a length number".into()),
+                    }
+                    self.rect_set_prompt(); return;
+                }
+                RectSub::DimWid(l) => {
+                    match low.parse::<f64>() {
+                        Ok(w) if w.abs() >= EPS => {
+                            self.rect_dim = Some((l, w.abs()));
+                            self.rect_sub = RectSub::None;
+                            self.history.push(format!(
+                                "  rectangle: {}×{} locked — click a corner, then pick the direction",
+                                l, w.abs()));
+                        }
+                        Ok(_) => self.history.push("  ! width must be non-zero".into()),
+                        Err(_) => self.history.push("  ! enter a width number".into()),
+                    }
+                    self.rect_set_prompt(); return;
+                }
+                RectSub::Fillet => {
+                    match low.parse::<f64>() {
+                        Ok(r) if r > 0.0 => {
+                            // Activate fillet; chamfer is cleared (only the latest
+                            // corner style is kept — owner rule).
+                            self.rect_fillet = r;
+                            self.rect_cham = (0.0, 0.0);
+                            self.rect_mode = RectMode::Fillet;
+                            self.rect_sub = RectSub::None;
+                            self.history.push(format!("  rectangle: fillet r={} (corners rounded)", r));
+                        }
+                        Ok(_) => {                       // radius 0 → back to sharp corners
+                            self.rect_fillet = 0.0;
+                            self.rect_mode = RectMode::Square;
+                            self.rect_sub = RectSub::None;
+                            self.history.push("  rectangle: fillet off (sharp corners)".into());
+                        }
+                        Err(_) => self.history.push("  ! enter a fillet radius".into()),
+                    }
+                    self.rect_set_prompt(); return;
+                }
+                RectSub::Chamfer1 => {
+                    match low.parse::<f64>() {
+                        Ok(d) if d >= 0.0 => self.rect_sub = RectSub::Chamfer2(d),
+                        Ok(_) => self.history.push("  ! distance must be ≥ 0".into()),
+                        Err(_) => self.history.push("  ! enter the first chamfer distance".into()),
+                    }
+                    self.rect_set_prompt(); return;
+                }
+                RectSub::Chamfer2(d1) => {
+                    match low.parse::<f64>() {
+                        Ok(d2) if d2 >= 0.0 => {
+                            // Activate chamfer; fillet is cleared (only the latest
+                            // corner style is kept — owner rule).
+                            self.rect_cham = (d1, d2);
+                            self.rect_fillet = 0.0;
+                            if d1 <= 0.0 && d2 <= 0.0 {  // both zero → sharp corners
+                                self.rect_mode = RectMode::Square;
+                                self.history.push("  rectangle: chamfer off (sharp corners)".into());
+                            } else {
+                                self.rect_mode = RectMode::Chamfer;
+                                self.history.push(format!("  rectangle: chamfer {}×{} (corners cut)", d1, d2));
+                            }
+                            self.rect_sub = RectSub::None;
+                        }
+                        Ok(_) => self.history.push("  ! distance must be ≥ 0".into()),
+                        Err(_) => self.history.push("  ! enter the second chamfer distance".into()),
+                    }
+                    self.rect_set_prompt(); return;
+                }
+                // A typed number sets the width directly whether we're waiting
+                // for it (Width) or midway through the 2-point pick (WidthP2).
+                RectSub::Width | RectSub::WidthP2(_) => {
+                    match low.parse::<f64>() {
+                        Ok(w) if w >= 0.0 => {
+                            self.rect_width = w; self.rect_sub = RectSub::None;
+                            self.history.push(format!("  rectangle: line width = {}", w));
+                        }
+                        Ok(_) => self.history.push("  ! width must be ≥ 0".into()),
+                        Err(_) => self.history.push("  ! enter a line width, or click two points".into()),
+                    }
+                    self.rect_set_prompt(); return;
+                }
+                RectSub::None => {}
+            }
+        }
+
         // ---- Rectangle width/height entry --------------------------
         // After the first corner is captured, the user can type `W H`
         // (or `W,H`) instead of clicking the opposite corner — the two
@@ -3523,13 +4148,14 @@ impl CadApp {
                             "  ! rectangle: width and height must be non-zero".into());
                     } else {
                         let b = Vec2::new(a.x + w, a.y + h);
-                        self.add_dobject(rect_polyline(a, b), "canvas (W×H)");
+                        let g = self.rect_geom(a, b);
+                        self.add_dobject(g, "canvas (W×H)");
                         self.history.push(format!(
                             "  ▭ rectangle {}×{} from ({:.3},{:.3})",
                             w, h, a.x, a.y));
                     }
                     // Tool stays active for the next rectangle (like line).
-                    self.set_prompt(current_hint(self.tool, self.arc_method, 0));
+                    self.rect_set_prompt();
                     return;
                 }
             }
@@ -3864,24 +4490,40 @@ impl CadApp {
                     self.pline_width_cap = PlineWidthCap::None;
                 }
                 PlineWidthCap::AwaitingEnd { half, start } => {
-                    let end = if trimmed.is_empty() {
-                        start
+                    if trimmed.is_empty() {
+                        // Enter = ending width same as start (uniform).
+                        self.pline_next_width = (start, start);
+                        self.pline_width_cap = PlineWidthCap::None;
+                        self.history.push(format!(
+                            "  pline: width start={:.4} end={:.4}", start, start));
+                        self.update_pline_prompt();
+                        return;
                     } else if let Ok(v) = trimmed.parse::<f64>() {
                         if v < 0.0 {
                             self.history.push("  ! pline width: must be ≥ 0".into());
                             return;
                         }
-                        if half { v * 2.0 } else { v }
-                    } else {
+                        let end = if half { v * 2.0 } else { v };
+                        self.pline_next_width = (start, end);
                         self.pline_width_cap = PlineWidthCap::None;
-                        start
-                    };
-                    self.pline_next_width = (start, end);
-                    self.pline_width_cap = PlineWidthCap::None;
-                    self.history.push(format!(
-                        "  pline: width start={:.4} end={:.4}", start, end));
-                    self.update_pline_prompt();
-                    return;
+                        self.history.push(format!(
+                            "  pline: width start={:.4} end={:.4}", start, end));
+                        self.update_pline_prompt();
+                        return;
+                    } else {
+                        // A command keyword (e.g. `c`/close, `a`/arc) arrived
+                        // before the ending width — finalise the width with
+                        // end = start, then FALL THROUGH so the keyword runs.
+                        // Previously this returned, so Close was swallowed while
+                        // a width entry was pending ("close only works when the
+                        // width is 0"). See KERNEL_EDITS.md #006.
+                        self.pline_next_width = (start, start);
+                        self.pline_width_cap = PlineWidthCap::None;
+                        self.history.push(format!(
+                            "  pline: width start={:.4} end={:.4}", start, start));
+                        self.update_pline_prompt();
+                        // no return — fall through to the sub-command match below
+                    }
                 }
                 PlineWidthCap::None => {}
             }
@@ -3905,17 +4547,19 @@ impl CadApp {
                     self.update_pline_prompt();
                     return;
                 }
-                // Close — commit the run as a CLOSED polyline (AutoCAD's `C`:
-                // closes immediately and ends the run; the tool stays active
-                // for a fresh polyline). Was previously missing, so `c` leaked
-                // to the global Copy command.
+                // Close — commit the run as a CLOSED polyline and END the PLINE
+                // command (AutoCAD's `C`: close + exit → back to the idle
+                // prompt). `c` is intercepted here so it doesn't leak to Copy.
+                // See KERNEL_EDITS.md #009.
                 "c" | "close" => {
                     if self.pending.len() >= 2 {
                         let (verts, widths) = self.drain_pline_pending(true);
                         self.add_dobject(Geom::Polyline(Polyline {
                             vertices: verts, closed: true, widths,
                         }), "canvas");
-                        self.update_pline_prompt();
+                        // Exit the tool — the next command starts from idle.
+                        self.tool = Tool::None;
+                        self.clear_prompt();
                     } else {
                         self.history.push(
                             "  ! pline: need at least 2 vertices before Close".into());
@@ -4399,6 +5043,29 @@ impl CadApp {
                 self.history.push(format!("  command: {}", canon));
             }
         }
+        // A newly-typed / rail-clicked top-level command supersedes whatever
+        // command is currently running (one command at a time). Every mode that
+        // owns the command line (flow / zoom / pedit / var + each command's own
+        // sub-keywords) already intercepted this input and returned ABOVE, so a
+        // successful parse here is a genuinely NEW command — cancel the previous
+        // one so no stale state bleeds in (e.g. `dim` left self.tool =
+        // Tool::Dim, which the pill chip reads; or `offset` left offset_state
+        // armed under the new command). Transparent snap overrides (PER/TAN/…)
+        // are mid-pick, not new commands — excluded, matching the pline/spline
+        // commit guard just above. ZOOM is transparent too and never reaches
+        // here (its state intercepts earlier). See KERNEL_EDITS.md #002.
+        if matches!(&parsed, Ok(c) if !matches!(c, Command::SnapOverride(_))) {
+            self.supersede_active_command();
+            // A new non-Hatch command DISARMS the hatch input methods (so its
+            // clicks/Enter go to the new command) but LEAVES the panel open with
+            // its boundary intact — the hatch boundary is decoupled from general
+            // selection, so the two coexist (owner design).
+            if self.hatch_dialog_open
+                && !matches!(&parsed, Ok(Command::Hatch { .. })) {
+                self.hatch_select_armed = false;
+                self.hatch_pick_point_armed = false;
+            }
+        }
         match parsed {
             Ok(Command::Add(e))   => self.add_dobject(e, "command"),
             Ok(Command::Delete(i)) => {
@@ -4440,7 +5107,20 @@ impl CadApp {
                     ToolKind::Rectangle  => Tool::Rectangle,
                 };
                 self.pending.clear();
-                self.set_prompt(current_hint(self.tool, self.arc_method, 0));
+                self.line_chain_start = None;   // fresh LINE chain
+                if self.tool == Tool::Rectangle {
+                    // Fresh command → fillet/chamfer reset to 0 (owner rule); only
+                    // pen WIDTH persists. Also drop any half-typed option + the
+                    // one-shot Dimension lock. Then show the corner prompt + tag.
+                    self.rect_fillet = 0.0;
+                    self.rect_cham = (0.0, 0.0);
+                    self.rect_mode = RectMode::Square;
+                    self.rect_sub = RectSub::None;
+                    self.rect_dim = None;
+                    self.rect_set_prompt();     // width tag only, on a fresh start
+                } else {
+                    self.set_prompt(current_hint(self.tool, self.arc_method, 0));
+                }
             }
             Ok(Command::SnapOverride(kind)) => {
                 // PER and TAN need a "from" anchor. That anchor is the draw's
@@ -4849,8 +5529,9 @@ impl CadApp {
                 self.tool = Tool::Dim;
                 self.pending.clear();
                 self.dim_draft = DimDraftState::WaitingForP1;
+                self.dim_force = DimForce::Auto;   // fresh command → click-decides
                 self.set_prompt(
-                    "dim: click first point (or click a circle/arc for radius/diameter)  [Esc cancels]"
+                    "dim: click first point, or a circle/arc  (type hor/ver/ali/rad/dia to set type)  [Esc exits]"
                     .to_string());
             }
             Ok(Command::DimStyle(name_opt)) => {
@@ -5121,10 +5802,17 @@ impl CadApp {
                     && angle_deg.abs() < 1e-9
                 {
                     self.hatch_dialog_open = true;
+                    self.hatch_running = true;
+                    // Pickfirst — a selection made BEFORE running `hatch` seeds
+                    // the boundary (owner design source #2).
+                    self.hatch_boundary = self.selection.clone();
                     self.hatch_dbg(
-                        "  no args → opened Choose Hatch Attributes dialog".to_string());
-                    self.set_prompt(
-                        "hatch: pick pattern + scale + angle in the dialog, then click OK");
+                        "  no args → opened Hatch panel".to_string());
+                    // Arm a method by DEFAULT so picking is active immediately —
+                    // the LAST-used method persists across runs (owner); first
+                    // run defaults to Pick point. arm_hatch_method sets the prompt.
+                    let m = self.hatch_method;
+                    self.arm_hatch_method(m);
                     return;
                 }
                 self.pending_hatch_pattern = (pattern.clone(), scale, angle_deg);
@@ -5425,6 +6113,8 @@ impl CadApp {
                 self.pedit_start();
             }
             QueuedOp::Hatch => {
+                // Live params from the panel at commit time (§5).
+                self.pending_hatch_pattern = self.current_hatch_pattern();
                 self.apply_hatch();
             }
             QueuedOp::Array => {
@@ -5520,6 +6210,9 @@ impl CadApp {
                 }
                 Geom::Ellipse(e) => {
                     Some(tessellate_ellipse_loop(e, 64))
+                }
+                Geom::Spline(s) if spline_is_effectively_closed(s) => {
+                    Some(closed_dobject_polygon(&d.geom))
                 }
                 _ => None,
             };
@@ -5919,6 +6612,9 @@ impl CadApp {
                     let v = dvec.dot(e.v_hat()) / b;
                     u * u + v * v < 1.0
                 }
+                Geom::Spline(s) if spline_is_effectively_closed(s) => {
+                    point_in_polygon(world, closed_dobject_polygon(&d.geom))
+                }
                 _ => false,
             };
             if !contains { continue; }
@@ -6098,6 +6794,7 @@ impl CadApp {
             let is_candidate = match &d.geom {
                 Geom::Polyline(p) => polyline_is_effectively_closed(p),
                 Geom::Circle(_) | Geom::Ellipse(_) => true,
+                Geom::Spline(s) => spline_is_effectively_closed(s),
                 _ => false,
             };
             if !is_candidate { continue; }
@@ -6169,6 +6866,9 @@ impl CadApp {
                     let u = d.dot(e.u_hat()) / a;
                     let v = d.dot(e.v_hat()) / b;
                     u * u + v * v < 1.0
+                }
+                Geom::Spline(s) if spline_is_effectively_closed(s) => {
+                    point_in_polygon(world, closed_dobject_polygon(&d.geom))
                 }
                 _ => false,
             };
@@ -6281,6 +6981,58 @@ impl CadApp {
             prop, val, changed));
     }
 
+    /// The hatch pattern/scale/angle currently configured in the Hatch panel
+    /// (HATCH_DIALOG). Solid → `None` name. Read live for both the on-canvas
+    /// preview and the commit, so the two never disagree.
+    fn current_hatch_pattern(&self) -> (Option<String>, f64, f64) {
+        let name = if self.hatch_dialog_solid { None }
+                   else { Some(self.hatch_dialog_name.clone()) };
+        (name, self.hatch_dialog_scale, self.hatch_dialog_angle)
+    }
+
+    /// HATCH_DIALOG §5 — LIVE preview of the pending hatch, drawn on the canvas
+    /// over whatever boundary is currently resolvable (the selection in Select
+    /// mode, or the closed region under the cursor in Pick-point mode). Rebuilt
+    /// every frame from the panel state, so pattern / scale / angle / colour
+    /// changes update it instantly. Non-mutating overlay — it never commits.
+    fn render_hatch_live_preview(&self, painter: &egui::Painter, rect: egui::Rect) {
+        if !self.hatch_dialog_open { return; }
+        let mut handles: Vec<cad_kernel::Handle> = Vec::new();
+        // The hatch's OWN boundary set (fed by the dialog methods / pickfirst).
+        for &idx in &self.hatch_boundary {
+            if let Some(d) = self.doc.dobjects.get(idx) { handles.push(d.handle); }
+        }
+        if handles.is_empty() && self.hatch_pick_point_armed {
+            // Pick-point mode: the smallest closed region under the cursor
+            // (cheap path) + its auto-islands. Traced (multi-primitive)
+            // boundaries aren't previewed — they still hatch on click.
+            if let Some(cur) = painter.ctx().input(|i| i.pointer.hover_pos()) {
+                if rect.contains(cur) {
+                    let seed = self.s2w(cur, rect);
+                    if let Some(idx) = self.find_smallest_containing_closed_scoped(seed, None) {
+                        if let Some(d) = self.doc.dobjects.get(idx) { handles.push(d.handle); }
+                        for j in self.collect_islands_inside_scoped(idx, seed, None) {
+                            if let Some(d) = self.doc.dobjects.get(j) { handles.push(d.handle); }
+                        }
+                    }
+                }
+            }
+        }
+        if handles.is_empty() { return; }
+        let (name, scale, angle) = self.current_hatch_pattern();
+        let pattern = match name {
+            None    => cad_kernel::HatchPattern::Solid,
+            Some(n) => cad_kernel::HatchPattern::Pattern {
+                name: n.to_ascii_uppercase(), scale, angle_deg: angle },
+        };
+        let temp = cad_kernel::Hatch { boundary_handles: handles, pattern };
+        // Preview colour = the live draw colour, slightly translucent so it
+        // reads as a preview and tracks the panel's Color bar.
+        let base = self.resolve_color32(self.doc.current_color, self.doc.layers.active);
+        let col = egui::Color32::from_rgba_unmultiplied(base.r(), base.g(), base.b(), 165);
+        self.render_hatch_fill(painter, rect, &temp, col);
+    }
+
     fn apply_hatch(&mut self) {
         self.hatch_dbg(format!(
             "apply_hatch() entry — selection.len() = {}, idx = {:?}",
@@ -6313,6 +7065,9 @@ impl CadApp {
                 }
                 Geom::Circle(_) | Geom::Ellipse(_) => {
                     decisions.push((idx, kind, Some(d.handle), None));
+                }
+                Geom::Spline(s) if spline_is_effectively_closed(s) => {
+                    decisions.push((idx, kind, Some(d.handle), Some(s.control_points.len())));
                 }
                 _ => decisions.push((idx, kind, None, None)),
             }
@@ -6409,25 +7164,17 @@ impl CadApp {
                 } else { String::new() },
             ));
         }
-        // PAUSE any active pick-point session — otherwise the next
-        // canvas click would stack another hatch before the user gets
-        // to see/confirm the current one. The panel's "+ Pick Point"
-        // button re-arms the session for the next region.
-        if self.hatch_pick_point_armed {
-            self.hatch_pick_point_armed = false;
-            self.hatch_dbg(
-                "  pick-point session paused — confirm panel open".to_string());
+        // HATCH_DIALOG §5 — LIVE flow: no confirm panel. The fill is committed
+        // on the spot; promote the pre-hatch snapshot onto the undo stack so a
+        // single Ctrl+Z reverts it. Pick-point stays ARMED so the next canvas
+        // click hatches the next region (the panel drives params live).
+        if let Some(snap) = self.hatch_preview_snap.take() {
+            if self.undo_stack.len() >= UNDO_STACK_CAP { self.undo_stack.remove(0); }
+            self.undo_stack.push(snap);
+            self.redo_stack.clear();
         }
-        // Pop the confirmation panel so the user can decide next steps
-        // (Confirm / Discard / Change pattern/Scale / + Pick Point / + Dobject)
-        // without having to retype `hatch`. Prompt mirrors the panel.
-        self.hatch_confirm_open = true;
-        self.set_prompt(
-            "hatch preview ready — Confirm(c)/Discard(d)/Change(ch)/+Point(p)/+Dobject(D) — type in cmd OR click panel buttons".to_string());
-        // Auto-dump after each apply so the log captures bbox + line-
-        // count diagnostics for the new hatch without making the user
-        // press the button. Only logs when the debug window is open
-        // (no-op otherwise via hatch_dbg).
+        // Auto-dump after each apply so the (Debug-menu) log captures bbox +
+        // line-count diagnostics. No-op unless the debug window is open.
         self.dump_hatch_state();
     }
 
@@ -6643,31 +7390,23 @@ impl CadApp {
                     cad_kernel::HatchPattern::Pattern { name, .. } => name.clone(),
                 };
                 let n_loops = handles.len();
-                let mut d = cad_kernel::DObject::from(cad_kernel::Hatch {
-                    boundary_handles: handles,
-                    pattern: worker.pattern.clone(),
-                });
-                d.style = cad_kernel::Style::on_layer(worker.active_layer);
-                self.doc.push(d);
+                let _ = pattern_label;
+                // HATCH_DIALOG §5 — DESIGNATE (don't commit): the synthetic
+                // boundary polylines are already in the doc (invisible). Add them
+                // to the boundary selection so the live preview shows; Apply /
+                // Enter commits. Drop the worker's pre-materialise snapshot — the
+                // commit (apply_hatch) takes its own.
+                self.hatch_preview_snap = None;
+                let idxs: Vec<usize> = handles.iter()
+                    .filter_map(|h| self.doc.index_of_handle(*h)).collect();
+                self.hatch_add_to_boundary(idxs);
                 self.gpu_dirty = true;
                 self.index_dirty = true;
-                self.hatch_last_idx = Some(self.doc.dobjects.len() - 1);
                 self.history.push(format!(
-                    "  + hatch ({}): traced boundary, {} loop(s) materialised (async)",
-                    pattern_label, n_loops));
-                self.dump_hatch_state();
-                // PAUSE any active pick-point session and open the confirm
-                // panel — otherwise consecutive clicks would stack hatches
-                // before the user gets to confirm or discard the first one.
-                // The panel's "+ Pick Point" button re-arms the session.
-                if self.hatch_pick_point_armed {
-                    self.hatch_pick_point_armed = false;
-                    self.hatch_dbg(
-                        "  pick-point session paused — confirm panel open".to_string());
-                }
-                self.hatch_confirm_open = true;
-                self.set_prompt(
-                    "hatch preview ready — Confirm(c)/Discard(d)/Change(ch)/+Point(p)/+Dobject(D) — type in cmd OR click panel buttons".to_string());
+                    "  hatch: traced boundary ({} loop(s)) added — Apply / Enter to fill",
+                    n_loops));
+                let p = self.hatch_prompt();
+                self.set_prompt(p);
             }
             HatchWorkerResult::Failure { reason, log_lines } => {
                 for line in log_lines { self.hatch_dbg(line); }
@@ -6683,28 +7422,14 @@ impl CadApp {
                     self.hatch_dbg(format!(
                         "  fallback → CHEAP PATH outer #{} ({}) + {} island(s)",
                         idx, kind, islands.len()));
-                    // Restore the pending pattern so apply_hatch picks it up.
-                    if let Some(sess) = self.hatch_pick_point_session.clone() {
-                        self.pending_hatch_pattern = sess;
-                    }
-                    self.selection = std::iter::once(idx).chain(islands).collect();
-                    self.apply_hatch();
-                    self.selection.clear();
+                    // §5 designate (don't commit) — add to the boundary selection.
+                    self.hatch_add_to_boundary(std::iter::once(idx).chain(islands));
                 } else {
                     self.history.push(
                         "  ! hatch pick-point: no closed boundary contains the click".into());
                 }
-                // Restore prompt if session armed
-                if self.hatch_pick_point_armed {
-                    let style = self.hatch_pick_point_session.as_ref()
-                        .and_then(|(n, _, _)| n.clone())
-                        .unwrap_or_else(|| "SOLID".to_string());
-                    self.set_prompt(format!(
-                        "hatch ({}): click another region OR Enter to finish  [Esc=cancel]",
-                        style));
-                } else {
-                    self.clear_prompt();
-                }
+                let p = self.hatch_prompt();
+                self.set_prompt(p);
             }
             HatchWorkerResult::Cancelled { log_lines } => {
                 for line in log_lines { self.hatch_dbg(line); }
@@ -6715,7 +7440,10 @@ impl CadApp {
         }
     }
 
-    fn apply_pick_point_hatch(&mut self, seed: Vec2) -> bool {
+    /// §5 Pick-point DESIGNATE — resolve the closed region under `seed` (cheap
+    /// path, else async trace) and ADD it to the boundary selection for preview.
+    /// It does NOT commit; Apply / Enter does. (Was `apply_pick_point_hatch`.)
+    fn designate_pick_point(&mut self, seed: Vec2) -> bool {
         // === Viewport scope ===
         // Restrict EVERY hatch operation to the dobjects whose bbox
         // overlaps the current viewport — at 400k+ dobjects, iterating
@@ -6892,9 +7620,8 @@ impl CadApp {
                         "  → CHEAP PATH chose smallest containing dobject #{} ({}), 0 auto-islands",
                         idx, kind));
                 }
-                self.selection = std::iter::once(idx).chain(islands).collect();
-                self.apply_hatch();
-                self.selection.clear();
+                // §5 designate (don't commit) — add to the boundary selection.
+                self.hatch_add_to_boundary(std::iter::once(idx).chain(islands));
                 return true;
             }
         } else if multiple {
@@ -7076,6 +7803,13 @@ impl CadApp {
         let mut changed = 0usize;
         for i in &cands {
             let i = *i;
+            // Match the render loop: an individually-hidden dobject (e.g. a
+            // synthetic hatch-boundary polyline) is invisible, so it must not be
+            // window-selectable either.
+            if !self.doc.dobjects[i].style.visible {
+                if verdicts.len() < 20 { verdicts.push(format!("#{}: hidden → skip", i)); }
+                continue;
+            }
             // BlockRefs resolve their real extent through the block table
             // (the kernel bbox is just the insertion point).
             let (emin, emax) = match &self.doc.dobjects[i].geom {
@@ -7204,15 +7938,619 @@ impl CadApp {
     /// Window goes back to free positioning + sizing.
     fn apply_dock_pos<'a>(
         &self,
-        _id: &'static str,
+        id: &'static str,
         _ctx: &egui::Context,
         window: egui::Window<'a>,
     ) -> egui::Window<'a> {
-        // Auto-docking + auto-resize disabled per user request — was
-        // wasting time on edge cases. Windows are now plain floating:
-        // user moves and resizes manually. Will be redone in a dedicated
-        // dock-system pass later.
-        window
+        // Auto-docking + auto-resize disabled per user request — windows are plain
+        // floating (user moves/resizes manually). §10 menu-launch positioning: if a
+        // menu item asked this panel to open at a specific anchor, use it as the
+        // `default_pos` (overriding the window's own default). `default_pos` only
+        // applies on the FIRST open / when egui has no remembered position — so once
+        // the user drags the panel, its saved geometry wins (WORKSPACE §5).
+        if let Some(&anchor) = self.menu_launch_anchor.get(id) {
+            window.default_pos(anchor)
+        } else {
+            window
+        }
+    }
+
+    /// §10 bring-to-front. Call right after a floating panel's `.show(...)`: if a
+    /// menu just toggled it ON (`id` is queued in `raise_windows`), raise its layer
+    /// above the other panels and consume the request. Fires once on open, whether
+    /// or not the panel used a remembered position. A no-op when nothing queued.
+    fn raise_after_show<R>(&mut self, id: &'static str, ctx: &egui::Context,
+                           resp: &Option<egui::InnerResponse<R>>) {
+        if let Some(i) = self.raise_windows.iter().position(|&x| x == id) {
+            if let Some(r) = resp {
+                ctx.move_to_top(r.response.layer_id);
+                self.raise_windows.remove(i);
+            }
+        }
+    }
+
+    /// §10 bring-to-front for a `dock::HOST` panel (Inspector, Command line). Call
+    /// after its `.show(...)`. The host's floating area id is `(dock_id, "float")`
+    /// at `Order::Middle`; raise it only when actually `floating` (a docked panel is
+    /// pinned to its edge — already visible, nothing to raise). Consumes the request.
+    fn raise_dock_after_show(&mut self, raise_key: &'static str, dock_id: &'static str,
+                             floating: bool, ctx: &egui::Context) {
+        if let Some(i) = self.raise_windows.iter().position(|&x| x == raise_key) {
+            if floating {
+                ctx.move_to_top(egui::LayerId::new(
+                    egui::Order::Middle, egui::Id::new((dock_id, "float"))));
+            }
+            self.raise_windows.remove(i);
+        }
+    }
+
+    /// SPECS RAIL (SPEC_RAIL_MENTOR) — the current-spec tray after Help, on the
+    /// category row. ONE unified tray (border-tone fill, SQUARE, flush to the row)
+    /// holding the shown boxes + a 5-line grip. **Selection-aware (§0):**
+    ///   • WITH a selection — the boxes show the selected dobjects' Layer / Linetype /
+    ///     Color / Pen (mixed → `Various`, muted); picking applies to the selection
+    ///     via the Inspector edit path (`props_apply` / ACI wheel). The Layer toggles
+    ///     act on the selection's shared layer (dimmed when the layers vary).
+    ///   • NO selection — the Layer box picks the active layer + its toggles are live;
+    ///     Color/Linetype/Pen show the ByLayer value read-only (inert ▼ — the Phase-2
+    ///     "current defaults for new objects" seam, deferred).
+    /// Boxes drag-reorder (§6); right-click a box closes it; right-click the grip →
+    /// show/hide boxes + Close rail (§5). No header band.
+    /// Dispatch a Zoom-rail icon to its EXISTING zoom entry point (§5 — no
+    /// invented commands). Reset View mirrors the View-menu action verbatim.
+    fn run_zoom_icon(&mut self, ic: ZoomIcon) {
+        match ic {
+            ZoomIcon::Extents  => self.zoom_extents(),
+            ZoomIcon::Window   => self.zoom_start("w"),   // ZOOM Window → WinFirst
+            ZoomIcon::Previous => self.zoom_previous(),   // view-history back
+            ZoomIcon::Selected => self.zoom_start("o"),   // ZOOM Object → ObjectSel
+            ZoomIcon::Reset    => {                        // View-menu "Reset View"
+                self.view_push_history();
+                self.scale = 20.0;
+                self.world_offset = egui::vec2(0.0, 0.0);
+            }
+        }
+    }
+
+    /// Dispatch a Dimension-rail icon to EXISTING app-layer entry points (§6b —
+    /// no invented commands, no frozen edits). Each type icon starts the smart
+    /// `dim` command, then applies its DimForce via the same typed-keyword path
+    /// the command line uses (`run_command` intercept). Dim Style opens the
+    /// Manager — the same `"dimstyle"` command the Formative menu runs.
+    fn run_dim_icon(&mut self, ic: DimIcon) {
+        match ic {
+            DimIcon::Auto       => { self.run_command("dim"); }   // starts in Auto
+            DimIcon::Horizontal => { self.run_command("dim"); self.run_command("horizontal"); }
+            DimIcon::Vertical   => { self.run_command("dim"); self.run_command("vertical"); }
+            DimIcon::Aligned    => { self.run_command("dim"); self.run_command("aligned"); }
+            DimIcon::Radius     => { self.run_command("dim"); self.run_command("radius"); }
+            DimIcon::Diameter   => { self.run_command("dim"); self.run_command("diameter"); }
+            DimIcon::DimStyle   => { self.run_command("dimstyle"); }
+        }
+    }
+
+    /// CANVAS RAILS (CANVAS_RAIL_MENTOR §1) — icon-rails LOCKED into a reserved
+    /// top dock (a `TopBottomPanel`) at the canvas top, just below the menu bar;
+    /// it reserves space and pushes the canvas down. Open rails render
+    /// side-by-side left→right in `canvas_rail_order`; drag a whole rail to
+    /// reorder among them (icons within a rail stay fixed). Each rail = a
+    /// `#34414B` tray with a 1px `#46525E` border + a top/right drop shadow.
+    fn canvas_rails(&mut self, ctx: &egui::Context) {
+        let open: Vec<CanvasRail> = self.canvas_rail_order.iter().copied()
+            .filter(|r| r.is_open(self)).collect();
+        if open.is_empty() { return; }
+
+        let mut run:        Option<RailIcon>   = None;
+        let mut close_icon: Option<RailIcon>   = None;
+        let mut close_rail: Option<CanvasRail> = None;
+        let mut reset_rail: Option<CanvasRail> = None;
+        let mut reorder:    Option<(usize, usize)> = None;
+
+        // RESERVED top dock above the canvas (§1) — the horizontal analog of the
+        // left Draw rail. Rendered at this point in the panel order (after the
+        // left rails + right Inspector) so it spans only the CENTER column and
+        // pushes the canvas down. Height = EXACTLY the rail height (no padded
+        // band); flush-left (zero inner margin) so the first rail aligns with the
+        // canvas's left edge; band filled with the canvas colour.
+        let canvas_bg = egui::Color32::from_rgb(18, 22, 28);
+        egui::TopBottomPanel::top("canvas_rails")
+            .exact_height(SPECS_TRAY_H)
+            .frame(egui::Frame::none().fill(canvas_bg))
+            .show(ctx, |ui| {
+                // §1 flush: adjacent rails butt together with NO gap; the per-rail
+                // 1px #46525E border is the divider. Zero item spacing so the trays
+                // touch edge-to-edge.
+                ui.spacing_mut().item_spacing.x = 0.0;
+                ui.horizontal(|ui| {
+                    for (slot, rail) in open.iter().copied().enumerate() {
+                        self.render_canvas_rail(ui, rail, slot, &mut run, &mut close_icon,
+                            &mut close_rail, &mut reset_rail, &mut reorder);
+                    }
+                });
+            });
+
+        // Deferred mutations (after the closure releases the &self borrow).
+        if let Some(ic) = run { ic.run(self); }
+        if let Some(ic) = close_icon {
+            match ic {
+                RailIcon::Zoom(z) => self.zoom_icons.retain(|&x| x != z),
+                RailIcon::Dim(d)  => self.dim_icons.retain(|&x| x != d),
+            }
+        }
+        match reset_rail {
+            Some(CanvasRail::Zoom)      => self.zoom_icons = ZoomIcon::default_set(),
+            Some(CanvasRail::Dimension) => self.dim_icons  = DimIcon::default_set(),
+            None => {}
+        }
+        match close_rail {
+            Some(CanvasRail::Zoom) => {
+                self.zoom_rail_open = false; self.env.ZmRail = false; let _ = self.env.save();
+            }
+            Some(CanvasRail::Dimension) => {
+                self.dim_rail_open = false; self.env.DmRail = false; let _ = self.env.save();
+            }
+            None => {}
+        }
+        // Reorder whole rails (§1): SWAP the dragged rail with its drop target in
+        // canvas_rail_order (`open` slots → rail identities → full-order indices),
+        // then persist the new order so it survives restart.
+        if let Some((from, to)) = reorder {
+            if let (Some(&fr), Some(&tr)) = (open.get(from), open.get(to)) {
+                if fr != tr {
+                    let fi = self.canvas_rail_order.iter().position(|&x| x == fr);
+                    let ti = self.canvas_rail_order.iter().position(|&x| x == tr);
+                    if let (Some(fi), Some(ti)) = (fi, ti) {
+                        self.canvas_rail_order.swap(fi, ti);
+                        self.env.CnvRlO = canvas_rail_order_encode(&self.canvas_rail_order);
+                        let _ = self.env.save();
+                    }
+                }
+            }
+        }
+    }
+
+    /// Render ONE canvas rail into the top-dock strip (CANVAS_RAIL §1/§2). Tray +
+    /// border + top/right shadow, thin icons, shared grip. Click an icon → run;
+    /// right-click an icon → Close (that icon); right-click the grip → Close [rail]
+    /// / Reset. The whole tray is a drag handle for reordering rails.
+    #[allow(clippy::too_many_arguments)]
+    fn render_canvas_rail(
+        &mut self, ui: &mut egui::Ui, rail: CanvasRail, slot: usize,
+        run: &mut Option<RailIcon>, close_icon: &mut Option<RailIcon>,
+        close_rail: &mut Option<CanvasRail>, reset_rail: &mut Option<CanvasRail>,
+        reorder: &mut Option<(usize, usize)>,
+    ) {
+        use crate::theme::color as tc;
+        let tray_h    = SPECS_TRAY_H;
+        let icon_w    = 30.0_f32;   // §2 comfortable hit width per icon
+        let grip_w    = 16.0_f32;
+        let grip_edge = 5.0_f32;    // §5 shared inset
+        let pad       = 5.0_f32;
+        let gap       = 4.0_f32;    // last icon → grip
+        let icons: Vec<RailIcon> = rail.icons(self);
+        let n = icons.len();
+        let tray_w = pad + n as f32 * icon_w + gap + grip_w + grip_edge;
+
+        let (tray, tray_resp) = ui.allocate_exact_size(
+            egui::vec2(tray_w, tray_h), egui::Sense::click_and_drag());
+        let p = ui.painter_at(tray.expand(8.0));
+
+        // §1 raised look: 1px #46525E border + a BOTTOM/RIGHT drop shadow (the
+        // canvas-facing edges; the top is flush under the menu bar, so a top
+        // shadow would be hidden). The shadow falls INTO the canvas below the
+        // strip, so paint it on a Middle-order layer (above the Background canvas)
+        // — the panel painter clips to the exact rail height and would swallow it.
+        let shadow_p = ui.ctx().layer_painter(
+            egui::LayerId::new(egui::Order::Middle, egui::Id::new("canvas_rail_shadow")));
+        paint_rail_shadow(&shadow_p, tray, 6);   // bottom + right on every rail (§1 seam separator)
+        p.rect_filled(tray, egui::Rounding::ZERO, tc::BORDER);
+        p.rect_stroke(tray, egui::Rounding::ZERO, egui::Stroke::new(1.0, RAIL_BORDER));
+
+        let icon_tone = egui::Color32::from_rgb(0xC2, 0xCA, 0xD2);   // §2 light-muted
+        let hover_bg  = egui::Color32::from_rgb(0x3d, 0x4b, 0x57);   // a step lighter tray
+        let cy = tray.center().y;
+        let mut x = tray.left() + pad;
+        for &ic in &icons {
+            let cell = egui::Rect::from_min_size(
+                egui::pos2(x, tray.top()), egui::vec2(icon_w, tray_h));
+            // click_and_drag: a click runs the icon; a DRAG carries the whole-rail
+            // reorder payload (the icons cover the tray, so they must be the drag
+            // surface — otherwise only the tiny padding would be draggable).
+            let ir = ui.interact(cell, ui.id().with(("cr_icon", slot, ic.key())),
+                egui::Sense::click_and_drag());
+            if ir.hovered() {
+                p.rect_filled(cell.shrink(3.0), egui::Rounding::same(crate::theme::radius::SM), hover_bg);
+            }
+            let tone = if ir.hovered() { tc::TEXT_PRIMARY } else { icon_tone };
+            let gr = egui::Rect::from_center_size(
+                egui::pos2(cell.center().x, cy), egui::vec2(20.0, 20.0));
+            ic.paint(&p, gr, tone);
+            if ir.clicked() { *run = Some(ic); }
+            ir.dnd_set_drag_payload(CanvasRailDnd { from: slot });
+            let icc = ic;
+            ir.context_menu(|ui| {
+                if ui.button("Close").clicked() { *close_icon = Some(icc); ui.close_menu(); }
+            });
+            let _ = ir.on_hover_text(ic.label());
+            x += icon_w;
+        }
+
+        // Grip — shared painter (SPEC_RAIL §5).
+        let grip = egui::Rect::from_min_size(
+            egui::pos2(tray.right() - grip_edge - grip_w, tray.top()),
+            egui::vec2(grip_w, tray_h));
+        let gresp = ui.interact(grip, ui.id().with(("cr_grip", slot)), egui::Sense::click_and_drag());
+        paint_rail_grip(&p, tray, grip_edge, ui.ctx().pixels_per_point());
+        gresp.dnd_set_drag_payload(CanvasRailDnd { from: slot });
+        let railc = rail;
+        gresp.context_menu(|ui| {
+            if ui.button(format!("Close {} rail", railc.label())).clicked() {
+                *close_rail = Some(railc); ui.close_menu();
+            }
+            if ui.button("Reset").clicked() { *reset_rail = Some(railc); ui.close_menu(); }
+        });
+
+        // Drag a whole rail to reorder (§1): every surface (icons, grip, padding)
+        // is a drag SOURCE carrying this rail's slot; the tray is the drop TARGET —
+        // releasing over another rail swaps the two.
+        tray_resp.dnd_set_drag_payload(CanvasRailDnd { from: slot });
+        if let Some(src) = tray_resp.dnd_release_payload::<CanvasRailDnd>() {
+            if src.from != slot { *reorder = Some((src.from, slot)); }
+        }
+    }
+
+    fn specs_rail(&mut self, ui: &mut egui::Ui) {
+        use crate::theme::color as tc;
+        use cad_kernel::Color;
+        const PREVIEW_LEN: f32 = 28.0;   // §3 ONE matched preview length (linetype == pen)
+
+        // --- selection targets (SAME computation as the Inspector) ---
+        let mut targets: Vec<usize> = if !self.selection.is_empty() { self.selection.clone() }
+            else if let Some(i) = self.selected { vec![i] } else { Vec::new() };
+        targets.retain(|&i| i < self.doc.dobjects.len());
+        targets.sort_unstable(); targets.dedup();
+        let has_sel = !targets.is_empty();
+        let active = self.doc.layers.active;
+
+        let trunc8 = |s: &str| -> String {
+            if s.chars().count() > 8 { s.chars().take(8).collect::<String>() + "…" } else { s.to_string() }
+        };
+
+        // --- shown layer: Some(one layer) or None(Various across the selection) ---
+        let shown_layer: Option<u32> = if has_sel { self.shared_style(&targets, |s| s.layer) }
+                                       else { Some(active) };
+        let (lname, lcolor) = match shown_layer {
+            Some(lid) => (trunc8(&self.doc.layers.get(lid).map(|l| l.name.clone()).unwrap_or_else(|| "0".into())),
+                          self.resolve_color32(Color::ByLayer, lid)),
+            None => ("Various".to_string(), tc::TEXT_MUTED),
+        };
+        let (lvis, lfrz, llck) = match shown_layer.and_then(|lid| self.doc.layers.get(lid)) {
+            Some(l) => (l.visible, l.frozen, l.locked),
+            None => (true, false, false),
+        };
+        let toggles_on = shown_layer.is_some();   // Various → dim + disabled (§4)
+
+        // --- Color / Linetype / Pen display values (mode-aware) ---
+        let (color_label, color_sw, color_edit) = if has_sel {
+            match self.shared_style(&targets, |s| s.color) {
+                Some(Color::ByLayer) => ("By Layer".to_string(),
+                    self.resolve_color32(Color::ByLayer, shown_layer.unwrap_or(active)), true),
+                Some(Color::ByBlock) => ("By Block".to_string(), egui::Color32::from_rgb(140,140,160), true),
+                Some(Color::Aci(i))  => (format!("ACI {}", i), self.resolve_color32(Color::Aci(i), active), true),
+                Some(c @ Color::TrueColorRef(_)) => { let cc = self.resolve_color32(c, active);
+                    (format!("#{:02X}{:02X}{:02X}", cc.r(), cc.g(), cc.b()), cc, true) }
+                None => ("Various".to_string(), tc::TEXT_MUTED, true),
+            }
+        } else {
+            // §11 no-selection: the CURRENT color for new dobjects (live).
+            match self.doc.current_color {
+                Color::ByLayer => ("By Layer".to_string(), self.resolve_color32(Color::ByLayer, active), true),
+                Color::ByBlock => ("By Block".to_string(), egui::Color32::from_rgb(140,140,160), true),
+                Color::Aci(i)  => (format!("ACI {}", i), self.resolve_color32(Color::Aci(i), active), true),
+                c @ Color::TrueColorRef(_) => { let cc = self.resolve_color32(c, active);
+                    (format!("#{:02X}{:02X}{:02X}", cc.r(), cc.g(), cc.b()), cc, true) }
+            }
+        };
+
+        let (lt_label, lt_pattern, lt_edit) = if has_sel {
+            match self.shared_style(&targets, |s| s.linetype) {
+                Some(id) => (self.doc.linetypes.get(id).map(|l| trunc8(&l.name)).unwrap_or_else(|| "Continuous".into()),
+                             self.doc.linetypes.get(id).map(|l| l.pattern.clone()).unwrap_or_default(), true),
+                None => ("Various".to_string(), Vec::new(), true),
+            }
+        } else {
+            // §11 no-selection: the CURRENT linetype (id 0 = default → "By Layer").
+            let id = self.doc.current_linetype;
+            let label = if id == 0 { "By Layer".to_string() }
+                        else { self.doc.linetypes.get(id).map(|l| trunc8(&l.name)).unwrap_or_else(|| "?".into()) };
+            (label, self.doc.linetypes.get(id).map(|l| l.pattern.clone()).unwrap_or_default(), true)
+        };
+
+        let (pen_label, pen_mm, pen_edit) = if has_sel {
+            match self.shared_style(&targets, |s| s.lineweight) {
+                Some(Lineweight::ByLayer)    => ("By Layer".to_string(), 0.25, true),
+                Some(Lineweight::ByBlock)    => ("By Block".to_string(), 0.25, true),
+                Some(Lineweight::Default)    => ("Default".to_string(), 0.25, true),
+                Some(Lineweight::Custom(mm)) => (format!("{:.2} mm", mm), mm, true),
+                None => ("Various".to_string(), 0.25, true),
+            }
+        } else {
+            // §11 no-selection: the CURRENT pen (lineweight) for new dobjects.
+            match self.doc.current_lineweight {
+                Lineweight::ByLayer    => ("By Layer".to_string(), 0.25, true),
+                Lineweight::ByBlock    => ("By Block".to_string(), 0.25, true),
+                Lineweight::Default    => ("Default".to_string(), 0.25, true),
+                Lineweight::Custom(mm) => (format!("{:.2} mm", mm), mm, true),
+            }
+        };
+
+        // snapshots for popups
+        let layer_names: Vec<(u32, String)> = self.doc.layers.layers.iter().enumerate()
+            .map(|(i, l)| (i as u32, l.name.clone())).collect();
+        let lt_list: Vec<(u32, String)> = self.doc.linetypes.linetypes.iter().enumerate()
+            .map(|(i, l)| (i as u32, l.name.clone())).collect();
+        let lw_presets: [f32; 10] = [0.05, 0.13, 0.18, 0.25, 0.35, 0.5, 0.7, 1.0, 1.4, 2.0];
+
+        let order: Vec<SpecsBox> = self.specs_box_order.iter().copied()
+            .filter(|b| self.specs_box_shown[b.idx()]).collect();
+
+        // --- tray geometry (§2/§5/§6): square. Inset a few px WITHIN the category
+        //     row (top near the separation line, ~7px margin below) so the drop
+        //     shadow lands on the menu-bar chrome and doesn't reach the canvas-rail
+        //     dock on the next line (§2 — trades exact-flush height to contain it). ---
+        let (tray_h, box_h, gap, grip_w, pad) = (SPECS_TRAY_H, 25.0_f32, 4.0_f32, 14.0_f32, 5.0_f32);
+        let boxes_w: f32 = order.iter().map(|b| b.width()).sum::<f32>()
+            + gap * order.len().saturating_sub(1) as f32;
+        let grip_edge = 5.0_f32;   // §5 shared grip inset (5px from the tray's right edge)
+        let tray_w = pad + boxes_w + gap + grip_w + grip_edge;
+        ui.add_space(6.0);
+        let (tray, _) = ui.allocate_exact_size(egui::vec2(tray_w, tray_h), egui::Sense::hover());
+        // Shorten from the bottom (top stays near the separation line) so the
+        // shadow stays inside the row: tray = 30 − 1 = 29px, leaving a 1px margin
+        // below that the 1-step shadow fills. All downstream visuals use this `tray`.
+        let tray = egui::Rect::from_min_max(tray.min, egui::pos2(tray.max.x, tray.max.y - 1.0));
+        // §2 raised: the same bottom/right drop shadow the canvas rails use, so the
+        // Specs rail lifts off the menu-bar chrome. Painted on a Middle-order layer
+        // so it falls below/right of the tray (the menu-bar painter would clip it).
+        // 1px reach = the margin below, so it doesn't reach the canvas-rail dock.
+        let specs_shadow_p = ui.ctx().layer_painter(
+            egui::LayerId::new(egui::Order::Middle, egui::Id::new("specs_rail_shadow")));
+        paint_rail_shadow(&specs_shadow_p, tray, 1);
+        ui.painter().rect_filled(tray, egui::Rounding::ZERO, tc::BORDER);   // §5 square, no radius
+
+        // deferred mutations (closures capture locals, not self)
+        let mut set_active:  Option<u32> = None;
+        let mut apply_layer: Option<u32> = None;
+        let mut open_wheel = false;
+        let mut set_color_bylayer = false;
+        let mut apply_lt: Option<u32> = None;
+        let mut apply_lw: Option<Lineweight> = None;
+        let (mut tog_vis, mut tog_frz, mut tog_lck) = (false, false, false);
+        let mut close_box:  Option<SpecsBox> = None;
+        let mut reset_rail = false;
+        let mut reorder:    Option<(usize, usize)> = None;
+        let mut close_rail = false;
+
+        let cy = tray.center().y;
+        let mut x = tray.left() + pad;
+        for &b in &order {
+            let bw = b.width();
+            let brect = egui::Rect::from_min_size(egui::pos2(x, cy - box_h / 2.0), egui::vec2(bw, box_h));
+            let resp = ui.interact(brect, ui.id().with(("specsbox", b.idx())), egui::Sense::click_and_drag());
+            let p = ui.painter_at(brect.expand(2.0));
+            p.rect(brect, egui::Rounding::same(crate::theme::radius::SM), tc::SURFACE_0,
+                if resp.hovered() { egui::Stroke::new(1.0, tc::ACCENT) } else { egui::Stroke::NONE });
+            let arrow_rect = pp_arrow(&p, brect);   // unified solid ▼ (§3)
+            let inner_l = brect.left() + 8.0;
+            match b {
+                SpecsBox::Layer => {
+                    // round swatch (§3)
+                    let sw = egui::pos2(inner_l + 6.5, cy);
+                    p.circle_filled(sw, 6.5, lcolor);
+                    p.circle_stroke(sw, 6.5, egui::Stroke::new(1.0, tc::BORDER));
+                    // 3 state toggles — doubled spacing (§4), 8px before them (fix 3)
+                    let t_gap = 28.0;
+                    let lck_c = egui::pos2(arrow_rect.left() - 8.0 - 8.0, cy);
+                    let frz_c = egui::pos2(lck_c.x - t_gap, cy);
+                    let vis_c = egui::pos2(frz_c.x - t_gap, cy);
+                    if toggles_on {
+                        paint_bulb(&p, vis_c, lvis);
+                        paint_snowflake(&p, frz_c, lfrz);
+                        paint_lock(&p, lck_c, llck);
+                    } else {
+                        // Various → dim + disabled: faint outlines only
+                        let dim = egui::Stroke::new(1.0, tc::BORDER);
+                        p.circle_stroke(vis_c + egui::vec2(0.0, -1.5), 3.6, dim);
+                        for k in 0..3 { let a = std::f32::consts::PI * (k as f32) / 3.0;
+                            let d = egui::vec2(a.cos(), a.sin());
+                            p.line_segment([frz_c - d * 5.0, frz_c + d * 5.0], dim); }
+                        p.rect_stroke(egui::Rect::from_min_max(lck_c + egui::vec2(-4.0, -1.0),
+                            lck_c + egui::vec2(4.0, 5.5)), 1.0, dim);
+                    }
+                    // truncated name (≤8 letters, fix 3), 8px before the toggles
+                    let name_col = if toggles_on { tc::TEXT_PRIMARY } else { tc::TEXT_MUTED };
+                    let (nl, nr) = (inner_l + 20.0, vis_c.x - 15.0);
+                    ui.painter_at(egui::Rect::from_x_y_ranges(nl..=nr, brect.y_range()))
+                        .text(egui::pos2(nl, cy), egui::Align2::LEFT_CENTER, &lname,
+                              crate::theme::typ::body(), name_col);
+                    // click routing (arrow → picker; toggles → flip the shown layer)
+                    if resp.clicked() {
+                        if let Some(pos) = resp.interact_pointer_pos() {
+                            let near = |c: egui::Pos2| (pos - c).length() < 11.0;
+                            if arrow_rect.expand(5.0).contains(pos) {
+                                ui.memory_mut(|m| m.toggle_popup(egui::Id::new("specs_layer_popup")));
+                            } else if toggles_on && near(vis_c) { tog_vis = true; }
+                            else if toggles_on && near(frz_c) { tog_frz = true; }
+                            else if toggles_on && near(lck_c) { tog_lck = true; }
+                        }
+                    }
+                    egui::popup_below_widget(ui, egui::Id::new("specs_layer_popup"), &resp,
+                        egui::PopupCloseBehavior::CloseOnClick, |ui| {
+                            ui.set_min_width(160.0);
+                            for (lid, nm) in &layer_names {
+                                if ui.selectable_label(shown_layer == Some(*lid), nm).clicked() {
+                                    if has_sel { apply_layer = Some(*lid); } else { set_active = Some(*lid); }
+                                }
+                            }
+                        });
+                }
+                SpecsBox::Color => {
+                    let sw = egui::pos2(inner_l + 6.5, cy);
+                    p.circle_filled(sw, 6.5, color_sw);
+                    p.circle_stroke(sw, 6.5, egui::Stroke::new(1.0, tc::BORDER));
+                    let name_col = if color_label == "Various" || !color_edit { tc::TEXT_MUTED } else { tc::TEXT_PRIMARY };
+                    p.text(egui::pos2(inner_l + 20.0, cy), egui::Align2::LEFT_CENTER, &color_label,
+                        crate::theme::typ::body(), name_col);
+                    // interactive only with a selection → open the shared ACI wheel
+                    // swatch/body → ACI wheel; ▼ → popup with a By-Layer reset (§11b)
+                    if color_edit && resp.clicked() {
+                        if let Some(pos) = resp.interact_pointer_pos() {
+                            if arrow_rect.expand(5.0).contains(pos) {
+                                ui.memory_mut(|m| m.toggle_popup(egui::Id::new("specs_color_popup")));
+                            } else { open_wheel = true; }
+                        }
+                    }
+                    if color_edit {
+                        egui::popup_below_widget(ui, egui::Id::new("specs_color_popup"), &resp,
+                            egui::PopupCloseBehavior::CloseOnClick, |ui| {
+                                ui.set_min_width(140.0);
+                                if ui.selectable_label(false, "By Layer").clicked() { set_color_bylayer = true; }
+                                if ui.selectable_label(false, "Pick ACI color…").clicked() { open_wheel = true; }
+                            });
+                    }
+                }
+                SpecsBox::Linetype => {
+                    let name_col = if lt_label == "Various" || !lt_edit { tc::TEXT_MUTED } else { tc::TEXT_PRIMARY };
+                    ui.painter_at(egui::Rect::from_x_y_ranges(inner_l..=(inner_l + 60.0), brect.y_range()))
+                        .text(egui::pos2(inner_l, cy), egui::Align2::LEFT_CENTER, &lt_label,
+                              crate::theme::typ::body(), name_col);
+                    // dash preview — shared PREVIEW_LEN (§3)
+                    let (dl, dr) = (inner_l + 66.0, inner_l + 66.0 + PREVIEW_LEN);
+                    let st = egui::Stroke::new(1.5, tc::TEXT_PRIMARY);
+                    if lt_pattern.is_empty() {
+                        p.line_segment([egui::pos2(dl, cy), egui::pos2(dr, cy)], st);
+                    } else {
+                        let mut dx = dl;
+                        while dx < dr { let e = (dx + 5.0).min(dr);
+                            p.line_segment([egui::pos2(dx, cy), egui::pos2(e, cy)], st); dx += 8.0; }
+                    }
+                    if lt_edit {
+                        if resp.clicked() { ui.memory_mut(|m| m.toggle_popup(egui::Id::new("specs_lt_popup"))); }
+                        egui::popup_below_widget(ui, egui::Id::new("specs_lt_popup"), &resp,
+                            egui::PopupCloseBehavior::CloseOnClick, |ui| {
+                                ui.set_min_width(150.0);
+                                if ui.selectable_label(false, "By Layer").clicked() { apply_lt = Some(0); }
+                                ui.separator();
+                                for (id, nm) in &lt_list {
+                                    if ui.selectable_label(false, nm).clicked() { apply_lt = Some(*id); }
+                                }
+                            });
+                    }
+                }
+                SpecsBox::Pen => {
+                    // thick preview FIRST — shared PREVIEW_LEN (§3) — then value (Mono 11)
+                    let (dl, dr) = (inner_l, inner_l + PREVIEW_LEN);
+                    let th = (pen_mm * 4.0).clamp(1.5, 4.5);
+                    p.line_segment([egui::pos2(dl, cy), egui::pos2(dr, cy)],
+                        egui::Stroke::new(th, tc::TEXT_PRIMARY));
+                    let name_col = if pen_label == "Various" || !pen_edit { tc::TEXT_MUTED } else { tc::TEXT_PRIMARY };
+                    p.text(egui::pos2(dr + 8.0, cy), egui::Align2::LEFT_CENTER, &pen_label,
+                        crate::theme::typ::data_code(), name_col);
+                    if pen_edit {
+                        if resp.clicked() { ui.memory_mut(|m| m.toggle_popup(egui::Id::new("specs_pen_popup"))); }
+                        egui::popup_below_widget(ui, egui::Id::new("specs_pen_popup"), &resp,
+                            egui::PopupCloseBehavior::CloseOnClick, |ui| {
+                                ui.set_min_width(120.0);
+                                if ui.selectable_label(false, "By Layer").clicked() { apply_lw = Some(Lineweight::ByLayer); }
+                                if ui.selectable_label(false, "By Block").clicked() { apply_lw = Some(Lineweight::ByBlock); }
+                                if ui.selectable_label(false, "Default").clicked()  { apply_lw = Some(Lineweight::Default); }
+                                ui.separator();
+                                for mm in lw_presets {
+                                    if ui.selectable_label(false, format!("{:.2} mm", mm)).clicked() {
+                                        apply_lw = Some(Lineweight::Custom(mm));
+                                    }
+                                }
+                            });
+                    }
+                }
+            }
+            // drag-reorder (§6)
+            let slot = self.specs_box_order.iter().position(|&z| z == b).unwrap_or(0);
+            resp.dnd_set_drag_payload(SpecsDnd { pos: slot });
+            if let Some(src) = resp.dnd_release_payload::<SpecsDnd>() {
+                if src.pos != slot { reorder = Some((src.pos, slot)); }
+            }
+            // right-click a box → close it (§5)
+            let bb = b;
+            resp.context_menu(|ui| {
+                if ui.button(format!("Close {}", bb.title())).clicked() {
+                    close_box = Some(bb); ui.close_menu();
+                }
+            });
+            x += bw + gap;
+        }
+
+        // --- grip (§5): 5 short lines, 2px from the right edge; right-click →
+        //     Close specs rail + Reset (restore the default display of all 4 bars) ---
+        // Hit zone spans the full tray height (§5).
+        let grip = egui::Rect::from_min_size(
+            egui::pos2(tray.right() - grip_edge - grip_w, tray.top()),
+            egui::vec2(grip_w, tray_h));
+        let gresp = ui.interact(grip, ui.id().with("specsgrip"), egui::Sense::click());
+        let gp = ui.painter_at(grip.expand(2.0));
+        // §5 grip — shared painter (five crisp 3×1px lines, #223040, 2px inset).
+        paint_rail_grip(&gp, tray, grip_edge, ui.ctx().pixels_per_point());
+        gresp.context_menu(|ui| {
+            if ui.button("Close specs rail").clicked() { close_rail = true; ui.close_menu(); }
+            if ui.button("Reset").clicked() { reset_rail = true; ui.close_menu(); }
+        });
+
+        // --- apply deferred mutations. Color/Linetype/Pen route by MODE: with a
+        //     selection → edit the selection (`props_apply`, one undo step); with none
+        //     → set the CURRENT default for new dobjects (`doc.current_*`, §11). ---
+        if let Some(id) = set_active  { self.doc.layers.active = id; }
+        if let Some(id) = apply_layer { self.props_apply(&targets, true, |d| d.style.layer = id); }
+        if open_wheel {
+            if has_sel {
+                self.aci_pick_many = targets.clone();
+                self.aci_pick_request = Some(AciPickRequest::DobjectMany);
+            } else {
+                self.aci_pick_request = Some(AciPickRequest::CurrentColor);
+            }
+        }
+        if set_color_bylayer {
+            if has_sel { self.props_apply(&targets, true, |d| d.style.color = Color::ByLayer); }
+            else { self.doc.current_color = Color::ByLayer; }
+        }
+        if let Some(id) = apply_lt {
+            if has_sel { self.props_apply(&targets, true, |d| d.style.linetype = id); }
+            else { self.doc.current_linetype = id; }
+        }
+        if let Some(lw) = apply_lw {
+            if has_sel { self.props_apply(&targets, true, |d| d.style.lineweight = lw); }
+            else { self.doc.current_lineweight = lw; }
+        }
+        if tog_vis || tog_frz || tog_lck {
+            if let Some(lid) = shown_layer {
+                if let Some(l) = self.doc.layers.get_mut(lid) {
+                    if tog_vis { l.visible = !l.visible; }
+                    if tog_frz { l.frozen = !l.frozen; }
+                    if tog_lck { l.locked = !l.locked; }
+                }
+            }
+        }
+        if let Some(b) = close_box   { self.specs_box_shown[b.idx()] = false; }
+        if reset_rail {
+            // §5 Reset — restore the default display: all 4 bars shown, default order.
+            self.specs_box_shown = [true; 4];
+            self.specs_box_order = vec![SpecsBox::Layer, SpecsBox::Linetype,
+                                        SpecsBox::Color, SpecsBox::Pen];
+        }
+        if let Some((from, to)) = reorder {
+            let mv = self.specs_box_order.remove(from);
+            self.specs_box_order.insert(to.min(self.specs_box_order.len()), mv);
+        }
+        if close_rail { self.specs_rail_open = false; }
     }
 
     /// After a Window has been shown, compute whether any of its edges
@@ -7233,424 +8571,357 @@ impl CadApp {
         let _ = (id, ctx, resp);
     }
 
+    /// HATCH_DIALOG — the hatch attributes as an **Inspector-style panel**
+    /// (mentor MD/HATCH_DIALOG_MENTOR.md). Reuses the Inspector dock shell +
+    /// rail-style header (`rail_header`). Sections: two method glyph buttons
+    /// (§2), a Maintain-boundary checkbox (§2), the HATCH STYLE grid (§3), and
+    /// the 2-column PARAMETER section (§4). NO preview box — the hatch previews
+    /// live on the canvas boundary; a canvas click confirms, Esc cancels (§5).
+    /// (Replaces the old two floating windows — attributes + pattern library.)
     fn render_hatch_dialog(&mut self, ctx: &egui::Context) {
         if !self.hatch_dialog_open { return; }
+        // Keep the live HATCH prompt in the command bar while the command is
+        // running AND no OTHER command owns the line (so `erase` etc. can run
+        // with the box open, then the hatch prompt returns when they finish).
+        // Re-establishes the prompt if the empty-Enter / repeat-last machinery
+        // cleared it. Esc sets hatch_running=false → the prompt goes idle.
+        if self.hatch_running
+            && matches!(self.select_mode, SelectMode::Off)
+            && matches!(self.queued_op, QueuedOp::None)
+            && self.cmd_flow.is_none() && self.tool == Tool::None
+            && !self.current_prompt.starts_with("hatch:")
+        {
+            let p = self.hatch_prompt();
+            self.set_prompt(p);
+        }
+        let cfg = crate::dock::DockConfig {
+            id: "hatch", title: "Hatch", badge: None,
+            // Inspector-style: floats by default, dockable Right or Left (§1/§7).
+            dock_region: crate::dock::DockRegion::Right,
+            alt_region: Some(crate::dock::DockRegion::Left),
+            rail_header: true,                       // §1 rail-style header
+            size: 264.0, min: 264.0, max: 340.0,     // §1 width 264
+            resizable: false, flush_body: true, float_w: 264.0, float_max_h_frac: 0.9,
+        };
+        let mut state = self.hatch_dialog_dock_state;
         let mut open = true;
-        let mut clicked_dobjects   = false;
-        let mut clicked_pick_point = false;
-        // ============ COMBINED FLOATING WINDOW ============
-        // Single floating window with a 3-row horizontal thumbnail
-        // strip at the TOP and Preview + Hatch Parameters BELOW.
-        // No anchor, no fixed pos — fully draggable. Initial position
-        // centred. Thumbnails fill column-by-column (top→bottom, then
-        // next column) so adding new patterns just appends more columns
-        // to the right; the strip scrolls horizontally if it overflows
-        // the visible area.
-        let screen = ctx.screen_rect();
-        let win_w = 1100.0_f32;
-        let win_h = 620.0_f32;
-        let default_pos = egui::pos2(
-            screen.center().x - win_w * 0.5,
-            screen.center().y - win_h * 0.5);
-        let accent = egui::Color32::from_rgb(255, 80, 80);
-        let thumb_w   = 112.0_f32;
-        let thumb_h   = 64.0_f32;
-        let cell_w    = thumb_w + 6.0;
-        let cell_h    = thumb_h + 22.0;
-        let rows      = 3_usize;
-        egui::Window::new("Choose Hatch Attributes")
-            .id(egui::Id::new("hatch_dialog"))
-            .open(&mut open)
-            .default_size(egui::vec2(win_w, win_h))
-            .default_pos(default_pos)
-            .resizable(false)
-            .collapsible(true)
-            .show(ctx, |ui| {
-                // ============ TOP: 3-row thumbnail strip ============
-                ui.horizontal(|ui| {
-                    ui.heading("Pattern");
-                    ui.add_space(12.0);
-                    ui.checkbox(&mut self.hatch_dialog_solid, "Solid Fill");
-                });
-                ui.add_space(4.0);
-                ui.add_enabled_ui(!self.hatch_dialog_solid, |ui| {
-                    egui::ScrollArea::horizontal()
-                        .id_salt("hatch_thumb_scroll")
-                        .max_width(win_w - 32.0)
-                        .auto_shrink([false, true])
-                        .show(ui, |ui| {
-                            let names: Vec<&str> =
-                                cad_kernel::patterns::PATTERN_NAMES
-                                    .iter()
-                                    .copied()
-                                    .filter(|n| *n != "SOLID")
-                                    .collect();
-                            let n_cols = names.len().div_ceil(rows).max(1);
-                            let total_w =
-                                (n_cols as f32) * cell_w + 4.0;
-                            let total_h = (rows as f32) * cell_h + 4.0;
-                            let (alloc_rect, _) =
-                                ui.allocate_exact_size(
-                                    egui::vec2(total_w, total_h),
-                                    egui::Sense::hover());
-                            let origin = alloc_rect.left_top();
-                            // Column-major fill: ANSI31, ANSI32, ANSI33
-                            // go down COL 0; ANSI37, CROSS, NET down COL 1
-                            // — keeps related patterns vertically grouped.
-                            for (i, name) in names.iter().enumerate() {
-                                let col = i / rows;
-                                let row = i % rows;
-                                let cell_origin = origin
-                                    + egui::vec2(
-                                        col as f32 * cell_w,
-                                        row as f32 * cell_h);
-                                let thumb_rect = egui::Rect::from_min_size(
-                                    cell_origin,
-                                    egui::vec2(thumb_w, thumb_h));
-                                let label_pos = egui::pos2(
-                                    cell_origin.x + thumb_w * 0.5,
-                                    cell_origin.y + thumb_h + 11.0);
-                                let resp = ui.interact(
-                                    thumb_rect,
-                                    egui::Id::new(("hatch_thumb", i)),
-                                    egui::Sense::click());
-                                let selected =
-                                    self.hatch_dialog_name == *name;
-                                let bg = if selected {
-                                    egui::Color32::from_rgb(30, 60, 110)
-                                } else {
-                                    egui::Color32::from_rgb(18, 22, 28)
-                                };
-                                let border = if selected {
-                                    egui::Color32::from_rgb(120, 180, 255)
-                                } else if resp.hovered() {
-                                    egui::Color32::from_rgb(150, 160, 175)
-                                } else {
-                                    egui::Color32::from_rgb(70, 80, 95)
-                                };
-                                let bw = if selected { 2.0 } else { 1.0 };
-                                let p = ui.painter();
-                                p.rect_filled(thumb_rect, 3.0, bg);
-                                p.rect_stroke(thumb_rect, 3.0,
-                                    egui::Stroke::new(bw, border));
-                                let pad = 6.0_f32;
-                                let inner = egui::Rect::from_min_max(
-                                    thumb_rect.left_top()
-                                        + egui::vec2(pad, pad),
-                                    thumb_rect.right_bottom()
-                                        - egui::vec2(pad, pad));
-                                paint_pattern_preview(
-                                    p, inner, name, 1.0, 0.0,
-                                    accent, 3.2, 1.4);
-                                let label_col = if selected {
-                                    egui::Color32::from_rgb(180, 210, 255)
-                                } else {
-                                    egui::Color32::from_rgb(200, 210, 220)
-                                };
-                                p.text(label_pos,
-                                    egui::Align2::CENTER_CENTER,
-                                    *name,
-                                    crate::theme::typ::body(),
-                                    label_col);
-                                if resp.clicked() {
-                                    self.hatch_dialog_name =
-                                        (*name).to_string();
-                                }
-                            }
-                        });
-                });
-                ui.add_space(6.0);
-                ui.separator();
-                ui.add_space(6.0);
-                // ============ BOTTOM: preview LEFT, parameters RIGHT ============
-                ui.horizontal(|ui| {
-                    // ----- Preview -----
-                    ui.vertical(|ui| {
-                        ui.heading("Preview");
-                        let (rect, _resp) = ui.allocate_exact_size(
-                            egui::vec2(260.0, 260.0), egui::Sense::hover());
-                        let p = ui.painter_at(rect);
-                        p.rect_filled(rect, 0.0,
-                            egui::Color32::from_rgb(18, 22, 28));
-                        p.rect_stroke(rect, 0.0,
-                            egui::Stroke::new(1.0,
-                                egui::Color32::from_rgb(70, 80, 95)));
-                        let pad = 18.0_f32;
-                        let bound = egui::Rect::from_min_max(
-                            rect.left_top()  + egui::vec2(pad, pad),
-                            rect.right_bottom() - egui::vec2(pad, pad));
-                        if self.hatch_dialog_solid {
-                            p.rect_filled(bound, 0.0, accent);
-                        } else {
-                            paint_pattern_preview(
-                                &p, bound,
-                                &self.hatch_dialog_name,
-                                self.hatch_dialog_scale.max(0.05),
-                                self.hatch_dialog_angle.to_radians(),
-                                accent, 10.0, 1.0);
-                        }
-                        let c = rect.center();
-                        let mk = egui::Stroke::new(1.0,
-                            egui::Color32::from_rgb(80, 90, 105));
-                        p.line_segment([egui::pos2(c.x - 8.0, c.y),
-                                        egui::pos2(c.x + 8.0, c.y)], mk);
-                        p.line_segment([egui::pos2(c.x, c.y - 8.0),
-                                        egui::pos2(c.x, c.y + 8.0)], mk);
-                    });
-                    ui.separator();
-                    // ----- Hatch Parameters (RIGHT side of bottom row) -----
-                    ui.vertical(|ui| {
-                        ui.heading("Hatch Parameters");
-                        ui.add_space(8.0);
-                        ui.horizontal(|ui| {
-                            ui.label("Scale:");
-                            ui.add_space(4.0);
-                            ui.spacing_mut().slider_width = 160.0;
-                            ui.add(egui::Slider::new(
-                                    &mut self.hatch_dialog_scale, 0.05..=20.0)
-                                .logarithmic(true)
-                                .show_value(false));
-                            ui.add_space(4.0);
-                            ui.add(egui::DragValue::new(
-                                    &mut self.hatch_dialog_scale)
-                                .speed(0.01)
-                                .range(0.05..=100.0)
-                                .min_decimals(3)
-                                .max_decimals(3));
-                        });
-                        ui.add_space(10.0);
-                        ui.horizontal(|ui| {
-                            ui.vertical(|ui| {
-                                ui.label("Angle:");
-                                ui.add_space(80.0);
-                            });
-                            polar_angle_picker(ui,
-                                &mut self.hatch_dialog_angle, 120.0);
-                            ui.add_space(10.0);
-                            ui.vertical(|ui| {
-                                ui.add_space(54.0);
-                                ui.add(egui::DragValue::new(
-                                        &mut self.hatch_dialog_angle)
-                                    .speed(1.0)
-                                    .range(-360.0..=360.0)
-                                    .suffix("°"));
-                            });
-                        });
-                    });
-                });
-                ui.add_space(8.0);
-                ui.separator();
-                ui.horizontal(|ui| {
-                    ui.with_layout(
-                        egui::Layout::right_to_left(egui::Align::Center),
-                        |ui|
-                    {
-                        if ui.button("Cancel")
-                            .on_hover_text("Discard these choices and close the dialog")
-                            .clicked()
-                        {
-                            self.hatch_dialog_open = false;
-                            self.hatch_dialog_edit_mode = false;
-                            self.hatch_dbg("dialog cancelled".to_string());
-                            self.clear_prompt();
-                        }
-                        if ui.button("OK")
-                            .on_hover_text("Save these attributes; pick boundary via Select Objects or Pick Point next")
-                            .clicked() { clicked_dobjects = true; }
-                        ui.separator();
-                        if ui.button("◉ Pick Point")
-                            .on_hover_text("Click inside a closed region — the app finds the smallest containing closed dobject and hatches it")
-                            .clicked() { clicked_pick_point = true; }
-                        if ui.button("☐ Select Objects")
-                            .on_hover_text("Select boundary dobjects (closed polylines / circles / ellipses), Enter to fill")
-                            .clicked() { clicked_dobjects = true; }
-                    });
-                });
-            });
-        // X close button → dismiss (no commit, no follow-up state).
+        crate::dock::HOST.show(ctx, &cfg, &mut state, &mut open, |ui, _cap| {
+            // flush_body → paint our own 16px side padding (§1/§6).
+            egui::Frame::none()
+                .inner_margin(egui::Margin { left: 16.0, right: 16.0, top: 12.0, bottom: 14.0 })
+                .show(ui, |ui| { self.hatch_panel_body(ui); });
+        });
+        self.hatch_dialog_dock_state = state;
+        // Grip → "Close" fully shuts the panel and drops any un-applied boundary
+        // (the ONLY close path — Apply and Esc leave the box open, per owner).
         if !open {
             self.hatch_dialog_open = false;
-            self.hatch_dbg("dialog dismissed via X close".to_string());
+            self.hatch_running = false;
+            self.hatch_dialog_edit_mode = false;
+            self.hatch_select_armed = false;
+            self.hatch_pick_point_armed = false;
+            self.hatch_pick_point_session = None;
+            self.hatch_boundary.clear();
             self.clear_prompt();
-            return;
         }
-        if clicked_dobjects || clicked_pick_point {
-            self.hatch_dialog_open = false;
-            let pattern = if self.hatch_dialog_solid {
-                None
-            } else {
-                Some(self.hatch_dialog_name.clone())
-            };
-            self.pending_hatch_pattern = (
-                pattern.clone(),
-                self.hatch_dialog_scale,
-                self.hatch_dialog_angle,
-            );
-            let style = pattern.as_deref().unwrap_or("SOLID").to_string();
-            self.hatch_dbg(format!(
-                "dialog committed: pattern={}, scale={:.3}, angle={:.2}",
-                style, self.hatch_dialog_scale, self.hatch_dialog_angle));
-            if clicked_dobjects {
-                self.hatch_dbg(format!(
-                    "  Dobject/s button — selection.len() = {}",
-                    self.selection.len()));
-                if self.selection.is_empty() {
-                    self.begin_selection(SelectMode::ForSelect);
-                    self.queued_op = QueuedOp::Hatch;
-                    self.set_prompt(format!(
-                        "hatch ({}): pick CLOSED boundary dobject(s), Enter to fill  [Esc=cancel]",
-                        style));
-                } else {
-                    self.apply_hatch();
+    }
+
+    /// The Hatch panel's body (HATCH_DIALOG §2–§4). Method glyphs, Maintain-
+    /// boundary, style grid, and the parameter section, in the Inspector's
+    /// visual language.
+    fn hatch_panel_body(&mut self, ui: &mut egui::Ui) {
+        use crate::theme::color as tc;
+        let cyan = tc::ACCENT;
+        let grey = tc::TEXT_MUTED;
+        let cw = ui.available_width();
+
+        // ── §2 method row — two glyph-only buttons, name BENEATH, hover-only
+        //    backfill (~18–20), active method = cyan glyph + cyan name ───────
+        let btn_w = cw * 0.5;
+        let (sel_armed, pick_armed) = (self.hatch_select_armed, self.hatch_pick_point_armed);
+        let mut arm: Option<HatchMethod> = None;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            for (m, name) in [(HatchMethod::Select, "Select"),
+                              (HatchMethod::PickPoint, "Pick point")] {
+                let (rect, resp) = ui.allocate_exact_size(
+                    egui::vec2(btn_w, 46.0), egui::Sense::click());
+                let active = match m {
+                    HatchMethod::Select    => sel_armed,
+                    HatchMethod::PickPoint => pick_armed,
+                };
+                let col = if active { cyan } else { grey };
+                let p = ui.painter_at(rect);
+                let gc = egui::pos2(rect.center().x, rect.top() + 15.0);
+                if resp.hovered() {          // §2 background ONLY on hover (~18)
+                    p.rect_filled(egui::Rect::from_center_size(gc, egui::vec2(20.0, 20.0)),
+                        4.0, tc::SURFACE_3);
                 }
-            } else {
+                match m {
+                    HatchMethod::Select    => hatch_select_glyph(&p, gc, col),
+                    HatchMethod::PickPoint => hatch_pick_glyph(&p, gc, col),
+                }
+                p.text(egui::pos2(rect.center().x, rect.top() + 34.0),
+                    egui::Align2::CENTER_CENTER, name, crate::theme::typ::caption(), col);
+                if resp.clicked() { arm = Some(m); }
+            }
+        });
+        if let Some(m) = arm { self.arm_hatch_method(m); }
+
+        ui.add_space(6.0);
+        // ── §2 Maintain boundary — own row, default ON ─────────────────────
+        hatch_checkbox_row(ui, &mut self.hatch_maintain_boundary, "Maintain boundary");
+
+        ui.add_space(12.0);
+        // ── §3 HATCH STYLE ─────────────────────────────────────────────────
+        hatch_section_header(ui, "HATCH STYLE");
+        ui.add_space(6.0);
+        self.hatch_style_grid(ui);
+
+        ui.add_space(12.0);
+        // ── §4 PARAMETER ──────────────────────────────────────────────────
+        hatch_section_header(ui, "PARAMETER");
+        ui.add_space(8.0);
+        self.hatch_parameter_section(ui);
+
+        // ── §5 Apply — the clear COMMIT action (also Enter). Greyed when no
+        //    boundary is designated yet.
+        ui.add_space(14.0);
+        let has_boundary = !self.hatch_boundary.is_empty();
+        let (rect, resp) = ui.allocate_exact_size(
+            egui::vec2(ui.available_width(), 30.0), egui::Sense::click());
+        let p = ui.painter_at(rect);
+        let (fill, txt) = if has_boundary {
+            let f = if resp.hovered() { tc::ACCENT }
+                    else { tc::ACCENT.gamma_multiply(0.88) };
+            (f, tc::ON_ACCENT)
+        } else {
+            (tc::SURFACE_2, tc::TEXT_DISABLED)
+        };
+        p.rect_filled(rect, 6.0, fill);
+        let label = if has_boundary {
+            format!("Apply  ({} boundary)", self.hatch_boundary.len())
+        } else { "Apply".to_string() };
+        p.text(rect.center(), egui::Align2::CENTER_CENTER, label,
+            crate::theme::typ::body_strong(), txt);
+        if has_boundary && resp.clicked() { self.commit_hatch(); }
+        if has_boundary && resp.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        ui.add_space(2.0);
+        ui.label(egui::RichText::new("Enter = Apply · Esc = cancel")
+            .font(crate::theme::typ::hint()).color(tc::TEXT_MUTED));
+    }
+
+    /// The Hatch panel's live command-bar prompt (COMMAND_BAR live-prompt rule):
+    /// `hatch: <step>  [Select / Pick / Undo / Apply]`. The leading `hatch` token
+    /// gives the chip its glyph + name; the bracket keywords render as clickable
+    /// chips (routed back through `run_command`), and the armed method shows in
+    /// accent via `active_method`.
+    fn hatch_prompt(&self) -> String {
+        let n = self.hatch_boundary.len();
+        let step = if self.hatch_select_armed {
+            if n == 0 { "select boundary dobject(s)".to_string() }
+            else { format!("{} boundary dobject(s)", n) }
+        } else if self.hatch_pick_point_armed {
+            if n == 0 { "click inside a boundary region".to_string() }
+            else { format!("{} region(s)", n) }
+        } else if n == 0 {
+            "pick a boundary".to_string()
+        } else {
+            format!("{} boundary object(s)", n)
+        };
+        format!("hatch: {}  [Select / Pick / Undo / Apply]", step)
+    }
+
+    /// Arm a boundary INPUT method from the dialog (owner design). While armed,
+    /// canvas clicks feed the hatch's OWN `hatch_boundary` — Select TOGGLES the
+    /// clicked object, Pick point ADDS the region under the cursor — instead of
+    /// doing normal selection. Only one method is armed at a time; nothing
+    /// commits until **Apply / Enter**.
+    fn arm_hatch_method(&mut self, m: HatchMethod) {
+        self.hatch_method = m;
+        self.hatch_running = true;   // re-engage the command (drives the live prompt)
+        match m {
+            HatchMethod::Select => {
+                self.hatch_select_armed = true;
+                self.hatch_pick_point_armed = false;
+            }
+            HatchMethod::PickPoint => {
                 self.hatch_pick_point_armed = true;
-                // Remember the pattern for the whole pick-point session
-                // so successive clicks all use it (apply_hatch consumes
-                // pending_hatch_pattern; we re-fill it after each click).
-                self.hatch_pick_point_session = Some((
-                    pattern.clone(),
-                    self.hatch_dialog_scale,
-                    self.hatch_dialog_angle,
-                ));
-                self.hatch_dbg(
-                    "  Pick Point button — armed canvas click (persistent until Enter)".to_string());
-                self.set_prompt(format!(
-                    "hatch ({}): click inside closed region(s); Enter to finish  [Esc=cancel]",
-                    style));
+                self.hatch_select_armed = false;
+            }
+        }
+        let p = self.hatch_prompt();
+        self.set_prompt(p);
+    }
+
+    /// Add dobject indices to the hatch boundary (dedup) — Pick-point DESIGNATE.
+    fn hatch_add_to_boundary(&mut self, idxs: impl IntoIterator<Item = usize>) {
+        for i in idxs {
+            if i < self.doc.dobjects.len() && !self.hatch_boundary.contains(&i) {
+                self.hatch_boundary.push(i);
             }
         }
     }
 
-    /// Hatch Pattern Library — a SEPARATE floating window that opens
-    /// alongside the attributes dialog. Holds just the thumbnail grid:
-    /// 3 columns wide, scrollable vertically, room for a 3 × 9 layout
-    /// (27 patterns) and beyond. Clicking a thumbnail sets
-    /// `hatch_dialog_name` so the attributes dialog's preview reflects
-    /// the choice instantly.
-    ///
-    /// Kept separate from the attributes dialog because nested egui
-    /// layouts (ScrollArea inside vertical inside horizontal) had
-    /// recurring sizing-pass bugs that hid rows beyond the first one.
-    /// A standalone window owns its own root layout pass and renders
-    /// every thumbnail deterministically.
-    fn render_hatch_pattern_library(&mut self, ctx: &egui::Context) {
-        if !self.hatch_dialog_open { return; }
-        let accent = egui::Color32::from_rgb(255, 80, 80);
-        let thumb_w   = 112.0_f32;
-        let thumb_h   = 64.0_f32;
-        let cell_w    = thumb_w + 6.0;
-        let cell_h    = thumb_h + 22.0;
-        let cols      = 3_usize;
-        let win_w     = (cell_w * cols as f32) + 24.0;          // 360
-        let win_h     = 600.0_f32;                              // ~6 rows visible
-        // Position the library to the LEFT of the centred attributes
-        // dialog. The attributes dialog is 440 wide, anchored centre;
-        // its left edge is at (screen_w - 440)/2. Place the library
-        // immediately left of that with a small gap.
-        let screen = ctx.screen_rect();
-        let attr_left = (screen.width() - 440.0) * 0.5 + screen.left();
-        let lib_pos = egui::pos2(attr_left - win_w - 12.0, screen.top() + 80.0);
-        let mut open = true;
-        egui::Window::new("Hatch Pattern Library")
-            .id(egui::Id::new("hatch_pattern_library"))
-            .open(&mut open)
-            .default_size(egui::vec2(win_w, win_h))
-            .resizable(false)
-            .collapsible(true)
-            // Float freely — user can drag anywhere. `default_pos` only
-            // applies the FIRST time the window appears; after that
-            // egui remembers the user's chosen position.
-            .default_pos(lib_pos)
-            .show(ctx, |ui| {
-                ui.label(egui::RichText::new(
-                    "Click a thumbnail to choose the pattern")
-                    .small()
-                    .weak());
-                ui.add_space(4.0);
-                egui::ScrollArea::vertical()
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        // Manual grid: compute the absolute screen
-                        // position for every cell using `ui.cursor()`
-                        // + advance manually. This bypasses egui's
-                        // wrap/grid sizing entirely.
-                        let names: Vec<&str> = cad_kernel::patterns::PATTERN_NAMES
-                            .iter()
-                            .copied()
-                            .filter(|n| *n != "SOLID")
-                            .collect();
-                        let n_rows = (names.len() + cols - 1) / cols;
-                        let total_h = (n_rows as f32) * cell_h + 4.0;
-                        let (alloc_rect, _) = ui.allocate_exact_size(
-                            egui::vec2(cell_w * cols as f32, total_h),
-                            egui::Sense::hover());
-                        let origin = alloc_rect.left_top();
-                        for (i, name) in names.iter().enumerate() {
-                            let col = i % cols;
-                            let row = i / cols;
-                            let cell_origin = origin
-                                + egui::vec2(col as f32 * cell_w,
-                                             row as f32 * cell_h);
-                            let thumb_rect = egui::Rect::from_min_size(
-                                cell_origin, egui::vec2(thumb_w, thumb_h));
-                            let label_pos = egui::pos2(
-                                cell_origin.x + thumb_w * 0.5,
-                                cell_origin.y + thumb_h + 11.0);
-                            let resp = ui.interact(
-                                thumb_rect,
-                                egui::Id::new(("hatch_thumb", i)),
-                                egui::Sense::click());
-                            let selected = self.hatch_dialog_name == *name;
-                            let bg = if selected {
-                                egui::Color32::from_rgb(30, 60, 110)
-                            } else {
-                                egui::Color32::from_rgb(18, 22, 28)
-                            };
-                            let border = if selected {
-                                egui::Color32::from_rgb(120, 180, 255)
-                            } else if resp.hovered() {
-                                egui::Color32::from_rgb(150, 160, 175)
-                            } else {
-                                egui::Color32::from_rgb(70, 80, 95)
-                            };
-                            let bw = if selected { 2.0 } else { 1.0 };
-                            let p = ui.painter();
-                            p.rect_filled(thumb_rect, 3.0, bg);
-                            p.rect_stroke(thumb_rect, 3.0,
-                                egui::Stroke::new(bw, border));
-                            let pad = 6.0_f32;
-                            let inner = egui::Rect::from_min_max(
-                                thumb_rect.left_top()
-                                    + egui::vec2(pad, pad),
-                                thumb_rect.right_bottom()
-                                    - egui::vec2(pad, pad));
-                            paint_pattern_preview(
-                                p, inner, name, 1.0, 0.0,
-                                accent, 3.2, 1.4);
-                            let label_col = if selected {
-                                egui::Color32::from_rgb(180, 210, 255)
-                            } else {
-                                egui::Color32::from_rgb(200, 210, 220)
-                            };
-                            p.text(label_pos,
-                                egui::Align2::CENTER_CENTER,
-                                *name,
-                                crate::theme::typ::body(),
-                                label_col);
-                            if resp.clicked() {
-                                self.hatch_dialog_name = (*name).to_string();
+    /// Toggle one dobject in the hatch boundary — Select-method click (add if
+    /// absent, remove if present; no Shift needed to accumulate).
+    fn hatch_toggle_boundary(&mut self, i: usize) {
+        if let Some(pos) = self.hatch_boundary.iter().position(|&x| x == i) {
+            self.hatch_boundary.remove(pos);
+        } else if i < self.doc.dobjects.len() {
+            self.hatch_boundary.push(i);
+        }
+    }
+
+    /// Commit the previewed hatch — build one hatch from `hatch_boundary` with the
+    /// panel's live params, then finish (close the panel, disarm, clear boundary).
+    /// Called by the Apply button and by Enter. Preserves the user's general
+    /// `self.selection` (the hatch boundary is separate).
+    fn commit_hatch(&mut self) {
+        if self.hatch_boundary.is_empty() {
+            self.set_prompt(
+                "hatch: no boundary yet — pick Select/Pick point and click, or select then run hatch  [Esc=cancel]".to_string());
+            return;
+        }
+        self.pending_hatch_pattern = self.current_hatch_pattern();
+        // apply_hatch reads self.selection — feed it the hatch boundary, then
+        // restore whatever the user had selected for other work.
+        let saved = std::mem::replace(&mut self.selection, self.hatch_boundary.clone());
+        self.apply_hatch();
+        self.selection = saved;
+        // Owner: the panel STAYS OPEN after Apply. Just clear the committed
+        // boundary (the preview stops) and keep the current method armed so the
+        // user can designate the next boundary. Close is only via the grip.
+        self.hatch_boundary.clear();
+        let p = self.hatch_prompt();
+        self.set_prompt(p);
+    }
+
+    /// Exit the hatch DESIGNATION (Esc) — drop the un-applied boundary + disarm
+    /// the methods, but LEAVE the panel open (owner: Esc exits the command, only
+    /// the grip → Close shuts the box). Leaves the general selection alone.
+    fn cancel_hatch_panel(&mut self) {
+        self.hatch_select_armed = false;
+        self.hatch_pick_point_armed = false;
+        self.hatch_pick_point_session = None;
+        self.hatch_boundary.clear();
+    }
+
+    /// §3 HATCH STYLE grid — every `.pat` pattern (plus SOLID) as RECTANGULAR
+    /// swatches, 4 columns, 3 rows visible with a right-edge scrollbar. Selected
+    /// = 2px cyan border; names beneath at Inspector text size.
+    fn hatch_style_grid(&mut self, ui: &mut egui::Ui) {
+        use crate::theme::color as tc;
+        let names: Vec<&str> = cad_kernel::patterns::PATTERN_NAMES.iter().copied().collect();
+        let cols = 4usize;
+        let col_gap = 6.0f32;
+        let name_h = 14.0f32;
+        let sw_h = 36.0f32;                 // §3 rectangular (~48×36)
+        let cell_h = sw_h + name_h + 6.0;   // swatch + name + gap
+        egui::ScrollArea::vertical()
+            .id_salt("hatch_style_grid")
+            .max_height(cell_h * 3.0)       // §3 max 3 rows visible
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                // §3 fix: reserve a right gutter so the (floating) scrollbar
+                // never overlaps the last swatch column — the grid ends first.
+                let avail = (ui.available_width() - 12.0).max(8.0);
+                let sw_w = ((avail - col_gap * (cols as f32 - 1.0)) / cols as f32).max(8.0);
+                let rows = names.len().div_ceil(cols);
+                let (alloc, _) = ui.allocate_exact_size(
+                    egui::vec2(avail, rows as f32 * cell_h), egui::Sense::hover());
+                let origin = alloc.left_top();
+                for (i, name) in names.iter().enumerate() {
+                    let col = i % cols; let row = i / cols;
+                    let cell = origin + egui::vec2(
+                        col as f32 * (sw_w + col_gap), row as f32 * cell_h);
+                    let sw_rect = egui::Rect::from_min_size(cell, egui::vec2(sw_w, sw_h));
+                    let resp = ui.interact(sw_rect,
+                        egui::Id::new(("hatch_sw", i)), egui::Sense::click());
+                    let is_solid = *name == "SOLID";
+                    let selected = if is_solid { self.hatch_dialog_solid }
+                        else { !self.hatch_dialog_solid && self.hatch_dialog_name == *name };
+                    let p = ui.painter();
+                    p.rect_filled(sw_rect, 2.0, tc::SURFACE_0);
+                    let inner = sw_rect.shrink(5.0);
+                    if is_solid {
+                        p.rect_filled(inner, 0.0, tc::TEXT_SECONDARY);
+                    } else {
+                        // §3 fix: normalize each swatch to ~the same repeat count
+                        // (a thumbnail of the pattern, not its drawing-scale
+                        // density) so the grid reads as one uniform family.
+                        paint_pattern_preview(p, inner, name, 1.0, 0.0,
+                            tc::TEXT_SECONDARY, hatch_swatch_ppu(name, inner), 1.2);
+                    }
+                    let (bw, bc) = if selected { (2.0, tc::ACCENT) } else { (1.0, tc::BORDER) };
+                    p.rect_stroke(sw_rect, 2.0, egui::Stroke::new(bw, bc));
+                    let name_col = if selected { tc::ACCENT } else { tc::TEXT_MUTED };
+                    p.text(egui::pos2(sw_rect.center().x, sw_rect.bottom() + name_h * 0.5 + 1.0),
+                        egui::Align2::CENTER_CENTER, *name,
+                        crate::theme::typ::caption(), name_col);
+                    if resp.clicked() {
+                        if is_solid { self.hatch_dialog_solid = true; }
+                        else { self.hatch_dialog_solid = false;
+                               self.hatch_dialog_name = (*name).to_string(); }
+                    }
+                }
+            });
+    }
+
+    /// §4 PARAMETER — 2 columns. Col 1: cyan angle DIAL. Col 2 (8px gaps):
+    /// Scale value box, then a Layer bar and a Color bar (no labels, category-
+    /// style dropdown arrow). Layer + Color are editable here.
+    fn hatch_parameter_section(&mut self, ui: &mut egui::Ui) {
+        use crate::theme::color as tc;
+        let active = self.doc.layers.active;
+        let lname = self.doc.layers.get(active)
+            .map(|l| l.name.clone()).unwrap_or_else(|| "0".into());
+        let lcolor = self.resolve_color32(Color::ByLayer, active);
+        let ccolor = self.resolve_color32(self.doc.current_color, active);
+        let clabel = match self.doc.current_color {
+            Color::ByLayer => "By Layer".to_string(),
+            Color::ByBlock => "By Block".to_string(),
+            Color::Aci(i)  => format!("ACI {}", i),
+            c @ Color::TrueColorRef(_) => { let cc = self.resolve_color32(c, active);
+                format!("#{:02X}{:02X}{:02X}", cc.r(), cc.g(), cc.b()) }
+        };
+        let layer_list: Vec<(u32, String)> = self.doc.layers.layers.iter().enumerate()
+            .map(|(i, l)| (i as u32, l.name.clone())).collect();
+        let mut set_active: Option<u32> = None;
+        let mut open_color = false;
+        ui.horizontal_top(|ui| {
+            // col 1 — angle dial
+            hatch_angle_dial(ui, &mut self.hatch_dialog_angle, 96.0);
+            ui.add_space(8.0);
+            // col 2 — scale / layer / color, 8px vertical gaps (§4)
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 8.0;
+                ui.label(egui::RichText::new("Scale")
+                    .font(crate::theme::typ::caption()).color(tc::TEXT_MUTED));
+                ui.add(egui::DragValue::new(&mut self.hatch_dialog_scale)
+                    .speed(0.01).range(0.05..=100.0).max_decimals(2));
+                // Layer bar (no label) — click → layer popup.
+                let lr = hatch_spec_bar(ui, lcolor, &lname);
+                let lid = egui::Id::new("hatch_layer_popup");
+                if lr.clicked() { ui.memory_mut(|m| m.toggle_popup(lid)); }
+                egui::popup_below_widget(ui, lid, &lr,
+                    egui::PopupCloseBehavior::CloseOnClick, |ui| {
+                        ui.set_min_width(150.0);
+                        for (lid, nm) in &layer_list {
+                            if ui.selectable_label(*lid == active, nm).clicked() {
+                                set_active = Some(*lid);
                             }
                         }
                     });
+                // Color bar (no label) — click → ACI wheel on current color.
+                let crr = hatch_spec_bar(ui, ccolor, &clabel);
+                if crr.clicked() { open_color = true; }
             });
-        if !open {
-            // Closing the library also closes the attributes dialog
-            // — they're a pair.
-            self.hatch_dialog_open  = false;
-            self.hatch_dialog_edit_mode = false;
-            self.clear_prompt();
-        }
+        });
+        if let Some(id) = set_active { self.doc.layers.active = id; }
+        if open_color { self.aci_pick_request = Some(AciPickRequest::CurrentColor); }
     }
 
     /// Post-apply confirmation panel. Opens after every successful
@@ -9028,7 +10299,9 @@ impl CadApp {
             .default_size(egui::vec2(380.0, 220.0))
             .resizable(true)
             .collapsible(true);
-        win.show(ctx, |ui| {
+        // §10: anchor to the launching menu row (first open) + raise to front.
+        let win = self.apply_dock_pos("Session Recorder", ctx, win);
+        let resp = win.show(ctx, |ui| {
             let is_recording = self.dbg.recording;
             ui.horizontal(|ui| {
                 let start_btn = egui::Button::new(
@@ -9156,6 +10429,7 @@ impl CadApp {
                     .suffix(" events"));
             });
         });
+        self.raise_after_show("Session Recorder", ctx, &resp);
         self.dbg_window_open = open;
     }
 
@@ -9803,6 +11077,7 @@ impl CadApp {
                     self.aci_pick_request = Some(AciPickRequest::Layer(id));
                 }
             });
+        self.raise_after_show("Layers", ctx, &resp);
         self.process_dock_after_show("Layers", ctx, resp);
         self.layers_window_open = open;
     }
@@ -9853,6 +11128,7 @@ impl CadApp {
                 WallColorSlot::Face => "ACI color — wall faces".to_string(),
             },
             AciPickRequest::BlockForm => "ACI color — block instance".to_string(),
+            AciPickRequest::CurrentColor => "ACI color — current (new dobjects)".to_string(),
         };
 
         let mut open = true;
@@ -10000,6 +11276,10 @@ impl CadApp {
                         d.color_aci = Some(aci);
                     }
                 }
+                AciPickRequest::CurrentColor => {
+                    // §11 — set the current color for NEW dobjects (sticky).
+                    self.doc.current_color = Color::Aci(aci);
+                }
             }
             self.aci_pick_request = None;
         }
@@ -10127,6 +11407,7 @@ impl CadApp {
                     }
                 }
             });
+        self.raise_after_show("Pens", ctx, &resp);
         self.process_dock_after_show("Pens", ctx, resp);
         self.pens_window_open = open;
     }
@@ -10169,7 +11450,12 @@ impl CadApp {
             // — it's a centered full-width capsule below it, painted in
             // `inspector_body`. So the shared header carries no badge here.
             id: "inspector", title: "Inspector", badge: None,
+            // §7: dockable RIGHT (default) or LEFT — the header is the drag handle.
             dock_region: crate::dock::DockRegion::Right,
+            alt_region: Some(crate::dock::DockRegion::Left),
+            // §Header band: rail-style header (#34414B, no hairline, category-font
+            // title, grip→right-click→Close, no ×).
+            rail_header: true,
             size: 264.0, min: 264.0, max: 520.0,
             // flush_body: the Inspector paints its own padding (panel-edge 16,
             // panel-header→content 24) per INSPECTOR_DESIGN §2.
@@ -10182,6 +11468,20 @@ impl CadApp {
         let rect = crate::dock::HOST.show(ctx, &cfg, &mut state, &mut open, |ui, cap| {
             self.inspector_body(ui, cap, pill.as_deref());
         });
+        // §Header band: when docked, the panel casts the rail's edge-facing drop
+        // shadow onto the canvas — the CANVAS-FACING vertical edge (LEFT when
+        // docked right, RIGHT when docked left) + bottom. Painted on a Middle
+        // layer so it falls onto the canvas (the panel painter would clip it).
+        if let crate::dock::DockState::Docked(region) = state {
+            if rect.is_finite() {
+                let shadow_p = ctx.layer_painter(egui::LayerId::new(
+                    egui::Order::Middle, egui::Id::new("inspector_edge_shadow")));
+                let on_left = region == crate::dock::DockRegion::Right;  // canvas is left
+                paint_panel_shadow(&shadow_p, rect, 6, on_left);
+            }
+        }
+        self.raise_dock_after_show("Inspector", "inspector",
+            matches!(state, crate::dock::DockState::Floating(_)), ctx);
         self.inspector_dock_state = state;
         self.info_window_open = open;
         if capturing && rect.is_finite() {
@@ -10304,14 +11604,21 @@ impl CadApp {
     ///
     /// It **applies the command-level preferred method** (`command_method`, set
     /// via a ▼ flyout): if this command has a remembered method, run it
-    /// (`rail_flyout_dispatch`); otherwise the base/default form (`dispatch_base`).
+    /// (`dispatch_method`); otherwise the base/default form (`dispatch_base`).
     /// So the remembered method is honored consistently from every surface —
     /// menu, rail, palette, shortcut. (The command line is exempt; it stays
     /// base/explicit until the deferred command-methods track.)
     fn execute(&mut self, id: &str) {
+        // A command invoked from a UI affordance (rail icon, command palette) is
+        // an explicit "start this command" gesture — cancel any in-progress
+        // drawing tool FIRST, so e.g. clicking the Arc glyph while PLINE is
+        // active starts the ARC command instead of being read as PLINE's arc
+        // sub-mode. (Typed input still goes straight to run_command, where a tool
+        // may legitimately interpret it as a sub-command.) See KERNEL_EDITS.md #010.
+        self.supersede_active_command();
         if let Some(dispatch) = self.command_registry.get(id).map(|c| c.dispatch) {
             if let Some(key) = self.command_method.get(dispatch).cloned() {
-                self.rail_flyout_dispatch(dispatch, &key);
+                self.dispatch_method(dispatch, &key);
             } else {
                 self.dispatch_base(dispatch);
             }
@@ -10360,17 +11667,56 @@ impl CadApp {
         let cmd_ctx = self.build_ctx();
         let q = self.palette_query.to_lowercase();
 
-        // Filtered, visible commands in canonical order (owned — the registry
-        // borrow drops before we execute).
-        struct Hit { id: String, title: String, icon: crate::command::IconId, enabled: bool }
+        // Build the result rows (owned — the registry borrow drops before we
+        // execute). A method-bearing command (arc/circle/fillet) contributes a
+        // BASE entry (method-aware glyph → runs the remembered method) plus an
+        // inline "methods" GROUP of variant rows (each its own construction glyph
+        // → runs AND sets that method). ONE source (`rail_flyout_items`) + method
+        // memory (`command_method`), same as rail + menu. §1 label = `Name (CODE)`.
+        // Per-row fuzzy so typing `2P` filters straight to that method (§3).
+        enum HitGlyph { Base(crate::command::IconId), Method { cmd: String, key: String } }
+        #[derive(Clone)]
+        enum HitRun { Execute(String), Method { cmd: String, key: String } }
+        struct Hit { name: String, code: String, enabled: bool, glyph: HitGlyph,
+                     run: HitRun, variant: bool, current: bool }
         let mut hits: Vec<Hit> = Vec::new();
         for id in &self.command_registry.order {
             if let Some(info) = self.command_registry.commands.get(id) {
                 if !(info.visible)(&cmd_ctx) { continue; }              // 6b: hidden
-                let hay = format!("{} {}", info.title, info.keywords.join(" ")).to_lowercase();
-                if palette_fuzzy(&q, &hay) {
-                    hits.push(Hit { id: id.clone(), title: info.title.clone(),
-                                    icon: info.icon, enabled: (info.enabled)(&cmd_ctx) });
+                let ena = (info.enabled)(&cmd_ctx);
+                let dispatch = info.dispatch;
+                let methods  = rail_flyout_items(dispatch);
+                if methods.is_empty() {
+                    // Non-method command — a plain row (no code).
+                    let hay = format!("{} {}", info.title, info.keywords.join(" ")).to_lowercase();
+                    if !palette_fuzzy(&q, &hay) { continue; }
+                    hits.push(Hit { name: info.title.clone(), code: String::new(),
+                        enabled: ena, glyph: HitGlyph::Base(info.icon),
+                        run: HitRun::Execute(id.clone()), variant: false, current: false });
+                } else {
+                    let cur_key   = self.current_method_key(dispatch);
+                    let cur_short = self.current_method_short(dispatch);
+                    // Base entry — method-aware glyph; `(CODE)` names the current
+                    // method (cyan, §3). Matches on command title + keywords.
+                    let base_hay = format!("{} {}", info.title, info.keywords.join(" ")).to_lowercase();
+                    if palette_fuzzy(&q, &base_hay) {
+                        hits.push(Hit { name: info.title.clone(), code: cur_short.clone(),
+                            enabled: ena,
+                            glyph: HitGlyph::Method { cmd: dispatch.to_string(), key: cur_key.clone() },
+                            run: HitRun::Execute(id.clone()), variant: false, current: false });
+                    }
+                    // Methods group — method-only rows (`3-Point (3P)`, §3). Each
+                    // matches on the command word + its own name/code, so `2P`
+                    // filters to the 2-Point variant. Current row = cyan (§5).
+                    for (m_short, m_full, key) in &methods {
+                        let var_hay = format!("{} {} {}", info.title, m_full, m_short).to_lowercase();
+                        if !palette_fuzzy(&q, &var_hay) { continue; }
+                        hits.push(Hit { name: m_full.clone(), code: m_short.clone(),
+                            enabled: ena,
+                            glyph: HitGlyph::Method { cmd: dispatch.to_string(), key: key.clone() },
+                            run: HitRun::Method { cmd: dispatch.to_string(), key: key.clone() },
+                            variant: true, current: key == &cur_key });
+                    }
                 }
             }
         }
@@ -10386,99 +11732,209 @@ impl CadApp {
         });
         if down && !hits.is_empty() { self.palette_sel = (self.palette_sel + 1).min(hits.len() - 1); }
         if up { self.palette_sel = self.palette_sel.saturating_sub(1); }
-        if esc { self.palette_open = false; }
 
         let sel = self.palette_sel;
         let mut click: Option<usize> = None;
+        let mut close_x = false;
         let mut open = self.palette_open;
+
+        // ---- Layout columns + HUG width (§3.1/§7). The width follows the longest
+        // RESULT line (measured), NOT the search text — clamped so it never gets
+        // too narrow or too wide. No arbitrary fixed width.
+        const PAD: f32 = 12.0;
+        const ICON: f32 = 20.0;
+        const ICON_GAP: f32 = 14.0;   // icon → name (§3.1)
+        const CODE_GAP: f32 = 6.0;    // name → (CODE)
+        const ROW_H: f32 = 26.0;      // row / hover band; icon box = ROW_H − 6
+        const PAL_MIN_W: f32 = 300.0;
+        const PAL_MAX_W: f32 = 560.0;
+        let font_name = crate::theme::typ::body();
+        let font_code = crate::theme::typ::data_code();
+        let mut longest = 0.0_f32;
+        for h in &hits {
+            let name_w = ctx.fonts(|f| f.layout_no_wrap(h.name.clone(),
+                font_name.clone(), egui::Color32::WHITE).size().x);
+            let code_w = if h.code.is_empty() { 0.0 } else {
+                CODE_GAP + ctx.fonts(|f| f.layout_no_wrap(format!("({})", h.code),
+                    font_code.clone(), egui::Color32::WHITE).size().x)
+            };
+            let indent = if h.variant { ICON + ICON_GAP } else { 0.0 };
+            longest = longest.max(indent + name_w + code_w);
+        }
+        let hug_w = (PAD + ICON + ICON_GAP + longest + PAD).clamp(PAL_MIN_W, PAL_MAX_W);
+
+        // Dragging the Floating band moves the window (§3.1): we own the position
+        // (`palette_pos`) and feed it via `current_pos`; the band's drag_delta
+        // nudges it. `None` until first drag → opens at the default spot.
+        let start_pos = self.palette_pos.unwrap_or(egui::pos2(80.0, 70.0));
+        let mut drag_delta = egui::Vec2::ZERO;
+
+        // Body: surface-1, 1px rounded border. NO egui title bar — it paints the
+        // shared HEADER_STANDARD band itself. Top/side margins 0 so the band is
+        // flush; a 6px BOTTOM inset stops the last result row AT the hairline
+        // (no droop past the rounded border, §3.1).
+        let frame = egui::Frame::none()
+            .fill(crate::theme::color::SURFACE_1)
+            .stroke(egui::Stroke::new(1.0, crate::theme::color::BORDER))
+            .rounding(egui::Rounding::same(crate::theme::radius::SM))
+            .inner_margin(egui::Margin { left: 0.0, right: 0.0, top: 0.0, bottom: 6.0 });
         egui::Window::new("Command palette")
             .open(&mut open)
+            .title_bar(false)
             .collapsible(false)
             .resizable(false)
-            .default_width(440.0)
-            .default_pos(egui::pos2(80.0, 70.0))
+            .default_width(hug_w)
+            .current_pos(start_pos)
+            .frame(frame)
             .show(ctx, |ui| {
-                let te = ui.add(egui::TextEdit::singleline(&mut self.palette_query)
-                    .hint_text("Search commands — title + keywords")
-                    .desired_width(f32::INFINITY));
-                if self.palette_focus { te.request_focus(); self.palette_focus = false; }
-                if te.changed() { self.palette_sel = 0; }
-                ui.separator();
-                if hits.is_empty() { ui.weak("No matching commands."); }
-                egui::ScrollArea::vertical().max_height(360.0).auto_shrink([false, true])
+                // ---- shared Floating header band (HEADER_STANDARD) — drag handle ----
+                let hb = crate::dock::header_band(ui, "Command palette", None, true);
+                if hb.close_clicked { close_x = true; }
+                if hb.band.dragged() { drag_delta = hb.band.drag_delta(); }
+
+                // ---- sticky search block: full-round pill + 1px divider ----
+                egui::Frame::none()
+                    .inner_margin(egui::Margin { left: 12.0, right: 12.0, top: 8.0, bottom: 8.0 })
                     .show(ui, |ui| {
-                        for (i, h) in hits.iter().enumerate() {
-                            ui.horizontal(|ui| {
-                                // small icon glyph (via IconId)
-                                let (r, _) = ui.allocate_exact_size(
-                                    egui::vec2(18.0, 18.0), egui::Sense::hover());
-                                let ink = if h.enabled { PP_TEXT }
-                                          else { crate::theme::color::TEXT_DISABLED };
-                                let p = ui.painter_at(r);
-                                let gc = r.center();
-                                let pen = egui::Stroke::new(1.4, ink);
-                                let dot = |q| { p.circle_filled(q, 1.3, ink); };
-                                match h.icon {
-                                    crate::command::IconId::DrawGlyph(s) =>
-                                        draw_draw_glyph(&p, gc, s, pen, dot, ink),
-                                    crate::command::IconId::ModifyGlyph(k) =>
-                                        draw_cmd_glyph(&p, gc, k, pen, dot, ink),
-                                }
-                                let resp = ui.add_enabled(h.enabled,
-                                    egui::SelectableLabel::new(i == sel, h.title.as_str()));
-                                if resp.clicked() { click = Some(i); }
+                        egui::Frame::none()
+                            .fill(crate::theme::color::SURFACE_0)
+                            .rounding(egui::Rounding::same(12.0))   // full-round: r = h/2
+                            .stroke(egui::Stroke::new(1.0, crate::theme::color::BORDER))
+                            .inner_margin(egui::Margin::symmetric(12.0, 3.0))
+                            .show(ui, |ui| {
+                                let te = ui.add(egui::TextEdit::singleline(&mut self.palette_query)
+                                    .frame(false)
+                                    .desired_width(f32::INFINITY)
+                                    .font(crate::theme::typ::body())
+                                    .hint_text(egui::RichText::new("Search commands")
+                                        .color(crate::theme::color::TEXT_MUTED)));
+                                if self.palette_focus { te.request_focus(); self.palette_focus = false; }
+                                if te.changed() { self.palette_sel = 0; }
                             });
+                    });
+                // divider pinned beneath the search (list scrolls under it)
+                let dv = ui.available_rect_before_wrap();
+                ui.painter().hline(dv.x_range(), dv.top(),
+                    egui::Stroke::new(1.0, crate::theme::color::BORDER));
+
+                if hits.is_empty() {
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| { ui.add_space(12.0);
+                        ui.weak("No matching commands."); });
+                }
+                // ---- result list (full-width rows; hand-painted) ----
+                egui::ScrollArea::vertical().max_height(380.0).auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        // Layout columns (§3/§3.1/§4) — consts defined at fn scope:
+                        // left pad, aligned icon column, icon→name gap 14; variants
+                        // indent so the method glyph sits under the base command's
+                        // NAME (indent A); row band 26, icon box = 26−6.
+                        for (i, h) in hits.iter().enumerate() {
+                            let (rect, resp) = ui.allocate_exact_size(
+                                egui::vec2(ui.available_width(), ROW_H), egui::Sense::click());
+                            let p = ui.painter_at(rect);
+                            let is_cursor = i == sel;
+                            // Row bg: hover OR keyboard cursor → surface-2 (like rails).
+                            if resp.hovered() || is_cursor {
+                                p.rect_filled(rect, 0.0, crate::theme::color::SURFACE_2);
+                            }
+                            // Keyboard cursor also gets a 2px cyan left bar (§3.1) —
+                            // independent of the current-method cyan text.
+                            if is_cursor {
+                                p.rect_filled(egui::Rect::from_min_size(
+                                    rect.left_top(), egui::vec2(2.0, rect.height())), 0.0, PP_ACCENT);
+                            }
+                            // Uniform glyph — one thin stroke + muted tone for EVERY
+                            // row, method or not, in the aligned icon column (§4).
+                            let g_ink = if h.enabled { crate::theme::color::TEXT_MUTED }
+                                        else { crate::theme::color::TEXT_DISABLED };
+                            let g_pen = egui::Stroke::new(1.0, g_ink);
+                            // Base name column; variants indent by one icon+gap so
+                            // the method glyph aligns under the base command's name.
+                            let base_name_x = rect.left() + PAD + ICON + ICON_GAP;
+                            let (glyph_cx, name_x) = if h.variant {
+                                (base_name_x + ICON / 2.0, base_name_x + ICON + ICON_GAP)
+                            } else {
+                                (rect.left() + PAD + ICON / 2.0, base_name_x)
+                            };
+                            let gc = egui::pos2(glyph_cx, rect.center().y);
+                            // Uniform icon box = row band − 6 (§4/§7). Each glyph
+                            // fn normalises its own natural box to this, so all
+                            // icons are one physical size regardless of source fn.
+                            let icon_box = ROW_H - 6.0;
+                            match &h.glyph {
+                                HitGlyph::Base(icon) => {
+                                    let dot = |qq| { p.circle_filled(qq, 1.1, g_ink); };
+                                    match *icon {
+                                        crate::command::IconId::DrawGlyph(s) =>
+                                            draw_draw_glyph(&p, gc, s, g_pen, dot, g_ink,
+                                                icon_box / GLYPH_BOX_DRAW),
+                                        crate::command::IconId::ModifyGlyph(k) =>
+                                            draw_cmd_glyph(&p, gc, k, g_pen, dot, g_ink, g_ink,
+                                                icon_box / GLYPH_BOX_CMD),
+                                    }
+                                }
+                                HitGlyph::Method { cmd, key } =>
+                                    draw_method_glyph(&p, gc, cmd, key, g_pen, g_ink, g_ink,
+                                        icon_box / GLYPH_BOX_METHOD),
+                            }
+                            // Name + `(CODE)` — §5 colour marker. Current method =
+                            // whole row cyan; base command = name primary + code
+                            // cyan; other method rows = dim tier; disabled = greyed.
+                            let (name_col, code_col) = if !h.enabled {
+                                (crate::theme::color::TEXT_DISABLED, crate::theme::color::TEXT_DISABLED)
+                            } else if h.current {
+                                (PP_ACCENT, PP_ACCENT)
+                            } else if h.variant {
+                                (crate::theme::color::TEXT_MUTED, crate::theme::color::TEXT_MUTED)
+                            } else {
+                                (PP_TEXT, PP_ACCENT)
+                            };
+                            let nr = p.text(egui::pos2(name_x, rect.center().y),
+                                egui::Align2::LEFT_CENTER, &h.name,
+                                crate::theme::typ::body(), name_col);
+                            if !h.code.is_empty() {
+                                // Code left-grouped right after the name (never right-aligned).
+                                p.text(egui::pos2(nr.right() + CODE_GAP, rect.center().y),
+                                    egui::Align2::LEFT_CENTER, format!("({})", h.code),
+                                    crate::theme::typ::data_code(), code_col);
+                            }
+                            if resp.clicked() { click = Some(i); }
+                            pp_capture(ui, &format!("palette{} · {} ({})",
+                                if h.variant { " variant" } else { "" }, h.name, h.code), rect);
                         }
                     });
             });
+        // Commit a header-band drag to the stored window position (§3.1).
+        if drag_delta != egui::Vec2::ZERO {
+            self.palette_pos = Some(start_pos + drag_delta);
+        }
 
         // Resolve the action: a click runs the clicked item; else Enter runs the
-        // highlighted one. Dispatch via execute(id) (never run_command).
-        let run: Option<String> = if let Some(i) = click {
-            hits.get(i).filter(|h| h.enabled).map(|h| { self.palette_sel = i; h.id.clone() })
-        } else if enter {
-            hits.get(sel).filter(|h| h.enabled).map(|h| h.id.clone())
-        } else {
-            None
-        };
-        self.palette_open = open;   // window × close
-        if let Some(id) = run {
-            self.execute(&id);
+        // highlighted one. A BASE entry dispatches via `execute(id)`; a method
+        // VARIANT via `dispatch_method` (runs AND sets `command_method`). Neither
+        // touches the parser / `run_command`.
+        let chosen = click.or(if enter { Some(sel) } else { None });
+        let picked: Option<(usize, HitRun)> = chosen
+            .and_then(|i| hits.get(i).filter(|h| h.enabled).map(|h| (i, h.run.clone())));
+        // Open state: egui window (no × since title_bar off), header ×, or Esc.
+        self.palette_open = open && !close_x && !esc;
+        if let Some((i, run)) = picked {
+            self.palette_sel = i;
+            match run {
+                HitRun::Execute(id)            => self.execute(&id),
+                HitRun::Method { cmd, key }    => self.dispatch_method(&cmd, &key),
+            }
             self.palette_open = false;
             self.palette_query.clear();
         }
     }
 
-    /// Render a CURATED ordered list of plain command menu items (Phase 6):
-    /// `(menu label, registry id)` pairs. The menu is a *designed arrangement*
-    /// (COMMAND_SYSTEM §4), not a `by_category` dump — order/membership are the
-    /// caller's config. Labels are kept VERBATIM (not the registry `title`,
-    /// which is a temporary Phase-2 seed); each click dispatches through the
-    /// `execute(id)` seam. Defensive: `execute` no-ops on a stale/unknown id.
-    /// Special items (dialogs, submenus, custom-tooltip / non-registry commands)
-    /// stay hand-authored and interleaved by the caller.
-    fn menu_cmd_items(&mut self, ui: &mut egui::Ui, ctx: &crate::command::Ctx,
-                      items: &[(&str, &str)]) {
-        for &(label, id) in items {
-            // Phase 6b: apply the command's predicates. visible==false hides the
-            // item; enabled==false renders it disabled (greyed, non-clickable via
-            // add_enabled). Pure — no mutation/execution here. (All default now.)
-            let (vis, ena) = self.command_registry.get(id)
-                .map(|c| ((c.visible)(ctx), (c.enabled)(ctx)))
-                .unwrap_or((false, false));
-            if !vis { continue; }
-            if ui.add_enabled(ena, egui::Button::new(label)).clicked() {
-                self.execute(id);
-                ui.close_menu();
-            }
-        }
-    }
-
     /// The ONE canonical short-code (`"3P"`, `"CR"`, `"F"`, …) for a command's
     /// CURRENT method — the remembered `command_method`, or the command's default
-    /// (first ▼-flyout item) when none is set. Sourced from `rail_flyout_items` /
-    /// `ArcMethod::short()` so the rail flyout, rail tooltip, and menus all use
-    /// the SAME notation. Empty for commands without methods.
+    /// (first ▼-flyout item) when none is set. Sourced from `rail_flyout_items` so
+    /// the rail flyout, rail tooltip, and menus all use the SAME notation. Empty
+    /// for commands without methods.
     fn current_method_short(&self, cmd: &str) -> String {
         let methods = rail_flyout_items(cmd);
         match self.command_method.get(cmd) {
@@ -10488,24 +11944,16 @@ impl CadApp {
         }
     }
 
-    /// Render an arc/circle/fillet menu item whose label reflects the CURRENT
-    /// method via the canonical short-code — e.g. `"Circle (3P)"`, `"Arc (SCE)"`.
-    /// The default method is shown explicitly (e.g. `"Circle (CR)"`), so the label
-    /// always carries a method and never flickers in/out. (This deliberately
-    /// overrides "labels verbatim" for these three commands only.) Dispatches via
-    /// the `execute(id)` seam like any plain item.
-    fn menu_cmd_item_method(&mut self, ui: &mut egui::Ui, ctx: &crate::command::Ctx,
-                            base: &str, id: &str, cmd: &str) {
-        let (vis, ena) = self.command_registry.get(id)
-            .map(|c| ((c.visible)(ctx), (c.enabled)(ctx)))
-            .unwrap_or((false, false));
-        if !vis { return; }
-        let short = self.current_method_short(cmd);
-        let label = if short.is_empty() { base.to_string() }
-                    else { format!("{} ({})", base, short) };
-        if ui.add_enabled(ena, egui::Button::new(label)).clicked() {
-            self.execute(id);
-            ui.close_menu();
+    /// The canonical KEY of a command's CURRENT method — the remembered
+    /// `command_method`, or the default (first `rail_flyout_items` entry) when
+    /// none is set. Empty for commands without methods. Companion to
+    /// `current_method_short` — returns the dispatch key the glyph +
+    /// `dispatch_method` need. Same ONE source, no per-surface lists.
+    fn current_method_key(&self, cmd: &str) -> String {
+        let methods = rail_flyout_items(cmd);
+        match self.command_method.get(cmd) {
+            Some(k) if methods.iter().any(|(_, _, key)| key == k) => k.clone(),
+            _ => methods.first().map(|(_, _, key)| key.clone()).unwrap_or_default(),
         }
     }
 
@@ -10525,9 +11973,9 @@ impl CadApp {
     /// Start a rail command in a SPECIFIC creation method, chosen from the ▼
     /// flyout. Reuses each command's normal start (via `run_command`) and then
     /// nudges it into the requested method/option so all the usual setup runs.
-    fn rail_flyout_dispatch(&mut self, cmd: &str, key: &str) {
+    fn dispatch_method(&mut self, cmd: &str, key: &str) {
         // Remember the chosen method so the rail icon shows its glyph.
-        if matches!(cmd, "arc" | "circle" | "fillet") {
+        if matches!(cmd, "arc" | "circle" | "fillet" | "array") {
             self.command_method.insert(cmd.to_string(), key.to_string());
         }
         match cmd {
@@ -10560,6 +12008,12 @@ impl CadApp {
                     _        => {}
                 }
                 self.rail_active = "fillet".into();
+            }
+            // Array — method remembered above; Polar geometry is a separate
+            // tool-layer task, so both methods run the base array command for now.
+            "array" => {
+                self.run_command("array");
+                self.rail_active = "array".into();
             }
             _ => self.dispatch_base(cmd),
         }
@@ -10615,14 +12069,14 @@ impl CadApp {
                     // tags the rail so a Draw icon can't drop onto Modify.
                     let resp = rail_icon_btn(ui, active, &tip_owned, |p, c, pen, ink| {
                         if let Some(k) = &last_m {
-                            draw_method_glyph(p, c, cmd, k, pen, ink);
+                            draw_method_glyph(p, c, cmd, k, pen, ink, ink, 1.0);
                         } else {
                             let dot = |q| { p.circle_filled(q, 1.6, ink); };
                             match icon {
                                 crate::command::IconId::DrawGlyph(s) =>
-                                    draw_draw_glyph(p, c, s, pen, dot, ink),
+                                    draw_draw_glyph(p, c, s, pen, dot, ink, 1.0),
                                 crate::command::IconId::ModifyGlyph(k) =>
-                                    draw_cmd_glyph(p, c, k, pen, dot, ink),
+                                    draw_cmd_glyph(p, c, k, pen, dot, ink, ink, 1.0),
                             }
                         }
                     });
@@ -10701,7 +12155,7 @@ impl CadApp {
                                             }
                                             let gc = egui::pos2(rect.left() + 24.0, rect.center().y);
                                             let pen = egui::Stroke::new(1.4, txt);
-                                            draw_method_glyph(&rp, gc, cmd, key, pen, txt);
+                                            draw_method_glyph(&rp, gc, cmd, key, pen, txt, txt, 1.0);
                                             rp.text(egui::pos2(rect.left() + 40.0, rect.center().y),
                                                 egui::Align2::LEFT_CENTER,
                                                 format!("{} ({})", full, short),
@@ -10712,7 +12166,7 @@ impl CadApp {
                                     });
                             });
                         if let Some(key) = pick {
-                            self.rail_flyout_dispatch(cmd, &key);
+                            self.dispatch_method(cmd, &key);
                             ui.memory_mut(|m| m.close_popup());
                         } else if ui.ctx().input(|i| i.pointer.any_click()) {
                             // Click outside the popup AND the ▼ corner closes it.
@@ -10851,9 +12305,9 @@ impl CadApp {
                             let dot = |q| { painter.circle_filled(q, 1.5, ink); };
                             match *icon {
                                 crate::command::IconId::DrawGlyph(s) =>
-                                    draw_draw_glyph(&painter, c, s, pen, dot, ink),
+                                    draw_draw_glyph(&painter, c, s, pen, dot, ink, 1.0),
                                 crate::command::IconId::ModifyGlyph(k) =>
-                                    draw_cmd_glyph(&painter, c, k, pen, dot, ink),
+                                    draw_cmd_glyph(&painter, c, k, pen, dot, ink, ink, 1.0),
                             }
                             painter.text(egui::pos2(rect.center().x, rect.bottom() - 6.0),
                                 egui::Align2::CENTER_CENTER, short, egui::FontId::proportional(7.5), ink);
@@ -10889,155 +12343,766 @@ impl CadApp {
     /// dock host so the two can't drift. `scroll_cap`: `Some` when floating
     /// (the Area imposes no height, so cap the history to ≤50% of the screen);
     /// `None` when docked (fill the panel).
+    /// COMMAND_BAR_MENTOR §4–§6. The output/history stays unchanged (mono), inset
+    /// 32px; the running command renders INLINE inside the full-round input pill
+    /// (`[icon] NAME  prompt  [ options ]:` + cursor); idle shows `> placeholder`.
+    /// Pill + history share the same 32px-inset column. (The left grip + docking
+    /// live in the dock host; this is only the body content.)
     fn command_bar_body(&mut self, ui: &mut egui::Ui, scroll_cap: Option<f32>) {
-        // Reserve space at the bottom for: prompt line (always shown) +
-        // the input row.
-        let bottom_reserve = 32.0 + 18.0;
-        let avail_h = scroll_cap.unwrap_or_else(|| ui.available_height());
-        egui::ScrollArea::vertical()
-            .id_salt("hist_scroll")
-            .stick_to_bottom(true)
-            .max_height((avail_h - bottom_reserve).max(24.0))
-            .show(ui, |ui| {
-                for h in &self.history {
-                    ui.monospace(h);
-                }
-            });
-        // The line directly above the input is the CURRENT prompt for the
-        // active command — or the idle "command:" ready prompt when nothing
-        // is active. It always shows, so the user always knows what's expected.
-        if self.current_prompt.is_empty() {
-            ui.colored_label(egui::Color32::from_rgb(150, 200, 235), "command:");
-        } else {
-            ui.colored_label(
-                egui::Color32::from_rgb(0x18, 0x4c, 0x04), &self.current_prompt);
+        use crate::theme::color as tc;
+        let _ = scroll_cap;
+        let inset  = 32.0_f32;                 // §6 shared column inset
+        let pill_h = CMD_PILL_H;               // §5 slimmer pill
+        let mono = egui::FontId::monospace(13.0);
+        // Bottom-anchor to the PANEL rect (§3/§6/§7): the pill sits ALWAYS
+        // CMD_PAD_BELOW above the panel bottom (= status-bar top), painted at an
+        // absolute rect so nothing can push it down.
+        let mono_id = ui.style().text_styles
+            .get(&egui::TextStyle::Monospace).cloned()
+            .unwrap_or_else(|| egui::FontId::monospace(13.0));
+        let line_h = ui.fonts(|f| f.row_height(&mono_id)).max(1.0);
+        let full = ui.available_rect_before_wrap();
+        let pill_top = full.bottom() - CMD_PAD_BELOW - pill_h;
+
+        // --- §4 history (log = PAST output only; the live prompt lives in the pill).
+        //     The last CMD_HIST_LINES lines, painted DIRECTLY, bottom-anchored, and
+        //     CLIPPED to end CMD_PAD_TOP above the pill so they can never draw under
+        //     it (§1). Direct paint (no flow) keeps the pill fixed + the top line
+        //     whole. Inset 32 (§6). ---
+        let hist_bottom = pill_top - CMD_PAD_TOP;
+        let hp = ui.painter_at(egui::Rect::from_min_max(
+            egui::pos2(full.left(), full.top()), egui::pos2(full.right(), hist_bottom)));
+        let start = self.history.len().saturating_sub(CMD_HIST_LINES);
+        let mut hy = hist_bottom - line_h;              // newest just above the gap
+        for h in self.history[start..].iter().rev() {
+            if hy < full.top() - 0.5 { break; }
+            hp.text(egui::pos2(full.left() + inset, hy), egui::Align2::LEFT_TOP,
+                h, mono_id.clone(), tc::TEXT_MUTED);
+            hy -= line_h;
         }
-        ui.horizontal(|ui| {
-            ui.label(">");
-            let btn_w = 56.0_f32;
-            let row_h = ui.spacing().interact_size.y;
-            let text_resp = ui.add_sized(
-                [(ui.available_width() - btn_w - 8.0).max(40.0), row_h],
-                egui::TextEdit::singleline(&mut self.cmd),
-            );
-            let run_clicked = ui.button("run").clicked();
-            let enter_pressed = (text_resp.lost_focus()
-                && ui.input(|i| i.key_pressed(egui::Key::Enter)))
-                || (text_resp.has_focus()
-                    && ui.input(|i| i.key_pressed(egui::Key::Enter)));
-            let space_pressed = text_resp.has_focus()
-                && ui.input(|i| i.key_pressed(egui::Key::Space));
-            let in_text_body = matches!(self.text_draft,
-                TextDraftState::WaitingForString(_))
-                || self.text_waiting_height;
-            let submit_via_space = space_pressed
-                && !self.cmd.trim_end_matches(' ').is_empty()
-                && !in_text_body;
-            if submit_via_space {
-                self.cmd = self.cmd.trim_end_matches(' ').to_string();
+
+        // --- §5 input pill: bottom-anchored above the panel bottom ---
+        let pill = egui::Rect::from_min_max(
+            egui::pos2(full.left() + inset, pill_top),
+            egui::pos2(full.right() - inset, pill_top + pill_h));
+        let painter = ui.painter_at(pill.expand(2.0));
+        let radius = pill.height() * 0.5;
+        painter.rect_filled(pill, egui::Rounding::same(radius), tc::SURFACE_0);
+
+        let pad = 12.0_f32;
+        let cy  = pill.center().y;
+        let mut x = pill.left() + pad;
+
+        // §5/§5.1 chip for ANY running command. Fields: (icon, NAME, rest-to-render,
+        // paint-magnifier). Zoom is special-cased (§5.1): a magnifier + ZOOM + the
+        // sub-command options (Window = default, first) + the live step, shown
+        // through EVERY ZoomState. Draw tools use tool_chip; every other active
+        // command uses the prompt's leading token → registry glyph + NAME. The
+        // "rest" keeps the `[options]` so they render as clickable keywords.
+        let running = !self.current_prompt.is_empty();
+        let zoom_active = self.zoom_state != ZoomState::Off;
+        // The method chip to render in ACCENT (the command's CURRENT creation
+        // method) — e.g. circle's active CR/3P/2P/TTR. None = no active method.
+        let mut active_method: Option<String> = None;
+        // HATCH live prompt: highlight the armed input method (Select / Pick) in
+        // accent among the [Select / Pick / Undo / Apply] keyword chips.
+        if self.hatch_dialog_open {
+            if self.hatch_select_armed { active_method = Some("select".to_string()); }
+            else if self.hatch_pick_point_armed { active_method = Some("pick".to_string()); }
+        }
+        // Remembered method of the running TOOL (arc), for the pill glyph (§ owner).
+        let tool_method_key: Option<String> =
+            tool_chip(self.tool).and_then(|(gk, _)| self.command_method.get(gk).cloned());
+        let chip: Option<(MenuIcon, String, String, bool)> = if zoom_active {
+            let step = self.current_prompt.splitn(2, ": ").nth(1).unwrap_or("").trim();
+            let opts = "[ Window All Center Extents Previous Object Realtime ]";
+            let rest = if step.is_empty() { opts.to_string() } else { format!("{}  {}", opts, step) };
+            Some((MenuIcon::None, "ZOOM".to_string(), rest, true))
+        } else if let Some(fname) = self.cmd_flow.as_ref().map(|f| f.name) {
+            // Flow commands (CIRCLE) own the command line via cmd_flow, not
+            // self.tool — surface their name/glyph so the chip reads CIRCLE, not
+            // the prompt's first word ("Specify"). CIRCLE also gets its method
+            // row [CR/3P/2P/TTR] appended on EVERY step, with the current method
+            // accented — clicking one switches + persists it as the default.
+            let mut rest = strip_leading_token(&self.current_prompt);
+            let mut icon = command_icon(fname);
+            if fname == "circle" {
+                active_method = Some(self.circle_method_key().to_string());
+                rest.push_str("   [CR/3P/2P/TTR]");
+                // Pill glyph mirrors the RUNNING draw method (§ owner).
+                let ckey: &'static str = match self.circle_method_key() { "cr" => "center", s => s };
+                icon = MenuIcon::Method("circle", ckey);
             }
-            if enter_pressed || run_clicked || submit_via_space {
-                if !self.cmd.trim().is_empty() {
-                    let c = std::mem::take(&mut self.cmd);
-                    self.run_command(&c);
-                }
-                self.refocus_cmd = true;
+            Some((icon, fname.to_ascii_uppercase(), rest, false))
+        } else if let Some((gkey, name)) = tool_chip(self.tool) {
+            // Method-bearing running tool (e.g. arc) → its remembered method glyph.
+            let icon = match &tool_method_key {
+                Some(k) if !rail_flyout_items(gkey).is_empty() => MenuIcon::Method(gkey, k),
+                _ => command_icon(gkey),
+            };
+            Some((icon, name.to_string(), strip_leading_token(&self.current_prompt), false))
+        } else if running {
+            let token = self.current_prompt
+                .split(|c: char| c == ':' || c.is_whitespace())
+                .find(|s| !s.is_empty()).unwrap_or("");
+            if token.is_empty() { None }
+            else { Some((command_icon(token), token.to_ascii_uppercase(),
+                strip_leading_token(&self.current_prompt), false)) }
+        } else { None };
+
+        let mut clicked_kw: Option<String> = None;
+        let text_right = pill.right() - pad;
+
+        if let Some((icon, name, rest, magnifier)) = &chip {
+            let ibox = 15.0_f32;
+            let gc = egui::pos2(x + ibox * 0.5, cy);
+            if *magnifier { paint_magnifier(&painter, gc, ibox, tc::TEXT_MUTED); }
+            else { paint_menu_icon(&painter, gc, ibox, icon, tc::TEXT_MUTED); }
+            x += ibox + 8.0;
+            let g = ui.fonts(|f| f.layout_no_wrap(format!("{}  ", name), mono.clone(), tc::TEXT_PRIMARY));
+            let gs = g.size();
+            painter.galley(egui::pos2(x, cy - gs.y * 0.5), g, tc::TEXT_PRIMARY);
+            x += gs.x;
+            x = render_prompt_inline(ui, &painter, &mono, rest, x, cy, text_right,
+                &mut clicked_kw, active_method.as_deref());
+        } else {
+            let g = ui.fonts(|f| f.layout_no_wrap(">".to_owned(), mono.clone(), tc::TEXT_MUTED));
+            let gs = g.size();
+            painter.galley(egui::pos2(x, cy - gs.y * 0.5), g, tc::TEXT_MUTED);
+            x += gs.x + 8.0;
+        }
+        x += 6.0;
+
+        // Inline editable input — frameless/transparent, mono, fills the rest.
+        let text_rect = egui::Rect::from_min_max(
+            egui::pos2(x, pill.top() + 3.0), egui::pos2(pill.right() - pad, pill.bottom() - 3.0));
+        let mut te = egui::TextEdit::singleline(&mut self.cmd)
+            .frame(false)
+            .font(mono.clone())
+            .desired_width(text_rect.width());
+        if chip.is_none() && !running {
+            te = te.hint_text("type a command");
+        }
+        let text_resp = ui.put(text_rect, te);
+
+        // Pill border — cyan on focus (§5), muted otherwise.
+        let bcol = if text_resp.has_focus() { tc::ACCENT } else { tc::BORDER };
+        painter.rect_stroke(pill, egui::Rounding::same(radius), egui::Stroke::new(1.0, bcol));
+
+        // --- submit + refocus (behaviour UNCHANGED; run button removed §1) ---
+        let enter_pressed = (text_resp.lost_focus()
+            && ui.input(|i| i.key_pressed(egui::Key::Enter)))
+            || (text_resp.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)));
+        let space_pressed = text_resp.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Space));
+        let in_text_body = matches!(self.text_draft, TextDraftState::WaitingForString(_))
+            || self.text_waiting_height;
+        let submit_via_space = space_pressed
+            && !self.cmd.trim_end_matches(' ').is_empty() && !in_text_body;
+        if submit_via_space { self.cmd = self.cmd.trim_end_matches(' ').to_string(); }
+        if enter_pressed || submit_via_space {
+            if !self.cmd.trim().is_empty() {
+                let c = std::mem::take(&mut self.cmd);
+                self.run_command(&c);
             }
-            let other_focused = ui.ctx().memory(|m| {
-                m.focused().is_some_and(|id| id != text_resp.id)
+            self.refocus_cmd = true;
+        }
+        let other_focused = ui.ctx().memory(|m| m.focused().is_some_and(|id| id != text_resp.id));
+        let modal_textedit_active = self.layer_rename.is_some();
+        if modal_textedit_active {
+            self.refocus_cmd = false;
+        } else if self.refocus_cmd && !other_focused {
+            text_resp.request_focus();
+            self.refocus_cmd = false;
+            ui.ctx().request_repaint();
+        } else if !other_focused && !text_resp.has_focus() {
+            text_resp.request_focus();
+            ui.ctx().request_repaint();
+        }
+
+        // §5 clickable sub-command: clicking a bracketed keyword injects it exactly
+        // as typing it would (the parser already accepts these keywords). Run after
+        // the input borrow is released.
+        if let Some(kw) = clicked_kw {
+            self.run_command(&kw);
+            self.refocus_cmd = true;
+        }
+    }
+
+    /// COMMAND_BAR §9 — the F1 "Command history" dialog: a Floating-variant
+    /// HEADER_STANDARD band (× close) over the FULL scrollable log (mono, newest at
+    /// bottom). This is where older history is browsed; the pill stays 3 fixed
+    /// lines. Dismiss with × / F1 / Esc.
+    fn render_cmd_history(&mut self, ctx: &egui::Context) {
+        if !self.cmd_history_open { return; }
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.cmd_history_open = false;
+            return;
+        }
+        let mut keep = true;
+        egui::Window::new("Command history")
+            .id(egui::Id::new("cmd_history_dialog"))
+            .title_bar(false)
+            .resizable(true)
+            .collapsible(false)
+            .default_size(egui::vec2(560.0, 380.0))
+            .frame(egui::Frame::none()
+                .fill(crate::theme::color::SURFACE_1)
+                .stroke(egui::Stroke::new(1.0, crate::theme::color::BORDER)))
+            .show(ctx, |ui| {
+                let hb = crate::dock::header_band(ui, "Command history", None, true);
+                if hb.close_clicked { keep = false; }
+                egui::Frame::none()
+                    .inner_margin(egui::Margin::symmetric(12.0, 8.0))
+                    .show(ui, |ui| {
+                        egui::ScrollArea::vertical()
+                            .auto_shrink([false, false])
+                            .stick_to_bottom(true)
+                            .show(ui, |ui| {
+                                for h in &self.history { ui.monospace(h); }
+                            });
+                    });
             });
-            let modal_textedit_active = self.layer_rename.is_some();
-            if modal_textedit_active {
-                self.refocus_cmd = false;
-            } else if self.refocus_cmd && !other_focused {
-                text_resp.request_focus();
-                self.refocus_cmd = false;
-                ui.ctx().request_repaint();
-            } else if !other_focused && !text_resp.has_focus() {
-                text_resp.request_focus();
-                ui.ctx().request_repaint();
-            }
-        });
+        if !keep { self.cmd_history_open = false; }
     }
 
     /// Left command rails (Draw + Modify), rendered through the UNIFIED dock host
     /// (dock.rs) — the SAME swappable engine as the Inspector and command bar.
     /// Rails dock only to the LEFT edge and carry NO title in their header. Icons
     /// flow into 1 or 2 columns so they always fit the height WITHOUT a scrollbar.
-    fn render_command_rails(&mut self, ctx: &egui::Context) {
-        // Rows that fit in the rail body (rail height minus header + footer)
-        // decide 1 vs 2 columns — never a scrollbar. Uses the rail's OWN height
-        // (captured below), which spans menu→status and is UNAFFECTED by the
-        // command bar docking — so docking it doesn't reflow the rails.
-        let rows_fit = (((self.rail_panel_h - 88.0) / 36.0).floor() as usize).max(3);
-        let cols_for = |n: usize| if n <= rows_fit { 1usize } else { 2usize };
-        let width_for = |cols: usize| if cols == 1 { 50.0 } else { 92.0 };
+    /// Persist a tool-rail's order (`env.DrwRlO`/`env.ModRlO`) after any
+    /// add / remove / reorder / reset, so it survives a restart (§7/§9).
+    fn persist_tool_rail(&mut self, is_draw: bool) {
+        if is_draw { self.env.DrwRlO = draw_rail_order_encode(&self.draw_items); }
+        else       { self.env.ModRlO = draw_rail_order_encode(&self.modify_items); }
+        let _ = self.env.save();
+    }
 
-        // DRAW
-        if self.draw_rail_open {
-            let cols = cols_for(self.draw_items.len());
-            let w = width_for(cols);
-            let cfg = crate::dock::DockConfig {
-                id: "rail_draw", title: "", badge: None,
-                dock_region: crate::dock::DockRegion::Left,
-                size: w, min: w, max: w, resizable: false,
-                flush_body: true, float_w: w, float_max_h_frac: 0.92,
-            };
-            let mut state = self.draw_rail_dock_state;
-            let mut open = self.draw_rail_open;
-            let rect = crate::dock::HOST.show(ctx, &cfg, &mut state, &mut open, |ui, _cap| {
-                self.rail_inner(ui, true, cols);
-                pp_cap_ui(ui, "DRAW rail");
+    /// NEW vertical Draw rail — left-locked, full height, icon-only
+    /// (mentor MD/DRAW_RAIL_MENTOR.md §1–§10). Header (+/grip), 14 §3.1 glyphs,
+    /// method triangle→flyout (§4), name-tip (§5), Remove (§6), drag-reorder (§7),
+    /// 2-col overflow (§8), and the `+` Add picker (§9). Persisted via `DrwRlO`.
+    fn render_draw_rail(&mut self, ctx: &egui::Context)   { self.render_tool_rail(ctx, true); }
+    fn render_modify_rail(&mut self, ctx: &egui::Context) { self.render_tool_rail(ctx, false); }
+
+    /// ONE vertical tool-rail engine, driven by `is_draw` → the Draw or Modify
+    /// rail's own layout state (`draw_items`/`env.DrwRlO` vs `modify_items`/
+    /// `env.ModRlO` + the `*_rail_*` menu fields). All behaviour per
+    /// DRAW_RAIL_MENTOR.md; MODIFY inherits it (MODIFY_RAIL_MENTOR.md).
+    fn render_tool_rail(&mut self, ctx: &egui::Context, is_draw: bool) {
+        if !(if is_draw { self.draw_rail_open } else { self.modify_rail_open }) { return; }
+        use egui::{Color32, Stroke, Rect, pos2, vec2, Sense};
+        // Tokens — DRAW_RAIL / THEME §5.
+        let body_fill = Color32::from_rgb(0x1A, 0x24, 0x30);   // surface-1
+        let hdr_fill  = Color32::from_rgb(0x34, 0x41, 0x4B);
+        let hdr_brd   = Color32::from_rgb(0x46, 0x52, 0x5E);
+        // Rail-glyph hover fill = surface-3 (surface-2 was too close to the body
+        // and read faint — DRAW_RAIL §3, owner).
+        let band_col  = Color32::from_rgb(0x2A, 0x37, 0x44);   // surface-3
+        let accent    = Color32::from_rgb(0x00, 0xE5, 0xFF);
+        let ink       = Color32::from_rgb(0xC2, 0xCA, 0xD2);
+        let border    = Color32::from_rgb(0x34, 0x41, 0x4B);
+        let hdr_h  = SPECS_TRAY_H;      // = the zoom-rail tray height (~32)
+        const BAND_H: f32 = 30.0;       // §3 glyph band ~44×30
+        const COL_W: f32 = 48.0;
+
+        let salt = if is_draw { "draw" } else { "modify" };
+        let items = if is_draw { self.draw_items.clone() } else { self.modify_items.clone() };
+        let body_h_prev = if is_draw { self.draw_rail_body_h } else { self.modify_rail_body_h };
+        // name-tip is suppressed while ANY of this rail's menus is open.
+        let method_open = if is_draw { self.draw_rail_method_menu.is_some() } else { self.modify_rail_method_menu.is_some() };
+        let remove_open = if is_draw { self.draw_rail_remove_menu.is_some() } else { self.modify_rail_remove_menu.is_some() };
+        let grip_open   = if is_draw { self.draw_rail_grip_menu } else { self.modify_rail_grip_menu };
+        // §8 overflow: decide 1 vs 2 columns from LAST frame's body height so the
+        // panel width is stable this frame. Keep ≥24px below the last glyph.
+        let n = items.len().max(1);
+        let rows_fit = (((body_h_prev - 24.0) / BAND_H).floor() as usize).max(1);
+        let cols = if n <= rows_fit { 1 } else { 2 };
+        // §8 (owner): split EVENLY — the two columns differ by ≤1 (e.g. 23→12/11),
+        // not fill-column-1-then-overflow.
+        let col_cap = if cols == 1 { n } else { n.div_ceil(2) };
+        let rail_w = COL_W * cols as f32;
+
+        let mut clicked: Option<crate::command::CommandId> = None;
+        let mut open_grip = false;
+        let mut grip_screen: Option<egui::Rect> = None;
+        let mut open_method: Option<(String, egui::Rect)> = None;
+        let mut hover_tip: Option<(String, egui::Rect)> = None;
+        let mut open_remove: Option<(crate::command::CommandId, String, egui::Rect)> = None;
+        let mut drag_from: Option<usize> = None;
+        let mut drag_release: Option<usize> = None;
+        let mut reorder: Option<(usize, usize)> = None;
+        let mut toggle_add: Option<egui::Rect> = None;
+        let mut header_bottom = 0.0_f32;   // header's bottom edge (§2 flyout anchor)
+        let mut header_left = 0.0_f32;
+        let mut rail_rect = egui::Rect::NOTHING;
+        let mut new_body_h = if is_draw { self.draw_rail_body_h } else { self.modify_rail_body_h };
+
+        egui::SidePanel::left(if is_draw { "draw_rail_v" } else { "modify_rail_v" })
+            .exact_width(rail_w)
+            .resizable(false)
+            .frame(egui::Frame::none().fill(body_fill).stroke(Stroke::new(1.0, border)))
+            .show(ctx, |ui| {
+                // Owned painter handle (Clone) so ui.interact() can run without a
+                // conflicting borrow of `ui`.
+                let p = ui.painter().clone();
+                let full = ui.max_rect();
+
+                // ---- Header strip (§2): zoom-rail height + tone, no title -------
+                let hdr = Rect::from_min_size(full.left_top(), vec2(full.width(), hdr_h));
+                p.rect_filled(hdr, 0.0, hdr_fill);   // §2: NO hairline — depth via shadow below
+                // Header casts a soft drop shadow onto the body (like the Dimension
+                // rail) — depth = shadow, not a 1px line (DRAW_RAIL §2, owner).
+                for i in 0..5 {
+                    let a = (66.0 * (1.0 - i as f32 / 5.0)).max(8.0) as u8;
+                    p.rect_filled(Rect::from_min_max(
+                        pos2(full.left(), hdr.bottom() + i as f32),
+                        pos2(full.right(), hdr.bottom() + i as f32 + 1.0)),
+                        egui::Rounding::ZERO, Color32::from_black_alpha(a));
+                }
+                header_bottom = hdr.bottom();   // §2 header flyouts drop from here
+                header_left = hdr.left();
+                rail_rect = full;               // §1 drop shadow (right full-height + bottom)
+                // `+` (left) — semi-bold, ~30% smaller than a glyph, press state.
+                let plus_c = pos2(hdr.left() + 13.0, hdr.center().y);
+                let plus_r = Rect::from_center_size(plus_c, vec2(20.0, 20.0));
+                let plus_resp = ui.interact(plus_r, ui.id().with("draw_rail_plus"), Sense::click());
+                if plus_resp.clicked() { toggle_add = Some(plus_r); }   // §9 Add picker
+                if plus_resp.hovered() { p.rect_filled(plus_r, 3.0, band_col); }
+                let pressed = plus_resp.is_pointer_button_down_on();
+                let sc = if pressed { 0.96 } else { 1.0 };
+                let pl = 5.0 * sc;
+                let pw = 2.1;
+                p.line_segment([plus_c - vec2(pl, 0.0), plus_c + vec2(pl, 0.0)], Stroke::new(pw, ink));
+                p.line_segment([plus_c - vec2(0.0, pl), plus_c + vec2(0.0, pl)], Stroke::new(pw, ink));
+                // grip (right) — 5×(5×1.5px), 1.5 gap, surface-1, grip_edge 5.
+                let grip_w = 5.0;
+                let grip_x = hdr.right() - 5.0 - grip_w;
+                let grip_col = Color32::from_rgb(0x1A, 0x24, 0x30);
+                let total_h = 5.0 * 1.5 + 4.0 * 1.5;
+                let mut gy = hdr.center().y - total_h * 0.5;
+                for _ in 0..5 {
+                    p.rect_filled(Rect::from_min_size(pos2(grip_x, gy), vec2(grip_w, 1.5)), 0.0, grip_col);
+                    gy += 3.0;
+                }
+                let grip_r = Rect::from_min_size(pos2(grip_x - 2.0, hdr.top()), vec2(grip_w + 4.0, hdr_h));
+                let grip_resp = ui.interact(grip_r, ui.id().with("draw_rail_grip"), Sense::click());
+                grip_screen = Some(grip_r);
+                if grip_resp.secondary_clicked() { open_grip = true; }   // §2 → Close-rail flyout
+
+                // ---- Body: glyph bands (§3), laid out in `cols` columns (§8) ---
+                let body_top = hdr.bottom();
+                new_body_h = (full.bottom() - body_top).max(0.0);
+                // Match the zoom/dimension canvas-rail glyph thinness (§ owner).
+                let pen = Stroke::new(RAIL_ICON_STROKE, ink);
+                for (i, id) in items.iter().enumerate() {
+                    let col = i / col_cap;
+                    let row = i % col_cap;
+                    let band = Rect::from_min_size(
+                        pos2(full.left() + col as f32 * COL_W, body_top + row as f32 * BAND_H),
+                        vec2(COL_W, BAND_H));
+                    if band.bottom() > full.bottom() + 0.5 { continue; }
+                    let (cmd, icon, name) = match self.command_registry.get(id) {
+                        Some(info) => (info.dispatch, info.icon, info.title.clone()),
+                        None => continue,
+                    };
+                    let resp = ui.interact(band, ui.id().with(("draw_rail_item", id.as_str())),
+                                           Sense::click_and_drag());
+                    let dragging = resp.dragged();
+                    // Band + cyan left bar appear ONLY while hovering the glyph
+                    // (§ owner: no persistent band for the active command).
+                    if resp.hovered() && !dragging {
+                        p.rect_filled(band, 0.0, band_col);
+                        p.rect_filled(Rect::from_min_size(band.left_top(), vec2(2.0, BAND_H)), 0.0, accent);
+                    }
+                    let gc = band.center();
+                    let dot = |q: egui::Pos2| { p.circle_filled(q, 1.5, accent); };   // cyan pick-nodes
+                    let methods = rail_flyout_items(cmd);
+                    let last_m = self.command_method.get(cmd).cloned();
+                    if !dragging {
+                        // Method-bearing commands render their REMEMBERED method glyph.
+                        match (&last_m, icon) {
+                            (Some(k), _) if !methods.is_empty() =>
+                                draw_method_glyph(&p, gc, cmd, k, pen, ink, accent, 1.3),   // RAIL → cyan
+                            (_, crate::command::IconId::DrawGlyph(s))   => draw_draw_glyph(&p, gc, s, pen, dot, ink, 1.0),
+                            (_, crate::command::IconId::ModifyGlyph(kk)) => draw_cmd_glyph(&p, gc, kk, pen, dot, ink, accent, 1.0),
+                        }
+                    }
+                    // §4 method triangle (45° corner fold, bottom-right, 2px in).
+                    let mut tri_rect = Rect::NOTHING;
+                    if !methods.is_empty() && !dragging {
+                        // 10% smaller + shifted 2px further left (§ owner).
+                        let (ins, sz) = (4.0, 5.4);
+                        let (rx, by) = (band.right() - ins, band.bottom() - 2.0);
+                        p.add(egui::Shape::convex_polygon(
+                            vec![pos2(rx, by), pos2(rx - sz, by), pos2(rx, by - sz)], accent, Stroke::NONE));
+                        tri_rect = Rect::from_min_max(
+                            pos2(band.right() - 12.0, band.bottom() - 12.0), band.right_bottom());
+                    }
+                    // §5 hover → name-tip (suppressed while dragging / a menu is open).
+                    if resp.hovered() && !dragging && !method_open && !remove_open && !grip_open {
+                        hover_tip = Some((name.clone(), band));
+                    }
+                    // §6 right-click → Remove flyout.
+                    if resp.secondary_clicked() { open_remove = Some((id.clone(), name.clone(), band)); }
+                    // Left-click: triangle → method flyout, body → run command.
+                    if resp.clicked() {
+                        let on_tri = !methods.is_empty()
+                            && resp.interact_pointer_pos().is_some_and(|q| tri_rect.contains(q));
+                        if on_tri { open_method = Some((cmd.to_string(), band)); }
+                        else { clicked = Some(id.clone()); }
+                    }
+                    if dragging { drag_from = Some(i); }
+                    if resp.drag_stopped() { drag_release = Some(i); }
+                }
+                // §7 drag-reorder: cyan insertion line at the drop slot + a lifted
+                // glyph following the cursor. Applied on release.
+                if let Some(from) = drag_from.or(drag_release) {
+                    if let Some(pp) = ui.ctx().pointer_interact_pos() {
+                        let col = (((pp.x - full.left()) / COL_W).floor() as i32)
+                            .clamp(0, cols as i32 - 1) as usize;
+                        let row = (((pp.y - body_top) / BAND_H).floor()).max(0.0) as usize;
+                        let to = (col * col_cap + row).min(items.len().saturating_sub(1));
+                        let ix = full.left() + col as f32 * COL_W;
+                        let iy = body_top + (to.saturating_sub(col * col_cap)) as f32 * BAND_H;
+                        p.rect_filled(Rect::from_min_size(pos2(ix, iy - 1.0), vec2(COL_W, 2.0)), 0.0, accent);
+                        if let Some(info) = self.command_registry.get(&items[from]) {
+                            let lc = pos2(ix + COL_W * 0.5, pp.y);
+                            p.rect_filled(Rect::from_center_size(lc, vec2(COL_W - 4.0, BAND_H - 4.0)),
+                                egui::Rounding::same(4.0), band_col);
+                            let dot = |q: egui::Pos2| { p.circle_filled(q, 1.5, accent); };
+                            match info.icon {
+                                crate::command::IconId::DrawGlyph(s)   => draw_draw_glyph(&p, lc, s, pen, dot, ink, 1.0),
+                                crate::command::IconId::ModifyGlyph(kk) => draw_cmd_glyph(&p, lc, kk, pen, dot, ink, accent, 1.0),
+                            }
+                        }
+                        if drag_release.is_some() { reorder = Some((from, to)); }
+                    }
+                }
             });
-            self.draw_rail_dock_state = state;
-            self.draw_rail_open = open;
-            // Capture the DOCKED rail height (full menu→status) to drive the
-            // column decision from a height that doesn't move with the command bar.
-            if matches!(state, crate::dock::DockState::Docked(_)) && rect.is_finite() {
-                self.rail_panel_h = rect.height();
+        if is_draw { self.draw_rail_body_h = new_body_h; } else { self.modify_rail_body_h = new_body_h; }
+
+        // §1 raised drop shadow — the SAME `paint_rail_shadow` the canvas rails use
+        // (soft bands on the RIGHT edge full-height + BOTTOM). Painted on a
+        // Middle-order layer so it falls onto the canvas / the seam with the next
+        // rail (the panel painter would clip it).
+        if rail_rect.is_finite() {
+            let shadow_p = ctx.layer_painter(
+                egui::LayerId::new(egui::Order::Middle, egui::Id::new((salt, "rail_shadow"))));
+            paint_rail_shadow(&shadow_p, rail_rect, 6);
+        }
+
+        // §7 apply the reorder (mutates the rail's own layout state).
+        if let Some((from, to)) = reorder {
+            let moved = {
+                let list = if is_draw { &mut self.draw_items } else { &mut self.modify_items };
+                if from < list.len() && from != to {
+                    let x = list.remove(from);
+                    list.insert(to.min(list.len()), x); true
+                } else { false }
+            };
+            if moved { self.persist_tool_rail(is_draw); }
+        }
+
+        // Grip right-click → "Close rail" flyout (§2/§10 — unified single-line,
+        // danger red). Click it hides the rail; a click elsewhere dismisses.
+        if open_grip {
+            if is_draw { self.draw_rail_grip_menu = true; } else { self.modify_rail_grip_menu = true; }
+        }
+        let grip_menu_on = if is_draw { self.draw_rail_grip_menu } else { self.modify_rail_grip_menu };
+        if grip_menu_on {
+            if let Some(gr) = grip_screen {
+                // §2: a HEADER flyout — drops UNDER the header band, left edge
+                // aligned to the grip glyph (owner).
+                let anchor = egui::pos2(gr.left(), header_bottom + 2.0);
+                let (clk, over) = self.flyout_single_line(
+                    ctx, egui::Id::new((salt, "grip_menu")), anchor, "Close rail", false, false);
+                if clk {
+                    if is_draw { self.draw_rail_open = false; self.draw_rail_grip_menu = false; }
+                    else       { self.modify_rail_open = false; self.modify_rail_grip_menu = false; }
+                } else if ctx.input(|i| i.pointer.any_pressed()) && !over && !open_grip {
+                    if is_draw { self.draw_rail_grip_menu = false; } else { self.modify_rail_grip_menu = false; }
+                }
+            } else if is_draw { self.draw_rail_grip_menu = false; } else { self.modify_rail_grip_menu = false; }
+        }
+        // §4 method flyout: opened by a triangle click; toggles if re-clicked.
+        let opened_method_this_frame = open_method.is_some();
+        if let Some((cmd, band)) = open_method {
+            let cur = if is_draw { &self.draw_rail_method_menu } else { &self.modify_rail_method_menu };
+            let same = cur.as_ref().map(|(c, _)| c == &cmd).unwrap_or(false);
+            let nv = if same { None } else { Some((cmd, band)) };
+            if is_draw { self.draw_rail_method_menu = nv; } else { self.modify_rail_method_menu = nv; }
+        }
+        let method_menu = if is_draw { self.draw_rail_method_menu.clone() } else { self.modify_rail_method_menu.clone() };
+        if let Some((cmd, band)) = method_menu {
+            let methods = rail_flyout_items(&cmd);
+            let cur = self.command_method.get(&cmd).cloned();
+            let anchor = egui::pos2(band.right() + 2.0, band.top());
+            let (picked, over) = self.flyout_methods(
+                ctx, egui::Id::new((salt, "method", cmd.as_str())), anchor,
+                &cmd, &methods, cur.as_deref());
+            let mut close = false;
+            if let Some(key) = picked {
+                self.dispatch_method(&cmd, &key);
+                close = true;
+            } else {
+                let pp = ctx.input(|i| i.pointer.hover_pos());
+                let keep = over || pp.map_or(false, |q| band.expand(6.0).contains(q));
+                if !keep && !opened_method_this_frame { close = true; }
+            }
+            if close {
+                if is_draw { self.draw_rail_method_menu = None; } else { self.modify_rail_method_menu = None; }
             }
         }
-        // MODIFY
-        if self.modify_rail_open {
-            let cols = cols_for(self.modify_items.len());
-            let w = width_for(cols);
-            let cfg = crate::dock::DockConfig {
-                id: "rail_modify", title: "", badge: None,
-                dock_region: crate::dock::DockRegion::Left,
-                size: w, min: w, max: w, resizable: false,
-                flush_body: true, float_w: w, float_max_h_frac: 0.92,
-            };
-            let mut state = self.modify_rail_dock_state;
-            let mut open = self.modify_rail_open;
-            crate::dock::HOST.show(ctx, &cfg, &mut state, &mut open, |ui, _cap| {
-                self.rail_inner(ui, false, cols);
-                pp_cap_ui(ui, "MODIFY rail");
+        // §6 Remove flyout: "Remove <Name>", danger red, text-only.
+        let opened_remove_this_frame = open_remove.is_some();
+        if let Some(entry) = open_remove {
+            if is_draw { self.draw_rail_remove_menu = Some(entry); } else { self.modify_rail_remove_menu = Some(entry); }
+        }
+        let remove_menu = if is_draw { self.draw_rail_remove_menu.clone() } else { self.modify_rail_remove_menu.clone() };
+        if let Some((rid, name, band)) = remove_menu {
+            let anchor = egui::pos2(band.right() + 2.0, band.top());
+            let (clk, over) = self.flyout_single_line(
+                ctx, egui::Id::new((salt, "remove", rid.as_str())), anchor,
+                &format!("Remove {}", name), true, false);
+            let mut close = false;
+            if clk {
+                { let list = if is_draw { &mut self.draw_items } else { &mut self.modify_items };
+                  list.retain(|x| x != &rid); }
+                self.persist_tool_rail(is_draw);
+                close = true;
+            } else {
+                let pp = ctx.input(|i| i.pointer.hover_pos());
+                let keep = over || pp.map_or(false, |q| band.expand(6.0).contains(q));
+                if !keep && !opened_remove_this_frame { close = true; }
+            }
+            if close {
+                if is_draw { self.draw_rail_remove_menu = None; } else { self.modify_rail_remove_menu = None; }
+            }
+        }
+        // §5 name-tip: transient hover label (no state; rendered while hovered).
+        // Suppressed while the Add picker is open (it would overlap).
+        let add_open = if is_draw { self.draw_rail_add_menu } else { self.modify_rail_add_menu };
+        if let (Some((name, band)), None) = (hover_tip, add_open) {
+            // § owner: name-tip is the INVERTED light-gray tooltip, anchored just
+            // BELOW the glyph (not to its right).
+            let anchor = egui::pos2(band.left() + 2.0, band.bottom() + 2.0);
+            let _ = self.flyout_single_line(
+                ctx, egui::Id::new((salt, "name_tip")), anchor, &name, false, true);
+        }
+        // §9 Add-glyph picker: toggled by the header `+`; stays open while adding.
+        if let Some(plus) = toggle_add {
+            let cur = if is_draw { self.draw_rail_add_menu } else { self.modify_rail_add_menu };
+            let nv = if cur.is_some() { None } else { Some(plus) };
+            if is_draw { self.draw_rail_add_menu = nv; } else { self.modify_rail_add_menu = nv; }
+        }
+        let add_menu = if is_draw { self.draw_rail_add_menu } else { self.modify_rail_add_menu };
+        if add_menu.is_some() {
+            // §2/§9: the picker drops UNDER the header band, not under the `+`.
+            let anchor = egui::pos2(header_left, header_bottom + 2.0);
+            self.tool_rail_add_picker(ctx, anchor, toggle_add.is_some(), is_draw);
+        }
+        if let Some(id) = clicked {
+            if let Some(info) = self.command_registry.get(&id) {
+                self.rail_active = info.dispatch.to_string();
+            }
+            self.execute(&id);
+        }
+    }
+
+    /// §9 Add-glyph picker: a §10-style flyout, 5-col grid of the draw-rail tool
+    /// set. On-rail tools are greyed/locked; removed ones are clickable → append
+    /// to the rail (picker STAYS OPEN). Reset (accent text) restores the default
+    /// order. `just_opened` guards the opening click from self-dismissing.
+    fn tool_rail_add_picker(&mut self, ctx: &egui::Context, anchor: egui::Pos2, just_opened: bool, is_draw: bool) {
+        use egui::{Color32, Stroke, Rounding, vec2, pos2, Sense, Align2, FontId};
+        let surf = Color32::from_rgb(0x2A, 0x37, 0x44);
+        let brd  = Color32::from_rgb(0x34, 0x41, 0x4B);
+        let cell_bg = Color32::from_rgb(0x22, 0x2B, 0x34);
+        let ink  = Color32::from_rgb(0xC2, 0xCA, 0xD2);
+        let disabled = Color32::from_rgb(0x5A, 0x64, 0x70);
+        let accent = Color32::from_rgb(0x00, 0xE5, 0xFF);
+        const COLS: usize = 5;
+        const CW: f32 = 44.0; const CH: f32 = 46.0;
+        const CGAP: f32 = 10.0; const RGAP: f32 = 8.0; const PAD: f32 = 12.0;
+        let name_font = FontId::proportional(8.5);
+
+        let tools: Vec<crate::command::CommandId> = if is_draw {
+            DRAW_RAIL_DEFAULT.iter().map(|s| s.to_string()).collect()
+        } else {
+            self.command_registry.by_category(crate::command::CommandCategory::Modify)
+        };
+        let on_rail: std::collections::HashSet<String> =
+            if is_draw { self.draw_items.iter().cloned().collect() }
+            else       { self.modify_items.iter().cloned().collect() };
+        let rows = tools.len().div_ceil(COLS);
+        let content_w = COLS as f32 * CW + (COLS as f32 - 1.0) * CGAP;
+        let content_h = rows as f32 * CH + (rows as f32 - 1.0) * RGAP;
+        let (div_gap, reset_h) = (10.0_f32, 22.0_f32);
+        let w = PAD + content_w + PAD;
+        let h = PAD + content_h + 2.0 * div_gap + reset_h + PAD;
+        // Names shrunk to fit the 44px footprint (§9).
+        let short = |id: &str, title: &str| -> String {
+            match id {
+                "draw.pointer"    => "Select".into(),
+                "draw.ellipsearc" => "Ell.arc".into(),
+                "draw.rectangle"  => "Rect".into(),
+                _ => title.to_string(),
+            }
+        };
+        let mut add: Option<crate::command::CommandId> = None;
+        let mut do_reset = false;
+        let mut over = false;
+        egui::Area::new(egui::Id::new("draw_rail_add_picker")).order(egui::Order::Foreground)
+            .fixed_pos(anchor).constrain(true)
+            .show(ctx, |ui| {
+                let (rect, _) = ui.allocate_exact_size(vec2(w, h), Sense::hover());
+                let p = ui.painter().clone();
+                p.rect_filled(rect.translate(vec2(0.0, 2.0)).expand(1.5),
+                    Rounding::same(6.0), Color32::from_black_alpha(50));   // §10 soft drop shadow
+                p.rect(rect, Rounding::same(4.0), surf, Stroke::new(1.0, brd));
+                let g0 = pos2(rect.left() + PAD, rect.top() + PAD);
+                for (i, id) in tools.iter().enumerate() {
+                    let (col, row) = (i % COLS, i / COLS);
+                    let cell = egui::Rect::from_min_size(
+                        pos2(g0.x + col as f32 * (CW + CGAP), g0.y + row as f32 * (CH + RGAP)),
+                        vec2(CW, CH));
+                    let on = on_rail.contains(id);
+                    let rr = ui.interact(cell, egui::Id::new(("draw_add", id.as_str())),
+                        if on { Sense::hover() } else { Sense::click() });
+                    if rr.hovered() && !on { p.rect(cell, Rounding::same(5.0), cell_bg, Stroke::NONE); }
+                    let info = match self.command_registry.get(id) { Some(x) => x, None => continue };
+                    let tone = if on { disabled } else { ink };
+                    let pen = Stroke::new(1.4, tone);
+                    let ndot = if on { disabled } else { accent };
+                    let dot = |q: egui::Pos2| { p.circle_filled(q, 1.4, ndot); };
+                    let gc = pos2(cell.center().x, cell.top() + 17.0);
+                    match info.icon {
+                        crate::command::IconId::DrawGlyph(s)   => draw_draw_glyph(&p, gc, s, pen, dot, tone, 0.9),
+                        crate::command::IconId::ModifyGlyph(k) => draw_cmd_glyph(&p, gc, k, pen, dot, tone, tone, 0.9),
+                    }
+                    p.text(pos2(cell.center().x, cell.bottom() - 6.0), Align2::CENTER_CENTER,
+                        short(id, &info.title), name_font.clone(), tone);
+                    if !on && rr.clicked() { add = Some(id.clone()); }
+                }
+                // Divider + Reset (accent text-only, press state).
+                let dy = g0.y + content_h + div_gap;
+                p.hline(rect.left() + PAD..=rect.right() - PAD, dy, Stroke::new(1.0, brd));
+                let reset_c = pos2(rect.center().x, dy + div_gap + reset_h * 0.5);
+                let reset_rect = egui::Rect::from_center_size(reset_c, vec2(64.0, reset_h));
+                let rr = ui.interact(reset_rect, egui::Id::new("draw_add_reset"), Sense::click());
+                // Backfill on hover only — like the header `+` button.
+                if rr.hovered() { p.rect_filled(reset_rect, 3.0, cell_bg); }
+                let fs = if rr.is_pointer_button_down_on() { 12.0 } else { 13.0 };
+                p.text(reset_c, Align2::CENTER_CENTER, "Reset", FontId::proportional(fs), accent);
+                if rr.clicked() { do_reset = true; }
+                over = ui.rect_contains_pointer(rect);
             });
-            self.modify_rail_dock_state = state;
-            self.modify_rail_open = open;
+        let changed = {
+            let list = if is_draw { &mut self.draw_items } else { &mut self.modify_items };
+            if let Some(id) = add {
+                if !list.contains(&id) { list.push(id); true } else { false }   // append to bottom
+            } else if do_reset {
+                *list = tools.clone(); true   // default order for this rail
+            } else { false }
+        };
+        if changed { self.persist_tool_rail(is_draw); }
+        // Dismiss on a click outside the picker (adds/reset keep it open — `over`).
+        if ctx.input(|i| i.pointer.any_pressed()) && !over && !just_opened {
+            if is_draw { self.draw_rail_add_menu = None; } else { self.modify_rail_add_menu = None; }
         }
-        // Reopen handles for collapsed (closed) rails.
-        if !self.draw_rail_open || !self.modify_rail_open {
-            let strip = egui::Color32::from_rgb(0x0d, 0x14, 0x1b);
-            let line  = PP_BORDER;
-            egui::SidePanel::left("cmd_rail_reopen").exact_width(18.0)
-                .frame(egui::Frame::none().fill(strip).stroke(egui::Stroke::new(1.0, line)))
-                .show(ctx, |ui| {
-                    ui.add_space(8.0);
-                    let dock_left =
-                        crate::dock::DockState::Docked(crate::dock::DockRegion::Left);
-                    if !self.draw_rail_open
-                        && ui.small_button("D").on_hover_text("Show Draw rail").clicked() {
-                        self.draw_rail_open = true;
-                        self.draw_rail_dock_state = dock_left;
-                    }
-                    if !self.modify_rail_open
-                        && ui.small_button("M").on_hover_text("Show Modify rail").clicked() {
-                        self.modify_rail_open = true;
-                        self.modify_rail_dock_state = dock_left;
-                    }
-                });
-        }
+    }
+
+    /// The ONE flyout style, MULTI-row method variant (DRAW_RAIL §4/§10): rows of
+    /// `[construction glyph] Full Name (CODE)`, current method in cyan, hug width
+    /// `12 + 20 + 14 + longest + 12`. Returns (picked_key, pointer_over_flyout).
+    fn flyout_methods(&self, ctx: &egui::Context, id: egui::Id, anchor: egui::Pos2,
+                      cmd: &str, methods: &[(String, String, String)],
+                      current: Option<&str>) -> (Option<String>, bool) {
+        use egui::{Color32, Stroke, Rounding, vec2, pos2, Sense, Align2, FontId};
+        let surf = Color32::from_rgb(0x2A, 0x37, 0x44);
+        let brd  = Color32::from_rgb(0x34, 0x41, 0x4B);
+        let band = Color32::from_rgb(0x22, 0x2B, 0x34);
+        let ink  = Color32::from_rgb(0xC2, 0xCA, 0xD2);
+        let cyan = Color32::from_rgb(0x00, 0xE5, 0xFF);
+        let font = FontId::proportional(12.0);
+        let label_of = |full: &str, code: &str| format!("{} ({})", full, code.to_uppercase());
+        let longest = methods.iter().map(|(code, full, _)|
+            ctx.fonts(|f| f.layout_no_wrap(label_of(full, code), font.clone(), ink).size().x))
+            .fold(0.0_f32, f32::max);
+        let (w, row_h) = (12.0 + 20.0 + 14.0 + longest + 12.0, 24.0_f32);
+        let h = row_h * methods.len() as f32;
+        let mut picked = None;
+        let mut over = false;
+        egui::Area::new(id).order(egui::Order::Foreground)
+            .fixed_pos(anchor).constrain(true)
+            .show(ctx, |ui| {
+                let (rect, _) = ui.allocate_exact_size(vec2(w, h), Sense::hover());
+                let p = ui.painter().clone();
+                p.rect_filled(rect.translate(vec2(0.0, 2.0)).expand(1.5),
+                    Rounding::same(6.0), Color32::from_black_alpha(50));   // §10 soft drop shadow
+                p.rect(rect, Rounding::same(4.0), surf, Stroke::new(1.0, brd));
+                for (i, (code, full, key)) in methods.iter().enumerate() {
+                    let ry = rect.top() + i as f32 * row_h;
+                    let row = egui::Rect::from_min_size(pos2(rect.left(), ry), vec2(w, row_h));
+                    let rr = ui.interact(row, id.with(("m", i)), Sense::click());
+                    if rr.hovered() { p.rect_filled(row, 0.0, band); }
+                    let gc = pos2(row.left() + 12.0 + 10.0, row.center().y);
+                    // 15% smaller glyph + zoom/dim-rail stroke thinness (§ owner).
+                    draw_method_glyph(&p, gc, cmd, key, Stroke::new(RAIL_ICON_STROKE, ink), ink, ink,
+                        20.0 / GLYPH_BOX_METHOD * 0.85);   // flyout → grey
+                    let col = if current == Some(key.as_str()) { cyan } else { ink };
+                    p.text(pos2(row.left() + 12.0 + 20.0 + 14.0, row.center().y),
+                           Align2::LEFT_CENTER, label_of(full, code), font.clone(), col);
+                    if rr.clicked() { picked = Some(key.clone()); }
+                }
+                over = ui.rect_contains_pointer(rect);
+            });
+        (picked, over)
+    }
+
+    /// The ONE flyout style, single-line variant (DRAW_RAIL §10 / METHOD_ACCESS
+    /// §2.1): `12 + text + 12`, surface-3 fill, 1px border, radius 4, no beak.
+    /// `danger` → label in danger red. Returns (row_clicked, pointer_over_flyout).
+    fn flyout_single_line(&self, ctx: &egui::Context, id: egui::Id, anchor: egui::Pos2,
+                          label: &str, danger: bool, invert: bool) -> (bool, bool) {
+        use egui::{Color32, Stroke, Rounding, vec2, pos2, Sense, Align2, FontId};
+        // `invert` = the name-tip's light-gray tooltip w/ dark text (§ owner); the
+        // rest use the dark surface-3 popover.
+        let surf = if invert { Color32::from_rgb(0xC2, 0xCA, 0xD2) } else { Color32::from_rgb(0x2A, 0x37, 0x44) };
+        let brd  = if invert { Color32::from_rgb(0x9A, 0xA3, 0xAD) } else { Color32::from_rgb(0x34, 0x41, 0x4B) };
+        let band = if invert { Color32::from_rgb(0xAE, 0xB6, 0xC0) } else { Color32::from_rgb(0x22, 0x2B, 0x34) };
+        let txt  = if invert { Color32::from_rgb(0x1A, 0x24, 0x30) }
+                   else if danger { Color32::from_rgb(0xE5, 0x48, 0x4D) }
+                   else       { Color32::from_rgb(0xC2, 0xCA, 0xD2) };
+        let font = FontId::proportional(12.0);
+        let tw = ctx.fonts(|f| f.layout_no_wrap(label.to_string(), font.clone(), txt).size().x);
+        let (w, h) = (12.0 + tw + 12.0, 24.0_f32);
+        let mut clicked = false;
+        let mut over = false;
+        egui::Area::new(id).order(egui::Order::Foreground)
+            .fixed_pos(anchor).constrain(true)
+            .show(ctx, |ui| {
+                let (rect, resp) = ui.allocate_exact_size(vec2(w, h), Sense::click());
+                let p = ui.painter();
+                p.rect_filled(rect.translate(vec2(0.0, 2.0)).expand(1.5),
+                    Rounding::same(6.0), Color32::from_black_alpha(50));   // §10 soft drop shadow
+                p.rect(rect, Rounding::same(4.0), surf, Stroke::new(1.0, brd));
+                if resp.hovered() { p.rect_filled(rect.shrink(1.0), Rounding::same(3.0), band); }
+                p.text(pos2(rect.left() + 12.0, rect.center().y), Align2::LEFT_CENTER,
+                       label, font.clone(), txt);
+                clicked = resp.clicked();
+                over = ui.rect_contains_pointer(rect);
+            });
+        (clicked, over)
+    }
+
+    fn render_command_rails(&mut self, _ctx: &egui::Context) {
+        // Both the DRAW and MODIFY rails are the NEW vertical rails, rendered via
+        // `render_draw_rail` / `render_modify_rail` (one `render_tool_rail` engine).
+        // The legacy horizontal-grid rails (`rail_inner`) were retired — snapshot
+        // in `src/_archive/rails_legacy/`.
+        // "Close rail" FULLY hides a rail (DRAW_RAIL §2, owner) — no reopen stub;
+        // it's reopened only from the View/Tools toggle ("Draw/Modify rail (left)").
     }
 
     // ---- helpers shared by the Properties dialog ----------------------
@@ -11232,6 +13297,70 @@ impl CadApp {
             },
         };
         egui::Color32::from_rgb(r, g, b)
+    }
+
+    /// Screen-px stroke width for a dobject's RESOLVED lineweight (§3 "show
+    /// lineweights"). The historical hairline (0.25mm default) maps to ~1.6px so
+    /// existing drawings look unchanged; heavier weights scale up proportionally,
+    /// clamped so a huge pen can't swamp the view. The renderer (CPU + GPU) reads
+    /// this so the Pen value visibly changes stroke width.
+    fn lineweight_px(&self, d: &cad_kernel::DObject) -> f32 {
+        let mm = cad_kernel::lineweight::resolve_lineweight(
+            d.style.lineweight, d.style.layer, &self.doc.layers);
+        (mm / cad_kernel::lineweight::DEFAULT_LINEWEIGHT_MM * 1.6).clamp(1.0, 24.0)
+    }
+
+    /// Sharp corner fills for WIDE separate `Line` dobjects that share a vertex
+    /// (CPU path). Separate lines can't miter per-segment (butt caps notch, round
+    /// rounds, square overshoots) because each is its own path — only a connected
+    /// polyline miters. So AFTER the strokes we fill each shared vertex with a
+    /// **bevel** = the filled convex hull of the meeting lines' cap corners
+    /// (`V ± perp·half_w`): bounded by the half-width (no overshoot), straight-edged
+    /// (no rounding), and it bridges the butt-cap gap → clean sharp corners like a
+    /// polyline. Grouped per vertex + resolved colour; only wide lines participate.
+    fn paint_line_corner_fills(&self, painter: &egui::Painter, rect: egui::Rect) {
+        use std::collections::HashMap;
+        // Quantize a world point to ~1/16 unit so shared endpoints bucket together.
+        let q = |p: Vec2| ((p.x * 16.0).round() as i64, (p.y * 16.0).round() as i64);
+        // vertex → (screen pos, perpendicular half-width offset, packed colour)
+        let mut map: HashMap<(i64, i64), Vec<(egui::Pos2, egui::Vec2, [u8; 4])>> = HashMap::new();
+        for e in &self.doc.dobjects {
+            if !e.style.visible || !self.doc.layers.renders(e.style.layer) { continue; }
+            let Geom::Line(l) = &e.geom else { continue; };
+            let w = self.lineweight_px(e);
+            if w <= 2.0 { continue; }               // thin lines don't notch
+            let a_s = self.w2s(l.a, rect);
+            let b_s = self.w2s(l.b, rect);
+            let dir = b_s - a_s;
+            let len = dir.length();
+            if len < 1e-3 { continue; }
+            let u = dir / len;
+            let perp = egui::vec2(-u.y, u.x) * (w * 0.5);
+            let (r, g, b) = resolve_color(e.style.color, e.style.layer,
+                &self.doc.layers, &self.doc.truecolors);
+            let col = [r, g, b, 255];
+            map.entry(q(l.a)).or_default().push((a_s, perp, col));
+            map.entry(q(l.b)).or_default().push((b_s, perp, col));
+        }
+        for ends in map.values() {
+            if ends.len() < 2 { continue; }
+            // Group cap corners by colour; fill each colour with ≥2 lines.
+            let mut by_col: HashMap<[u8; 4], Vec<egui::Pos2>> = HashMap::new();
+            for &(s, perp, col) in ends {
+                let v = by_col.entry(col).or_default();
+                v.push(s + perp);
+                v.push(s - perp);
+            }
+            for (col, pts) in by_col {
+                if pts.len() < 4 { continue; }      // needs ≥2 lines of this colour
+                let hull = convex_hull_px(&pts);
+                if hull.len() >= 3 {
+                    painter.add(egui::Shape::convex_polygon(hull,
+                        egui::Color32::from_rgba_unmultiplied(col[0], col[1], col[2], col[3]),
+                        egui::Stroke::NONE));
+                }
+            }
+        }
     }
 
     fn render_props_general(&mut self, ui: &mut egui::Ui, targets: &[usize], query: &str) {
@@ -14283,10 +16412,24 @@ impl CadApp {
 
     /// Start the CIRCLE flow at the center step.
     fn circle_flow_start(&mut self) {
+        // A fresh CIRCLE supersedes whatever command was running (e.g. `dim`
+        // left self.tool = Tool::Dim). This is an EARLY-RETURN intercept in
+        // run_command, so it bypasses the supersede at the parser dispatch —
+        // do it here too. See KERNEL_EDITS.md #003.
+        self.supersede_active_command();
         // Ribbon/menu/typed all land here — record it so an empty Enter
         // repeats the command (icon commands ARE app commands).
         self.last_command = Some("circle".into());
-        self.cmd_flow = Some(CmdFlow { name: "circle", circle: CircleStep::Center });
+        // Start in the LAST-USED method (command_method) — same memory the rail
+        // glyph reflects — so typing `circle`/`ci` honours the default, not
+        // always CR. The ▼ flyout still overrides the step after this.
+        let start = match self.command_method.get("circle").map(String::as_str) {
+            Some("3p")  => CircleStep::P3a,
+            Some("2p")  => CircleStep::P2a,
+            Some("ttr") => CircleStep::TtrObj1,
+            _           => CircleStep::Center,   // "center" / unset = CR
+        };
+        self.cmd_flow = Some(CmdFlow { name: "circle", circle: start });
         self.history.push("  command: circle".into());
         self.flow_show_prompt();
     }
@@ -14356,25 +16499,42 @@ impl CadApp {
     fn flow_prompt(&self) -> String {
         let Some(f) = &self.cmd_flow else { return String::new(); };
         match f.circle {
-            CircleStep::Center      => "Specify center point for circle or [3P/2P/Ttr (tan tan radius)]:".into(),
-            CircleStep::Radius(_)   => "Specify radius of circle or [Diameter]:".into(),
-            CircleStep::Diameter(_) => "Specify diameter of circle:".into(),
-            CircleStep::P3a         => "Specify first point on circle:".into(),
-            CircleStep::P3b(_)      => "Specify second point on circle:".into(),
-            CircleStep::P3c(_, _)   => "Specify third point on circle:".into(),
-            CircleStep::P2a         => "Specify first endpoint of circle's diameter:".into(),
-            CircleStep::P2b(_)      => "Specify second endpoint of circle's diameter:".into(),
-            CircleStep::TtrObj1     => "Specify point on object for first tangent of circle:".into(),
-            CircleStep::TtrObj2(..) => "Specify point on object for second tangent of circle:".into(),
-            CircleStep::TtrRadius(..) => "Specify radius of circle:".into(),
+            CircleStep::Center      => "circle: click center point".into(),
+            CircleStep::Radius(_)   => match self.last_circle_radius {
+                Some(r) => format!(
+                    "circle: click a point or type radius  or [Diameter]  <r={:.3}, Enter=default>", r),
+                None => "circle: click a point or type radius  or [Diameter]".into(),
+            },
+            CircleStep::Diameter(_) => "circle: click a point or type diameter".into(),
+            CircleStep::P3a         => "circle: click first point on circle".into(),
+            CircleStep::P3b(_)      => "circle: click second point on circle".into(),
+            CircleStep::P3c(_, _)   => "circle: click third point on circle".into(),
+            CircleStep::P2a         => "circle: click first end of diameter".into(),
+            CircleStep::P2b(_)      => "circle: click second end of diameter".into(),
+            CircleStep::TtrObj1     => "circle: pick first tangent object".into(),
+            CircleStep::TtrObj2(..) => "circle: pick second tangent object".into(),
+            CircleStep::TtrRadius(..) => "circle: type the radius value".into(),
         }
     }
 
-    /// Echo the current step's prompt into the command line + status line.
+    /// The circle CREATION METHOD implied by the current flow step — the key the
+    /// rail/flyout use ("center"/"3p"/"2p"/"ttr"). Drives the accented chip in
+    /// the pill's `[CR/3P/2P/TTR]` method row.
+    fn circle_method_key(&self) -> &'static str {
+        // Returns the CHIP-LABEL code (matches [CR/3P/2P/TTR]) so the pill can
+        // accent the current method — NOT the command_method key ("center").
+        match self.cmd_flow.as_ref().map(|f| f.circle) {
+            Some(CircleStep::P3a | CircleStep::P3b(_) | CircleStep::P3c(..)) => "3p",
+            Some(CircleStep::P2a | CircleStep::P2b(_)) => "2p",
+            Some(CircleStep::TtrObj1 | CircleStep::TtrObj2(..) | CircleStep::TtrRadius(..)) => "ttr",
+            _ => "cr",       // Center / Radius / Diameter = CR
+        }
+    }
+
+    /// Show the current step's prompt in the pill (current_prompt) ONLY — the log
+    /// holds past output, never the live prompt (COMMAND_BAR §5).
     fn flow_show_prompt(&mut self) {
-        let p = self.flow_prompt();
-        self.history.push(format!("  {}", p));
-        self.set_prompt(p);
+        self.set_prompt(self.flow_prompt());
         self.refocus_cmd = true;
     }
 
@@ -14446,6 +16606,7 @@ impl CadApp {
             self.history.push("  ! circle: zero radius — cancelled".into());
             return;
         }
+        self.last_circle_radius = Some(radius);   // remembered as the next default
         self.snapshot_doc();
         self.add_dobject(Geom::Circle(Circle { center, radius }), "circle");
         self.history.push(format!(
@@ -14524,6 +16685,24 @@ impl CadApp {
     }
 
     /// A TYPED answer (keyword / number / coordinate) at the current step.
+    /// True when input arriving during an active flow is a NEW command the user
+    /// is switching to, rather than a reply to the flow. Replies stay with the
+    /// flow: snap overrides, `x,y` coordinates, a bare radius/diameter number,
+    /// and the circle sub-option keywords. Anything else that the parser
+    /// recognizes as a command verb is a switch (cancel the flow, dispatch it).
+    fn flow_input_is_command_switch(&self, raw: &str) -> bool {
+        let low = raw.trim().to_ascii_lowercase();
+        if low.is_empty() { return false; }
+        if cad_kernel::SnapKind::parse(&low).is_some() { return false; } // snap override
+        if parse_xy(raw).is_some() { return false; }                     // x,y coordinate
+        if low.parse::<f64>().is_ok() { return false; }                  // radius / diameter
+        if matches!(low.as_str(),
+            "3p" | "2p" | "t" | "ttr" | "d" | "diameter" | "cr" | "center") {
+            return false;                                                // circle sub-options
+        }
+        cad_kernel::parser::parse(&low).is_ok()
+    }
+
     fn flow_input_text(&mut self, raw: &str) {
         let step = match self.cmd_flow.as_ref() { Some(f) => f.circle, None => return };
         let low = raw.trim().to_ascii_lowercase();
@@ -14544,6 +16723,23 @@ impl CadApp {
         }
         // A typed coordinate `x,y` is a POINT answer in every step.
         if let Some(p) = parse_xy(raw) { self.flow_input_point(p); return; }
+        // METHOD SWITCH from ANY step (typed keyword OR a clicked pill/rail
+        // method chip). Also PERSISTS the choice as the command's default
+        // (`command_method`) so the rail glyph + next invocation follow it —
+        // the same memory the ▼ flyout writes. This is what makes "last used
+        // method becomes the default" hold for the typed/chip paths too.
+        if let Some((key, next)) = match low.as_str() {
+            "cr" | "center" => Some(("center", CircleStep::Center)),
+            "3p"            => Some(("3p", CircleStep::P3a)),
+            "2p"            => Some(("2p", CircleStep::P2a)),
+            "t" | "ttr"     => Some(("ttr", CircleStep::TtrObj1)),
+            _               => None,
+        } {
+            self.command_method.insert("circle".into(), key.to_string());
+            self.rail_active = "circle".into();
+            self.flow_to(low.clone(), next);
+            return;
+        }
         match step {
             CircleStep::Center => match low.as_str() {
                 "3p" => self.flow_to("3P", CircleStep::P3a),
@@ -14845,9 +17041,9 @@ impl CadApp {
     /// Transition to a ZOOM sub-state and show its prompt.
     fn zoom_set_state(&mut self, st: ZoomState, prompt: impl Into<String>) {
         self.zoom_state = st;
-        let p = prompt.into();
-        self.history.push(format!("  {}", p));
-        self.set_prompt(p);
+        // Live prompt → the pill ONLY (current_prompt); the log holds past output
+        // only (COMMAND_BAR §5). No history.push of the live prompt.
+        self.set_prompt(prompt);
         self.refocus_cmd = true;
     }
 
@@ -15676,7 +17872,9 @@ impl CadApp {
     /// `trim_dbg_session_start`. Does NOT clear the prior log — the
     /// user can hit 🗑 Clear themselves if they want a fresh slate.
     fn hatch_dbg_session_start(&mut self) {
-        self.hatch_debug_open = true;
+        // HATCH_DIALOG §7: do NOT auto-open the debug-log window — running Hatch
+        // must open ONLY the Hatch panel. The log lives behind the Debug menu
+        // ("Hatch Debug Log"); this only stamps a marker when it's already open.
         self.hatch_dbg(format!(
             "=== HATCH session START ===  doc.dobjects.len() = {}, selection.len() = {}",
             self.doc.dobjects.len(), self.selection.len()));
@@ -17029,7 +19227,7 @@ impl CadApp {
     /// sits closer to the chord-perp than to either axis. v1: just
     /// always use Aligned and let the user re-pick via grips later.
     fn handle_dim_click(&mut self, click: Vec2) {
-        use cad_kernel::{Dim, DimKind, LinearOrtho};
+        use cad_kernel::{Dim, DimKind};
         let tol = (self.env.PkBxSz.max(8) as f64) / (self.scale as f64).max(1e-6);
         match self.dim_draft.clone() {
             DimDraftState::Off => {
@@ -17038,10 +19236,8 @@ impl CadApp {
                 self.tool = Tool::None;
             }
             DimDraftState::WaitingForP1 => {
-                // Check the click against existing dobjects. If it
-                // hits a Circle or Arc, jump straight to Radius
-                // drafting; otherwise treat the click as P1 of a
-                // linear dim.
+                // Check the click against existing dobjects: does it hit a
+                // Circle or Arc? (center, point-on-circle) if so.
                 let hit_circ = self.nearest_entity_under(click, tol)
                     .and_then(|i| self.doc.dobjects.get(i))
                     .and_then(|d| match &d.geom {
@@ -17051,27 +19247,58 @@ impl CadApp {
                             a.center + (click - a.center).normalized() * a.radius)),
                         _ => None,
                     });
-                if let Some((center, on_circle)) = hit_circ {
-                    self.dim_draft = DimDraftState::WaitingForDimLinePos {
-                        kind: DimDraftKind::Radius { center, on_circle },
-                    };
-                    self.set_prompt(
-                        "dim: click leader position  (D toggles to Diameter, Esc cancels)"
-                        .to_string());
-                } else {
-                    self.dim_draft = DimDraftState::WaitingForP2 { p1: click };
-                    self.set_prompt(
-                        "dim: click second point  [Esc cancels]".to_string());
+                match self.dim_force {
+                    // Forced radius/diameter: the first click MUST land on a
+                    // circle or arc; an empty click just re-prompts.
+                    DimForce::Radius | DimForce::Diameter => {
+                        if let Some((center, on_circle)) = hit_circ {
+                            let kind = if self.dim_force == DimForce::Diameter {
+                                DimDraftKind::Diameter { center, on_circle }
+                            } else {
+                                DimDraftKind::Radius { center, on_circle }
+                            };
+                            self.dim_draft = DimDraftState::WaitingForDimLinePos { kind };
+                            self.set_prompt(
+                                "dim: click leader position  [Esc exits]".to_string());
+                        } else {
+                            self.history.push(format!(
+                                "  ! dim [{}]: click a circle or arc", self.dim_force.label()));
+                        }
+                    }
+                    // Forced linear (horizontal / vertical / aligned): the
+                    // click is P1 — ignore circles so the user gets a linear.
+                    DimForce::Horizontal | DimForce::Vertical | DimForce::Aligned => {
+                        self.dim_draft = DimDraftState::WaitingForP2 { p1: click };
+                        self.set_prompt(
+                            "dim: click second point  [Esc exits]".to_string());
+                    }
+                    // Auto (historic): circle/arc → radius; otherwise linear P1.
+                    DimForce::Auto => {
+                        if let Some((center, on_circle)) = hit_circ {
+                            self.dim_draft = DimDraftState::WaitingForDimLinePos {
+                                kind: DimDraftKind::Radius { center, on_circle },
+                            };
+                            self.set_prompt(
+                                "dim: click leader position  (type D for Diameter, Esc exits)"
+                                .to_string());
+                        } else {
+                            self.dim_draft = DimDraftState::WaitingForP2 { p1: click };
+                            self.set_prompt(
+                                "dim: click second point  [Esc exits]".to_string());
+                        }
+                    }
                 }
             }
             DimDraftState::WaitingForP2 { p1 } => {
+                // Ortho comes from the forced mode (horizontal/vertical), else
+                // Aligned (the historic default and the Auto/aligned choice).
                 self.dim_draft = DimDraftState::WaitingForDimLinePos {
                     kind: DimDraftKind::Linear {
-                        p1, p2: click, ortho: LinearOrtho::Aligned,
+                        p1, p2: click, ortho: self.dim_force.ortho(),
                     },
                 };
                 self.set_prompt(
-                    "dim: click dim line position  [Esc cancels]".to_string());
+                    "dim: click dim line position  [Esc exits]".to_string());
             }
             DimDraftState::WaitingForDimLinePos { kind } => {
                 let dim_kind = match kind {
@@ -17092,9 +19319,15 @@ impl CadApp {
                         text_override: None,
                     }),
                     "canvas");
-                self.dim_draft = DimDraftState::Off;
-                self.tool = Tool::None;
-                self.clear_prompt();
+                // Keep the dim command running (like AutoCAD's DIM): after
+                // committing one dimension, return to the first-point state
+                // so the user can place another — or switch sub-kind (D/R)
+                // mid-flow — without re-invoking `dim`. Esc exits the command.
+                self.dim_draft = DimDraftState::WaitingForP1;
+                // self.tool stays Tool::Dim
+                self.set_prompt(
+                    "dim: click first point (or click a circle/arc for radius/diameter)  [Esc exits]"
+                    .to_string());
             }
         }
     }
@@ -17332,16 +19565,13 @@ impl CadApp {
         let n = self.pending.len();
         let prompt = match (self.pline_mode, n) {
             (PlineMode::Line, 0) =>
-                "pline: click FIRST vertex  [Esc=cancel]".to_string(),
-            (PlineMode::Line, _) => format!(
-                "pline ({} vert): click next  \
-                [Arc / Halfwidth / Length / Undo / Width  |  Enter=finish, 'c' Enter=close]",
-                n),
+                "pline: click FIRST vertex".to_string(),
+            (PlineMode::Line, _) =>
+                "pline: click next  [Arc / Close / Halfwidth / Length / Width / Undo]".to_string(),
             (PlineMode::Arc,  _) => match self.pline_arc_sub {
-                PlineArcSub::Normal => format!(
-                    "pline·ARC ({} vert): click endpoint  \
-                    [Angle / CEnter / Direction / Halfwidth / Line / Radius / Second / Undo / Width  |  Enter=finish, 'c' Enter=close]",
-                    n),
+                PlineArcSub::Normal =>
+                    "pline·ARC: click endpoint  \
+                    [Angle / CEnter / Close / Direction / Halfwidth / Line / Radius / Second / Width / Undo]".to_string(),
                 PlineArcSub::AwaitingSecondPt =>
                     "pline·ARC·SECOND: click a point ON the arc  [U=cancel sub-flow]".to_string(),
                 PlineArcSub::AwaitingSecondPtEnd(_) =>
@@ -17437,7 +19667,15 @@ impl CadApp {
         // stay width-free.
         let seg_count = if closed { n } else { n.saturating_sub(1) };
         let mut widths: Vec<(f64, f64)> = (0..seg_count)
-            .map(|i| self.pending_widths.get(i).copied().unwrap_or((0.0, 0.0)))
+            .map(|i| self.pending_widths.get(i).copied().unwrap_or_else(|| {
+                // The CLOSING segment of a closed polyline has no captured width
+                // (widths are pushed only for interactively-drawn segments), so
+                // it would default to 0 → a zero-width, INVISIBLE closing strip
+                // once a width is set ("closed pline doesn't draw the closing
+                // edge"). Inherit the sticky current width so it matches the
+                // rest. See KERNEL_EDITS.md #007.
+                if closed && i == seg_count - 1 { self.pline_next_width } else { (0.0, 0.0) }
+            }))
             .collect();
         if widths.iter().all(|&(s, e)| s.abs() < 1e-9 && e.abs() < 1e-9) {
             widths.clear();
@@ -17472,6 +19710,84 @@ impl CadApp {
     /// a single line_segment; non-zero bulge tessellates the arc into
     /// short chords. Used both for committed-segment preview and for
     /// the rubber-band to the cursor while in Arc mode.
+    /// Draw the in-progress POLYLINE's COMMITTED segments + vertex dots (NO
+    /// rubber-band). The main pline preview is gated on the cursor being over
+    /// the canvas (`hover_pos`); this mirrors its committed part so leaving the
+    /// canvas (e.g. hovering a rail) doesn't make the drawn segments vanish —
+    /// only the rubber-band (which needs the cursor) is hidden.
+    fn draw_pline_committed_preview(
+        &self, painter: &egui::Painter, rect: egui::Rect, preview_col: egui::Color32,
+    ) {
+        let verts = self.pending.as_slice();
+        if verts.is_empty() { return; }
+        let any_w = self.pline_next_width.0.abs() > 1e-9
+            || self.pline_next_width.1.abs() > 1e-9
+            || self.pending_widths.iter().any(|&(s, e)| s.abs() > 1e-9 || e.abs() > 1e-9);
+        if any_w {
+            // Committed segments as a filled width strip (no rubber-band).
+            let mut cl: Vec<(Vec2, f64)> = Vec::new();
+            for i in 0..verts.len().saturating_sub(1) {
+                let (sw, ew) = self.pending_widths.get(i).copied().unwrap_or((0.0, 0.0));
+                let bulge = self.pending_bulges.get(i).copied().unwrap_or(0.0);
+                let mut pts = vec![verts[i]];
+                append_arc_world_samples(verts[i], verts[i + 1], bulge, &mut pts);
+                let mm = pts.len().max(1);
+                for (j, pt) in pts.iter().enumerate() {
+                    let t = if mm > 1 { j as f64 / (mm - 1) as f64 } else { 0.0 };
+                    let w = sw + (ew - sw) * t;
+                    if i > 0 && j == 0 {
+                        if let Some(&(_, pw)) = cl.last() {
+                            if (pw - w).abs() > 1e-9 { cl.push((*pt, w)); }
+                        }
+                        continue;
+                    }
+                    cl.push((*pt, w));
+                }
+            }
+            fill_width_strip(painter, rect, self, &cl, false, preview_col.gamma_multiply(0.40));
+        }
+        let solid = egui::Stroke::new(1.0, preview_col.gamma_multiply(0.7));
+        for w in verts.iter() {
+            painter.circle_filled(self.w2s(*w, rect), 3.0, preview_col);
+        }
+        for i in 0..verts.len().saturating_sub(1) {
+            let bulge = self.pending_bulges.get(i).copied().unwrap_or(0.0);
+            self.draw_pline_preview_segment(painter, rect, verts[i], verts[i + 1], bulge, solid);
+        }
+    }
+
+    /// Draw the in-progress SPLINE's captured control-point dots + control
+    /// polygon + the NURBS curve through the CAPTURED control points (no cursor
+    /// point, no rubber-band). Off-canvas counterpart to the hover-gated
+    /// preview, so leaving the canvas doesn't hide the spline being drawn.
+    fn draw_spline_committed_preview(
+        &self, painter: &egui::Painter, rect: egui::Rect, preview_col: egui::Color32,
+    ) {
+        let verts = self.pending.as_slice();
+        if verts.is_empty() { return; }
+        for w in verts.iter() {
+            painter.circle_filled(self.w2s(*w, rect), 3.0, preview_col);
+        }
+        let hint_pen = egui::Stroke::new(0.7, preview_col.gamma_multiply(0.4));
+        for pair in verts.windows(2) {
+            painter.line_segment(
+                [self.w2s(pair[0], rect), self.w2s(pair[1], rect)], hint_pen);
+        }
+        if verts.len() >= 2 {
+            let ctrls: Vec<Vec2> = verts.to_vec();
+            let degree = 3.min(ctrls.len() - 1);
+            let s = cad_kernel::Spline::new_bspline(degree, ctrls);
+            let n = (s.bbox().1 - s.bbox().0).len() as f32 * self.scale;
+            let n = (n * 0.5).clamp(32.0, 256.0) as usize;
+            let samples = s.tessellate(n);
+            if samples.len() >= 2 {
+                let pts: Vec<egui::Pos2> =
+                    samples.iter().map(|w| self.w2s(*w, rect)).collect();
+                painter.add(egui::Shape::line(pts, egui::Stroke::new(1.0, preview_col)));
+            }
+        }
+    }
+
     fn draw_pline_preview_segment(
         &self,
         painter: &egui::Painter,
@@ -17661,6 +19977,11 @@ impl CadApp {
         };
         let mut best: Option<(usize, f64)> = None;
         for i in &cands {
+            // Selection must match what's rendered: an individually-hidden
+            // dobject (`style.visible == false`, e.g. a synthetic hatch-boundary
+            // polyline) is skipped by the render loop, so it must NOT be pickable
+            // either — you can't select what you can't see.
+            if !self.doc.dobjects[*i].style.visible { continue; }
             let d = self.doc.dobjects[*i].distance_to_point(w);
             if d < tol_world {
                 if best.map_or(true, |(_, bd)| d < bd) {
@@ -17680,6 +20001,7 @@ impl CadApp {
         let mut hatch_best: Option<(usize, f64)> = None;
         for i in 0..self.doc.dobjects.len() {
             let Geom::Hatch(h) = &self.doc.dobjects[i].geom else { continue; };
+            if !self.doc.dobjects[i].style.visible { continue; }   // hidden → not pickable
             let loops = self.resolve_hatch_loops(h);
             if loops.is_empty() { continue; }
             let inside = loops.iter().fold(false,
@@ -17779,7 +20101,146 @@ impl CadApp {
         }
     }
 
+    /// LINE `Close` — connect the chain's last endpoint back to its first
+    /// point, then end the run (the tool stays active for a fresh line, like
+    /// PLINE Close). Needs at least two committed segments so the result is a
+    /// real closed loop, not a zero-length back-track.
+    fn line_close_chain(&mut self) {
+        let base = self.cmd_base_objs.unwrap_or(0);
+        let segments = self.doc.dobjects.len().saturating_sub(base);
+        match (self.line_chain_start, self.pending.first().copied()) {
+            (Some(start), Some(last)) if segments >= 2 && (last - start).len() > EPS => {
+                self.add_dobject(Geom::Line(Line { a: last, b: start }), "canvas");
+                self.pending.clear();
+                self.line_chain_start = None;
+                self.last_point = None;
+                self.set_prompt(current_hint(Tool::Line, self.arc_method, 0));
+                self.history.push("  ✔ line: closed".into());
+            }
+            _ => self.history.push(
+                "  ! line: need at least 2 segments before Close".into()),
+        }
+    }
+
+    /// SPLINE `Close` — append the first control point so the curve returns to
+    /// its start, commit the closed spline, and END the command (tool → idle),
+    /// mirroring PLINE Close. Needs ≥3 control points. See KERNEL_EDITS #020.
+    fn spline_close(&mut self) {
+        if self.pending.len() >= 3 {
+            let mut ctrls: Vec<Vec2> = self.pending.drain(..).collect();
+            let first = ctrls[0];
+            ctrls.push(first);                       // return to start
+            self.pending_bulges.clear();
+            self.pending_widths.clear();
+            let degree = 3.min(ctrls.len() - 1);
+            let spline = cad_kernel::Spline::new_bspline(degree, ctrls);
+            self.add_dobject(Geom::Spline(spline), "canvas (closed)");
+            self.tool = Tool::None;                  // exit like PLINE Close
+            self.clear_prompt();
+            self.history.push("  ✔ spline: closed".into());
+        } else {
+            self.history.push(
+                "  ! spline: need at least 3 control points before Close".into());
+        }
+    }
+
     // ---- interactive draw: finalise dobject from clicked points ---------
+
+    /// The rectangle Geom for the CURRENT corner style + pen width. Used by
+    /// every rectangle commit path (two clicks, typed W×H, Dimension lock).
+    fn rect_geom(&self, a: Vec2, b: Vec2) -> Geom {
+        let corner = match self.rect_mode {
+            RectMode::Fillet  => RectCorner::Fillet(self.rect_fillet),
+            RectMode::Chamfer => RectCorner::Chamfer(self.rect_cham.0, self.rect_cham.1),
+            RectMode::Square  => RectCorner::Square,
+        };
+        rect_polyline_styled(a, b, corner, self.rect_width)
+    }
+
+    /// Sample the styled rectangle outline (fillet arcs included) into
+    /// screen-space points for the rubber-band preview. Returns a closed loop
+    /// (the last point returns to the first).
+    fn rect_preview_pts(&self, a: Vec2, b: Vec2, rect: egui::Rect) -> Vec<egui::Pos2> {
+        let geom = self.rect_geom(a, b);
+        let Geom::Polyline(pl) = &geom else { return Vec::new(); };
+        let mut pts: Vec<egui::Pos2> = Vec::new();
+        for seg in explode_polyline(pl) {
+            let sample: Vec<Vec2> = match seg {
+                Geom::Line(l) => vec![l.a, l.b],
+                Geom::Arc(arc) => {
+                    let steps = 12;
+                    (0..=steps).map(|i| {
+                        let t = i as f64 / steps as f64;
+                        let ang = arc.start_angle + arc.sweep_angle * t;
+                        arc.center + Vec2::new(arc.radius * ang.cos(), arc.radius * ang.sin())
+                    }).collect()
+                }
+                _ => Vec::new(),
+            };
+            for p in sample {
+                let sp = self.w2s(p, rect);
+                if pts.last().map_or(true, |q| (q.x - sp.x).abs() > 0.01 || (q.y - sp.y).abs() > 0.01) {
+                    pts.push(sp);
+                }
+            }
+        }
+        pts
+    }
+
+    /// Compact tag of the PERSISTED rectangle settings for the pill — e.g.
+    /// `  <r=0.3, w=2>`. Zero values are omitted; empty string when nothing is
+    /// set. Lets the user see what fillet/chamfer/width is currently active
+    /// (owner request).
+    fn rect_settings_tag(&self) -> String {
+        // Only the ACTIVE corner style is shown (fillet/chamfer reset to 0 on a
+        // fresh command, so this is meaningful only within the same command).
+        // Width persists across commands and always shows when set. Owner rule.
+        let mut parts: Vec<String> = Vec::new();
+        match self.rect_mode {
+            RectMode::Fillet if self.rect_fillet != 0.0 =>
+                parts.push(format!("r={}", self.rect_fillet)),
+            RectMode::Chamfer => {
+                let (d1, d2) = self.rect_cham;
+                if d1 != 0.0 { parts.push(format!("d1={}", d1)); }
+                if d2 != 0.0 { parts.push(format!("d2={}", d2)); }
+            }
+            _ => {}
+        }
+        if self.rect_width != 0.0 { parts.push(format!("w={}", self.rect_width)); }
+        if parts.is_empty() { String::new() } else { format!("  <{}>", parts.join(", ")) }
+    }
+
+    /// Set the command-pill prompt for RECTANGLE, reflecting the active
+    /// sub-command value entry or the base corner step. Persisted settings show
+    /// as a `<…>` tag; the value being edited shows its current default so the
+    /// user sees what's already set (KERNEL_EDITS #013/#015).
+    fn rect_set_prompt(&mut self) {
+        let tag = self.rect_settings_tag();
+        let p: String = match self.rect_sub {
+            RectSub::None => if self.pending.is_empty() {
+                format!("rectangle: click FIRST corner  or [Dimension / Fillet / Chamfer / Width]{}", tag)
+            } else {
+                format!("rectangle: click OPPOSITE corner — or type  width height  or [Dimension]{}", tag)
+            },
+            RectSub::DimLen             => "rectangle: enter length".into(),
+            RectSub::DimWid(l)          => format!("rectangle: enter width   <length={}>", l),
+            RectSub::Fillet             => if self.rect_fillet != 0.0 {
+                format!("rectangle: enter fillet radius   <r={}>", self.rect_fillet)
+            } else { "rectangle: enter fillet radius".into() },
+            RectSub::Chamfer1           => if self.rect_cham.0 != 0.0 {
+                format!("rectangle: enter first chamfer distance   <d1={}>", self.rect_cham.0)
+            } else { "rectangle: enter first chamfer distance".into() },
+            RectSub::Chamfer2(_)        => if self.rect_cham.1 != 0.0 {
+                format!("rectangle: enter second chamfer distance   <d2={}>", self.rect_cham.1)
+            } else { "rectangle: enter second chamfer distance".into() },
+            RectSub::Width              => if self.rect_width != 0.0 {
+                format!("rectangle: type line width, or click two points   <w={}>", self.rect_width)
+            } else { "rectangle: type line width, or click two points".into() },
+            RectSub::WidthP2(_)         => "rectangle: click the SECOND point (or type width)".into(),
+        };
+        self.set_prompt(p);
+        self.refocus_cmd = true;
+    }
 
     fn try_finalise(&mut self) {
         match (self.tool, self.pending.len()) {
@@ -17795,15 +20256,27 @@ impl CadApp {
                 self.pending.push(last);
             }
             (Tool::Rectangle, 2) => {
-                // Two opposite corners → an axis-aligned closed polyline.
+                // Two opposite corners → an axis-aligned closed polyline, with
+                // the current corner style (fillet / chamfer) + pen width.
                 let a = self.pending[0];
-                let b = self.pending[1];
+                let b_raw = self.pending[1];
                 self.pending.clear();
+                // Dimension lock: the first click is the anchor; the second click
+                // only chooses the DIRECTION — the size stays L×W, mirrored into
+                // the quadrant of the second point. One-shot (clears the lock).
+                let (b, tag) = if let Some((l, w)) = self.rect_dim.take() {
+                    let sx = if b_raw.x >= a.x { 1.0 } else { -1.0 };
+                    let sy = if b_raw.y >= a.y { 1.0 } else { -1.0 };
+                    (Vec2::new(a.x + sx * l, a.y + sy * w), "canvas (dim)")
+                } else {
+                    (b_raw, "canvas")
+                };
                 if (b.x - a.x).abs() < EPS || (b.y - a.y).abs() < EPS {
                     self.history.push(
                         "  ! rectangle: corners are collinear (zero width or height)".into());
                 } else {
-                    self.add_dobject(rect_polyline(a, b), "canvas");
+                    let g = self.rect_geom(a, b);
+                    self.add_dobject(g, tag);
                 }
             }
             (Tool::Wall, 2) => {
@@ -18564,83 +21037,154 @@ fn paint_pattern_preview(
     }
 }
 
-/// Polar angle dial — a circular widget for picking an angle in
-/// degrees. Click or drag anywhere inside to set the angle to the
-/// vector from centre to cursor (CCW from +X, screen-Y-inverted so 0°
-/// points RIGHT and 90° points UP).
-///
-/// Visual: outer ring + 12 tick marks (cardinals heavier) + cardinal
-/// labels + amber indicator line + tip dot. Numeric readout below.
-///
-/// `size` = pixel diameter (the widget allocates a square `size × (size
-/// + 32)` — extra 32 px for the readout).
-fn polar_angle_picker(ui: &mut egui::Ui, angle_deg: &mut f64, size: f32) -> egui::Response {
+// ── HATCH_DIALOG helpers (mentor MD/HATCH_DIALOG_MENTOR.md) ─────────────────
+
+/// §3 fix — per-pattern preview scale so every swatch reads as a THUMBNAIL of
+/// its pattern (roughly the same number of repeats), not at drawing density.
+/// Returns the `px_per_unit` to hand `paint_pattern_preview` so the pattern's
+/// characteristic length (min family spacing, or min tile period) spans the cell
+/// ~`REPEATS` times regardless of the pattern's native scale.
+fn hatch_swatch_ppu(name: &str, inner: egui::Rect) -> f32 {
+    use cad_kernel::patterns::Pattern;
+    const REPEATS: f32 = 3.5;                        // ~2–4 repeats per cell (§3)
+    let char_len = match cad_kernel::patterns::lookup(name) {
+        Pattern::Families(fams) => fams.iter()
+            .map(|f| f.spacing.abs())
+            .filter(|s| *s > 1e-6)
+            .fold(f64::INFINITY, f64::min),
+        Pattern::Tile { period_x, period_y, .. } =>
+            period_x.abs().min(period_y.abs()),
+    };
+    let char_len = if char_len.is_finite() && char_len > 1e-6 { char_len as f32 } else { 1.0 };
+    let cell_min = inner.width().min(inner.height()).max(1.0);
+    ((cell_min / REPEATS) / char_len).max(0.01)
+}
+
+/// §2 Select glyph — the draw-rail cursor (DRAW_RAIL §3.1 filled polygon),
+/// drawn in `col` (cyan when the method is active, grey otherwise). Concave
+/// quad → two triangles so the notch renders.
+fn hatch_select_glyph(p: &egui::Painter, c: egui::Pos2, col: egui::Color32) {
+    let raw = [(274.1_f32, 391.9_f32), (274.1, 450.9), (292.5, 430.8), (319.7, 429.4)];
+    let (mut mnx, mut mny, mut mxx, mut mxy) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+    for &(px, py) in &raw { mnx=mnx.min(px); mny=mny.min(py); mxx=mxx.max(px); mxy=mxy.max(py); }
+    let s = 15.4 / (mxx-mnx).max(mxy-mny).max(1e-3);
+    let (bx, by) = ((mnx+mxx)*0.5, (mny+mxy)*0.5);
+    let q: Vec<egui::Pos2> = raw.iter()
+        .map(|&(px,py)| c + egui::vec2((px-bx)*s, (py-by)*s)).collect();
+    p.add(egui::Shape::convex_polygon(vec![q[0], q[1], q[2]], col, egui::Stroke::NONE));
+    p.add(egui::Shape::convex_polygon(vec![q[0], q[2], q[3]], col, egui::Stroke::NONE));
+}
+
+/// §2 Pick-point glyph — a crosshair-with-dot inside a dashed region
+/// ("pick a point inside a boundary"), drawn in `col`.
+fn hatch_pick_glyph(p: &egui::Painter, c: egui::Pos2, col: egui::Color32) {
+    let st = egui::Stroke::new(1.0, col);
+    dashed_rect(p, egui::Rect::from_center_size(c, egui::vec2(16.0, 16.0)), st);
+    let a = 4.5_f32;
+    p.line_segment([egui::pos2(c.x - a, c.y), egui::pos2(c.x + a, c.y)], st);
+    p.line_segment([egui::pos2(c.x, c.y - a), egui::pos2(c.x, c.y + a)], st);
+    p.circle_filled(c, 1.7, col);
+}
+
+/// §2 Maintain-boundary style checkbox on its own row (16×16, r4, `accent`
+/// when on). Toggles `val`.
+fn hatch_checkbox_row(ui: &mut egui::Ui, val: &mut bool, label: &str) {
+    use crate::theme::color as tc;
+    let (rect, resp) = ui.allocate_exact_size(
+        egui::vec2(ui.available_width(), 20.0), egui::Sense::click());
+    if resp.clicked() { *val = !*val; }
+    let p = ui.painter_at(rect);
+    let box_r = egui::Rect::from_min_size(
+        egui::pos2(rect.left(), rect.center().y - 8.0), egui::vec2(16.0, 16.0));
+    if *val {
+        p.rect_filled(box_r, 4.0, tc::ACCENT);
+        let cc = box_r.center();
+        let st = egui::Stroke::new(2.0, tc::SURFACE_0);
+        p.line_segment([egui::pos2(cc.x-3.5, cc.y+0.5), egui::pos2(cc.x-1.0, cc.y+3.0)], st);
+        p.line_segment([egui::pos2(cc.x-1.0, cc.y+3.0), egui::pos2(cc.x+4.0, cc.y-3.0)], st);
+    } else {
+        p.rect_stroke(box_r, 4.0, egui::Stroke::new(1.0, tc::BORDER));
+    }
+    p.text(egui::pos2(box_r.right() + 8.0, rect.center().y), egui::Align2::LEFT_CENTER,
+        label, crate::theme::typ::body(), tc::TEXT_PRIMARY);
+}
+
+/// A collapsed-section-style caption header (`▼ TEXT`) + 1px divider, matching
+/// the Inspector section headers (§3/§4).
+fn hatch_section_header(ui: &mut egui::Ui, text: &str) {
+    use crate::theme::color as tc;
+    let (rect, _) = ui.allocate_exact_size(
+        egui::vec2(ui.available_width(), 18.0), egui::Sense::hover());
+    let p = ui.painter_at(rect);
+    let (cx, cy) = (rect.left() + 4.0, rect.center().y);
+    p.add(egui::Shape::convex_polygon(
+        vec![egui::pos2(cx-3.5, cy-2.0), egui::pos2(cx+3.5, cy-2.0), egui::pos2(cx, cy+2.5)],
+        tc::TEXT_MUTED, egui::Stroke::NONE));
+    p.text(egui::pos2(rect.left() + 16.0, cy), egui::Align2::LEFT_CENTER,
+        text, crate::theme::typ::caption(), tc::TEXT_MUTED);
+    p.line_segment([egui::pos2(rect.left(), rect.bottom()), egui::pos2(rect.right(), rect.bottom())],
+        egui::Stroke::new(1.0, tc::BORDER));
+}
+
+/// §4 A Layer / Color "bar" — surface-0 box (r4, border) with a color swatch
+/// at the left, `label` text, and the category-style dropdown arrow (`pp_arrow`).
+/// Returns the click response so the caller can open its picker.
+fn hatch_spec_bar(ui: &mut egui::Ui, swatch: egui::Color32, label: &str) -> egui::Response {
+    use crate::theme::color as tc;
+    let (rect, resp) = ui.allocate_exact_size(
+        egui::vec2(ui.available_width(), 24.0), egui::Sense::click());
+    let p = ui.painter_at(rect);
+    p.rect_filled(rect, 4.0, tc::SURFACE_0);
+    p.rect_stroke(rect, 4.0, egui::Stroke::new(1.0, tc::BORDER));
+    let sw = egui::Rect::from_min_size(
+        egui::pos2(rect.left() + 5.0, rect.center().y - 7.0), egui::vec2(14.0, 14.0));
+    p.rect_filled(sw, 2.0, swatch);
+    p.rect_stroke(sw, 2.0, egui::Stroke::new(1.0, tc::BORDER));
+    let _arrow = pp_arrow(&p, rect);   // §4 SAME arrow as the Specs-rail color box
+    p.text(egui::pos2(sw.right() + 8.0, rect.center().y), egui::Align2::LEFT_CENTER,
+        label, crate::theme::typ::body(), tc::TEXT_PRIMARY);
+    resp
+}
+
+/// §4 Angle DIAL (col 1) — dark disc (surface-0 + border), 12 ticks (cardinals
+/// heavier), a CYAN radial handle + centre dot at `angle_deg`, and the value
+/// (`0.0°`) beneath. Click/drag sets the angle from the cursor vector.
+fn hatch_angle_dial(ui: &mut egui::Ui, angle_deg: &mut f64, size: f32) -> egui::Response {
+    use crate::theme::color as tc;
     let (rect, response) = ui.allocate_exact_size(
-        egui::vec2(size, size + 32.0),
-        egui::Sense::click_and_drag());
+        egui::vec2(size, size + 20.0), egui::Sense::click_and_drag());
     let painter = ui.painter_at(rect);
-    let dial_rect = egui::Rect::from_min_size(
-        rect.left_top(), egui::vec2(size, size));
-    let centre = dial_rect.center();
-    let r = (size * 0.5) - 14.0;
-    // Backdrop + outer ring.
-    painter.circle_filled(centre, r,
-        egui::Color32::from_rgb(18, 22, 28));
-    painter.circle_stroke(centre, r,
-        egui::Stroke::new(1.5, egui::Color32::from_rgb(120, 130, 145)));
-    // 12 tick marks (every 30°), cardinals heavier.
+    let dial = egui::Rect::from_min_size(rect.left_top(), egui::vec2(size, size));
+    let centre = dial.center();
+    let r = size * 0.5 - 14.0;
+    painter.circle_filled(centre, r, tc::SURFACE_0);
+    painter.circle_stroke(centre, r, egui::Stroke::new(1.0, tc::BORDER));
     for k in 0..12 {
         let t = (k as f32) * std::f32::consts::TAU / 12.0;
-        let is_cardinal = k % 3 == 0;
-        let inner = r - if is_cardinal { 9.0 } else { 5.0 };
+        let card = k % 3 == 0;
+        let inner = r - if card { 8.0 } else { 4.0 };
         let p1 = centre + egui::vec2( inner * t.cos(), -inner * t.sin());
         let p2 = centre + egui::vec2( r     * t.cos(), -r     * t.sin());
-        let col = if is_cardinal {
-            egui::Color32::from_rgb(190, 200, 215)
-        } else {
-            egui::Color32::from_rgb(95, 105, 120)
-        };
-        let w = if is_cardinal { 1.4 } else { 0.9 };
-        painter.line_segment([p1, p2], egui::Stroke::new(w, col));
+        painter.line_segment([p1, p2], egui::Stroke::new(
+            if card { 1.2 } else { 0.8 },
+            if card { tc::TEXT_MUTED } else { tc::TEXT_DISABLED }));
     }
-    // Cardinal labels (0/90/180/270).
-    let lbl_r = r + 11.0;
-    let labels = [(0.0_f32, "0°"), (90.0, "90°"), (180.0, "180°"), (270.0, "270°")];
-    for (deg, txt) in labels {
-        let t = deg.to_radians();
-        let pos = centre + egui::vec2(lbl_r * t.cos(), -lbl_r * t.sin());
-        painter.text(pos, egui::Align2::CENTER_CENTER, txt,
-            egui::FontId::monospace(9.0),
-            egui::Color32::from_rgb(170, 185, 210));
-    }
-    // Indicator — amber line + dot at current angle.
     let theta = (*angle_deg as f32).to_radians();
     let tip = centre + egui::vec2(r * theta.cos(), -r * theta.sin());
-    painter.line_segment([centre, tip],
-        egui::Stroke::new(2.0, egui::Color32::from_rgb(255, 180, 80)));
-    painter.circle_filled(centre, 3.0,
-        egui::Color32::from_rgb(255, 180, 80));
-    painter.circle_filled(tip, 5.5,
-        egui::Color32::from_rgb(255, 180, 80));
-    painter.circle_stroke(tip, 5.5,
-        egui::Stroke::new(1.0, egui::Color32::from_rgb(20, 20, 20)));
-    // Capture click / drag — set angle from cursor vector.
+    painter.line_segment([centre, tip], egui::Stroke::new(2.0, tc::ACCENT));
+    painter.circle_filled(centre, 2.5, tc::ACCENT);
+    painter.circle_filled(tip, 4.0, tc::ACCENT);
     if response.dragged() || response.clicked() {
         if let Some(pos) = response.interact_pointer_pos() {
             let d = pos - centre;
-            // Screen Y grows DOWN; flip to math Y for CCW-from-+X angle.
             let mut deg = (-d.y).atan2(d.x).to_degrees() as f64;
             if deg < 0.0 { deg += 360.0; }
             *angle_deg = deg;
         }
     }
-    // Numeric readout under the dial.
-    painter.text(
-        egui::pos2(rect.center().x, rect.bottom() - 14.0),
-        egui::Align2::CENTER_CENTER,
-        format!("{:.1}°", *angle_deg),
-        crate::theme::typ::data_value(),
-        egui::Color32::from_rgb(220, 230, 240));
+    painter.text(egui::pos2(dial.center().x, rect.bottom() - 9.0),
+        egui::Align2::CENTER_CENTER, format!("{:.1}°", *angle_deg),
+        crate::theme::typ::data_value(), tc::TEXT_PRIMARY);
     response
 }
 
@@ -18735,6 +21279,17 @@ fn polyline_is_effectively_closed(p: &Polyline) -> bool {
     }
 }
 
+/// True if a spline should be treated as a closed loop for hatch purposes:
+/// ≥3 control points and its first and last control points coincide within
+/// `POLYLINE_EFFECTIVELY_CLOSED_EPS`. (The CAD "Close" appends the first control
+/// point so the curve returns to its start — so closed = first ≈ last cp.)
+fn spline_is_effectively_closed(s: &Spline) -> bool {
+    let n = s.control_points.len();
+    if n < 3 { return false; }
+    (s.control_points[0] - s.control_points[n - 1]).len()
+        < POLYLINE_EFFECTIVELY_CLOSED_EPS
+}
+
 /// Tessellate any single closed geometry to a vertex loop in world
 /// coords. Mirrors what `App::resolve_hatch_loops` does for one
 /// boundary, but on raw geometry rather than via handle resolution —
@@ -18773,6 +21328,16 @@ fn closed_dobject_polygon(g: &Geom) -> Vec<Vec2> {
         }
         Geom::Circle(c)  => tessellate_circle_loop(c.center, c.radius, 64),
         Geom::Ellipse(e) => tessellate_ellipse_loop(e, 64),
+        Geom::Spline(s) if spline_is_effectively_closed(s) => {
+            // Sample the NURBS curve; drop a duplicate closing sample so the
+            // polygon doesn't double-count its starting edge.
+            let mut v = s.tessellate(64);
+            if v.len() >= 2 {
+                let (f, l) = (v[0], v[v.len() - 1]);
+                if (f - l).len() < POLYLINE_EFFECTIVELY_CLOSED_EPS { v.pop(); }
+            }
+            v
+        }
         _ => Vec::new(),
     }
 }
@@ -19600,6 +22165,26 @@ fn panel_button(ui: &mut egui::Ui, label: &str, active: bool) -> bool {
 // ── Left command rails (Draw / Modify) ──────────────────────────────────
 // (icon-id, command-string, tooltip). Draw icons are painted by
 // `draw_draw_glyph`; Modify icons reuse `draw_cmd_glyph` via GlyphKind.
+/// DRAW RAIL default order — the 14 tools of `DRAW_RAIL_MENTOR.md §3`, as
+/// registry ids. (Note: `dim` is intentionally NOT on the draw rail; `polygon`
+/// is; point precedes spline is reversed here to spline→point per the spec.)
+const DRAW_RAIL_DEFAULT: &[&str] = &[
+    "draw.pointer", "draw.line", "draw.pline", "draw.circle", "draw.arc",
+    "draw.rectangle", "draw.polygon", "draw.ellipse", "draw.ellipsearc",
+    "draw.spline", "draw.point", "draw.wall", "draw.hatch", "draw.text",
+];
+
+/// Serialize the draw-rail tool order for persistence (`env.DrwRlO`), a
+/// comma-separated list of command ids (§7/§9).
+fn draw_rail_order_encode(order: &[crate::command::CommandId]) -> String {
+    order.join(",")
+}
+/// Parse `env.DrwRlO` back into ids. Empty string → empty vec (caller falls back
+/// to the §3 default). Blank entries are dropped.
+fn draw_rail_order_decode(s: &str) -> Vec<crate::command::CommandId> {
+    s.split(',').filter(|t| !t.is_empty()).map(|t| t.to_string()).collect()
+}
+
 const DRAW_CMDS: &[(&str, &str, &'static str)] = &[
     ("pointer", "pointer",    "Selection pointer  (Esc)"),
     ("line",    "line",       "Line  (L)"),
@@ -19607,6 +22192,7 @@ const DRAW_CMDS: &[(&str, &str, &'static str)] = &[
     ("circle",  "circle",     "Circle  (C)"),
     ("arc",     "arc",        "Arc  (A)"),
     ("rect",    "rectangle",  "Rectangle  (REC)"),
+    ("polygon", "polygon",    "Polygon  (POL)"),
     ("ellipse", "ellipse",    "Ellipse  (EL)"),
     ("ellarc",  "ellipsearc", "Elliptical arc"),
     ("point",   "point",      "Point  (PO)"),
@@ -19644,42 +22230,773 @@ const MODIFY_CMDS: &[(GlyphKind, &str, &'static str)] = &[
 
 /// Line-art glyphs for the Draw rail — parallels `draw_cmd_glyph`, same
 /// stroke style, centered at `c` (~±10px).
+/// Natural bounding-box sizes (max extent × 2) the glyph fns were designed at.
+/// A caller passes `scale = target_icon_box / GLYPH_BOX_*` so every glyph fills
+/// the SAME icon box regardless of which fn drew it (§4/§7 — one uniform icon
+/// size). The rail passes 1.0 (its glyphs are unchanged).
+const GLYPH_BOX_DRAW:   f32 = 24.0;   // §3.1 optical envelope Ø24 (was 18)
+const GLYPH_BOX_METHOD: f32 = 18.0;
+const GLYPH_BOX_CMD:    f32 = 24.0;
+
+// ---- Category-dropdown row metrics (MENU_DROPDOWN_MENTOR) — matched to the
+// palette so a menu row is dimensionally identical (band 26 / icon box 20 /
+// icon-gap 14). Every value a named const; no magic numbers at the call sites.
+const MENU_ROW_H:   f32 = 26.0;   // row / hover band (§1)
+const MENU_PAD:     f32 = 12.0;   // inner pad — left (edge→icon) AND right (trailing→edge) (§1)
+const MENU_ICON:    f32 = 20.0;   // icon column width (box = ROW_H − 6 = 20)
+const MENU_ICON_GAP: f32 = 14.0;  // icon → name
+const MENU_CODE_GAP: f32 = 6.0;   // name → (CODE), and longest-line → shortcut zone
+const MENU_ARROW_GAP: f32 = 32.0; // longest-line → submenu-arrow column (§2, wide gap)
+const MENU_ARROW_W: f32 = 10.0;   // arrow column width
+/// Grace period before a hover-opened flyout closes after the pointer leaves both
+/// the arrow and the flyout — lets the user travel diagonally onto it (§2).
+const MENU_FLYOUT_CLOSE_DELAY: f64 = 0.30;
+
+/// §9 — which generalized flyout a frame shows. Its rows are BUILT FRESH each frame
+/// from `&self` (`flyout_items`) so dynamic content (block names, current
+/// method/style, toggle state, live labels) is always current; a click commits via
+/// `flyout_activate`. Submenus nest: a `Styles` row opens `DimStylePick`, etc.
+#[derive(Clone, PartialEq)]
+enum FlyMenu {
+    Method(String),   // arc/circle/fillet method list
+    Insert,           // block names → `insert <name>`
+    Import,           // File → Import (raster / vector)
+    Dimension,        // Formative → Dimension
+    Styles,           // Formative → Styles
+    DimStylePick,     // Styles → current dim-style picker
+    WallStylePick,    // Styles → current wall-style picker
+    Debug,            // Tools → Debug tools
+    SpecsRail,        // Tools → Specs rail (whole rail + per-bar show/hide)
+    CommandBar,       // command-bar grip right-click (Close / Float·Dock)
+}
+
+/// One open flyout in the stack (`menu_flyouts`): which menu + the row rect it hangs
+/// off (the flyout is placed to that rect's right). Frame 0 is spawned by a menubar
+/// row's ▸; deeper frames by a flyout row's ▸ (§9 nesting).
+#[derive(Clone)]
+struct FlyFrame { menu: FlyMenu, anchor: egui::Rect }
+
+/// The icon slot for a flyout row (§7). `Key` → `icon_for`; `Method` → the
+/// method-aware glyph; `None` → reserved empty slot (or overridden by a §8 check).
+enum FlyIcon { Key(&'static str), Method(String, String), None }
+
+/// One generalized-flyout row (§9), built fresh from `&self`. `Row` renders through
+/// the shared `paint_menu_row`; `Heading`/`Divider`/`Disabled` are the §8 non-command
+/// rows. `check` = a §8 toggle (cyan check in the slot); `submenu` = opens a child
+/// flyout on hover; `act` = what a click commits (`flyout_activate`).
+enum FlyItem {
+    Row {
+        icon: FlyIcon,
+        name: String,
+        col: egui::Color32,
+        code: Option<(String, egui::Color32)>,
+        check: Option<bool>,
+        submenu: Option<FlyMenu>,
+        act: Option<FlyAct>,
+    },
+    Heading(String),
+    Divider,
+    Disabled(String),
+}
+
+impl FlyItem {
+    /// A plain command row: icon + name → `act` on click.
+    fn act(icon: FlyIcon, name: &str, act: FlyAct) -> Self {
+        FlyItem::Row { icon, name: name.into(), col: PP_TEXT, code: None,
+                       check: None, submenu: None, act: Some(act) }
+    }
+    /// A §8 checkbox row: cyan check in the slot when `on`; click toggles via `act`.
+    fn toggle(name: &str, on: bool, act: FlyAct) -> Self {
+        FlyItem::Row { icon: FlyIcon::None, name: name.into(), col: PP_TEXT, code: None,
+                       check: Some(on), submenu: None, act: Some(act) }
+    }
+    /// A submenu row: opens child `menu` on ▸ hover (§9 nesting).
+    fn sub(icon: FlyIcon, name: &str, menu: FlyMenu) -> Self {
+        FlyItem::Row { icon, name: name.into(), col: PP_TEXT, code: None,
+                       check: None, submenu: Some(menu), act: None }
+    }
+    /// The `(name, RowT)` this row measures + paints as (color-correct; §1/§2).
+    fn meas(&self) -> (&str, RowT<'_>) {
+        match self {
+            FlyItem::Divider => ("", RowT::Plain),
+            FlyItem::Heading(t) | FlyItem::Disabled(t) => (t.as_str(), RowT::Plain),
+            FlyItem::Row { name, code, submenu, .. } => {
+                let rt = match (code, submenu.is_some()) {
+                    (Some((c, cc)), true)  => RowT::CodeArrow(c, *cc),
+                    (Some((c, cc)), false) => RowT::Code(c, *cc),
+                    (None, true)  => RowT::Arrow,
+                    (None, false) => RowT::Plain,
+                };
+                (name.as_str(), rt)
+            }
+        }
+    }
+}
+
+/// What a flyout row commits on click (`flyout_activate`) — a data enum so flyout
+/// content stays pure data (no stored closures). Covers every submenu's actions:
+/// method pick, block insert, image import, style set, and the Tools→Debug toggles
+/// / index / intersect / destructive-clear.
+#[derive(Clone)]
+enum FlyAct {
+    Run(String),
+    Method(String, String),
+    Insert(String),
+    Import(bool),                 // true = raster underlay, false = vector trace
+    SetDimStyle(u32),
+    SetWallStyle(u32),
+    ToggleBool(BoolField),
+    EnsureIndex,
+    IntersectView,
+    IntersectArm,
+    IntersectClear,
+    ClearAll,
+    SpecsRailAll,        // toggle the whole Specs rail (specs_rail_open)
+    SpecsBox(usize),     // toggle one Specs-rail bar (specs_box_shown[idx])
+    CloseCommandBar,     // command-bar grip → hide the bar (reopen via Tools)
+}
+
+/// A `&mut self` bool a flyout toggle flips (Tools→Debug), named so `FlyAct` stays
+/// `Clone` data instead of a stored `&mut`.
+#[derive(Clone, Copy)]
+enum BoolField { ScreenStats, Debug, TrimDebug, HatchDebug, UiInspect, CmdDump }
+
+/// Icon spec for a custom-painted menu row (§7 — the caller resolves it via
+/// `icon_for`, never hardcoded inline). `Method` carries `(cmd, key)` for the
+/// method-aware glyph; `Qat` reuses the toolbar New/Open/Save art; `Check(on)` is
+/// a §8 toggle (cyan check in the slot when on). `None` reserves the empty 20px slot.
+enum MenuIcon<'a> { Draw(&'static str), Cmd(GlyphKind), Method(&'a str, &'a str),
+                    Qat(QatAction), Check(bool), None }
+
+/// A row's trailing content (§1) — ONE enum for both `menu_hug_geometry` (measure)
+/// and `paint_menu_row` (paint). LINE part (grouped right after the name): `Code` =
+/// cyan method (CODE) in Mono (§4), `Hint` = muted Wall parenthetical (§5). ZONE
+/// part (the trailing zone at/after the arrow column): `Arrow` = submenu ▸,
+/// `Shortcut` = right-aligned muted Geist keys (§1). `CodeArrow` = a method row that ALSO
+/// opens a submenu (`Circle (CR) ▸`). Per §1 a row has at most one ZONE element
+/// (shortcut XOR arrow); the zone element is what the width rule measures.
+#[derive(Clone, Copy)]
+enum RowT<'a> {
+    Plain,
+    Code(&'a str, egui::Color32),
+    Hint(&'a str),
+    Arrow,
+    CodeArrow(&'a str, egui::Color32),
+    Shortcut(&'a str),
+}
+
+/// Paint ONE conformant dropdown row (MENU_DROPDOWN §1) — the SINGLE painter every
+/// category menu + flyout routes through. Full-width surface-2 hover band (26),
+/// aligned 20px icon box (`icon_for`-resolved), Geist-13 `name` in `name_col`, the
+/// `trail` line/zone content, on the shared `arrow_x` column (§2). Returns
+/// `(body_clicked, arrow_hovered, rect)` — body runs the command, the ▸ opens a
+/// submenu on hover.
+fn paint_menu_row(ui: &mut egui::Ui, width: f32, arrow_x: f32, icon: MenuIcon,
+                  name: &str, name_col: egui::Color32, trail: RowT)
+                  -> (bool, bool, egui::Rect) {
+    // Interaction is a REAL frameless Button so egui's menu recognises it as an
+    // item (keeps the menu open through the click, fires `clicked()` on release);
+    // a bare allocated rect makes egui close the menu on press → clicks are lost.
+    // §3: the highlight spans the FRAME's own inner x-range (`max_rect`), not the
+    // row's w-wide rect, so it reaches both borders. `ui.set_width(w)` upstream
+    // makes the two equal → the highlight physically touches both inner borders.
+    let hl_x = ui.max_rect().x_range();
+    let resp = ui.add_sized(egui::vec2(width, MENU_ROW_H),
+        egui::Button::new("").frame(false));
+    let rect = resp.rect;
+    let band = egui::Rect::from_x_y_ranges(hl_x, rect.y_range());
+    let p = ui.painter_at(band);
+    if resp.hovered() { p.rect_filled(band, 0.0, crate::theme::color::SURFACE_2); }
+
+    // Icon — uniform thin muted glyph, box = ROW_H − 6, aligned column.
+    let g_ink = crate::theme::color::TEXT_MUTED;
+    let ibox  = MENU_ROW_H - 6.0;
+    let gc = egui::pos2(rect.left() + MENU_PAD + MENU_ICON / 2.0, rect.center().y);
+    paint_menu_icon(&p, gc, ibox, &icon, g_ink);
+
+    // Name, then any LINE trailing right after it (Code cyan / Hint muted, §1/§5).
+    let name_x = rect.left() + MENU_PAD + MENU_ICON + MENU_ICON_GAP;
+    let nr = p.text(egui::pos2(name_x, rect.center().y), egui::Align2::LEFT_CENTER,
+        name, crate::theme::typ::body(), name_col);
+    match trail {
+        RowT::Code(c, col) | RowT::CodeArrow(c, col) =>
+            { p.text(egui::pos2(nr.right() + MENU_CODE_GAP, rect.center().y),
+                egui::Align2::LEFT_CENTER, format!("({})", c),
+                crate::theme::typ::data_code(), col); }
+        RowT::Hint(h) =>
+            { p.text(egui::pos2(nr.right() + MENU_CODE_GAP, rect.center().y),
+                egui::Align2::LEFT_CENTER, h,
+                crate::theme::typ::body(), crate::theme::color::TEXT_MUTED); }
+        _ => {}
+    }
+
+    // ZONE trailing (§1): a ▸ on the aligned arrow column, OR a right-aligned
+    // shortcut at the right inner edge. Never both. Shortcuts render in Geist
+    // sans (`typ::hint`, muted) — Mono is reserved for (CODE) + numbers (§1).
+    let has_arrow = matches!(trail, RowT::Arrow | RowT::CodeArrow(..));
+    if has_arrow {
+        let ax = rect.left() + arrow_x;
+        let cy = rect.center().y;
+        p.add(egui::Shape::convex_polygon(
+            vec![egui::pos2(ax, cy - 3.5), egui::pos2(ax + 5.0, cy), egui::pos2(ax, cy + 3.5)],
+            crate::theme::color::TEXT_MUTED, egui::Stroke::NONE));
+    }
+    if let RowT::Shortcut(sc) = trail {
+        p.text(egui::pos2(rect.right() - MENU_PAD, rect.center().y),
+            egui::Align2::RIGHT_CENTER, sc,
+            crate::theme::typ::hint(), crate::theme::color::TEXT_MUTED);
+    }
+
+    // The ▸ opens the flyout on HOVER (§2); the row's CLICK runs the command.
+    let arrow_hovered = has_arrow && ui.ctx().pointer_hover_pos()
+        .is_some_and(|q| rect.contains(q) && q.x >= rect.left() + arrow_x - MENU_CODE_GAP);
+    (resp.clicked(), arrow_hovered, rect)
+}
+
+/// The ONE hug-geometry source for every category dropdown + flyout (MENU_DROPDOWN
+/// §1/§2/§7): from each row's `(name, RowT)`, return `(arrow_x, width)` — the shared
+/// arrow column and the hug width. `line` = the longest icon→name(+CODE/hint) run
+/// (arrow column = line + gap, §2); `zone` = the widest trailing element (arrow OR
+/// shortcut). Every menu calls this so all hug + align identically, no per-menu
+/// math. Call under the popup `ui` (needs its fonts).
+fn menu_hug_geometry(ui: &egui::Ui, rows: &[(&str, RowT)]) -> (f32, f32) {
+    let fn_ = crate::theme::typ::body();       // name — Geist 13
+    let fc_ = crate::theme::typ::data_code();   // (CODE) — Mono 11
+    let fh_ = crate::theme::typ::hint();        // shortcut — Geist 11 (§1)
+    let nw = |s: &str| ui.fonts(|f|
+        f.layout_no_wrap(s.to_string(), fn_.clone(), egui::Color32::WHITE).size().x);
+    let cw = |s: &str| ui.fonts(|f|
+        f.layout_no_wrap(s.to_string(), fc_.clone(), egui::Color32::WHITE).size().x);
+    let hw = |s: &str| ui.fonts(|f|
+        f.layout_no_wrap(s.to_string(), fh_.clone(), egui::Color32::WHITE).size().x);
+    let mut line = 0.0_f32;      // icon → end of name (+ any left-grouped CODE/hint)
+    let mut has_arrow = false;   // any submenu ▸ in this menu
+    let mut max_sc = 0.0_f32;    // widest right-aligned shortcut
+    for (name, trail) in rows {
+        let lt = match trail {
+            RowT::Code(c, _) | RowT::CodeArrow(c, _) => MENU_CODE_GAP + cw(&format!("({})", c)),
+            RowT::Hint(h) => MENU_CODE_GAP + nw(h),
+            _ => 0.0,
+        };
+        line = line.max(nw(name) + lt);
+        match trail {
+            RowT::Arrow | RowT::CodeArrow(..) => has_arrow = true,
+            RowT::Shortcut(s) => max_sc = max_sc.max(hw(s)),
+            _ => {}
+        }
+    }
+    // `base` = right edge of the longest full line. The submenu-arrow column sits a
+    // WIDE gap past it (§2: line + 32); shortcuts keep the small 6 gap and right-align
+    // to the 12 right pad — so the arrow gap and shortcut spacing are independent.
+    let base = MENU_PAD + MENU_ICON + MENU_ICON_GAP + line;
+    let arrow_x = base + MENU_ARROW_GAP;
+    let mut right = base;
+    if has_arrow { right = right.max(arrow_x + MENU_ARROW_W); }
+    if max_sc > 0.0 { right = right.max(base + MENU_CODE_GAP + max_sc); }
+    (arrow_x, right + MENU_PAD)
+}
+
+/// Open a custom-painted category dropdown (MENU_DROPDOWN chrome, ONE place):
+/// zero the popup's horizontal inner margin so a full-width row reaches the frame
+/// border (edge-to-edge hover, §3) — saved + restored on the menubar `ui` around
+/// the button — and flush the row spacing to 0. The `body` then measures via
+/// `menu_hug_geometry`, `ui.set_width(w)`, and paints rows with `paint_menu_row`.
+fn custom_menu(ui: &mut egui::Ui, title: &str, body: impl FnOnce(&mut egui::Ui)) {
+    let saved_mm = ui.style().spacing.menu_margin;
+    ui.style_mut().spacing.menu_margin.left  = 0.0;
+    ui.style_mut().spacing.menu_margin.right = 0.0;
+    ui.menu_button(title, |ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
+        body(ui);
+    });
+    ui.style_mut().spacing.menu_margin = saved_mm;   // restore for native menus
+}
+
+/// A group-divider hairline spanning the menu's full content width (MENU_DROPDOWN
+/// §5) — 1px `border`, edge-to-edge like the hover (painted at `max_rect().x`),
+/// with a little vertical breathing room. `w` sizes the allocated spacer row.
+fn menu_divider(ui: &mut egui::Ui, w: f32) {
+    let x = ui.max_rect().x_range();
+    let (dr, _) = ui.allocate_exact_size(egui::vec2(w, 5.0), egui::Sense::hover());
+    ui.painter().hline(x, dr.center().y,
+        egui::Stroke::new(1.0, crate::theme::color::BORDER));
+}
+
+/// §8 section heading — a non-interactive caption row (`PALETTES`, `INQUIRY`, …):
+/// Geist-Medium **11/500 UPPERCASE**, dim (`#66707A`), at the NAME column (icon slot
+/// empty), no hover. The caller puts a `menu_divider` above it (except the first).
+fn menu_heading_row(ui: &mut egui::Ui, w: f32, text: &str) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(w, MENU_ROW_H - 4.0), egui::Sense::hover());
+    let name_x = rect.left() + MENU_PAD + MENU_ICON + MENU_ICON_GAP;
+    ui.painter_at(rect).text(egui::pos2(name_x, rect.center().y + 1.0),
+        egui::Align2::LEFT_CENTER, text.to_uppercase(),
+        crate::theme::typ::caption(), egui::Color32::from_rgb(0x66, 0x70, 0x7A));
+}
+
+/// §7 — the ONE icon source, keyed by a stable command key. Returns the row's icon
+/// SLOT so a menu NEVER hardcodes a glyph inline; a later icon = one entry here, a
+/// full redesign = swap the glyph bodies behind these keys. Existing toolbar art
+/// (New/Open/Save/Undo/Redo) is reused via `Qat`. Missing → `None` (reserved slot).
+/// Method commands aren't keyed here — their row builds `MenuIcon::Method(cmd, key)`
+/// with the runtime current method (method-aware, §1); the glyph itself still lives
+/// in one place (`draw_method_glyph`).
+fn icon_for(key: &str) -> MenuIcon<'static> {
+    match key {
+        // File — reuse the QAT toolbar glyphs.
+        "file.new"     => MenuIcon::Qat(QatAction::New),
+        "file.open"    => MenuIcon::Qat(QatAction::Open),
+        "file.save"    => MenuIcon::Qat(QatAction::Save),
+        "file.saveas"  => MenuIcon::Qat(QatAction::SaveAs),
+        // Draw.
+        "draw.line"       => MenuIcon::Draw("line"),
+        "draw.circle"     => MenuIcon::Draw("circle"),
+        "draw.arc"        => MenuIcon::Draw("arc"),
+        "draw.rectangle"  => MenuIcon::Draw("rect"),
+        "draw.ellipse"    => MenuIcon::Draw("ellipse"),
+        "draw.ellipsearc" => MenuIcon::Draw("ellarc"),
+        "draw.pline"      => MenuIcon::Draw("pline"),
+        "draw.spline"     => MenuIcon::Draw("spline"),
+        "draw.point"      => MenuIcon::Draw("point"),
+        "draw.hatch"      => MenuIcon::Draw("hatch"),
+        "draw.wall"       => MenuIcon::Draw("wall"),
+        "draw.block"      => MenuIcon::Cmd(GlyphKind::Block),
+        "draw.insert"     => MenuIcon::Cmd(GlyphKind::Insert),
+        // Edit.
+        "edit.undo"      => MenuIcon::Cmd(GlyphKind::Undo),
+        "edit.redo"      => MenuIcon::Cmd(GlyphKind::Redo),
+        "edit.copy"      => MenuIcon::Cmd(GlyphKind::Copy),
+        "edit.erase"     => MenuIcon::Cmd(GlyphKind::Erase),
+        "edit.matchprop" => MenuIcon::Cmd(GlyphKind::MatchProps),
+        // Modify.
+        "modify.move"     => MenuIcon::Cmd(GlyphKind::Move),
+        "modify.copy"     => MenuIcon::Cmd(GlyphKind::Copy),
+        "modify.rotate"   => MenuIcon::Cmd(GlyphKind::Rotate),
+        "modify.scale"    => MenuIcon::Cmd(GlyphKind::Scale),
+        "modify.mirror"   => MenuIcon::Cmd(GlyphKind::Mirror),
+        "modify.stretch"  => MenuIcon::Cmd(GlyphKind::Stretch),
+        "modify.align"    => MenuIcon::Cmd(GlyphKind::Align),
+        "modify.trim"     => MenuIcon::Cmd(GlyphKind::Trim),
+        "modify.extend"   => MenuIcon::Cmd(GlyphKind::Extend),
+        "modify.chamfer"  => MenuIcon::Cmd(GlyphKind::Chamfer),
+        "modify.offset"   => MenuIcon::Cmd(GlyphKind::Offset),
+        "modify.join"     => MenuIcon::Cmd(GlyphKind::Join),
+        "modify.break"    => MenuIcon::Cmd(GlyphKind::Break),
+        "modify.lengthen" => MenuIcon::Cmd(GlyphKind::Lengthen),
+        "modify.reverse"  => MenuIcon::Cmd(GlyphKind::Reverse),
+        "modify.array"    => MenuIcon::Cmd(GlyphKind::ArrayGrid),
+        "modify.explode"  => MenuIcon::Cmd(GlyphKind::Explode),
+        "modify.matchprop"=> MenuIcon::Cmd(GlyphKind::MatchProps),
+        "modify.chlayer"  => MenuIcon::Cmd(GlyphKind::ChangeLayer),
+        "modify.erase"    => MenuIcon::Cmd(GlyphKind::Erase),
+        // Utilities / inquiry.
+        "util.dist" => MenuIcon::Cmd(GlyphKind::Dist),
+        "util.list" => MenuIcon::Cmd(GlyphKind::List),
+        // Formative.
+        "formative.dimension" => MenuIcon::Draw("dim"),
+        _ => MenuIcon::None,
+    }
+}
+
+/// Hand-rolled method submenu popup (MENU_DROPDOWN §2.1) — the rail's `Area`
+/// pattern reused inside a menubar dropdown: lists a command's methods (icon +
+/// `Name (CODE)`), current row cyan, click → `key`. Returns the picked key.
+impl CadApp {
+    /// Open (or re-anchor) a top-level flyout `menu` off `anchor` (§9). Called from a
+    /// menubar row's ▸ hover. If the SAME base menu is already open, only its anchor
+    /// updates (its child submenu is preserved); a different base resets the stack.
+    fn open_flyout(&mut self, menu: FlyMenu, anchor: egui::Rect) {
+        match self.menu_flyouts.first() {
+            Some(f) if f.menu == menu => { self.menu_flyouts[0].anchor = anchor; }
+            _ => { self.menu_flyouts = vec![FlyFrame { menu, anchor }]; }
+        }
+        self.menu_flyout_hot = true;
+        self.menu_flyout_sticky = false;
+    }
+
+    /// Open a STICKY flyout (right-click context menu): stays until an item is
+    /// clicked, a click lands outside, or Esc — no hover-leave close.
+    fn open_flyout_sticky(&mut self, menu: FlyMenu, anchor: egui::Rect) {
+        self.menu_flyouts = vec![FlyFrame { menu, anchor }];
+        self.menu_flyout_hot = true;
+        self.menu_flyout_sticky = true;
+    }
+
+    /// The rows a flyout shows — BUILT FRESH from `&self` each frame (§9) so dynamic
+    /// content (block names, current method/style, toggle state, live labels) is
+    /// always current. Pure data; a click's effect lives in `flyout_activate`.
+    fn flyout_items(&self, menu: &FlyMenu) -> Vec<FlyItem> {
+        let mut_ = crate::theme::color::TEXT_MUTED;
+        match menu {
+            FlyMenu::Method(cmd) => {
+                let cur = self.current_method_key(cmd);
+                rail_flyout_items(cmd).into_iter().map(|(short, full, key)| {
+                    let is_cur = key == cur;   // §5: current method row = cyan
+                    FlyItem::Row {
+                        icon: FlyIcon::Method(cmd.clone(), key.clone()),
+                        name: full,
+                        col: if is_cur { PP_ACCENT } else { PP_TEXT },
+                        code: Some((short, if is_cur { PP_ACCENT } else { mut_ })),
+                        check: None, submenu: None,
+                        act: Some(FlyAct::Method(cmd.clone(), key)),
+                    }
+                }).collect()
+            }
+            FlyMenu::Insert => {
+                let names: Vec<String> = self.doc.blocks.blocks.iter().map(|b| b.name.clone()).collect();
+                if names.is_empty() { return vec![FlyItem::Disabled("(no blocks defined)".into())]; }
+                names.into_iter().map(|n|
+                    FlyItem::act(FlyIcon::Key("draw.block"), &n, FlyAct::Insert(n.clone()))).collect()
+            }
+            FlyMenu::Import => vec![
+                FlyItem::act(FlyIcon::None, "Image as raster (underlay)…", FlyAct::Import(true)),
+                FlyItem::act(FlyIcon::None, "Image → vector (trace editor)…", FlyAct::Import(false)),
+            ],
+            FlyMenu::Dimension => vec![
+                FlyItem::act(FlyIcon::Key("formative.dimension"),
+                    "Dimension  (smart: linear · radius · diameter)", FlyAct::Run("dim".into())),
+                FlyItem::Divider,
+                FlyItem::act(FlyIcon::None, "Dimension Style…", FlyAct::Run("dimstyle".into())),
+            ],
+            FlyMenu::Styles => {
+                let dimn = self.doc.dim_styles.styles.get(self.current_dim_style as usize)
+                    .map(|s| s.name.clone()).unwrap_or_else(|| "STANDARD".into());
+                let walln = self.doc.wall_styles.styles.get(self.current_wall_style as usize)
+                    .map(|s| s.name.clone()).unwrap_or_else(|| "STANDARD".into());
+                vec![
+                    FlyItem::Heading("Managers".into()),
+                    FlyItem::act(FlyIcon::None, "Text Style…", FlyAct::Run("style".into())),
+                    FlyItem::act(FlyIcon::None, "Dimension Style…", FlyAct::Run("dimstyle".into())),
+                    FlyItem::act(FlyIcon::None, "Wall Style…", FlyAct::Run("wallstyle".into())),
+                    FlyItem::Divider,
+                    FlyItem::Heading("Current".into()),
+                    FlyItem::sub(FlyIcon::None, &format!("Dim style:  {}", dimn), FlyMenu::DimStylePick),
+                    FlyItem::sub(FlyIcon::None, &format!("Wall style:  {}", walln), FlyMenu::WallStylePick),
+                    FlyItem::Divider,
+                    FlyItem::Disabled("Opening Style…  (planned)".into()),
+                ]
+            }
+            FlyMenu::DimStylePick => self.doc.dim_styles.styles.iter().enumerate().map(|(i, s)| {
+                let cur = i as u32 == self.current_dim_style;
+                FlyItem::Row { icon: FlyIcon::None, name: s.name.clone(),
+                    col: if cur { PP_ACCENT } else { PP_TEXT },
+                    code: None, check: None, submenu: None,
+                    act: Some(FlyAct::SetDimStyle(i as u32)) }
+            }).collect(),
+            FlyMenu::WallStylePick => self.doc.wall_styles.styles.iter().enumerate().map(|(i, s)| {
+                let cur = i as u32 == self.current_wall_style;
+                FlyItem::Row { icon: FlyIcon::None, name: s.name.clone(),
+                    col: if cur { PP_ACCENT } else { PP_TEXT },
+                    code: None, check: None, submenu: None,
+                    act: Some(FlyAct::SetWallStyle(i as u32)) }
+            }).collect(),
+            FlyMenu::Debug => {
+                let idx_fresh = !(self.index_dirty || self.index.is_none());
+                let idx_label = if idx_fresh { "Spatial index ✓ (fresh)" } else { "Rebuild spatial index ⟲" };
+                let click_label = if self.intersect_pending_click {
+                    "∩ click — waiting for click…" } else { "∩ click — arm for next click" };
+                vec![
+                    FlyItem::toggle("Screen Stats", self.screen_stats_open, FlyAct::ToggleBool(BoolField::ScreenStats)),
+                    FlyItem::toggle("Render mode (CPU/GPU + APX)", self.debug_open, FlyAct::ToggleBool(BoolField::Debug)),
+                    FlyItem::toggle("Trim Debug Log", self.trim_debug_open, FlyAct::ToggleBool(BoolField::TrimDebug)),
+                    FlyItem::toggle("Hatch Debug Log", self.hatch_debug_open, FlyAct::ToggleBool(BoolField::HatchDebug)),
+                    FlyItem::toggle("UI inspect (element sizes)", self.ui_inspect, FlyAct::ToggleBool(BoolField::UiInspect)),
+                    FlyItem::toggle("Command registry dump", self.cmd_dump_open, FlyAct::ToggleBool(BoolField::CmdDump)),
+                    FlyItem::Divider,
+                    FlyItem::act(FlyIcon::None, idx_label, FlyAct::EnsureIndex),
+                    FlyItem::Divider,
+                    FlyItem::Heading("Intersect visualizer".into()),
+                    FlyItem::act(FlyIcon::None, "∩ view (whole viewport)", FlyAct::IntersectView),
+                    FlyItem::act(FlyIcon::None, click_label, FlyAct::IntersectArm),
+                    FlyItem::act(FlyIcon::None, "Clear ∩ overlay", FlyAct::IntersectClear),
+                    FlyItem::Divider,
+                    FlyItem::act(FlyIcon::None, "Clear all dobjects (DESTRUCTIVE)", FlyAct::ClearAll),
+                ]
+            }
+            FlyMenu::SpecsRail => {
+                // Bars read as checked only when the whole rail is on ("All") AND that
+                // bar is shown — so All=off shows every bar unchecked.
+                let on = self.specs_rail_open;
+                vec![
+                    FlyItem::toggle("All", on, FlyAct::SpecsRailAll),
+                    FlyItem::Divider,
+                    FlyItem::toggle("Layers bar", on && self.specs_box_shown[0], FlyAct::SpecsBox(0)),
+                    FlyItem::toggle("Ltype Bar",  on && self.specs_box_shown[1], FlyAct::SpecsBox(1)),
+                    FlyItem::toggle("Color Bar",  on && self.specs_box_shown[2], FlyAct::SpecsBox(2)),
+                    FlyItem::toggle("Width bar",  on && self.specs_box_shown[3], FlyAct::SpecsBox(3)),
+                ]
+            }
+            FlyMenu::CommandBar => {
+                // Grip right-click (COMMAND_BAR §2): docked-only, so just Close.
+                vec![
+                    FlyItem::act(FlyIcon::None, "Close command bar", FlyAct::CloseCommandBar),
+                ]
+            }
+        }
+    }
+
+    /// Commit a flyout row's action (§9). Pure dispatch — `&mut self` here, so the
+    /// data-only `FlyAct` resolves against live state.
+    fn flyout_activate(&mut self, act: FlyAct) {
+        match act {
+            FlyAct::Run(cmd) => self.run_command(&cmd),
+            FlyAct::Method(cmd, key) => self.dispatch_method(&cmd, &key),
+            FlyAct::Insert(n) => self.run_command(&format!("insert {}", n)),
+            FlyAct::Import(raster) => self.open_file_dialog(
+                if raster { FileDialogMode::ImportRaster } else { FileDialogMode::ImportImage }, ""),
+            FlyAct::SetDimStyle(id) => {
+                let name = self.doc.dim_styles.styles.get(id as usize).map(|s| s.name.clone());
+                self.current_dim_style = id;
+                if let Some(n) = name {
+                    self.history.push(format!("  dim style: '{}' set current", n));
+                }
+            }
+            FlyAct::SetWallStyle(id) => {
+                // Capture thickness + name in ONE immutable borrow, then mutate env
+                // (the same WlThk sync the Wall Style Manager's Set Current does).
+                let info = self.doc.wall_styles.get(id).map(|s| (s.thickness, s.name.clone()));
+                self.current_wall_style = id;
+                if let Some((thk, name)) = info {
+                    self.env.WlThk = thk;
+                    let _ = self.env.save();
+                    self.history.push(format!("  wall style: '{}' set current", name));
+                }
+            }
+            FlyAct::ToggleBool(f) => {
+                let b = match f {
+                    BoolField::ScreenStats => &mut self.screen_stats_open,
+                    BoolField::Debug       => &mut self.debug_open,
+                    BoolField::TrimDebug   => &mut self.trim_debug_open,
+                    BoolField::HatchDebug  => &mut self.hatch_debug_open,
+                    BoolField::UiInspect   => &mut self.ui_inspect,
+                    BoolField::CmdDump     => &mut self.cmd_dump_open,
+                };
+                *b = !*b;
+            }
+            FlyAct::EnsureIndex   => { self.ensure_index(); }
+            FlyAct::IntersectView => self.intersect_view_pending = true,
+            FlyAct::IntersectArm  => self.intersect_pending_click = !self.intersect_pending_click,
+            FlyAct::IntersectClear=> { self.intersections.clear(); self.last_intersect_label.clear(); }
+            FlyAct::ClearAll      => { self.clear_all(); self.history.push("  cleared".into()); }
+            FlyAct::CloseCommandBar => self.cmd_window_open = false,
+            FlyAct::SpecsRailAll  => self.specs_rail_open = !self.specs_rail_open,
+            FlyAct::SpecsBox(i)   => if i < 4 { self.specs_box_shown[i] = !self.specs_box_shown[i]; },
+        }
+    }
+
+    /// Render the open flyout STACK at the TOP LEVEL (§9) — independent of the parent
+    /// dropdown so it survives egui auto-closing the dropdown on the ▸, and captures
+    /// its own clicks (no leak to the canvas). Every frame is the SAME custom rows;
+    /// submenu ▸-hover opens a child frame; a click commits + closes; leaving the
+    /// whole stack for `MENU_FLYOUT_CLOSE_DELAY` closes it (travel-tolerant, §2).
+    fn render_menu_flyouts(&mut self, ctx: &egui::Context) {
+        if self.menu_flyouts.is_empty() { self.menu_flyout_hot = false; return; }
+        let frames = self.menu_flyouts.clone();
+        let mut frame_rects: Vec<egui::Rect> = Vec::with_capacity(frames.len());
+        // child[i] = the submenu (menu, anchor) whose ▸ is hovered in frame i.
+        let mut child: Vec<Option<(FlyMenu, egui::Rect)>> = vec![None; frames.len()];
+        let mut action: Option<FlyAct> = None;
+
+        for (i, frame) in frames.iter().enumerate() {
+            let anchor = frame.anchor;
+            let area = egui::Area::new(egui::Id::new(("menu_flyout", i)))
+                .order(egui::Order::Foreground)
+                .fixed_pos(egui::pos2(anchor.right() + 2.0, anchor.top()))
+                .constrain(true)
+                .show(ctx, |ui| {
+                    egui::Frame::popup(ui.style())
+                        .rounding(egui::Rounding::same(crate::theme::radius::SM))
+                        .show(ui, |ui| {
+                            ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
+                            let items = self.flyout_items(&frame.menu);
+                            let rows: Vec<(&str, RowT)> = items.iter().map(|it| it.meas()).collect();
+                            let (arrow_x, w) = menu_hug_geometry(ui, &rows);
+                            ui.set_width(w);
+                            for it in &items {
+                                match it {
+                                    FlyItem::Divider   => menu_divider(ui, w),
+                                    FlyItem::Heading(t) => menu_heading_row(ui, w, t),
+                                    FlyItem::Disabled(t) => {
+                                        let _ = paint_menu_row(ui, w, arrow_x, MenuIcon::None, t,
+                                            crate::theme::color::TEXT_MUTED, RowT::Plain);
+                                    }
+                                    FlyItem::Row { icon, name, col, code, check, submenu, act } => {
+                                        let micon = if let Some(on) = check { MenuIcon::Check(*on) }
+                                            else { match icon {
+                                                FlyIcon::Key(k) => icon_for(k),
+                                                FlyIcon::Method(c, k) => MenuIcon::Method(c, k),
+                                                FlyIcon::None => MenuIcon::None,
+                                            } };
+                                        let rowt = match (code, submenu.is_some()) {
+                                            (Some((c, cc)), true)  => RowT::CodeArrow(c, *cc),
+                                            (Some((c, cc)), false) => RowT::Code(c, *cc),
+                                            (None, true)  => RowT::Arrow,
+                                            (None, false) => RowT::Plain,
+                                        };
+                                        let (clk, ahov, rrect) =
+                                            paint_menu_row(ui, w, arrow_x, micon, name, *col, rowt);
+                                        if let Some(sm) = submenu {
+                                            if ahov { child[i] = Some((sm.clone(), rrect)); }
+                                        }
+                                        if clk {
+                                            if let Some(a) = act { if action.is_none() { action = Some(a.clone()); } }
+                                        }
+                                    }
+                                }
+                            }
+                            pp_cap_ui(ui, "menu flyout");
+                        });
+                });
+            frame_rects.push(area.response.rect);
+        }
+
+        let ptr = ctx.pointer_hover_pos();
+        let over_any  = ptr.map_or(false, |p| frame_rects.iter().any(|r| r.contains(p)));
+        let arrow_any = child.iter().any(|c| c.is_some());
+
+        // Rebuild the stack from arrow-hovers: keep frame 0 (menubar-spawned), extend
+        // with any hovered submenu child (§9 nesting).
+        let mut new_stack: Vec<FlyFrame> = vec![frames[0].clone()];
+        for i in 0..frames.len() {
+            if i + 1 > new_stack.len() { break; }
+            if let Some((menu, anchor)) = &child[i] {
+                new_stack.truncate(i + 1);
+                new_stack.push(FlyFrame { menu: menu.clone(), anchor: *anchor });
+            }
+        }
+        // Travel tolerance: if no new arrow extended but the pointer is over a deeper
+        // existing frame, keep the deeper frames (don't trim while traversing them).
+        if new_stack.len() < frames.len() {
+            let deeper = ptr.map_or(false, |p|
+                frame_rects[new_stack.len()..].iter().any(|r| r.contains(p)));
+            if deeper { new_stack = frames.clone(); }
+        }
+
+        // Global close: pointer off everything, no top-arrow / submenu-arrow hovered.
+        let mut close_all = false;
+        if self.menu_flyout_sticky {
+            // Sticky (right-click) flyout: no hover-leave close. Dismiss on a click
+            // that lands OUTSIDE the flyout, or on Esc.
+            self.menu_flyout_leave_t = None;
+            let clicked_outside = ctx.input(|i| i.pointer.any_click()) && !over_any;
+            let esc = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+            if clicked_outside || esc { close_all = true; }
+        } else if self.menu_flyout_hot || over_any || arrow_any {
+            self.menu_flyout_leave_t = None;
+        } else {
+            let now = ctx.input(|i| i.time);
+            match self.menu_flyout_leave_t {
+                Some(t) if now - t >= MENU_FLYOUT_CLOSE_DELAY => close_all = true,
+                _ => {
+                    if self.menu_flyout_leave_t.is_none() { self.menu_flyout_leave_t = Some(now); }
+                    ctx.request_repaint_after(std::time::Duration::from_millis(60));
+                }
+            }
+        }
+        self.menu_flyout_hot = false;   // re-armed by the menubar each frame
+
+        if let Some(a) = action { self.flyout_activate(a); close_all = true; }
+        if close_all {
+            self.menu_flyouts.clear();
+            self.menu_flyout_leave_t = None;
+            self.menu_flyout_sticky = false;
+        } else if !self.menu_flyout_sticky {
+            self.menu_flyouts = new_stack;
+        }
+    }
+}
+
 fn draw_draw_glyph(
     p: &egui::Painter, c: egui::Pos2, id: &str,
-    pen: egui::Stroke, dot: impl Fn(egui::Pos2), _ink: egui::Color32,
+    pen: egui::Stroke, dot: impl Fn(egui::Pos2), _ink: egui::Color32, scale: f32,
 ) {
+    // `scale` maps the fn's natural box (`GLYPH_BOX_DRAW`) to the caller's icon
+    // box so glyphs are one uniform physical size across surfaces (§4/§7). The
+    // rail passes 1.0 (unchanged); palette/menus pass `icon_box / natural`.
     use egui::vec2;
-    let v = |x: f32, y: f32| c + vec2(x, y);
+    // ALL 14 glyphs follow mentor MD/DRAW_RAIL_MENTOR.md §3.1: normalized box
+    // centred at origin, optical envelope ≈ r12, one thin stroke, faint (≈0.34)
+    // construction lines, cyan pick-nodes via `dot` (rail passes cyan; menus pass
+    // ink → monochrome per METHOD_ACCESS §4).
+    let v = |x: f32, y: f32| c + vec2(x * scale, y * scale);
     let poly = |pts: Vec<egui::Pos2>| { p.add(egui::Shape::line(pts, pen)); };
-    let ring = |cx: f32, cy: f32, rx: f32, ry: f32, a0: f32, a1: f32| {
-        let n = 22; let mut pts = Vec::with_capacity(n + 1);
-        for i in 0..=n {
-            let t = a0 + (a1 - a0) * (i as f32 / n as f32);
-            pts.push(c + vec2(cx + rx * t.cos(), cy - ry * t.sin()));
-        }
-        p.add(egui::Shape::line(pts, pen));
-    };
+    let seg  = |a: egui::Pos2, b: egui::Pos2| { p.line_segment([a, b], pen); };
+    let faint = egui::Stroke::new(pen.width, pen.color.gamma_multiply(0.34));
+    let fseg = |a: egui::Pos2, b: egui::Pos2| { p.line_segment([a, b], faint); };
+    let node = |x: f32, y: f32| dot(v(x, y));
     let tau = std::f32::consts::TAU;
-    let rstroke = |a: egui::Pos2, b: egui::Pos2|
-        p.rect(egui::Rect::from_two_pos(a, b), 0.0, egui::Color32::TRANSPARENT, pen);
+    // Elliptical-arc sampler in the glyph's (screen y-down) space.
+    let arcln = |cx: f32, cy: f32, rx: f32, ry: f32, a0: f32, a1: f32, st: egui::Stroke| {
+        let n = 30; let mut pts = Vec::with_capacity(n + 1);
+        for i in 0..=n { let t = a0 + (a1 - a0) * (i as f32 / n as f32);
+            pts.push(v(cx + rx * t.cos(), cy + ry * t.sin())); }
+        p.add(egui::Shape::line(pts, st));
+    };
+    // Cubic Bézier sampler (control-point space).
+    let bez = |p0: (f32, f32), c0: (f32, f32), c1: (f32, f32), p1: (f32, f32), st: egui::Stroke| {
+        let n = 26; let mut pts = Vec::with_capacity(n + 1);
+        for i in 0..=n { let t = i as f32 / n as f32; let u = 1.0 - t;
+            let x = u*u*u*p0.0 + 3.0*u*u*t*c0.0 + 3.0*u*t*t*c1.0 + t*t*t*p1.0;
+            let y = u*u*u*p0.1 + 3.0*u*u*t*c0.1 + 3.0*u*t*t*c1.1 + t*t*t*p1.1;
+            pts.push(v(x, y)); }
+        p.add(egui::Shape::line(pts, st));
+    };
+    let rrect = |x0: f32, y0: f32, x1: f32, y1: f32| p.rect(
+        egui::Rect::from_two_pos(v(x0, y0), v(x1, y1)),
+        egui::Rounding::same(1.2 * scale), egui::Color32::TRANSPARENT, pen);
     match id {
-        "pointer" => { poly(vec![v(-5.0, -8.0), v(-5.0, 6.0), v(-1.0, 2.0), v(2.0, 8.0),
-                                 v(4.0, 7.0), v(1.0, 1.0), v(6.0, 1.0), v(-5.0, -8.0)]); }
-        "line"    => { p.line_segment([v(-7.0, 7.0), v(7.0, -7.0)], pen); dot(v(-7.0, 7.0)); dot(v(7.0, -7.0)); }
-        "pline"   => { poly(vec![v(-8.0, 5.0), v(-3.0, -3.0), v(2.0, 3.0), v(8.0, -5.0)]); }
-        "circle"  => { p.circle_stroke(c, 8.0, pen); dot(c); }
-        "arc"     => { ring(0.0, 4.0, 9.0, 9.0, 0.06 * tau, 0.44 * tau); }
-        "rect"    => { rstroke(v(-8.0, -5.0), v(8.0, 5.0)); }
-        "ellipse" => { ring(0.0, 0.0, 9.0, 5.5, 0.0, tau); }
-        "point"   => { p.line_segment([v(-6.0, 0.0), v(6.0, 0.0)], pen); p.line_segment([v(0.0, -6.0), v(0.0, 6.0)], pen); dot(c); }
-        "spline"  => { let n = 20; let mut pts = Vec::with_capacity(n + 1);
-                       for i in 0..=n { let x = -9.0 + 18.0 * (i as f32 / n as f32); let y = 4.5 * (x * 0.55).sin(); pts.push(v(x, -y)); }
-                       poly(pts); }
-        "hatch"   => { rstroke(v(-8.0, -6.0), v(8.0, 6.0));
-                       for k in -1..=1 { let o = k as f32 * 5.0; p.line_segment([v(o - 1.0, 6.0), v(o + 5.0, -6.0)], pen); } }
-        "text"    => { poly(vec![v(-6.0, 8.0), v(0.0, -8.0), v(6.0, 8.0)]); p.line_segment([v(-3.5, 2.0), v(3.5, 2.0)], pen); }
-        "ellarc"  => { ring(0.0, 0.0, 9.0, 5.5, 0.12 * tau, 0.66 * tau); }
-        "wall"    => { rstroke(v(-9.0, -3.5), v(9.0, 3.5)); p.line_segment([v(-9.0, 0.0), v(9.0, 0.0)], pen); }
+        // Selection = a FILLED cursor traced from selection.svg (§3.1): filled
+        // arrow polygon, fill rail-grey #C2CAD2, NO stroke, NO nodes. Concave →
+        // PathShape fill. Auto-fit to the envelope.
+        "pointer" => {
+            let raw = [(274.1_f32, 391.9_f32), (274.1, 450.9), (292.5, 430.8), (319.7, 429.4)];
+            let (mut mnx, mut mny, mut mxx, mut mxy) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+            for &(px, py) in &raw { mnx=mnx.min(px); mny=mny.min(py); mxx=mxx.max(px); mxy=mxy.max(py); }
+            let ss = 15.4 / (mxx-mnx).max(mxy-mny).max(1e-3);   // ~30% smaller (§3.1 owner); uniform
+            let (bx, by) = ((mnx+mxx)*0.5, (mny+mxy)*0.5);
+            let q: Vec<egui::Pos2> = raw.iter().map(|&(px,py)| v((px-bx)*ss, (py-by)*ss)).collect();
+            // Concave quad (notch at pt[2]) → fill as two triangles over the
+            // internal diagonal 0–2 so the exact shape renders (a single concave
+            // path fill can blob the notch).
+            let grey = egui::Color32::from_rgb(0xC2, 0xCA, 0xD2);
+            p.add(egui::Shape::convex_polygon(vec![q[0], q[1], q[2]], grey, egui::Stroke::NONE));
+            p.add(egui::Shape::convex_polygon(vec![q[0], q[2], q[3]], grey, egui::Stroke::NONE));
+        }
+        "line"    => { seg(v(-9.0, 9.0), v(9.0, -9.0)); node(-9.0, 9.0); node(9.0, -9.0); }
+        "pline"   => { poly(vec![v(-11.0, 6.0), v(-4.0, -6.0), v(3.0, 3.0), v(11.0, -8.0)]);
+                       node(-11.0, 6.0); node(-4.0, -6.0); node(3.0, 3.0); node(11.0, -8.0); }
+        "circle"  => { p.circle_stroke(c, 11.0 * scale, pen); fseg(v(0.0, 0.0), v(11.0, 0.0)); node(0.0, 0.0); }
+        // Arc `M−11,6 A12 0 0 1 11,6` → circular arc, centre (0,10.8), r12.
+        "arc"     => { arcln(0.0, 10.8, 12.0, 12.0, -2.7305, -0.4111, pen); node(-11.0, 6.0); node(11.0, 6.0); }
+        "rect"    => { rrect(-10.0, -7.5, 10.0, 7.5); node(-10.0, -7.5); node(10.0, 7.5); }
+        "polygon" => { poly(vec![v(11.5, 0.0), v(5.75, 9.96), v(-5.75, 9.96), v(-11.5, 0.0),
+                                 v(-5.75, -9.96), v(5.75, -9.96), v(11.5, 0.0)]); node(0.0, 0.0); }
+        "ellipse" => { arcln(0.0, 0.0, 12.5, 8.0, 0.0, tau, pen);
+                       fseg(v(0.0, 0.0), v(12.5, 0.0)); fseg(v(0.0, 0.0), v(0.0, 8.0)); node(0.0, 0.0); }
+        "ellarc"  => { arcln(0.0, 0.0, 12.0, 8.0, 0.0, tau, faint);      // faint full ellipse
+                       arcln(0.0, 0.0, 12.0, 8.0, std::f32::consts::PI, std::f32::consts::PI + 2.269, pen);
+                       node(-12.0, 0.0); node(7.7, -6.1); node(0.0, 0.0); }
+        "spline"  => { bez((-11.0, 6.0), (-7.0, -9.0), (-2.0, -9.0), (0.0, 0.0), pen);
+                       bez((0.0, 0.0), (2.0, 9.0), (7.0, 9.0), (11.0, -6.0), pen);
+                       node(-11.0, 6.0); node(0.0, 0.0); node(11.0, -6.0); }
+        "point"   => { fseg(v(-11.0, 0.0), v(11.0, 0.0)); fseg(v(0.0, -11.0), v(0.0, 11.0)); node(0.0, 0.0); }
+        "wall"    => { seg(v(-11.0, -3.5), v(11.0, -3.5)); seg(v(-11.0, 3.5), v(11.0, 3.5));
+                       seg(v(-11.0, -3.5), v(-11.0, 3.5)); seg(v(11.0, -3.5), v(11.0, 3.5));
+                       node(-11.0, 0.0); node(11.0, 0.0); }
+        "hatch"   => { rrect(-10.0, -8.0, 10.0, 8.0);
+                       fseg(v(1.0, -8.0), v(10.0, 1.0)); fseg(v(-5.0, -8.0), v(10.0, 7.0));
+                       fseg(v(-10.0, -7.0), v(5.0, 8.0)); fseg(v(-10.0, -2.0), v(0.0, 8.0)); }
+        // Text = serif BOLD "T" at natural letter proportions, cap-height ≈ 17,
+        // centred with margin so it fits its band like the other glyphs (§3.1).
+        "text"    => {
+            let bold = egui::Stroke::new((pen.width * 1.7).max(2.0), pen.color);
+            let ser  = egui::Stroke::new((pen.width * 1.2).max(1.4), pen.color);
+            let (hw, top, bot) = (6.5_f32, -8.5_f32, 8.5_f32);   // bar half-width, cap top/base
+            p.line_segment([v(-hw, top), v(hw, top)], bold);      // top bar
+            p.line_segment([v(0.0, top), v(0.0, bot)], bold);     // stem
+            p.line_segment([v(-hw, top), v(-hw, top + 2.4)], ser); // top-left serif
+            p.line_segment([v(hw, top), v(hw, top + 2.4)], ser);   // top-right serif
+            p.line_segment([v(-3.0, bot), v(3.0, bot)], ser);      // base serif
+        }
         "dim"     => {
             p.line_segment([v(-8.0, 3.0), v(-8.0, -5.0)], pen);
             p.line_segment([v(8.0, 3.0), v(8.0, -5.0)], pen);
@@ -19699,9 +23016,745 @@ fn draw_draw_glyph(
 #[derive(Clone, Copy)]
 struct RailDnd { is_draw: bool, pos: usize }
 
+/// Specs-rail tray height = the category-row height. Shared so the menu-bar category
+/// buttons can be sized to match (their text then vertically centres, aligning with
+/// the rail box text) — SPEC_RAIL §1/§2.
+const SPECS_TRAY_H: f32 = 30.0;
+
+/// One shared icon-stroke width for the canvas icon-rails (CANVAS_RAIL §2):
+/// the thinnest that still renders crisp. Start at 0.75; bump toward 1.0 if it
+/// softens on the display. Change here → every rail glyph updates.
+const RAIL_ICON_STROKE: f32 = 0.75;
+
+/// 1px border tone shared by the canvas rails (CANVAS_RAIL §1). `#46525E`.
+const RAIL_BORDER: egui::Color32 = egui::Color32::from_rgb(0x46, 0x52, 0x5E);
+
+// COMMAND_BAR §5/§6/§7 layout tokens. The panel height is COMPUTED from the real
+// mono line height so exactly `CMD_HIST_LINES` whole lines fit with no crop:
+//   CMD_PAD_TOP + N·line_h + CMD_PAD_TOP + CMD_PILL_H + CMD_PAD_BELOW.
+const CMD_PILL_H:    f32   = 25.0;   // §5 slimmer input pill (was 30)
+const CMD_PAD_TOP:   f32   = 8.0;    // §6 history top margin + gap above the pill
+const CMD_PAD_BELOW: f32   = 16.0;   // §6 gap from the pill bottom to the bar bottom
+const CMD_HIST_LINES: usize = 3;     // §7 fully-visible history lines
+
+// PROMPT SUB-COMMAND CHIP — THE rule for every clickable sub-command shown in
+// the live prompt (LINE's Close/Undo, circle's 3P/2P/Ttr, and any other
+// `[Verb/Verb]` option). One source of truth: change it here and every
+// command's chips update together. Rendered by `render_prompt_inline`.
+// Convention: only a SINGLE command word inside `[...]` becomes a chip;
+// multi-word bracket content (keyboard hints like `Esc cancels`, descriptions)
+// stays plain muted text so it never turns into a dead button.
+const CHIP_PAD_H:  f32 = 2.0;   // padding left/right of the label
+const CHIP_PAD_V:  f32 = 1.0;   // padding top/bottom of the label
+const CHIP_GAP:    f32 = 6.0;   // spacing between adjacent chips
+const CHIP_ROUND:  f32 = 3.0;   // corner radius
+const CHIP_IDLE:   egui::Color32 = egui::Color32::from_rgb(0x4A, 0x54, 0x60); // light-gray fill
+const CHIP_HOVER:  egui::Color32 = egui::Color32::from_rgb(0x5E, 0x6A, 0x78); // hover fill
+const CHIP_PRESS:  egui::Color32 = egui::Color32::from_rgb(0x32, 0x3A, 0x44); // pressed fill
+const CHIP_BORDER: egui::Color32 = egui::Color32::from_rgb(0x60, 0x6C, 0x7A); // 1px outline
+
+/// SPECS RAIL (SPEC_RAIL_MENTOR) — the four current-spec boxes in the menu bar,
+/// after Help. Order is reorderable (`specs_box_order`); each can be hidden
+/// (`specs_box_shown`). Phase 1: Layer box is live (picks the active layer + toggles
+/// its visible/freeze/lock); Color/Linetype/Pen render the resolved ByLayer value
+/// read-only (§0).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SpecsBox { Layer, Linetype, Color, Pen }
+impl SpecsBox {
+    fn idx(self) -> usize {
+        match self { SpecsBox::Layer => 0, SpecsBox::Linetype => 1,
+                     SpecsBox::Color => 2, SpecsBox::Pen => 3 }
+    }
+    /// Menu/right-click label.
+    fn title(self) -> &'static str {
+        match self { SpecsBox::Layer => "Layer", SpecsBox::Linetype => "Linetype",
+                     SpecsBox::Color => "Color", SpecsBox::Pen => "Pen" }
+    }
+    /// Recessed-field width on the tray (§3 — Layer is widest: swatch+name+3 toggles).
+    fn width(self) -> f32 {
+        match self { SpecsBox::Layer => 208.0, SpecsBox::Linetype => 156.0,
+                     SpecsBox::Color => 138.0, SpecsBox::Pen => 140.0 }
+    }
+}
+
+/// Drag payload for reordering the Specs-rail boxes (§6) — `pos` = the dragged
+/// box's slot in `specs_box_order` (visible-order agnostic; see `specs_rail`).
+#[derive(Clone, Copy)]
+struct SpecsDnd { pos: usize }
+
+/// ZOOM RAIL (CANVAS_RAIL_MENTOR §6) — the first floating icon-rail. Five icons,
+/// no flyouts, each wired to an EXISTING zoom command (§5: no invented actions).
+/// Order = `default_set()`; individually closable (right-click → Close) and
+/// restored by the grip's Reset.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ZoomIcon { Extents, Window, Previous, Selected, Reset }
+impl ZoomIcon {
+    /// Default icon set + order (also what Reset restores).
+    fn default_set() -> Vec<ZoomIcon> {
+        vec![ZoomIcon::Extents, ZoomIcon::Window, ZoomIcon::Previous,
+             ZoomIcon::Selected, ZoomIcon::Reset]
+    }
+    fn label(self) -> &'static str {
+        match self {
+            ZoomIcon::Extents  => "Zoom Extents",
+            ZoomIcon::Window   => "Zoom Window",
+            ZoomIcon::Previous => "Zoom Previous",
+            ZoomIcon::Selected => "Zoom Selected",
+            ZoomIcon::Reset    => "Reset View",
+        }
+    }
+}
+
+/// DIMENSION RAIL (CANVAS_RAIL_MENTOR §6b) — the second canvas rail. Seven flat
+/// icons, no flyouts. The six type icons start the smart `dim` command in the
+/// matching `DimForce` mode; `DimStyle` opens the Dim Style Manager. All wired to
+/// EXISTING app-layer entry points (no frozen edits).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DimIcon { Auto, Horizontal, Vertical, Aligned, Radius, Diameter, DimStyle }
+impl DimIcon {
+    fn default_set() -> Vec<DimIcon> {
+        vec![DimIcon::Auto, DimIcon::Horizontal, DimIcon::Vertical, DimIcon::Aligned,
+             DimIcon::Radius, DimIcon::Diameter, DimIcon::DimStyle]
+    }
+    fn label(self) -> &'static str {
+        match self {
+            DimIcon::Auto       => "Dimension (auto)",
+            DimIcon::Horizontal => "Horizontal",
+            DimIcon::Vertical   => "Vertical",
+            DimIcon::Aligned    => "Aligned",
+            DimIcon::Radius     => "Radius",
+            DimIcon::Diameter   => "Diameter",
+            DimIcon::DimStyle   => "Dim Style",
+        }
+    }
+}
+
+/// One icon on a canvas rail — the union of every rail's icon set so the shared
+/// `render_canvas_rail` can paint / label / run / close any of them uniformly.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RailIcon { Zoom(ZoomIcon), Dim(DimIcon) }
+impl RailIcon {
+    fn label(self) -> &'static str {
+        match self { RailIcon::Zoom(z) => z.label(), RailIcon::Dim(d) => d.label() }
+    }
+    /// A stable key for egui ids (label is unique per icon within a rail).
+    fn key(self) -> &'static str { self.label() }
+    fn paint(self, p: &egui::Painter, r: egui::Rect, tone: egui::Color32) {
+        match self {
+            RailIcon::Zoom(z) => paint_zoom_icon(p, r, z, tone),
+            RailIcon::Dim(d)  => paint_dim_icon(p, r, d, tone),
+        }
+    }
+    fn run(self, app: &mut CadApp) {
+        match self {
+            RailIcon::Zoom(z) => app.run_zoom_icon(z),
+            RailIcon::Dim(d)  => app.run_dim_icon(d),
+        }
+    }
+}
+
+/// A canvas icon-rail kind (CANVAS_RAIL §1). Rails lock into the top dock
+/// side-by-side in `canvas_rail_order`; each is toggled from Tools and drag-
+/// reorderable among the others.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CanvasRail { Zoom, Dimension }
+impl CanvasRail {
+    fn is_open(self, app: &CadApp) -> bool {
+        match self {
+            CanvasRail::Zoom      => app.zoom_rail_open,
+            CanvasRail::Dimension => app.dim_rail_open,
+        }
+    }
+    fn label(self) -> &'static str {
+        match self { CanvasRail::Zoom => "Zoom", CanvasRail::Dimension => "Dimension" }
+    }
+    /// Stable persistence key (env.CnvRlO order string).
+    fn key(self) -> &'static str {
+        match self { CanvasRail::Zoom => "zoom", CanvasRail::Dimension => "dim" }
+    }
+    fn from_key(s: &str) -> Option<CanvasRail> {
+        match s { "zoom" => Some(CanvasRail::Zoom), "dim" => Some(CanvasRail::Dimension), _ => None }
+    }
+    /// Every rail kind, in canonical default order.
+    fn all() -> [CanvasRail; 2] { [CanvasRail::Zoom, CanvasRail::Dimension] }
+    /// This rail's current icon list, wrapped as `RailIcon` for the shared renderer.
+    fn icons(self, app: &CadApp) -> Vec<RailIcon> {
+        match self {
+            CanvasRail::Zoom      => app.zoom_icons.iter().map(|&z| RailIcon::Zoom(z)).collect(),
+            CanvasRail::Dimension => app.dim_icons.iter().map(|&d| RailIcon::Dim(d)).collect(),
+        }
+    }
+}
+
+/// Serialize the canvas-rail order for persistence (`env.CnvRlO`), e.g. "dim,zoom".
+fn canvas_rail_order_encode(order: &[CanvasRail]) -> String {
+    order.iter().map(|r| r.key()).collect::<Vec<_>>().join(",")
+}
+/// Parse a persisted order string, back-filling any rails it omits (so a new rail
+/// kind or a stale/partial string never drops a rail).
+fn canvas_rail_order_decode(s: &str) -> Vec<CanvasRail> {
+    let mut out: Vec<CanvasRail> = Vec::new();
+    for tok in s.split(',') {
+        if let Some(r) = CanvasRail::from_key(tok.trim()) {
+            if !out.contains(&r) { out.push(r); }
+        }
+    }
+    for r in CanvasRail::all() {
+        if !out.contains(&r) { out.push(r); }
+    }
+    out
+}
+
+/// Drag payload for reordering whole canvas rails within the top dock (§1) —
+/// `from` = the dragged rail's slot in `canvas_rail_order`.
+#[derive(Clone, Copy)]
+struct CanvasRailDnd { from: usize }
+
+/// Shared rail close-grip (SPEC_RAIL §5, updated): five 5×1.5px lines, 1.5px
+/// vertical gap (13.5px stack), vertically centred in the tray, `#1A2430`
+/// (surface-1), 5px from the tray's right edge. ONE grip for the Specs rail AND
+/// the canvas rails.
+/// Line POSITIONS are physical-pixel snapped (crisp 3px pitch); the 1.5px line
+/// thickness is intentional per spec.
+fn paint_rail_grip(p: &egui::Painter, tray: egui::Rect, grip_edge: f32, ppp: f32) {
+    let snap = |v: f32| (v * ppp).round() / ppp;
+    let col = crate::theme::color::SURFACE_1;   // #1A2430 (surface-1) — a step darker than #223040
+    let ln_w  = 5.0_f32;
+    let ln_h  = 1.5_f32;
+    let pitch = 3.0_f32;                      // 1.5px line + 1.5px gap
+    let right_x = snap(tray.right() - grip_edge);
+    let left_x  = right_x - ln_w;
+    let top_y   = snap(tray.center().y - 6.75);   // centre the 13.5px stack
+    for i in 0..5 {
+        let y = snap(top_y + i as f32 * pitch);
+        p.rect_filled(
+            egui::Rect::from_min_size(egui::pos2(left_x, y), egui::vec2(ln_w, ln_h)),
+            egui::Rounding::ZERO, col);
+    }
+}
+
+/// Drop shadow on the BOTTOM + RIGHT edges only (CANVAS_RAIL §1 / SPEC_RAIL §2)
+/// — the canvas-facing sides, so a rail reads as raised (the top edge is flush
+/// against the chrome above, so no top shadow). A soft ~6px gradient of
+/// translucent bands stacked just outside the bottom and right edges, darkest
+/// (~46%) at the edge and fading out. `p` MUST be a screen-clipped / Middle-order
+/// painter so the bands fall onto the canvas rather than being clipped.
+fn paint_rail_shadow(p: &egui::Painter, tray: egui::Rect, steps: i32) {
+    for i in 0..steps {
+        let t = 1.0 - i as f32 / steps as f32;       // 1.0 (edge) → ~0.17 (outer)
+        let a = (118.0 * t).max(14.0) as u8;         // ~46% → ~5%
+        let col = egui::Color32::from_black_alpha(a);
+        let d = i as f32;
+        // bottom band — straight down; tiles flush along the whole dock.
+        p.rect_filled(
+            egui::Rect::from_min_max(
+                egui::pos2(tray.left(),  tray.bottom() + d),
+                egui::pos2(tray.right(), tray.bottom() + d + 1.0)),
+            egui::Rounding::ZERO, col);
+        // right band — on EVERY rail (§1): the seam between two flush rails gets a
+        // vertical shadow (a stronger separator than the 1px border); on the
+        // outermost rail it's the dock's right edge. Reaches into the corner.
+        p.rect_filled(
+            egui::Rect::from_min_max(
+                egui::pos2(tray.right() + d,       tray.top() + 1.0),
+                egui::pos2(tray.right() + d + 1.0, tray.bottom() + d + 1.0)),
+            egui::Rounding::ZERO, col);
+    }
+}
+
+/// Drop shadow on the BOTTOM + one VERTICAL edge — for a panel that docks either
+/// side (the Inspector, §7). `on_left = true` shadows the LEFT edge (panel docked
+/// RIGHT, canvas on its left); `false` shadows the RIGHT edge (docked LEFT, canvas
+/// on its right). Same soft band gradient as [`paint_rail_shadow`]; `p` MUST be a
+/// Middle-order painter so the bands fall onto the canvas.
+fn paint_panel_shadow(p: &egui::Painter, tray: egui::Rect, steps: i32, on_left: bool) {
+    for i in 0..steps {
+        let t = 1.0 - i as f32 / steps as f32;
+        let a = (118.0 * t).max(14.0) as u8;
+        let col = egui::Color32::from_black_alpha(a);
+        let d = i as f32;
+        // bottom band.
+        p.rect_filled(
+            egui::Rect::from_min_max(
+                egui::pos2(tray.left(),  tray.bottom() + d),
+                egui::pos2(tray.right(), tray.bottom() + d + 1.0)),
+            egui::Rounding::ZERO, col);
+        // canvas-facing vertical band (just OUTSIDE the panel edge).
+        let vb = if on_left {
+            egui::Rect::from_min_max(
+                egui::pos2(tray.left() - d - 1.0, tray.top() + 1.0),
+                egui::pos2(tray.left() - d,       tray.bottom() + d + 1.0))
+        } else {
+            egui::Rect::from_min_max(
+                egui::pos2(tray.right() + d,       tray.top() + 1.0),
+                egui::pos2(tray.right() + d + 1.0, tray.bottom() + d + 1.0))
+        };
+        p.rect_filled(vb, egui::Rounding::ZERO, col);
+    }
+}
+
+/// Drop shadow on the TOP edge only — the canvas-facing side of the command bar
+/// (COMMAND_BAR §3): soft bands stacked just ABOVE the top edge, full width,
+/// darkest at the edge and fading up, so the bar reads as raised above the
+/// canvas. `p` MUST be a Middle-order painter so the bands fall onto the canvas.
+fn paint_top_shadow(p: &egui::Painter, rect: egui::Rect, steps: i32) {
+    for i in 0..steps {
+        let t = 1.0 - i as f32 / steps as f32;
+        let a = (118.0 * t).max(14.0) as u8;
+        let d = i as f32;
+        p.rect_filled(
+            egui::Rect::from_min_max(
+                egui::pos2(rect.left(),  rect.top() - d - 1.0),
+                egui::pos2(rect.right(), rect.top() - d)),
+            egui::Rounding::ZERO, egui::Color32::from_black_alpha(a));
+    }
+}
+
+/// A dashed rectangle outline in `st` — helper for the Zoom-rail marquee glyphs.
+fn dashed_rect(p: &egui::Painter, r: egui::Rect, st: egui::Stroke) {
+    let (dash, gap) = (2.4_f32, 1.8_f32);
+    let mut h = |y: f32| {
+        let mut x = r.left();
+        while x < r.right() {
+            let xe = (x + dash).min(r.right());
+            p.line_segment([egui::pos2(x, y), egui::pos2(xe, y)], st);
+            x += dash + gap;
+        }
+    };
+    h(r.top()); h(r.bottom());
+    let mut v = |x: f32| {
+        let mut y = r.top();
+        while y < r.bottom() {
+            let ye = (y + dash).min(r.bottom());
+            p.line_segment([egui::pos2(x, y), egui::pos2(x, ye)], st);
+            y += dash + gap;
+        }
+    };
+    v(r.left()); v(r.right());
+}
+
+/// Paint one Zoom-rail glyph (CANVAS_RAIL §2/§6): thin monochrome line art. Every
+/// glyph is fit to the SAME optical box `inner` (~86% of `r`) so all rail icons
+/// read the same size; round glyphs use a slightly larger radius (§2 allowance).
+fn paint_zoom_icon(p: &egui::Painter, r: egui::Rect, ic: ZoomIcon, tone: egui::Color32) {
+    let st = egui::Stroke::new(RAIL_ICON_STROKE, tone);   // §2 shared thin stroke
+    let c = r.center();
+    let inner = r.shrink(r.width() * 0.07);               // ~86% uniform optical box
+    let seg = |a: egui::Pos2, b: egui::Pos2| p.line_segment([a, b], st);
+    let head = |tip: egui::Pos2, dir: egui::Vec2, s: f32| {
+        let nrm = egui::vec2(-dir.y, dir.x);
+        p.line_segment([tip, tip - dir * s + nrm * s * 0.6], st);
+        p.line_segment([tip, tip - dir * s - nrm * s * 0.6], st);
+    };
+    match ic {
+        ZoomIcon::Extents => {
+            // Four outward corner arrows (fit-to-view) filling `inner`.
+            let g = inner.width() * 0.18;
+            let (tl, tr) = (inner.left_top(), inner.right_top());
+            let (bl, br) = (inner.left_bottom(), inner.right_bottom());
+            let d = 0.70710677_f32;   // 1/√2
+            seg(c + egui::vec2(-g, -g), tl); head(tl, egui::vec2(-d, -d), 4.0);
+            seg(c + egui::vec2( g, -g), tr); head(tr, egui::vec2( d, -d), 4.0);
+            seg(c + egui::vec2(-g,  g), bl); head(bl, egui::vec2(-d,  d), 4.0);
+            seg(c + egui::vec2( g,  g), br); head(br, egui::vec2( d,  d), 4.0);
+        }
+        ZoomIcon::Window => {
+            dashed_rect(p, inner, st);
+        }
+        ZoomIcon::Previous => {
+            // Counter-clockwise back-arc + arrowhead — sized to fill `inner`.
+            let rad = r.width() * 0.42;
+            let start = -0.5_f32;
+            let end = start + std::f32::consts::PI * 1.55;
+            let steps = 22;
+            let mut prev = c + egui::vec2(start.cos() * rad, start.sin() * rad);
+            for i in 1..=steps {
+                let a = start + (end - start) * i as f32 / steps as f32;
+                let cur = c + egui::vec2(a.cos() * rad, a.sin() * rad);
+                seg(prev, cur);
+                prev = cur;
+            }
+            let a = end;
+            let tip = c + egui::vec2(a.cos() * rad, a.sin() * rad);
+            let tang = egui::vec2(-a.sin(), a.cos());
+            head(tip, tang, 4.0);
+        }
+        ZoomIcon::Selected => {
+            dashed_rect(p, inner, st);
+            let s = inner.width() * 0.40;
+            p.rect_filled(egui::Rect::from_center_size(c, egui::vec2(s, s)),
+                egui::Rounding::ZERO, tone);
+        }
+        ZoomIcon::Reset => {
+            // House / home filling `inner` (apex at top, base at bottom).
+            let bw = inner.width() * 0.34;   // body half-width
+            let ov = inner.width() * 0.16;   // roof overhang
+            let lx = c.x - bw;
+            let rx = c.x + bw;
+            let apex_y  = inner.top();
+            let eaves_y = inner.top() + inner.height() * 0.42;
+            let base_y  = inner.bottom();
+            seg(egui::pos2(lx - ov, eaves_y), egui::pos2(c.x, apex_y));
+            seg(egui::pos2(rx + ov, eaves_y), egui::pos2(c.x, apex_y));
+            seg(egui::pos2(lx, eaves_y), egui::pos2(lx, base_y));
+            seg(egui::pos2(rx, eaves_y), egui::pos2(rx, base_y));
+            seg(egui::pos2(lx, base_y),  egui::pos2(rx, base_y));
+            seg(egui::pos2(lx, eaves_y), egui::pos2(rx, eaves_y));
+            let dw = bw * 0.5;
+            let dtop = base_y - (base_y - eaves_y) * 0.55;
+            seg(egui::pos2(c.x - dw, base_y), egui::pos2(c.x - dw, dtop));
+            seg(egui::pos2(c.x + dw, base_y), egui::pos2(c.x + dw, dtop));
+            seg(egui::pos2(c.x - dw, dtop),   egui::pos2(c.x + dw, dtop));
+        }
+    }
+}
+
+/// Paint one Dimension-rail glyph (CANVAS_RAIL §6b): thin monochrome line art fit
+/// to `r`. Type icons are little dimension figures (linear H/V/aligned, circle +
+/// radius/diameter arrows); `Auto` carries a small cyan spark to read as the
+/// smart/auto one; `DimStyle` adds a gear.
+fn paint_dim_icon(p: &egui::Painter, r: egui::Rect, ic: DimIcon, tone: egui::Color32) {
+    let st = egui::Stroke::new(RAIL_ICON_STROKE, tone);
+    let c = r.center();
+    let inner = r.shrink(r.width() * 0.07);   // ~86% uniform optical box (matches Zoom)
+    let seg = |a: egui::Pos2, b: egui::Pos2| p.line_segment([a, b], st);
+    let head = |tip: egui::Pos2, dir: egui::Vec2, s: f32| {
+        let nrm = egui::vec2(-dir.y, dir.x);
+        p.line_segment([tip, tip - dir * s + nrm * s * 0.6], st);
+        p.line_segment([tip, tip - dir * s - nrm * s * 0.6], st);
+    };
+    match ic {
+        DimIcon::Auto => {
+            // A full-width linear dim (lower band) + a cyan spark top-right.
+            let y = c.y + inner.height() * 0.14;
+            let lx = inner.left();
+            let rx = inner.right();
+            seg(egui::pos2(lx, inner.bottom()), egui::pos2(lx, y - inner.height() * 0.10));
+            seg(egui::pos2(rx, inner.bottom()), egui::pos2(rx, y - inner.height() * 0.10));
+            seg(egui::pos2(lx, y), egui::pos2(rx, y));
+            head(egui::pos2(lx, y), egui::vec2(-1.0, 0.0), 4.0);
+            head(egui::pos2(rx, y), egui::vec2( 1.0, 0.0), 4.0);
+            let sp = egui::pos2(inner.right() - inner.width() * 0.14, inner.top() + inner.height() * 0.14);
+            let sr = inner.width() * 0.16;
+            let sst = egui::Stroke::new(RAIL_ICON_STROKE, crate::theme::color::ACCENT);
+            p.line_segment([sp + egui::vec2(0.0, -sr), sp + egui::vec2(0.0, sr)], sst);
+            p.line_segment([sp + egui::vec2(-sr, 0.0), sp + egui::vec2(sr, 0.0)], sst);
+            let sr2 = sr * 0.5;
+            p.line_segment([sp + egui::vec2(-sr2, -sr2), sp + egui::vec2(sr2, sr2)], sst);
+            p.line_segment([sp + egui::vec2(-sr2, sr2), sp + egui::vec2(sr2, -sr2)], sst);
+        }
+        DimIcon::Horizontal => {
+            // Dim line across the centre, full-height extension lines at each end.
+            let y = c.y;
+            seg(egui::pos2(inner.left(),  inner.top()), egui::pos2(inner.left(),  inner.bottom()));
+            seg(egui::pos2(inner.right(), inner.top()), egui::pos2(inner.right(), inner.bottom()));
+            seg(egui::pos2(inner.left(), y), egui::pos2(inner.right(), y));
+            head(egui::pos2(inner.left(),  y), egui::vec2(-1.0, 0.0), 4.0);
+            head(egui::pos2(inner.right(), y), egui::vec2( 1.0, 0.0), 4.0);
+        }
+        DimIcon::Vertical => {
+            let x = c.x;
+            seg(egui::pos2(inner.left(), inner.top()),    egui::pos2(inner.right(), inner.top()));
+            seg(egui::pos2(inner.left(), inner.bottom()), egui::pos2(inner.right(), inner.bottom()));
+            seg(egui::pos2(x, inner.top()), egui::pos2(x, inner.bottom()));
+            head(egui::pos2(x, inner.top()),    egui::vec2(0.0, -1.0), 4.0);
+            head(egui::pos2(x, inner.bottom()), egui::vec2(0.0,  1.0), 4.0);
+        }
+        DimIcon::Aligned => {
+            // Diagonal dim corner→corner of `inner`, with short perpendicular ticks.
+            let a = inner.left_bottom();
+            let b = inner.right_top();
+            let dir = (b - a).normalized();
+            seg(a, b);
+            head(a, -dir, 4.0);
+            head(b,  dir, 4.0);
+            let n = egui::vec2(-dir.y, dir.x) * (inner.width() * 0.16);
+            seg(a, a - n);
+            seg(b, b - n);
+        }
+        DimIcon::Radius => {
+            // Bigger circle (§2 round allowance) + radial arrow to the edge.
+            let rad = r.width() * 0.45;
+            p.circle_stroke(c, rad, st);
+            let dir = egui::vec2(0.70710677, -0.70710677);
+            let edge = c + dir * rad;
+            seg(c, edge);
+            head(edge, dir, 4.0);
+        }
+        DimIcon::Diameter => {
+            let rad = r.width() * 0.45;
+            p.circle_stroke(c, rad, st);
+            let dir = egui::vec2(0.70710677, -0.70710677);
+            let (e1, e2) = (c + dir * rad, c - dir * rad);
+            seg(e1, e2);
+            head(e1,  dir, 4.0);
+            head(e2, -dir, 4.0);
+        }
+        DimIcon::DimStyle => {
+            // Full-width dim across the top + a gear below — together filling `inner`.
+            let y = inner.top() + inner.height() * 0.14;
+            let lx = inner.left();
+            let rx = inner.right();
+            seg(egui::pos2(lx, y + inner.height() * 0.14), egui::pos2(lx, y));
+            seg(egui::pos2(rx, y + inner.height() * 0.14), egui::pos2(rx, y));
+            seg(egui::pos2(lx, y), egui::pos2(rx, y));
+            head(egui::pos2(lx, y), egui::vec2(-1.0, 0.0), 3.0);
+            head(egui::pos2(rx, y), egui::vec2( 1.0, 0.0), 3.0);
+            let gc = egui::pos2(c.x, inner.bottom() - inner.height() * 0.26);
+            let gr_out = inner.width() * 0.30;
+            let gr_in  = gr_out * 0.58;
+            for k in 0..8 {
+                let a = k as f32 / 8.0 * std::f32::consts::TAU;
+                let d = egui::vec2(a.cos(), a.sin());
+                seg(gc + d * gr_in, gc + d * gr_out);
+            }
+            p.circle_stroke(gc, gr_in, st);
+            p.circle_filled(gc, gr_in * 0.35, tone);
+        }
+    }
+}
+
+/// COMMAND_BAR §5: the running command's (glyph-key, display NAME) for the pill
+/// chip, or None when idle (Tool::None). The glyph key feeds `draw_draw_glyph`.
+fn tool_chip(t: Tool) -> Option<(&'static str, &'static str)> {
+    Some(match t {
+        Tool::None       => return None,
+        Tool::Line       => ("line", "LINE"),
+        Tool::Circle     => ("circle", "CIRCLE"),
+        Tool::Arc        => ("arc", "ARC"),
+        Tool::Ellipse    => ("ellipse", "ELLIPSE"),
+        Tool::EllipseArc => ("ellipse", "ELLIPSE ARC"),
+        Tool::Point      => ("point", "POINT"),
+        Tool::Polyline   => ("pline", "PLINE"),
+        Tool::Spline     => ("spline", "SPLINE"),
+        Tool::Wall       => ("wall", "WALL"),
+        Tool::Text       => ("text", "TEXT"),
+        Tool::Dim        => ("dim", "DIM"),
+        Tool::Rectangle  => ("rect", "RECTANGLE"),
+    })
+}
+
+/// Paint a `MenuIcon` at centre `gc` in a `ibox`-sized box, tone `ink`. Extracted
+/// from `paint_menu_row` so the command-bar chip can reuse the exact glyph set.
+fn paint_menu_icon(p: &egui::Painter, gc: egui::Pos2, ibox: f32, icon: &MenuIcon, ink: egui::Color32) {
+    let pen = egui::Stroke::new(1.0, ink);
+    let dot = |q: egui::Pos2| { p.circle_filled(q, 1.1, ink); };
+    match icon {
+        MenuIcon::Draw(s) => draw_draw_glyph(p, gc, s, pen, dot, ink, ibox / GLYPH_BOX_DRAW),
+        MenuIcon::Cmd(k)  => draw_cmd_glyph(p, gc, *k, pen, dot, ink, ink, ibox / GLYPH_BOX_CMD),
+        MenuIcon::Method(cmd, key) =>
+            draw_method_glyph(p, gc, cmd, key, pen, ink, ink, ibox / GLYPH_BOX_METHOD),
+        MenuIcon::Qat(act) =>
+            paint_qat_icon(p, egui::Rect::from_center_size(gc, egui::vec2(ibox, ibox)), *act, ink),
+        MenuIcon::Check(on) => {
+            let bx = egui::Rect::from_center_size(gc, egui::vec2(16.0, 16.0));
+            let r4 = egui::Rounding::same(crate::theme::radius::SM);
+            if *on {
+                p.rect(bx, r4, PP_ACCENT, egui::Stroke::new(1.0, PP_ACCENT));
+                let oa = crate::theme::color::ON_ACCENT;
+                let cy = bx.center().y;
+                p.line_segment([egui::pos2(bx.left() + 3.5, cy + 0.5),
+                                egui::pos2(bx.left() + 6.5, cy + 3.5)], egui::Stroke::new(1.6, oa));
+                p.line_segment([egui::pos2(bx.left() + 6.5, cy + 3.5),
+                                egui::pos2(bx.right() - 3.0, cy - 3.5)], egui::Stroke::new(1.6, oa));
+            } else {
+                p.rect(bx, r4, PP_BG_LO, egui::Stroke::new(1.0, PP_BORDER));
+            }
+        }
+        MenuIcon::None => {}
+    }
+}
+
+/// The live prompt with its leading command token (and any following `:`/spaces)
+/// removed — leaves `[options] step text` for the pill's `render_prompt_inline`.
+fn strip_leading_token(prompt: &str) -> String {
+    let p = prompt.trim_start();
+    let end = p.find(|c: char| c == ':' || c.is_whitespace()).unwrap_or(p.len());
+    p[end..].trim_start_matches(|c: char| c == ':' || c.is_whitespace()).to_string()
+}
+
+/// A magnifier glyph (lens + handle) for the ZOOM pill chip (§5.1) — there's no
+/// registry glyph for zoom, so paint it directly.
+fn paint_magnifier(p: &egui::Painter, gc: egui::Pos2, ibox: f32, ink: egui::Color32) {
+    let lr = ibox * 0.30;
+    let lc = gc + egui::vec2(-ibox * 0.10, -ibox * 0.10);
+    p.circle_stroke(lc, lr, egui::Stroke::new(1.3, ink));
+    let d = 0.70710677_f32;
+    let h0 = lc + egui::vec2(lr * d, lr * d);
+    let h1 = h0 + egui::vec2(ibox * 0.30, ibox * 0.30);
+    p.line_segment([h0, h1], egui::Stroke::new(1.6, ink));
+}
+
+/// Map a bare command token (e.g. "trim", "offset", "pline") to its `MenuIcon` by
+/// probing `icon_for`'s category-prefixed keys — so the command-bar chip gets the
+/// registry glyph for ANY command, not just draw. `MenuIcon::None` if unknown.
+fn command_icon(token: &str) -> MenuIcon<'static> {
+    // Aliases whose registry key isn't a plain category-prefix of the token.
+    match token {
+        "dim" | "dimension" => return MenuIcon::Draw("dim"),
+        "rect" | "rectangle" => return MenuIcon::Draw("rect"),
+        _ => {}
+    }
+    for pref in ["draw.", "modify.", "edit.", "view.", "file.", ""] {
+        let ic = icon_for(&format!("{}{}", pref, token));
+        if !matches!(ic, MenuIcon::None) { return ic; }
+    }
+    MenuIcon::None
+}
+
+/// Render a live prompt INLINE inside the pill (COMMAND_BAR §5), advancing from
+/// `x` to `max_x`: plain text + `[...]` brackets muted; the keywords inside the
+/// brackets are CLICKABLE inline toggles (`#C5CDD5`, cyan on hover) — a click sets
+/// `*clicked` to the lowercased keyword so the caller can inject it. Returns the
+/// new `x`. Uses `p` (clipped to the pill) to paint and `ui` to sense keyword hits.
+fn render_prompt_inline(ui: &mut egui::Ui, p: &egui::Painter, mono: &egui::FontId,
+    text: &str, mut x: f32, cy: f32, max_x: f32, clicked: &mut Option<String>,
+    active_kw: Option<&str>) -> f32 {
+    use crate::theme::color as tc;
+    let key_col = egui::Color32::from_rgb(0xC5, 0xCD, 0xD5);
+    // Split into segments: kind 0 = plain (muted), 1 = bracket/slash (muted),
+    // 2 = keyword (clickable). Keywords are the `/`-separated tokens inside `[...]`.
+    let mut segs: Vec<(String, u8)> = Vec::new();
+    let mut depth = 0i32;
+    let mut buf = String::new();
+    for ch in text.chars() {
+        let boundary = ch == '[' || ch == ']' || (ch == '/' && depth > 0);
+        if boundary {
+            if !buf.is_empty() {
+                segs.push((std::mem::take(&mut buf), if depth > 0 { 2 } else { 0 }));
+            }
+            segs.push((ch.to_string(), 1));
+            if ch == '[' { depth += 1; } else if ch == ']' { depth -= 1; }
+        } else {
+            buf.push(ch);
+        }
+    }
+    if !buf.is_empty() { segs.push((buf, if depth > 0 { 2 } else { 0 })); }
+
+    // Keyword segments (kind 2) render as light-gray BUTTON-chips (see the
+    // CHIP_* rule constants) with hover + press shading, so sub-commands can be
+    // clicked or typed. A chip is ONLY a SINGLE command word — multi-word
+    // bracket content (keyboard hints like `Esc cancels`, descriptions) and a
+    // bare `Esc`/`Enter` render as plain muted text so they never become dead
+    // buttons. Bracket/slash separators (kind 1) are suppressed in chip style; a
+    // small gap stands in for the opening `[`. Plain text (kind 0) stays muted.
+    let is_chip = |s: &str| {
+        let t = s.trim();
+        !t.is_empty()
+            && !t.contains(char::is_whitespace)
+            && !t.eq_ignore_ascii_case("esc")
+            && !t.eq_ignore_ascii_case("enter")
+    };
+    for (s, kind) in &segs {
+        if x >= max_x { break; }
+        if *kind == 2 && is_chip(s) {
+            // Render the TRIMMED label — the slash-split segments carry the
+            // spaces around `/` (e.g. `" Close "`), which would otherwise inflate
+            // the chip and push the text off-centre.
+            let label = s.trim().to_string();
+            let tw = ui.fonts(|f| f.layout_no_wrap(label.clone(), mono.clone(), key_col).size());
+            let chip_h = tw.y + CHIP_PAD_V * 2.0;
+            let chip_w = tw.x + CHIP_PAD_H * 2.0;
+            let rect = egui::Rect::from_min_size(
+                egui::pos2(x, cy - chip_h * 0.5), egui::vec2(chip_w, chip_h));
+            let resp = ui.interact(rect,
+                ui.id().with(("cmdkw", x as i32, label.as_str())), egui::Sense::click());
+            let down = resp.is_pointer_button_down_on();
+            // The CURRENT method (e.g. circle's active CR/3P/2P/TTR) shows its
+            // label in ACCENT so the user sees which method is selected; the bg
+            // still reacts to hover/press. Non-active chips keep the default.
+            let is_active = active_kw
+                .is_some_and(|a| a.eq_ignore_ascii_case(label.trim()));
+            let bg = if down { CHIP_PRESS } else if resp.hovered() { CHIP_HOVER } else { CHIP_IDLE };
+            let txt = if is_active { tc::ACCENT }
+                else if down || resp.hovered() { tc::TEXT_PRIMARY }
+                else { key_col };
+            p.rect_filled(rect, egui::Rounding::same(CHIP_ROUND), bg);
+            p.rect_stroke(rect, egui::Rounding::same(CHIP_ROUND),
+                egui::Stroke::new(1.0, CHIP_BORDER));
+            let dy = if down { 1.0 } else { 0.0 };  // press: nudge label down 1px
+            // Centre the label in the chip (equal 2px both sides).
+            let g = ui.fonts(|f| f.layout_no_wrap(label.clone(), mono.clone(), txt));
+            let gw = g.size().x;
+            p.galley(egui::pos2(x + (chip_w - gw) * 0.5, cy - g.size().y * 0.5 + dy), g, txt);
+            if resp.hovered() { ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
+            if resp.clicked() { *clicked = Some(label.to_ascii_lowercase()); }
+            x += chip_w + CHIP_GAP;
+        } else if *kind == 1 {
+            // '[' → leading gap; ']' and '/' are suppressed in the chip style.
+            if s.as_str() == "[" { x += CHIP_GAP; }
+        } else {
+            // Plain text OR a non-chip keyword (multi-word hint / Esc / Enter).
+            let g = ui.fonts(|f| f.layout_no_wrap(s.clone(), mono.clone(), tc::TEXT_MUTED));
+            let gw = g.size().x;
+            p.galley(egui::pos2(x, cy - g.size().y * 0.5), g, tc::TEXT_MUTED);
+            x += gw;
+        }
+    }
+    x
+}
+
+
+/// §4 visibility toggle glyph — amber **lit bulb + rays** when the layer is
+/// visible, grey **unlit bulb** (outline, no rays) when hidden. Amber `#E0B020` is
+/// the sanctioned colour exception (SPEC_RAIL §4). ~15px, centred at `c`.
+fn paint_bulb(p: &egui::Painter, c: egui::Pos2, on: bool) {
+    let amber = egui::Color32::from_rgb(0xE0, 0xB0, 0x20);
+    let grey  = crate::theme::color::TEXT_MUTED;
+    let bc = c + egui::vec2(0.0, -1.5);
+    if on { p.circle_filled(bc, 3.6, amber); }
+    else  { p.circle_stroke(bc, 3.6, egui::Stroke::new(1.2, grey)); }
+    let pen = egui::Stroke::new(1.2, if on { amber } else { grey });
+    p.line_segment([c + egui::vec2(-2.2, 2.6), c + egui::vec2(2.2, 2.6)], pen);
+    p.line_segment([c + egui::vec2(-1.6, 4.4), c + egui::vec2(1.6, 4.4)], pen);
+    if on {
+        for deg in [-150.0_f32, -110.0, -70.0, -30.0] {
+            let a = deg.to_radians();
+            let d = egui::vec2(a.cos(), a.sin());
+            p.line_segment([bc + d * 5.2, bc + d * 7.4], egui::Stroke::new(1.0, amber));
+        }
+    }
+}
+
+/// §4 freeze toggle glyph — cyan **snowflake** when frozen, grey snowflake **+
+/// diagonal slash** when thawed. ~15px, centred at `c`.
+fn paint_snowflake(p: &egui::Painter, c: egui::Pos2, frozen: bool) {
+    let col = if frozen { crate::theme::color::ACCENT } else { crate::theme::color::TEXT_MUTED };
+    let pen = egui::Stroke::new(1.2, col);
+    for k in 0..3 {
+        let a = std::f32::consts::PI * (k as f32) / 3.0;
+        let d = egui::vec2(a.cos(), a.sin());
+        p.line_segment([c - d * 5.5, c + d * 5.5], pen);
+    }
+    if !frozen {
+        p.line_segment([c + egui::vec2(-6.5, 6.5), c + egui::vec2(6.5, -6.5)],
+            egui::Stroke::new(1.4, crate::theme::color::TEXT_MUTED));
+    }
+}
+
+/// §4 lock toggle glyph — a **padlock** (muted) when locked, grey padlock **+
+/// diagonal slash** when unlocked. ~15px, centred at `c`.
+fn paint_lock(p: &egui::Painter, c: egui::Pos2, locked: bool) {
+    let grey = crate::theme::color::TEXT_MUTED;
+    let pen = egui::Stroke::new(1.2, grey);
+    let body = egui::Rect::from_min_max(c + egui::vec2(-4.0, -1.0), c + egui::vec2(4.0, 5.5));
+    p.rect_stroke(body, 1.0, pen);
+    let n = 8; let mut pts = Vec::with_capacity(n + 1);
+    for i in 0..=n {
+        let t = std::f32::consts::PI * (i as f32 / n as f32);
+        pts.push(c + egui::vec2(-2.6 * t.cos(), -1.0 - 2.6 * t.sin()));
+    }
+    p.add(egui::Shape::line(pts, pen));
+    p.circle_filled(c + egui::vec2(0.0, 2.4), 0.9, grey);
+    if !locked {
+        p.line_segment([c + egui::vec2(-6.5, 6.5), c + egui::vec2(6.5, -6.5)],
+            egui::Stroke::new(1.4, grey));
+    }
+}
+
 /// Method list for a rail command's ▼ flyout, as `(short, full, key)` triples.
 /// `short` is the compact code shown next to the glyph (e.g. "3P", "TTR"),
-/// `full` is the hover tooltip, `key` is interpreted by `rail_flyout_dispatch`.
+/// `full` is the hover tooltip, `key` is interpreted by `dispatch_method`.
 /// Empty = the command has no methods (no ▼ shown).
 /// Command-palette fuzzy match: `true` if every char of `q` (already lowercased)
 /// appears IN ORDER (subsequence) within `hay` (lowercased `title` + `keywords`).
@@ -19735,7 +23788,255 @@ fn rail_flyout_items(cmd: &str) -> Vec<(String, String, String)> {
             ("PL".into(),  "Polyline (whole)".into(),  "poly".into()),
             ("×N".into(),  "Multiple".into(),          "multi".into()),
         ],
+        // MODIFY_RAIL §2: Array gets Rectangular + Polar (Polar geometry is a
+        // separate tool-layer task; both dispatch the array command for now).
+        "array" => vec![
+            ("R".into(),  "Rectangular".into(), "rect".into()),
+            ("P".into(),  "Polar".into(),       "polar".into()),
+        ],
         _ => Vec::new(),
+    }
+}
+
+#[cfg(test)]
+mod circle_flow_tests {
+    use super::*;
+
+    // REGRESSION LOCK for "last-used method becomes the default" (owner rule).
+    // If a future change stops feeding the typed / pill-chip method switch into
+    // `command_method`, this fails on `cargo test` — so a confirmed behaviour
+    // can't silently regress the way the earlier ones did.
+    #[test]
+    fn circle_method_switch_persists_as_default() {
+        let mut app = CadApp::default();
+        app.cmd_flow = Some(CmdFlow { name: "circle", circle: CircleStep::Center });
+
+        app.flow_input_text("3p");
+        assert_eq!(app.command_method.get("circle").map(String::as_str), Some("3p"));
+        assert!(matches!(app.cmd_flow.as_ref().map(|f| f.circle), Some(CircleStep::P3a)));
+
+        app.flow_input_text("2p");      // switch method from within another method
+        assert_eq!(app.command_method.get("circle").map(String::as_str), Some("2p"));
+
+        app.flow_input_text("cr");      // back to center-radius
+        assert_eq!(app.command_method.get("circle").map(String::as_str), Some("center"));
+        assert!(matches!(app.cmd_flow.as_ref().map(|f| f.circle), Some(CircleStep::Center)));
+    }
+
+    // REGRESSION LOCK for "typing circle starts in the last-used method" (not
+    // always CR). The rail glyph + typed start must agree.
+    #[test]
+    fn typing_circle_starts_in_last_used_method() {
+        let mut app = CadApp::default();
+        app.command_method.insert("circle".into(), "3p".into());
+        app.circle_flow_start();
+        assert!(matches!(app.cmd_flow.as_ref().map(|f| f.circle), Some(CircleStep::P3a)));
+        // circle_method_key must return the chip-label code so the pill accents it.
+        assert_eq!(app.circle_method_key(), "3p");
+
+        app.command_method.insert("circle".into(), "center".into());
+        app.circle_flow_start();
+        assert!(matches!(app.cmd_flow.as_ref().map(|f| f.circle), Some(CircleStep::Center)));
+        assert_eq!(app.circle_method_key(), "cr");   // CR chip code, not "center"
+    }
+
+    // REGRESSION LOCK for "last radius saved as the default".
+    #[test]
+    fn circle_radius_remembered_as_default() {
+        let mut app = CadApp::default();
+        let c = Vec2::new(0.0, 0.0);
+        app.cmd_flow = Some(CmdFlow { name: "circle", circle: CircleStep::Radius(c) });
+        app.flow_finish_circle("5", c, 5.0);
+        assert_eq!(app.last_circle_radius, Some(5.0));
+    }
+}
+
+// REGRESSION LOCKS for the SPLINE Close / Undo sub-commands (KERNEL_EDITS #020).
+#[cfg(test)]
+mod spline_flow_tests {
+    use super::*;
+
+    #[test]
+    fn close_needs_three_points_then_exits() {
+        let mut app = CadApp::default();
+        app.tool = Tool::Spline;
+        app.pending = vec![Vec2::new(0.0, 0.0), Vec2::new(5.0, 0.0)];
+        app.run_command("close");                 // only 2 → refused, tool stays
+        assert_eq!(app.tool, Tool::Spline);
+        app.pending.push(Vec2::new(5.0, 5.0));    // now 3
+        let before = app.doc.dobjects.len();
+        app.run_command("close");
+        assert_eq!(app.tool, Tool::None);         // closed + exited (like PLINE)
+        assert_eq!(app.doc.dobjects.len(), before + 1);
+        match &app.doc.dobjects.last().unwrap().geom {
+            Geom::Spline(s) => {
+                // First control point appended → curve returns to its start.
+                assert_eq!(s.control_points.first(), s.control_points.last());
+            }
+            _ => panic!("expected a spline"),
+        }
+    }
+
+    #[test]
+    fn undo_pops_last_control_point() {
+        let mut app = CadApp::default();
+        app.tool = Tool::Spline;
+        app.pending = vec![Vec2::new(0.0, 0.0), Vec2::new(5.0, 0.0), Vec2::new(5.0, 5.0)];
+        app.run_command("undo");
+        assert_eq!(app.pending.len(), 2);
+        assert_eq!(app.tool, Tool::Spline);       // still drawing
+    }
+}
+
+// REGRESSION LOCKS for the RECTANGLE sub-commands (KERNEL_EDITS #013). These
+// pin the styled geometry + the sub-command state machine so `cargo test` fails
+// if the owner-confirmed behaviour regresses.
+#[cfg(test)]
+mod rect_tests {
+    use super::*;
+
+    fn poly(g: &Geom) -> &Polyline {
+        match g { Geom::Polyline(p) => p, _ => panic!("expected polyline") }
+    }
+    const B: f64 = 0.414_213_562_373_095_1; // tan(22.5°)
+
+    #[test]
+    fn square_is_four_sharp_corners() {
+        let g = rect_polyline_styled(Vec2::new(0.0, 0.0), Vec2::new(4.0, 3.0),
+            RectCorner::Square, 0.0);
+        let p = poly(&g);
+        assert_eq!(p.vertices.len(), 4);
+        assert!(p.closed);
+        assert!(p.vertices.iter().all(|v| v.bulge == 0.0));
+        assert!(p.widths.is_empty());
+    }
+
+    #[test]
+    fn fillet_rounds_with_quarter_arcs() {
+        let g = rect_polyline_styled(Vec2::new(0.0, 0.0), Vec2::new(10.0, 8.0),
+            RectCorner::Fillet(2.0), 0.0);
+        let p = poly(&g);
+        assert_eq!(p.vertices.len(), 8);                      // 2 tangent pts / corner
+        let arcs = p.vertices.iter().filter(|v| (v.bulge - B).abs() < 1e-9).count();
+        assert_eq!(arcs, 4);                                  // one 90° arc / corner
+    }
+
+    #[test]
+    fn chamfer_cuts_with_straight_edges() {
+        let g = rect_polyline_styled(Vec2::new(0.0, 0.0), Vec2::new(10.0, 8.0),
+            RectCorner::Chamfer(1.0, 1.0), 0.0);
+        let p = poly(&g);
+        assert_eq!(p.vertices.len(), 8);
+        assert!(p.vertices.iter().all(|v| v.bulge == 0.0));   // all straight
+    }
+
+    #[test]
+    fn width_sets_constant_polyline_width() {
+        let g = rect_polyline_styled(Vec2::new(0.0, 0.0), Vec2::new(4.0, 3.0),
+            RectCorner::Square, 2.5);
+        let p = poly(&g);
+        assert_eq!(p.widths.len(), p.vertices.len());         // one / segment (closed)
+        assert!(p.widths.iter().all(|&(s, e)| s == 2.5 && e == 2.5));
+    }
+
+    #[test]
+    fn fillet_subcommand_rounds_immediately() {
+        // No trim/no-trim step: radius alone sets the rounded corner style.
+        let mut app = CadApp::default();
+        app.tool = Tool::Rectangle;
+        app.run_command("fillet");
+        assert_eq!(app.rect_sub, RectSub::Fillet);
+        app.run_command("2");
+        assert_eq!(app.rect_mode, RectMode::Fillet);
+        assert_eq!(app.rect_fillet, 2.0);
+        assert_eq!(app.rect_sub, RectSub::None);
+    }
+
+    #[test]
+    fn dimension_subcommand_locks_size() {
+        let mut app = CadApp::default();
+        app.tool = Tool::Rectangle;
+        app.run_command("dimension");
+        app.run_command("5");
+        app.run_command("3");
+        assert_eq!(app.rect_dim, Some((5.0, 3.0)));
+    }
+
+    #[test]
+    fn chamfer_subcommand_cuts_immediately() {
+        let mut app = CadApp::default();
+        app.tool = Tool::Rectangle;
+        app.run_command("chamfer");
+        app.run_command("1");
+        app.run_command("1.5");
+        assert_eq!(app.rect_mode, RectMode::Chamfer);
+        assert_eq!(app.rect_cham, (1.0, 1.5));
+        assert_eq!(app.rect_sub, RectSub::None);
+    }
+
+    #[test]
+    fn width_accepts_a_typed_value() {
+        let mut app = CadApp::default();
+        app.tool = Tool::Rectangle;
+        app.run_command("width");
+        assert_eq!(app.rect_sub, RectSub::Width);
+        app.run_command("2.5");
+        assert_eq!(app.rect_width, 2.5);
+        assert_eq!(app.rect_sub, RectSub::None);
+    }
+
+    #[test]
+    fn width_typed_value_works_mid_two_point_pick() {
+        // After the 1st point is picked (WidthP2), a typed number still sets it.
+        let mut app = CadApp::default();
+        app.tool = Tool::Rectangle;
+        app.rect_sub = RectSub::WidthP2(Vec2::new(0.0, 0.0));
+        app.run_command("4");
+        assert_eq!(app.rect_width, 4.0);
+        assert_eq!(app.rect_sub, RectSub::None);
+    }
+
+    #[test]
+    fn restarting_command_clears_pending_subcommand() {
+        // Owner: selecting Width then bailing (Esc / re-run) must not leave the
+        // command stuck asking for a width.
+        let mut app = CadApp::default();
+        app.tool = Tool::Rectangle;
+        app.run_command("width");
+        assert_eq!(app.rect_sub, RectSub::Width);
+        app.run_command("rectangle");                 // fresh command
+        assert_eq!(app.rect_sub, RectSub::None);
+    }
+
+    #[test]
+    fn latest_corner_style_wins_and_clears_the_other() {
+        // Owner: only the LATEST corner style is kept; setting one clears the
+        // other so dimension follows the most recent value.
+        let mut app = CadApp::default();
+        app.tool = Tool::Rectangle;
+        app.run_command("fillet"); app.run_command("5");
+        assert_eq!(app.rect_mode, RectMode::Fillet);
+        app.run_command("chamfer"); app.run_command("20"); app.run_command("30");
+        assert_eq!(app.rect_mode, RectMode::Chamfer);
+        assert_eq!(app.rect_cham, (20.0, 30.0));
+        assert_eq!(app.rect_fillet, 0.0);              // fillet cleared
+        app.run_command("fillet"); app.run_command("7");
+        assert_eq!(app.rect_mode, RectMode::Fillet);
+        assert_eq!(app.rect_fillet, 7.0);
+        assert_eq!(app.rect_cham, (0.0, 0.0));         // chamfer cleared
+    }
+
+    #[test]
+    fn fresh_command_resets_corner_but_keeps_width() {
+        // Owner: a fresh `rectangle` zeroes fillet/chamfer; pen width persists.
+        let mut app = CadApp::default();
+        app.tool = Tool::Rectangle;
+        app.run_command("fillet"); app.run_command("5");
+        app.run_command("width");  app.run_command("2");
+        app.run_command("rectangle");                  // fresh command
+        assert_eq!(app.rect_mode, RectMode::Square);
+        assert_eq!(app.rect_fillet, 0.0);
+        assert_eq!(app.rect_width, 2.0);               // width kept
     }
 }
 
@@ -19744,14 +24045,20 @@ fn rail_flyout_items(cmd: &str) -> Vec<(String, String, String)> {
 /// flyout size. `cmd`+`key` select the variant; falls back to nothing if
 /// unknown (caller then draws the base command glyph).
 fn draw_method_glyph(p: &egui::Painter, c: egui::Pos2, cmd: &str, key: &str,
-                     pen: egui::Stroke, ink: egui::Color32) {
+                     pen: egui::Stroke, ink: egui::Color32, accent: egui::Color32, scale: f32) {
+    // `scale` maps the fn's natural box (`GLYPH_BOX_METHOD`) to the caller's icon
+    // box (§4/§7). Rail passes 1.0; palette/menus pass `icon_box / natural`.
+    // ACCENT (the pick-node / source-cell colour) is context-driven — the RAIL
+    // passes cyan, the flyout/menus pass grey (= ink). A method-aware rail glyph
+    // is still a rail glyph, so it keeps the accent (DRAW_RAIL §4 / MODIFY §2.1).
     use std::f32::consts::{PI, TAU};
-    let v = |dx: f32, dy: f32| egui::pos2(c.x + dx, c.y + dy);
-    let d = |q: egui::Pos2| p.circle_filled(q, 1.5, ink);
+    let v = |dx: f32, dy: f32| egui::pos2(c.x + dx * scale, c.y + dy * scale);
+    let d = |q: egui::Pos2| p.circle_filled(q, 1.5 * scale.max(0.8), accent);
+    let acp = egui::Stroke::new(pen.width, accent);   // accent stroke
     match cmd {
         "circle" => {
             let r = 7.0;
-            p.circle_stroke(c, r, pen);
+            p.circle_stroke(c, r * scale, pen);
             match key {
                 "3p" => for k in 0..3 {
                     let a = TAU * (k as f32 / 3.0) - PI / 2.0;
@@ -19795,6 +24102,21 @@ fn draw_method_glyph(p: &egui::Painter, c: egui::Pos2, cmd: &str, key: &str,
                 _ => {}
             }
         }
+        // Array — Rectangular (2×2 grid, source cell accent) vs Polar (ring + accent centre).
+        "array" => match key {
+            "polar" => {
+                p.circle_stroke(c, 8.0 * scale, pen);
+                for i in 0..6 { let a = i as f32 / 6.0 * std::f32::consts::TAU;
+                    p.circle_filled(v(8.0 * a.cos(), 8.0 * a.sin()), 1.3 * scale.max(0.8), pen.color); }
+                d(c);   // centre node = accent
+            }
+            _ => {
+                for (i, (gx, gy)) in [(-7.0, -7.0), (1.0, -7.0), (-7.0, 1.0), (1.0, 1.0)].iter().enumerate() {
+                    let st = if i == 0 { acp } else { pen };   // source (top-left) = accent
+                    p.rect_stroke(egui::Rect::from_min_max(v(*gx, *gy), v(gx + 5.0, gy + 5.0)), 0.0, st);
+                }
+            }
+        },
         _ => {}
     }
 }
@@ -19861,7 +24183,7 @@ fn cmd_button_resp(
     let ink = egui::Color32::from_rgb(225, 235, 245);
     let pen = egui::Stroke::new(1.6, ink);
     let dot = |p: egui::Pos2| { painter.circle_filled(p, 1.8, ink); };
-    draw_cmd_glyph(&painter, c, glyph_kind, pen, dot, ink);
+    draw_cmd_glyph(&painter, c, glyph_kind, pen, dot, ink, ink, 1.0);
     // Label centered below the glyph.
     painter.text(
         egui::pos2(rect.center().x, rect.bottom() - 9.0),
@@ -19886,6 +24208,69 @@ pub(crate) enum GlyphKind {
     Block, Insert, Explode,
 }
 
+/// Minimal SVG path parser → subpaths as polylines (cubics tessellated). Handles
+/// M/m L/l H/h V/v C/c S/s Z/z (the commands in MODIFY_RAIL §5's owner artwork).
+/// Coordinates stay in SVG space; the caller centres + scales.
+fn svg_subpaths(d: &str) -> Vec<Vec<(f32, f32)>> {
+    #[derive(Clone, Copy)] enum T { C(char), N(f32) }
+    let mut toks: Vec<T> = Vec::new();
+    let b = d.as_bytes(); let mut i = 0;
+    while i < b.len() {
+        let c = b[i] as char;
+        if c.is_ascii_alphabetic() { toks.push(T::C(c)); i += 1; }
+        else if c == '-' || c == '+' || c == '.' || c.is_ascii_digit() {
+            let st = i; i += 1;
+            while i < b.len() { let e = b[i] as char;
+                if e.is_ascii_digit() || e == '.' { i += 1; } else { break; } }
+            if let Ok(n) = d[st..i].parse::<f32>() { toks.push(T::N(n)); }
+        } else { i += 1; }
+    }
+    let mut out: Vec<Vec<(f32, f32)>> = Vec::new();
+    let mut cur: Vec<(f32, f32)> = Vec::new();
+    let (mut x, mut y, mut sx, mut sy, mut cpx, mut cpy) = (0.0f32, 0.0, 0.0, 0.0, 0.0, 0.0);
+    let mut k = 0usize; let mut cmd = ' ';
+    let nxt = |k: &mut usize| -> Option<f32> {
+        if *k < toks.len() { if let T::N(n) = toks[*k] { *k += 1; return Some(n); } }
+        None
+    };
+    let cubic = |cur: &mut Vec<(f32,f32)>, x:f32,y:f32,x1:f32,y1:f32,x2:f32,y2:f32,ex:f32,ey:f32| {
+        for t in 1..=8 { let tt = t as f32 / 8.0; let u = 1.0 - tt;
+            cur.push((u*u*u*x + 3.0*u*u*tt*x1 + 3.0*u*tt*tt*x2 + tt*tt*tt*ex,
+                      u*u*u*y + 3.0*u*u*tt*y1 + 3.0*u*tt*tt*y2 + tt*tt*tt*ey)); }
+    };
+    while k < toks.len() {
+        if let T::C(c) = toks[k] { cmd = c; k += 1; }
+        let abs = cmd.is_ascii_uppercase();
+        match cmd.to_ascii_lowercase() {
+            'm' => { if !cur.is_empty() { out.push(std::mem::take(&mut cur)); }
+                if let (Some(a), Some(bb)) = (nxt(&mut k), nxt(&mut k)) {
+                    if abs { x = a; y = bb; } else { x += a; y += bb; }
+                    sx = x; sy = y; cur.push((x, y)); cmd = if abs { 'L' } else { 'l' };
+                } else { break; } }
+            'l' => { if let (Some(a), Some(bb)) = (nxt(&mut k), nxt(&mut k)) {
+                    if abs { x = a; y = bb; } else { x += a; y += bb; } cur.push((x, y)); } else { break; } }
+            'h' => { if let Some(a) = nxt(&mut k) { if abs { x = a; } else { x += a; } cur.push((x, y)); } else { break; } }
+            'v' => { if let Some(a) = nxt(&mut k) { if abs { y = a; } else { y += a; } cur.push((x, y)); } else { break; } }
+            'c' => { let g = (|k: &mut usize| { Some([nxt(k)?, nxt(k)?, nxt(k)?, nxt(k)?, nxt(k)?, nxt(k)?]) })(&mut k);
+                if let Some(a) = g {
+                    let (x1,y1,x2,y2,ex,ey) = if abs { (a[0],a[1],a[2],a[3],a[4],a[5]) }
+                        else { (x+a[0],y+a[1],x+a[2],y+a[3],x+a[4],y+a[5]) };
+                    cubic(&mut cur, x,y,x1,y1,x2,y2,ex,ey); cpx = x2; cpy = y2; x = ex; y = ey;
+                } else { break; } }
+            's' => { let g = (|k: &mut usize| { Some([nxt(k)?, nxt(k)?, nxt(k)?, nxt(k)?]) })(&mut k);
+                if let Some(a) = g {
+                    let (x2,y2,ex,ey) = if abs { (a[0],a[1],a[2],a[3]) } else { (x+a[0],y+a[1],x+a[2],y+a[3]) };
+                    let (x1, y1) = (2.0*x - cpx, 2.0*y - cpy);
+                    cubic(&mut cur, x,y,x1,y1,x2,y2,ex,ey); cpx = x2; cpy = y2; x = ex; y = ey;
+                } else { break; } }
+            'z' => { if !cur.is_empty() { cur.push((sx, sy)); out.push(std::mem::take(&mut cur)); } x = sx; y = sy; }
+            _ => { k += 1; }
+        }
+    }
+    if !cur.is_empty() { out.push(cur); }
+    out
+}
+
 fn draw_cmd_glyph(
     p: &egui::Painter,
     c: egui::Pos2,
@@ -19893,190 +24278,232 @@ fn draw_cmd_glyph(
     pen: egui::Stroke,
     dot: impl Fn(egui::Pos2),
     ink: egui::Color32,
+    accent: egui::Color32,   // CY on the RAIL; pass grey (= ink) off-rail so the
+                             // whole modify glyph greys in the picker/menus (§3).
+    scale: f32,
 ) {
-    use egui::{Pos2 as _, vec2};
-    let v = |x: f32, y: f32| c + vec2(x, y);
+    // `scale` maps the fn's natural box (`GLYPH_BOX_CMD`) to the caller's icon box
+    // (§4/§7). Rail passes 1.0; palette/menus pass `icon_box / natural`. All the
+    // glyph geometry flows through `v`, so scaling it scales the whole icon.
+    use egui::{Pos2 as _, vec2, Stroke, Color32};
+    // MODIFY glyph language (mentor MD/MODIFY_RAIL_MENTOR.md §4/§5): one thin
+    // stroke, optical envelope ±12; GREY = subject, CYAN = the operation.
+    let v = |x: f32, y: f32| c + vec2(x * scale, y * scale);
+    let cy = accent;                                // CY on rail, grey off-rail (§3)
+    let g  = pen.color;                             // grey #C2CAD2
+    let gp  = Stroke::new(pen.width, g);
+    let cyp = Stroke::new(pen.width, cy);
+    let faint = Stroke::new(pen.width, g.gamma_multiply(0.34));
+    let seg = |a: egui::Pos2, b: egui::Pos2, st: Stroke| p.line_segment([a, b], st);
+    let rectst = |x0: f32, y0: f32, x1: f32, y1: f32, st: Stroke|
+        p.rect_stroke(egui::Rect::from_two_pos(v(x0, y0), v(x1, y1)), 0.0, st);
+    let dash = |a: egui::Pos2, b: egui::Pos2, st: Stroke| {
+        let d = b - a; let len = d.length().max(1e-3); let u = d / len;
+        let (dl, gl) = (2.4 * scale, 1.8 * scale); let mut t = 0.0;
+        while t < len { let e = (t + dl).min(len); p.line_segment([a + u * t, a + u * e], st); t += dl + gl; }
+    };
+    let ahead = |tip: egui::Pos2, dx: f32, dy: f32, col: Color32| {
+        let l = (dx * dx + dy * dy).sqrt().max(1e-3); let (ux, uy) = (dx / l, dy / l);
+        let (nx, ny) = (-uy, ux); let s = 3.4 * scale; let base = tip - vec2(ux * s, uy * s);
+        p.add(egui::Shape::convex_polygon(
+            vec![tip, base + vec2(nx * s * 0.62, ny * s * 0.62), base - vec2(nx * s * 0.62, ny * s * 0.62)],
+            col, Stroke::NONE));
+    };
+    let arcln = |cx: f32, cyy: f32, r: f32, a0: f32, a1: f32, st: Stroke| {
+        let n = 26; let mut pts = Vec::with_capacity(n + 1);
+        for i in 0..=n { let t = a0 + (a1 - a0) * (i as f32 / n as f32);
+            pts.push(v(cx + r * t.cos(), cyy + r * t.sin())); }
+        p.add(egui::Shape::line(pts, st));
+    };
     match kind {
+        // §4.1 Move (all grey) — 4-way arrow.
         GlyphKind::Move => {
-            // four-headed arrow
-            p.line_segment([v(-10.0,0.0), v(10.0,0.0)], pen);
-            p.line_segment([v(0.0,-10.0), v(0.0,10.0)], pen);
-            for (dx, dy) in [(10.0,0.0), (-10.0,0.0), (0.0,10.0), (0.0,-10.0)] {
-                let tip = v(dx, dy);
-                let (nx, ny) = (-dx*0.3, -dy*0.3);
-                p.line_segment([tip, tip + vec2(nx-ny, ny+nx)], pen);
-                p.line_segment([tip, tip + vec2(nx+ny, ny-nx)], pen);
-            }
+            seg(v(0.0,-9.0), v(0.0,9.0), gp); seg(v(-9.0,0.0), v(9.0,0.0), gp);
+            ahead(v(0.0,-9.0), 0.0,-1.0, g); ahead(v(0.0,9.0), 0.0,1.0, g);
+            ahead(v(-9.0,0.0), -1.0,0.0, g); ahead(v(9.0,0.0), 1.0,0.0, g);
         }
+        // §4.2 Copy — back grey square, front CYAN square.
         GlyphKind::Copy => {
-            // two overlapping rectangles
-            p.rect_stroke(egui::Rect::from_min_max(v(-11.0,-8.0), v(3.0,6.0)), 0.0, pen);
-            p.rect_stroke(egui::Rect::from_min_max(v(-3.0,-2.0), v(11.0,10.0)), 0.0, pen);
+            rectst(-9.0,-2.0, 2.0,9.0, gp);      // back (grey)
+            rectst(-2.0,-9.0, 9.0,2.0, cyp);     // front (cyan)
         }
+        // §4.3 Rotate (all grey) — bold ¾ arc + BIG grey arrowhead + tilted square.
         GlyphKind::Rotate => {
-            // 270° arc + arrowhead
-            let r = 11.0;
-            let mut pts = Vec::with_capacity(33);
-            for i in 0..=32 {
-                let t = -std::f32::consts::FRAC_PI_2 + (i as f32 / 32.0) * std::f32::consts::TAU * 0.78;
-                pts.push(v(r*t.cos(), r*t.sin()));
-            }
-            p.add(egui::Shape::line(pts, pen));
-            let last = v(r*(-std::f32::consts::FRAC_PI_2 + std::f32::consts::TAU*0.78).cos(),
-                        r*(-std::f32::consts::FRAC_PI_2 + std::f32::consts::TAU*0.78).sin());
-            p.line_segment([last, last + vec2(4.0, 1.0)], pen);
-            p.line_segment([last, last + vec2(1.0, 4.5)], pen);
-            dot(c);
+            arcln(0.0, 0.0, 8.5, -std::f32::consts::FRAC_PI_2, std::f32::consts::PI, gp);
+            p.add(egui::Shape::convex_polygon(
+                vec![v(-8.5,-4.2), v(-11.1,0.6), v(-5.9,0.6)], g, Stroke::NONE));   // big head, up
+            let rot = |x: f32, y: f32| { let a = 15f32.to_radians();
+                v(x*a.cos() - y*a.sin(), x*a.sin() + y*a.cos()) };
+            p.add(egui::Shape::line(
+                vec![rot(-3.4,-3.4), rot(3.4,-3.4), rot(3.4,3.4), rot(-3.4,3.4), rot(-3.4,-3.4)], gp));
         }
+        // §4.4 Scale — small grey square, faint large square, CY diagonal arrow.
         GlyphKind::Scale => {
-            // small rect bottom-left, big rect top-right, diagonal
-            p.rect_stroke(egui::Rect::from_min_max(v(-11.0,2.0), v(-2.0,11.0)), 0.0, pen);
-            p.rect_stroke(egui::Rect::from_min_max(v(0.0,-11.0), v(12.0,1.0)), 0.0, pen);
-            p.line_segment([v(-2.0,2.0), v(0.0,1.0)], pen);
+            rectst(-9.0,-9.0, -1.0,-1.0, gp);        // small (grey)
+            rectst(-9.0,-9.0, 9.0,9.0, faint);       // large (faint)
+            seg(v(-1.0,-1.0), v(8.0,8.0), cyp);      // diagonal (cyan)
+            ahead(v(8.0,8.0), 1.0, 1.0, cy);
         }
+        // §4.5 Mirror — grey triangle, grey dashed axis, CY mirrored triangle.
         GlyphKind::Mirror => {
-            // shape + mirrored shape across vertical axis
-            p.line_segment([v(0.0,-11.0), v(0.0,11.0)], egui::Stroke::new(0.8, ink));
-            p.line_segment([v(-10.0,8.0), v(-3.0,-8.0)], pen);
-            p.line_segment([v(3.0,-8.0), v(10.0,8.0)], pen);
-            p.line_segment([v(-10.0,8.0), v(-3.0,8.0)], egui::Stroke::new(0.8, ink));
-            p.line_segment([v(3.0,8.0), v(10.0,8.0)], egui::Stroke::new(0.8, ink));
+            p.add(egui::Shape::line(vec![v(-10.0,-8.0), v(-3.0,0.0), v(-10.0,8.0), v(-10.0,-8.0)], gp));
+            dash(v(0.0,-10.0), v(0.0,10.0), gp);
+            p.add(egui::Shape::line(vec![v(10.0,-8.0), v(3.0,0.0), v(10.0,8.0), v(10.0,-8.0)], cyp));
         }
+        // §4.6 Stretch — grey solid rect, grey ghost of stretched part, CY vector.
         GlyphKind::Stretch => {
-            // dashed rectangle + outward arrow
-            for s in egui::Shape::dashed_line(
-                &[v(-11.0,-7.0), v(5.0,-7.0), v(5.0,5.0), v(-11.0,5.0), v(-11.0,-7.0)],
-                egui::Stroke::new(1.0, ink), 3.0, 2.0)
-            { p.add(s); }
-            p.line_segment([v(2.0,-1.0), v(11.0,-1.0)], pen);
-            p.line_segment([v(11.0,-1.0), v(8.0,-4.0)], pen);
-            p.line_segment([v(11.0,-1.0), v(8.0, 2.0)], pen);
+            rectst(-10.0,-6.0, -1.0,6.0, gp);
+            dash(v(-1.0,-6.0), v(9.0,-6.0), gp); dash(v(-1.0,6.0), v(9.0,6.0), gp);
+            dash(v(9.0,-6.0), v(9.0,6.0), gp);
+            seg(v(-1.0,0.0), v(10.0,0.0), cyp); ahead(v(10.0,0.0), 1.0,0.0, cy);
         }
+        // §4.7 Align — CY reference edge + two grey squares flush to it.
         GlyphKind::Align => {
-            // two segments aligning to a target line
-            p.line_segment([v(-12.0,5.0), v(-2.0,-5.0)], pen);
-            p.line_segment([v(4.0,5.0), v(12.0,-5.0)], pen);
-            p.line_segment([v(-12.0,8.0), v(12.0,8.0)], egui::Stroke::new(0.8, ink));
+            seg(v(-8.0,-10.0), v(-8.0,10.0), cyp);
+            rectst(-8.0,-9.0, 1.0,-2.0, gp);
+            rectst(-8.0,2.0, 4.0,9.0, gp);
         }
+        // §4.8 Trim (WIDE line-tool, §3) — kept grey, faint removed, CY cut edge.
         GlyphKind::Trim => {
-            // X over a line — "cut here"
-            p.line_segment([v(-12.0,5.0), v(12.0,5.0)], pen);
-            p.line_segment([v(-5.0,-5.0), v(5.0,5.0)], pen);
-            p.line_segment([v(-5.0,5.0), v(5.0,-5.0)], pen);
+            seg(v(-15.0,0.0), v(2.0,0.0), gp);
+            seg(v(2.0,0.0), v(15.0,0.0), faint);
+            seg(v(2.0,-8.0), v(2.0,8.0), cyp);
         }
+        // §4.9 Extend (WIDE line-tool, §3) — CY boundary, short solid, LONG grey
+        // dashed extension (the dominant part), CY head near the boundary.
         GlyphKind::Extend => {
-            // line + arrow extending to a wall
-            p.line_segment([v(-12.0,0.0), v(6.0,0.0)], pen);
-            p.line_segment([v(6.0,0.0), v(3.0,-3.0)], pen);
-            p.line_segment([v(6.0,0.0), v(3.0, 3.0)], pen);
-            p.line_segment([v(11.0,-10.0), v(11.0,10.0)], egui::Stroke::new(2.0, ink));
+            seg(v(14.0,-8.0), v(14.0,8.0), cyp);
+            seg(v(-15.0,0.0), v(-5.0,0.0), gp);
+            dash(v(-5.0,0.0), v(11.0,0.0), gp);
+            ahead(v(13.5,0.0), 1.0,0.0, cy);
         }
+        // §4.10 Fillet — grey L (vertical leg raised, both legs len 12) + CY
+        // rounded corner `M-8,2 A6,6 0 0 0 -2,8` (centre (-2,2), 180°→90°).
         GlyphKind::Fillet => {
-            // two lines joined by an arc (rounded corner)
-            p.line_segment([v(-11.0,8.0), v(-4.0,8.0)], pen);
-            let r = 7.0;
-            let mut pts = Vec::with_capacity(17);
-            for i in 0..=16 {
-                let t = std::f32::consts::FRAC_PI_2 - (i as f32 / 16.0) * std::f32::consts::FRAC_PI_2;
-                pts.push(v(-4.0 + r*t.sin() - r, 8.0 + r - r*t.cos() - r) + vec2(7.0, 0.0));
-            }
-            // Simpler: draw the arc as a quarter circle joining the two lines
-            let arc_center = v(-4.0, 1.0);
-            let mut pts = Vec::with_capacity(17);
-            for i in 0..=16 {
-                let t = -std::f32::consts::FRAC_PI_2 + (i as f32 / 16.0) * std::f32::consts::FRAC_PI_2;
-                pts.push(arc_center + vec2(7.0 * t.cos(), 7.0 * t.sin()));
-            }
-            p.add(egui::Shape::line(pts, pen));
-            p.line_segment([v(3.0,1.0), v(3.0,10.0)], pen);
+            seg(v(-8.0,-10.0), v(-8.0,2.0), gp);
+            seg(v(-2.0,8.0), v(10.0,8.0), gp);
+            arcln(-2.0, 2.0, 6.0, std::f32::consts::PI, std::f32::consts::PI * 0.5, cyp);
         }
+        // §4.11 Chamfer — same grey L, CY straight bevel.
         GlyphKind::Chamfer => {
-            // two lines joined by a diagonal (beveled corner)
-            p.line_segment([v(-11.0,8.0), v(-4.0,8.0)], pen);
-            p.line_segment([v(-4.0,8.0), v(3.0,1.0)], pen);
-            p.line_segment([v(3.0,1.0), v(3.0,10.0)], pen);
+            seg(v(-8.0,-10.0), v(-8.0,2.0), gp);
+            seg(v(-2.0,8.0), v(10.0,8.0), gp);
+            seg(v(-8.0,2.0), v(-2.0,8.0), cyp);
         }
+        // §4.12 Offset — grey rounded bracket + CY parallel.
         GlyphKind::Offset => {
-            // two parallel arcs
-            let r1 = 9.0;
-            let r2 = 5.0;
-            let mut a = Vec::new(); let mut b = Vec::new();
-            for i in 0..=24 {
-                let t = -std::f32::consts::FRAC_PI_2 + (i as f32 / 24.0) * std::f32::consts::PI;
-                a.push(v(r1*t.cos(), r1*t.sin()));
-                b.push(v(r2*t.cos(), r2*t.sin()));
-            }
-            p.add(egui::Shape::line(a, pen));
-            p.add(egui::Shape::line(b, pen));
+            p.add(egui::Shape::line(vec![v(-9.0,8.0), v(-9.0,0.0)], gp));
+            arcln(-3.0, 0.0, 6.0, std::f32::consts::PI, std::f32::consts::PI * 1.5, gp);
+            seg(v(-3.0,-6.0), v(6.0,-6.0), gp);
+            p.add(egui::Shape::line(vec![v(-5.0,8.0), v(-5.0,2.0)], cyp));
+            arcln(-1.0, 2.0, 4.0, std::f32::consts::PI, std::f32::consts::PI * 1.5, cyp);
+            seg(v(-1.0,-2.0), v(6.0,-2.0), cyp);
         }
+        // §4.13 Join — two grey segments meeting at a CY weld node.
         GlyphKind::Join => {
-            // two arrows pointing at each other meeting at center
-            p.line_segment([v(-12.0,0.0), v(-2.0,0.0)], pen);
-            p.line_segment([v(-2.0,0.0), v(-5.0,-3.0)], pen);
-            p.line_segment([v(-2.0,0.0), v(-5.0, 3.0)], pen);
-            p.line_segment([v(12.0,0.0), v(2.0,0.0)], pen);
-            p.line_segment([v(2.0,0.0), v(5.0,-3.0)], pen);
-            p.line_segment([v(2.0,0.0), v(5.0, 3.0)], pen);
+            seg(v(-11.0,1.5), v(0.0,-1.5), gp);
+            seg(v(0.0,-1.5), v(11.0,1.5), gp);
+            p.circle_filled(v(0.0,-1.5), 1.9 * scale, cy);
         }
+        // §4.14 Break — two grey segments with a gap, CY end nodes.
         GlyphKind::Break => {
-            // line with gap in middle
-            p.line_segment([v(-12.0,0.0), v(-3.0,0.0)], pen);
-            p.line_segment([v(3.0,0.0), v(12.0,0.0)], pen);
-            p.line_segment([v(-3.0,-5.0), v(-3.0,5.0)], egui::Stroke::new(0.8, ink));
-            p.line_segment([v(3.0,-5.0), v(3.0,5.0)], egui::Stroke::new(0.8, ink));
+            seg(v(-11.0,0.0), v(-2.5,0.0), gp);
+            seg(v(2.5,0.0), v(11.0,0.0), gp);
+            p.circle_filled(v(-2.5,0.0), 1.6 * scale, cy);
+            p.circle_filled(v(2.5,0.0), 1.6 * scale, cy);
         }
+        // §4.15 Lengthen — grey fixed-end tick + line, CY added length + head.
         GlyphKind::Lengthen => {
-            // short segment → arrow lengthening
-            p.line_segment([v(-12.0,0.0), v(-2.0,0.0)], pen);
-            p.line_segment([v(-12.0,-4.0), v(-12.0,4.0)], pen);
-            p.line_segment([v(-2.0,0.0), v(11.0,0.0)], egui::Stroke::new(1.0, ink));
-            p.line_segment([v(11.0,0.0), v(8.0,-3.0)], pen);
-            p.line_segment([v(11.0,0.0), v(8.0, 3.0)], pen);
+            seg(v(-10.0,-3.5), v(-10.0,3.5), gp);
+            seg(v(-10.0,0.0), v(3.0,0.0), gp);
+            seg(v(3.0,0.0), v(10.0,0.0), cyp); ahead(v(10.0,0.0), 1.0,0.0, cy);
         }
-        GlyphKind::Erase => {
-            // pencil eraser block + diagonal
-            p.rect_filled(egui::Rect::from_min_max(v(-10.0,-2.0), v(2.0,8.0)),
-                3.0, egui::Color32::from_rgb(220, 100, 80));
-            p.rect_stroke(egui::Rect::from_min_max(v(-10.0,-2.0), v(2.0,8.0)),
-                3.0, egui::Stroke::new(1.0, ink));
-            p.line_segment([v(2.0,-2.0), v(11.0,-11.0)], pen);
-            p.line_segment([v(2.0, 8.0), v(11.0,-1.0)], pen);
+        // §4.16 Reverse — grey arrow + CY opposite arrow.
+        GlyphKind::Reverse => {
+            seg(v(-9.0,-3.5), v(8.0,-3.5), gp); ahead(v(8.0,-3.5), 1.0,0.0, g);
+            seg(v(9.0,3.5), v(-8.0,3.5), cyp); ahead(v(-8.0,3.5), -1.0,0.0, cy);
         }
-        GlyphKind::MatchProps => {
-            // brush + downward strokes
-            p.rect_stroke(egui::Rect::from_min_max(v(-8.0,-10.0), v(8.0,-2.0)),
-                1.0, pen);
-            for x in [-6.0, -2.0, 2.0, 6.0] {
-                p.line_segment([v(x,-2.0), v(x,9.0)], egui::Stroke::new(1.1, ink));
-            }
-        }
-        GlyphKind::ChangeLayer => {
-            // stacked rectangles
-            p.rect_stroke(egui::Rect::from_min_max(v(-11.0,4.0), v(7.0,10.0)), 1.0, pen);
-            p.rect_stroke(egui::Rect::from_min_max(v(-8.0,-2.0), v(10.0,4.0)), 1.0, pen);
-            p.rect_stroke(egui::Rect::from_min_max(v(-5.0,-8.0), v(13.0,-2.0)), 1.0, pen);
-        }
+        // §4.17 Array — CENTRED 2×2 grid of 7×7 squares, wide gap (7), ±10.5;
+        // source cell (top-left) CY, rest grey (owner).
         GlyphKind::ArrayGrid => {
-            // 3x3 dots
-            for y in [-8.0, 0.0, 8.0] {
-                for x in [-8.0, 0.0, 8.0] {
-                    p.rect_stroke(
-                        egui::Rect::from_min_max(v(x-3.0,y-3.0), v(x+3.0,y+3.0)),
-                        0.5, egui::Stroke::new(1.0, ink));
+            let (cols, rows, s) = ([-10.5_f32, 3.5], [-10.5_f32, 3.5], 7.0_f32);
+            for (ri, &ry) in rows.iter().enumerate() {
+                for (ci, &cx) in cols.iter().enumerate() {
+                    let st = if ri == 0 && ci == 0 { cyp } else { gp };
+                    rectst(cx, ry, cx + s, ry + s, st);
                 }
             }
         }
-        GlyphKind::Reverse => {
-            // curved arrow flipping direction
-            let mut pts = Vec::with_capacity(20);
-            for i in 0..=19 {
-                let t = std::f32::consts::PI - (i as f32 / 19.0) * std::f32::consts::PI;
-                pts.push(v(10.0 * t.cos(), 5.0 - 5.0 * t.sin()));
+        // §4.18/§5 Match properties — NEW artwork (match property brush.svg,
+        // 2026-07-12; REPLACES the old bristle brush). Composite: brush HEAD =
+        // CY (6 subpaths); handle/cap + ferrule + the two corner-bracket squares
+        // + the two arches (arrow shaft + top sweep) = grey STROKE; only the
+        // arrowhead is a genuine grey FILL triangle. Normalize to centre
+        // (303.5,421), fit whole composite to envelope ±11 (keeps it centred).
+        GlyphKind::MatchProps => {
+            let head = svg_subpaths("M303.9,409.6 c-2.9,-3.2 -7.1,-5 -11.4,-5 c-6.7,0 -12.6,4.3 -14.7,10.6  M277.8,415.1 c-1,3 -1.5,6.2 -1.5,9.4 c0,0.4 0,0.8 0,1.2  M267.1,439.3 c5.5,-2 9.2,-7.2 9.2,-13 c0,-0.2 0,-0.4 0,-0.5  M305.7,431.4 c1.9,-2.9 2.9,-6.3 2.9,-9.8 c0,-4.5 -1.7,-8.8 -4.7,-12.1  M267.1,439.3 c4.6,3.1 10,4.8 15.5,4.8 c9.4,0 18.1,-4.8 23.1,-12.7  M285.9,436.6 c7.5,-1.3 13.6,-6.5 16,-13.7");
+            let handle = svg_subpaths("M339.7,366 c-16.3,10.1 -29.8,24 -39.4,40.5  M306,412.4 c16.6,-9.5 30.6,-23.1 40.8,-39.3  M347,372.6 c0.5,-0.8 0.7,-1.7 0.7,-2.6 c0,-2.8 -2.2,-5 -5,-5 c-0.9,0 -1.8,0.3 -2.6,0.7");
+            let shaft = svg_subpaths("M337,457.8 c4.2,-4.5 7.7,-9.7 10.2,-15.4 c2.5,-5.7 4,-11.8 4.5,-18.1 c0.4,-6.2 -0.2,-12.6 -1.9,-18.6 c-1.7,-6.1 -4.5,-11.8 -8.1,-17 c3.8,5 6.8,10.8 8.7,16.8 c1.9,6.1 2.8,12.5 2.6,18.9 c-0.2,6.4 -1.6,12.8 -4,18.7 c-2.4,6 -5.8,11.6 -10.1,16.4 L337,457.8 z  M322.1,373.2 c-7.4,-4 -15.7,-6.3 -24.2,-6.6 c-8.5,-0.3 -17.1,1.4 -24.8,5 c7.6,-3.9 16.2,-6 24.8,-6 c8.6,-0.1 17.3,1.9 25.1,5.8 L322.1,373.2 z");
+            let ferrule = [(304.9_f32,399.1_f32),(313.5,407.7)];
+            let sq_br = [(346.3_f32,462.0_f32),(346.3,478.6),(320.3,478.6),(320.3,450.9),(332.6,450.9)];
+            let sq_tl = [(282.8_f32,377.1_f32),(282.8,393.7),(256.8,393.7),(256.8,366.0),(269.1,366.0)];
+            let arrowhead = [(336.1_f32,461.1_f32),(349.5,458.2),(335.6,447.4)];
+            // Fit about the fixed centre (303.5,421): scale so the widest
+            // half-extent lands at ±11 (total envelope 22, as the other glyphs).
+            let (cx0, cy0) = (303.5_f32, 421.0_f32);
+            let mut half = 1e-3_f32;
+            {
+                let mut acc = |px: f32, py: f32| { half = half.max((px-cx0).abs()).max((py-cy0).abs()); };
+                for sp in head.iter().chain(handle.iter()).chain(shaft.iter()) { for &(px,py) in sp { acc(px,py); } }
+                for &(px,py) in ferrule.iter().chain(sq_br.iter()).chain(sq_tl.iter()).chain(arrowhead.iter()) { acc(px,py); }
             }
-            p.add(egui::Shape::line(pts, pen));
-            let tip = v(-10.0, 5.0);
-            p.line_segment([tip, tip + vec2(4.0, -3.0)], pen);
-            p.line_segment([tip, tip + vec2(4.0, 3.0)], pen);
+            let s = 11.0 / half;
+            let mp = |px: f32, py: f32| v((px-cx0)*s, (py-cy0)*s);
+            // The two arches (arrow shaft + top sweep) are STROKED, not filled:
+            // filling a thin crescent mis-triangulates into an oversized blob
+            // (⚠ §5). svg_subpaths already flattened the cubics, so tracing the
+            // outline as a thin grey line keeps them inside the envelope.
+            for sp in &shaft {
+                p.add(egui::Shape::line(sp.iter().map(|&(px,py)| mp(px,py)).collect(), gp));
+            }
+            // Only the arrowhead is a genuine filled grey triangle.
+            p.add(egui::Shape::convex_polygon(
+                arrowhead.iter().map(|&(px,py)| mp(px,py)).collect(), g, Stroke::NONE));
+            for sp in &handle { p.add(egui::Shape::line(sp.iter().map(|&(px,py)| mp(px,py)).collect(), gp)); }
+            seg(mp(ferrule[0].0,ferrule[0].1), mp(ferrule[1].0,ferrule[1].1), gp);
+            p.add(egui::Shape::line(sq_br.iter().map(|&(px,py)| mp(px,py)).collect(), gp));
+            p.add(egui::Shape::line(sq_tl.iter().map(|&(px,py)| mp(px,py)).collect(), gp));
+            for sp in &head { p.add(egui::Shape::line(sp.iter().map(|&(px,py)| mp(px,py)).collect(), cyp)); }
+        }
+        // §4.19 Change layer — 3 rhombus plates: top CY, middle grey, bottom dashed.
+        GlyphKind::ChangeLayer => {
+            p.add(egui::Shape::line(vec![v(-8.0,-6.0),v(0.0,-3.0),v(8.0,-6.0),v(0.0,-9.0),v(-8.0,-6.0)], cyp));
+            p.add(egui::Shape::line(vec![v(-8.0,0.0),v(0.0,3.0),v(8.0,0.0),v(0.0,-3.0),v(-8.0,0.0)], gp));
+            let bp = [v(-8.0,6.0),v(0.0,9.0),v(8.0,6.0),v(0.0,3.0),v(-8.0,6.0)];
+            for w in bp.windows(2) { dash(w[0], w[1], gp); }
+        }
+        // §4.20/§5 Erase — EXACT trace of eraser.svg: tip = fill grey + CY stroke;
+        // body + detail lines = grey. Auto-fit to ±11.
+        GlyphKind::Erase => {
+            let tip = svg_subpaths("M283.2,419.9 l-12,12 c-0.8,0.8 -1.2,1.8 -1.2,2.9 c0,1.1 0.4,2.1 1.2,2.9 l0,0 l7.7,7.7 h17 l6.4,-6.4 L283.2,419.9 z");
+            let body = svg_subpaths("M304.1,440.8 l20.1,-20.1 c0.8,-0.8 1.2,-1.8 1.2,-2.9 s-0.4,-2.1 -1.2,-2.9 l0,0 l-16.9,-16.9 c-0.8,-0.8 -1.8,-1.2 -2.9,-1.2 s-2.1,0.4 -2.9,1.2 l0,0 l-20.1,20.1");
+            let details = [((298.6,445.5),(324.7,445.5)),((302.8,429.7),(317.0,415.8)),
+                           ((302.1,439.1),(304.0,441.0)),((283.1,420.1),(281.2,418.2))];
+            let mut all: Vec<(f32,f32)> = Vec::new();
+            for sp in tip.iter().chain(body.iter()) { all.extend_from_slice(sp); }
+            for (a, bpt) in &details { all.push(*a); all.push(*bpt); }
+            let (mut mnx, mut mny, mut mxx, mut mxy) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+            for &(px,py) in &all { mnx=mnx.min(px); mny=mny.min(py); mxx=mxx.max(px); mxy=mxy.max(py); }
+            let s = 15.4 / (mxx-mnx).max(mxy-mny).max(1e-3);   // ~30% smaller (§4.20 owner)
+            let (bx, by) = ((mnx+mxx)*0.5, (mny+mxy)*0.5);
+            let mp = |px: f32, py: f32| v((px-bx)*s, (py-by)*s);
+            for sp in &tip {
+                p.add(egui::Shape::Path(egui::epaint::PathShape {
+                    points: sp.iter().map(|&(px,py)| mp(px,py)).collect(),
+                    closed: true, fill: g, stroke: cyp.into() }));
+            }
+            for sp in &body { p.add(egui::Shape::line(sp.iter().map(|&(px,py)| mp(px,py)).collect(), gp)); }
+            for (a, bpt) in &details { seg(mp(a.0,a.1), mp(bpt.0,bpt.1), gp); }
         }
         GlyphKind::Dist => {
             // ruler-style: line with tick marks + arrowheads
@@ -20098,57 +24525,54 @@ fn draw_cmd_glyph(
             }
         }
         GlyphKind::Undo => {
-            // curved arrow ←
+            // curved arrow ← — arc centered on x=0 (was drawn in the left half,
+            // making the icon look shifted vs its neighbours in the menu column).
             let mut pts = Vec::with_capacity(17);
             for i in 0..=16 {
                 let t = (i as f32 / 16.0) * std::f32::consts::PI;
-                pts.push(v(-9.0 + 9.0 * t.cos(), -9.0 * t.sin()));
+                pts.push(v(9.0 * t.cos(), -9.0 * t.sin()));
             }
             p.add(egui::Shape::line(pts, pen));
-            let tip = v(-9.0, 0.0);
+            let tip = v(0.0, 0.0);
             p.line_segment([tip, tip + vec2(4.0,-3.0)], pen);
             p.line_segment([tip, tip + vec2(4.0, 3.0)], pen);
         }
         GlyphKind::Redo => {
-            // mirror of undo →
+            // mirror of undo → — arc centered on x=0.
             let mut pts = Vec::with_capacity(17);
             for i in 0..=16 {
                 let t = (i as f32 / 16.0) * std::f32::consts::PI;
-                pts.push(v(9.0 - 9.0 * t.cos(), -9.0 * t.sin()));
+                pts.push(v(-9.0 * t.cos(), -9.0 * t.sin()));
             }
             p.add(egui::Shape::line(pts, pen));
-            let tip = v(9.0, 0.0);
+            let tip = v(0.0, 0.0);
             p.line_segment([tip, tip + vec2(-4.0,-3.0)], pen);
             p.line_segment([tip, tip + vec2(-4.0, 3.0)], pen);
         }
+        // §4.21 Make block — grey dashed box + grey contents + CY base point.
         GlyphKind::Block => {
-            // outer frame holding contained geometry + a base-point grip
-            // at the lower-left corner (the handle an instance carries).
-            let thin = egui::Stroke::new(0.9, ink);
-            p.rect_stroke(egui::Rect::from_min_max(v(-10.0,-9.0), v(8.0,7.0)),
-                1.0, pen);
-            // contained-geometry hint: a small circle + diagonal line.
-            p.circle_stroke(v(-1.0,-1.0), 4.0, thin);
-            p.line_segment([v(-7.0,5.0), v(5.0,-6.0)], thin);
-            dot(v(-10.0, 7.0));   // base point grip
+            let bx = [v(-9.0,-9.0), v(9.0,-9.0), v(9.0,9.0), v(-9.0,9.0), v(-9.0,-9.0)];
+            for w in bx.windows(2) { dash(w[0], w[1], gp); }
+            p.circle_stroke(v(-2.5,-2.5), 3.0 * scale, gp);
+            seg(v(2.0,5.0), v(7.0,0.0), gp);
+            p.circle_filled(v(-9.0,9.0), 2.0 * scale, cy);   // base point
         }
+        // §4.22 Insert block — SAME 18×18 box as Make block; inner mark; CY
+        // insertion crosshair near the base corner (-8,8).
         GlyphKind::Insert => {
-            // a block (small square) dropping onto an insertion node:
-            // square top-left, arrow down-right to a target dot.
-            p.rect_stroke(egui::Rect::from_min_max(v(-12.0,-11.0), v(-2.0,-1.0)),
-                1.0, pen);
-            p.line_segment([v(-2.0,-1.0), v(7.0,8.0)], pen);
-            p.line_segment([v(7.0,8.0), v(1.0,7.0)], pen);
-            p.line_segment([v(7.0,8.0), v(6.0,2.0)], pen);
-            dot(v(9.0, 10.0));    // insertion point
+            rectst(-9.0,-9.0, 9.0,9.0, gp);
+            p.add(egui::Shape::line(vec![v(-5.0,5.0), v(0.0,-4.0), v(5.0,5.0)], gp));
+            seg(v(-11.0,8.0), v(-5.0,8.0), cyp);   // crosshair H
+            seg(v(-8.0,5.0), v(-8.0,11.0), cyp);   // crosshair V
         }
+        // §4.23 Explode — grey DASHED box sides (±7) + LONG CY outward arrows
+        // (near-centre ±3 → ±8.6, heads at ±10.4).
         GlyphKind::Explode => {
-            // a core square bursting into outward shards (scatter).
-            p.rect_stroke(egui::Rect::from_min_max(v(-4.0,-4.0), v(4.0,4.0)),
-                0.0, pen);
-            for (dx, dy) in [(1.0,0.8), (-1.0,0.8), (1.0,-0.8), (-1.0,-0.8),
-                             (0.0,1.25), (0.0,-1.25)] {
-                p.line_segment([v(6.0*dx, 6.0*dy), v(11.0*dx, 11.0*dy)], pen);
+            dash(v(-7.0,-7.0), v(7.0,-7.0), gp); dash(v(-7.0,7.0), v(7.0,7.0), gp);
+            dash(v(-7.0,-7.0), v(-7.0,7.0), gp); dash(v(7.0,-7.0), v(7.0,7.0), gp);
+            for (sx, sy) in [(1.0_f32,1.0_f32), (-1.0,1.0), (1.0,-1.0), (-1.0,-1.0)] {
+                seg(v(3.0*sx,3.0*sy), v(8.6*sx,8.6*sy), cyp);
+                ahead(v(10.4*sx,10.4*sy), sx, sy, cy);
             }
         }
     }
@@ -20733,6 +25157,11 @@ impl eframe::App for CadApp {
         }
 
 
+        // F1 → toggle the Command history dialog (COMMAND_BAR §9).
+        if ctx.input(|i| i.key_pressed(egui::Key::F1)) {
+            self.cmd_history_open = !self.cmd_history_open;
+        }
+
         // global drafting-mode toggles (AutoCAD F-keys). Fire on key-press
         // anywhere — they're modeless and don't interfere with text input
         // since F-keys aren't typeable characters. Each one persists via
@@ -20764,44 +25193,35 @@ impl eframe::App for CadApp {
 
         // global Esc: cancel any in-progress draw or pick / intersect / select mode
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-            // PLINE/SPLINE: Esc removes ONLY the last placed vertex (the last
-            // segment), never the whole run. Whatever is already drawn stays
-            // live and commits when the command ends/interrupts (see
-            // `commit_active_draw`). Esc leaves the tool only once no vertices
-            // remain. This is the one gesture that does NOT commit.
-            if matches!(self.tool, Tool::Polyline | Tool::Spline)
-                && !self.pending.is_empty()
-            {
-                self.pending.pop();
-                if self.tool == Tool::Polyline {
-                    self.pending_bulges.pop();
-                    if !self.pending_widths.is_empty() { self.pending_widths.pop(); }
-                    self.pline_arc_sub = PlineArcSub::Normal;
-                    self.pline_dir_override = None;
-                }
-                if self.pending.is_empty() {
-                    self.pline_mode = PlineMode::Line;
-                    self.pline_width_cap = PlineWidthCap::None;
-                    self.tool = Tool::None;
-                    self.clear_prompt();
-                    self.history.push("  draw ended (no vertices left)".into());
-                } else if self.tool == Tool::Polyline {
-                    self.update_pline_prompt();
-                    self.history.push("  ⎌ removed last vertex".into());
-                } else {
-                    self.set_prompt(current_hint(self.tool, self.arc_method, self.pending.len()));
-                    self.history.push("  ⎌ removed last control point".into());
-                }
-                return;
+            // PLINE/SPLINE: Esc EXITS the command in a SINGLE press (owner rule:
+            // "inside a command, Esc = exit the command"). Whatever is already
+            // drawn (>=2 pline / >=3 spline vertices) is committed as an open
+            // dobject first — the same commit used by Enter/interrupt
+            // (`commit_active_draw`) — so the drawn work is kept, matching the
+            // LINE tool's "Esc ends the chain + exits". Then it falls through to
+            // the normal cancel path below (clears pending, tool → None).
+            // (Previously Esc popped one vertex per press, so leaving an N-vertex
+            // run took N Esc presses.)
+            if matches!(self.tool, Tool::Polyline | Tool::Spline) {
+                self.commit_active_draw();
             }
             self.pending.clear();
             self.pending_bulges.clear();
             self.pending_widths.clear();
+            self.line_chain_start = None;
             self.pline_mode = PlineMode::Line;
             self.pline_arc_sub = PlineArcSub::Normal;
             self.pline_dir_override = None;
             self.pline_width_cap = PlineWidthCap::None;
             // pline_next_width persists (sticky default) across cancel too.
+            // RECTANGLE: exiting ends the command → reset the corner style
+            // (fillet/chamfer → 0) and drop a half-typed sub-command + the
+            // one-shot Dimension lock. Only pen WIDTH persists (owner rule).
+            self.rect_fillet = 0.0;
+            self.rect_cham = (0.0, 0.0);
+            self.rect_mode = RectMode::Square;
+            self.rect_sub = RectSub::None;
+            self.rect_dim = None;
             self.wall_waiting_thickness = false;
             if self.block_def_state != BlockDefState::Off {
                 self.block_def_state = BlockDefState::Off;
@@ -20823,8 +25243,16 @@ impl eframe::App for CadApp {
             self.op_cancel.store(true, Ordering::Relaxed);
             self.hatch_pick_point_armed = false;
             self.hatch_pick_point_session = None;
+            self.hatch_select_armed = false;
+            self.hatch_boundary.clear();
             self.pending_hatch_pattern = (None, 1.0, 0.0);
-            self.hatch_dialog_open = false;
+            // Owner: Esc EXITS the hatch COMMAND (clears the live prompt / running
+            // state, like any command) but leaves the box OPEN — the box closes
+            // only from the grip → Close. (Do NOT set hatch_dialog_open = false.)
+            if self.hatch_running {
+                self.hatch_running = false;
+                if self.current_prompt.starts_with("hatch:") { self.current_prompt.clear(); }
+            }
             self.block_dialog = None;
             // Abandon any parked Block-dialog round-trip (Select / Pick).
             self.block_dialog_stash = None;
@@ -21020,17 +25448,25 @@ impl eframe::App for CadApp {
                 || self.text_draft != TextDraftState::Off
                 || self.text_waiting_height;
             if !editing_text {
-                let (copy, paste) = ctx.input_mut(|i| {
+                let (copy, paste, select_all, deselect_all) = ctx.input_mut(|i| {
                     // Key fallback in case the platform delivers raw keys.
                     let mut copy  = i.modifiers.command && i.key_pressed(egui::Key::C);
                     let mut paste = i.modifiers.command && i.key_pressed(egui::Key::V);
+                    // Edit shortcuts (MENU_DROPDOWN §1) — app-layer input, NOT parser
+                    // words: Select All = Shift+A, Deselect All = Ctrl/Cmd+D. Verified
+                    // conflict-free (no other A/D binding).
+                    let select_all   = i.modifiers.shift && !i.modifiers.command
+                                       && i.key_pressed(egui::Key::A);
+                    let deselect_all = i.modifiers.command && i.key_pressed(egui::Key::D);
                     // Primary path: eframe's clipboard events (Ctrl+C/X/V).
                     i.events.retain(|e| match e {
                         egui::Event::Copy | egui::Event::Cut => { copy = true; false }
                         egui::Event::Paste(_)                => { paste = true; false }
+                        // Drop the "A" text event so Shift+A selects (not types "A").
+                        egui::Event::Text(t) if select_all && t == "A" => false,
                         _ => true,
                     });
-                    (copy, paste)
+                    (copy, paste, select_all, deselect_all)
                 });
                 if copy {
                     self.copy_selection();
@@ -21046,6 +25482,9 @@ impl eframe::App for CadApp {
                 if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::G)) {
                     self.group_selection();
                 }
+                // Shift+A / Ctrl+D — select-all / deselect-all (mirror the Edit menu).
+                if select_all { self.run_command("select"); self.run_command("all"); }
+                if deselect_all { self.selection.clear(); self.selected = None; }
             }
         }
 
@@ -21077,13 +25516,25 @@ impl eframe::App for CadApp {
         // Sits at the top of the cascade so it consumes Enter before
         // any of the other handlers (which might re-run the last
         // command, etc.).
+        // HATCH panel (§5 unified two-step) — Enter COMMITS the previewed hatch
+        // (the current boundary selection), then the panel stays open for another.
+        // Consumes Enter so it never re-runs the last command. No boundary yet →
+        // just a reminder prompt.
+        if trigger && cmd_is_empty && self.hatch_dialog_open
+            && !self.hatch_boundary.is_empty()
+            && matches!(self.select_mode, SelectMode::Off)
+            && matches!(self.queued_op, QueuedOp::None)
+        {
+            if space_now { self.cmd.clear(); }
+            self.commit_hatch();
+            return;
+        }
+        // Safety: pick-point armed without the panel (shouldn't happen) — end it.
         if trigger && cmd_is_empty && self.hatch_pick_point_armed {
             self.hatch_pick_point_armed = false;
             self.hatch_pick_point_session = None;
             self.pending_hatch_pattern = (None, 1.0, 0.0);
             self.clear_prompt();
-            self.hatch_dbg("pick-point session ended via Enter");
-            self.history.push("  hatch pick-point session ended".into());
             if space_now { self.cmd.clear(); }
             return;
         }
@@ -21102,6 +25553,20 @@ impl eframe::App for CadApp {
             if space_now { self.cmd.clear(); }
             self.finish_block_task_recorder();
             return;
+        }
+        // CIRCLE flow — empty Enter at the RADIUS step accepts the saved default
+        // radius (`<r=…>`). MUST run before feed_first_point_from_last: that
+        // helper treats every flow step as wanting a point and would feed the
+        // last point (= the just-clicked centre) as the radius point → r=0 →
+        // "zero radius, cancelled" (the reported "Enter exits the command").
+        if trigger && cmd_is_empty {
+            if let Some(CircleStep::Radius(c)) = self.cmd_flow.as_ref().map(|f| f.circle) {
+                if let Some(r) = self.last_circle_radius {
+                    if space_now { self.cmd.clear(); }
+                    self.flow_finish_circle(format!("{:.3}", r), c, r);
+                    return;
+                }
+            }
         }
         // Draw tool at its FIRST-point prompt: Enter/Space continues from the
         // last picked point (AutoCAD "last point"). Only fires when nothing is
@@ -21291,6 +25756,9 @@ impl eframe::App for CadApp {
                 // Enter at the main chamfer prompt — keep current distances,
                 // stay in the command (see fillet rationale above).
                 self.refresh_chamfer_prompt();
+            } else if self.hatch_dialog_open {
+                // The Hatch panel owns the command line — empty Enter was already
+                // handled above (commit if a boundary exists). Never repeat-last.
             } else {
                 // Item 4 — fully idle: Enter on empty cmd repeats last cmd.
                 if let Some(last) = self.last_command.clone() {
@@ -21302,30 +25770,10 @@ impl eframe::App for CadApp {
             // box stays empty.
             if space_now { self.cmd.clear(); }
         }
-        // Dim sub-option: typing `D` (or `dia`/`diameter`) during a
-        // Radius draft flips the kind to Diameter (and vice versa with
-        // `R`/`rad`/`radius`). Lets the user switch sub-kind on the
-        // fly without restarting the command. Eaten before the main
-        // parser so it doesn't collide with the global `dim` keyword.
-        if self.tool == Tool::Dim && enter_now && !cmd_is_empty {
-            if let DimDraftState::WaitingForDimLinePos { kind } = self.dim_draft.clone() {
-                let t = self.cmd.trim().to_ascii_lowercase();
-                let flip_to_dia = matches!(t.as_str(), "d" | "dia" | "diameter");
-                let flip_to_rad = matches!(t.as_str(), "r" | "rad" | "radius");
-                let new_kind = match (&kind, flip_to_dia, flip_to_rad) {
-                    (DimDraftKind::Radius { center, on_circle }, true, _) =>
-                        Some(DimDraftKind::Diameter { center: *center, on_circle: *on_circle }),
-                    (DimDraftKind::Diameter { center, on_circle }, _, true) =>
-                        Some(DimDraftKind::Radius { center: *center, on_circle: *on_circle }),
-                    _ => None,
-                };
-                if let Some(k) = new_kind {
-                    self.dim_draft = DimDraftState::WaitingForDimLinePos { kind: k };
-                    self.cmd.clear();
-                    self.history.push("  dim: kind toggled".into());
-                }
-            }
-        }
+        // (Dim sub-command switching now lives at the top of `run_command`
+        //  as a pre-parser intercept — see `DimForce::from_keyword`. The old
+        //  post-parser flip here could never fire because the cmd line does
+        //  `mem::take(self.cmd)` on submit, so `self.cmd` was already empty.)
 
         // Polyline `c`/`close` then Enter — handled separately because
         // it consumes a non-empty cmd line, so it doesn't collide with
@@ -21420,57 +25868,60 @@ impl eframe::App for CadApp {
                                 .color(egui::Color32::from_rgb(176, 192, 208)));
                         });
                     });
-                    ui.add_space(1.0);
+                    // §1/§6: 1px border line between the QAT row and the category row,
+                    // flush to the top of the Specs rail (zero vertical spacing so the
+                    // line touches the category row / tray — no gap).
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    let (lr, _) = ui.allocate_exact_size(
+                        egui::vec2(ui.available_width(), 1.0), egui::Sense::hover());
+                    ui.painter().hline(lr.x_range(), lr.center().y,
+                        egui::Stroke::new(1.0, crate::theme::color::BORDER));
                     // --- line 2: fixed menu categories ---
                     egui::menu::bar(ui, |ui| {
+                // Category row height = the rail height (whether or not the rail is
+                // shown), so the category button text vertically CENTRES in the row —
+                // aligned with the rail box text, and centred (not top-stuck against
+                // the separation line) even when the rail is hidden. SPEC_RAIL §1.
+                ui.spacing_mut().interact_size.y = SPECS_TRAY_H;
                 // Phase 6b: one read-only Ctx snapshot per frame; the registry-
                 // driven Draw/Modify items filter/grey against it (all-default now).
                 let cmd_ctx = self.build_ctx();
-                ui.menu_button("File", |ui| {
-                    if ui.button("New").clicked() {
-                        self.run_command("clear");
-                        ui.close_menu();
-                    }
-                    if ui.button("Open .rsm / .dxf…").clicked() {
-                        // Default the Open type filter to the native format.
-                        self.open_file_dialog(FileDialogMode::Open, ".rsm");
-                        ui.close_menu();
-                    }
-                    // Save to the current file (Save As if none yet). The label
-                    // shows the active file name so it's clear where it writes.
+                // File — custom rows (MENU_DROPDOWN). New/Open/Save/Save-As show the
+                // toolbar glyphs via `icon_for` (§7); Import opens the generalized
+                // flyout (§9). The Save label shows the active file so it's clear
+                // where it writes; the rest reserve the empty slot.
+                custom_menu(ui, "File", |ui| {
+                    let nc = PP_TEXT;
                     let save_label = match &self.current_file {
                         Some(p) => format!("Save  ({})", p.file_name()
                             .map(|n| n.to_string_lossy().to_string())
                             .unwrap_or_else(|| "current".into())),
                         None => "Save".to_string(),
                     };
-                    if ui.button(save_label).clicked() {
-                        self.do_save_current();
-                        ui.close_menu();
-                    }
-                    if ui.button("Save As .dxf…").clicked() {
-                        self.open_file_dialog(FileDialogMode::Save, ".dxf");
-                        ui.close_menu();
-                    }
-                    if ui.button("Save As .rsm…").clicked() {
-                        self.open_file_dialog(FileDialogMode::Save, ".rsm");
-                        ui.close_menu();
-                    }
-                    ui.separator();
-                    ui.menu_button("Import", |ui| {
-                        if ui.button("Image as raster (underlay)…").clicked() {
-                            self.open_file_dialog(FileDialogMode::ImportRaster, "");
-                            ui.close_menu();
-                        }
-                        if ui.button("Image → vector (trace editor)…").clicked() {
-                            self.open_file_dialog(FileDialogMode::ImportImage, "");
-                            ui.close_menu();
-                        }
-                    });
-                    ui.separator();
-                    if ui.button("New parametric sketch").clicked() {
-                        // Parametric MODE: clear, then draw with the NORMAL tools;
-                        // the Parametric panel adds constraints + Solve.
+                    let (arrow_x, w) = menu_hug_geometry(ui, &[
+                        ("New", RowT::Plain), ("Open .rsm / .dxf…", RowT::Plain),
+                        (save_label.as_str(), RowT::Plain),
+                        ("Save As .dxf…", RowT::Plain), ("Save As .rsm…", RowT::Plain),
+                        ("Import", RowT::Arrow),
+                        ("New parametric sketch", RowT::Plain), ("Exit", RowT::Plain),
+                    ]);
+                    ui.set_width(w);
+                    if paint_menu_row(ui, w, arrow_x, icon_for("file.new"), "New", nc, RowT::Plain).0
+                        { self.run_command("clear"); ui.close_menu(); }
+                    if paint_menu_row(ui, w, arrow_x, icon_for("file.open"), "Open .rsm / .dxf…", nc, RowT::Plain).0
+                        { self.open_file_dialog(FileDialogMode::Open, ".rsm"); ui.close_menu(); }
+                    if paint_menu_row(ui, w, arrow_x, icon_for("file.save"), &save_label, nc, RowT::Plain).0
+                        { self.do_save_current(); ui.close_menu(); }
+                    if paint_menu_row(ui, w, arrow_x, icon_for("file.saveas"), "Save As .dxf…", nc, RowT::Plain).0
+                        { self.open_file_dialog(FileDialogMode::Save, ".dxf"); ui.close_menu(); }
+                    if paint_menu_row(ui, w, arrow_x, icon_for("file.saveas"), "Save As .rsm…", nc, RowT::Plain).0
+                        { self.open_file_dialog(FileDialogMode::Save, ".rsm"); ui.close_menu(); }
+                    menu_divider(ui, w);
+                    // Import ▸ — generalized flyout (raster / vector).
+                    let (_ib, ia, irect) = paint_menu_row(ui, w, arrow_x, MenuIcon::None, "Import", nc, RowT::Arrow);
+                    if ia { self.open_flyout(FlyMenu::Import, irect); }
+                    menu_divider(ui, w);
+                    if paint_menu_row(ui, w, arrow_x, MenuIcon::None, "New parametric sketch", nc, RowT::Plain).0 {
                         self.run_command("clear");
                         self.parametric = crate::param_editor::ParamSession::new();
                         self.parametric.active = true;
@@ -21479,497 +25930,412 @@ impl eframe::App for CadApp {
                              add constraints, then Solve".into();
                         ui.close_menu();
                     }
-                    ui.separator();
-                    if ui.button("Exit").clicked() {
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                    }
+                    menu_divider(ui, w);
+                    if paint_menu_row(ui, w, arrow_x, MenuIcon::None, "Exit", nc, RowT::Plain).0
+                        { ctx.send_viewport_cmd(egui::ViewportCommand::Close); }
                     pp_cap_ui(ui, "menu: File");
-                    menu_autoclose(ui, bar_rect);
                 });
-                ui.menu_button("Edit", |ui| {
-                    if ui.button("Undo").clicked() {
-                        self.run_command("undo");
-                        ui.close_menu();
-                    }
-                    if ui.button("Redo").clicked() {
-                        self.run_command("redo");
-                        ui.close_menu();
-                    }
-                    ui.separator();
-                    if ui.button("Copy    Ctrl+C").clicked() {
+                // Edit — custom rows (MENU_DROPDOWN §1). Undo/Redo/Copy/Erase/Match
+                // have Cmd glyphs; the rest reserve the empty 20px slot so all names
+                // align at the fixed name column. Shortcuts render right-aligned in
+                // the trailing zone (Mono-11, muted) — Ctrl+C/V/G + Shift+A (Select
+                // All) / Ctrl+D (Deselect All), wired in the input block below.
+                custom_menu(ui, "Edit", |ui| {
+                    let nc = PP_TEXT;
+                    let (arrow_x, w) = menu_hug_geometry(ui, &[
+                        ("Undo", RowT::Plain), ("Redo", RowT::Plain),
+                        ("Copy", RowT::Shortcut("Ctrl+C")),
+                        ("Paste", RowT::Shortcut("Ctrl+V")),
+                        ("Group", RowT::Shortcut("Ctrl+G")),
+                        ("Add to Group", RowT::Plain), ("Ungroup", RowT::Plain),
+                        ("Select All", RowT::Shortcut("Shift+A")),
+                        ("Deselect All", RowT::Shortcut("Ctrl+D")),
+                        ("Erase", RowT::Plain),
+                        ("Match Properties", RowT::Plain),
+                        ("Settings…", RowT::Plain),
+                    ]);
+                    ui.set_width(w);
+                    if paint_menu_row(ui, w, arrow_x, icon_for("edit.undo"), "Undo", nc, RowT::Plain).0
+                        { self.run_command("undo"); ui.close_menu(); }
+                    if paint_menu_row(ui, w, arrow_x, icon_for("edit.redo"), "Redo", nc, RowT::Plain).0
+                        { self.run_command("redo"); ui.close_menu(); }
+                    menu_divider(ui, w);
+                    if paint_menu_row(ui, w, arrow_x, icon_for("edit.copy"), "Copy", nc, RowT::Shortcut("Ctrl+C")).0 {
                         self.copy_selection();
                         let n = self.clipboard_dobjects.len();
-                        ui.ctx().copy_text(format!(
-                            "RUST-AutoRASM: {} object(s) on clipboard", n));
+                        ui.ctx().copy_text(format!("RUST-AutoRASM: {} object(s) on clipboard", n));
                         ui.close_menu();
                     }
-                    if ui.button("Paste   Ctrl+V").clicked() {
-                        self.start_paste();
-                        ui.close_menu();
-                    }
-                    ui.separator();
-                    if ui.button("Group   Ctrl+G").clicked() {
-                        self.group_selection();
-                        ui.close_menu();
-                    }
-                    if ui.button("Add to Group").clicked() {
-                        self.add_to_group();
-                        ui.close_menu();
-                    }
-                    if ui.button("Ungroup").clicked() {
-                        self.ungroup_selection();
-                        ui.close_menu();
-                    }
-                    ui.separator();
-                    if ui.button("Select All").clicked() {
-                        self.run_command("select");
-                        self.run_command("all");
-                        ui.close_menu();
-                    }
-                    if ui.button("Deselect All").clicked() {
-                        self.selection.clear();
-                        self.selected = None;
-                        ui.close_menu();
-                    }
-                    ui.separator();
-                    if ui.button("Erase selection").clicked() {
-                        self.run_command("erase");
-                        ui.close_menu();
-                    }
-                    if ui.button("Match Properties").clicked() {
-                        self.run_command("matchprop");
-                        ui.close_menu();
-                    }
-                    ui.separator();
-                    if ui.button("Settings…").clicked() {
-                        self.settings_open = true;
-                        ui.close_menu();
-                    }
+                    if paint_menu_row(ui, w, arrow_x, MenuIcon::None, "Paste", nc, RowT::Shortcut("Ctrl+V")).0
+                        { self.start_paste(); ui.close_menu(); }
+                    menu_divider(ui, w);
+                    if paint_menu_row(ui, w, arrow_x, MenuIcon::None, "Group", nc, RowT::Shortcut("Ctrl+G")).0
+                        { self.group_selection(); ui.close_menu(); }
+                    if paint_menu_row(ui, w, arrow_x, MenuIcon::None, "Add to Group", nc, RowT::Plain).0
+                        { self.add_to_group(); ui.close_menu(); }
+                    if paint_menu_row(ui, w, arrow_x, MenuIcon::None, "Ungroup", nc, RowT::Plain).0
+                        { self.ungroup_selection(); ui.close_menu(); }
+                    menu_divider(ui, w);
+                    if paint_menu_row(ui, w, arrow_x, MenuIcon::None, "Select All", nc, RowT::Shortcut("Shift+A")).0
+                        { self.run_command("select"); self.run_command("all"); ui.close_menu(); }
+                    if paint_menu_row(ui, w, arrow_x, MenuIcon::None, "Deselect All", nc, RowT::Shortcut("Ctrl+D")).0
+                        { self.selection.clear(); self.selected = None; ui.close_menu(); }
+                    menu_divider(ui, w);
+                    if paint_menu_row(ui, w, arrow_x, icon_for("edit.erase"), "Erase", nc, RowT::Plain).0
+                        { self.run_command("erase"); ui.close_menu(); }
+                    if paint_menu_row(ui, w, arrow_x, icon_for("edit.matchprop"), "Match Properties", nc, RowT::Plain).0
+                        { self.run_command("matchprop"); ui.close_menu(); }
+                    menu_divider(ui, w);
+                    if paint_menu_row(ui, w, arrow_x, MenuIcon::None, "Settings…", nc, RowT::Plain).0
+                        { self.settings_open = true; ui.close_menu(); }
                     pp_cap_ui(ui, "menu: Edit");
-                    menu_autoclose(ui, bar_rect);
                 });
-                ui.menu_button("Draw", |ui| {
-                    // Plain command items — curated id-list (COMMAND_SYSTEM §4),
-                    // labels verbatim, dispatch via execute(id). Order/membership
-                    // preserved exactly; `block`/`insert` (Modify-category) still
-                    // live below via the hand-authored Block…/Insert Block ▸.
-                    self.menu_cmd_items(ui, &cmd_ctx, &[
-                        ("Line",      "draw.line"),
-                        ("Rectangle", "draw.rectangle"),
+                // Draw — custom-painted rows (MENU_DROPDOWN_MENTOR): every command
+                // iconized in one aligned column, 26 band / 20 icon box / 14 gap
+                // (palette-identical), cyan (CODE) marker, surface-2 hover, ▸ on one
+                // aligned column, hug width. `custom_menu` owns the edge-to-edge
+                // chrome (§3); `menu_hug_geometry` owns the width (§2/§7).
+                custom_menu(ui, "Draw", |ui| {
+                    let circle_key  = self.current_method_key("circle");
+                    let circle_code = self.current_method_short("circle");
+                    let arc_key     = self.current_method_key("arc");
+                    let arc_code    = self.current_method_short("arc");
+                    let nc = PP_TEXT;   // command-name colour
+
+                    // Pass 1 — hug geometry from every FULL line (incl. (CODE)/hint).
+                    let (arrow_x, w) = menu_hug_geometry(ui, &[
+                        ("Line", RowT::Plain), ("Rectangle", RowT::Plain),
+                        ("Circle", RowT::CodeArrow(&circle_code, PP_ACCENT)),
+                        ("Arc",    RowT::CodeArrow(&arc_code, PP_ACCENT)),
+                        ("Ellipse", RowT::Plain), ("Ellipse Arc", RowT::Plain),
+                        ("Polyline", RowT::Plain), ("Spline", RowT::Plain),
+                        ("Point", RowT::Plain), ("Hatch…", RowT::Plain),
+                        ("Wall", RowT::Hint("(t = thickness)")),
+                        ("Block…", RowT::Plain), ("Insert Block", RowT::Plain),
                     ]);
-                    // Circle / Arc — dynamic label reflecting the current method.
-                    self.menu_cmd_item_method(ui, &cmd_ctx, "Circle", "draw.circle", "circle");
-                    self.menu_cmd_item_method(ui, &cmd_ctx, "Arc", "draw.arc", "arc");
-                    self.menu_cmd_items(ui, &cmd_ctx, &[
+
+                    // Pass 2 — render + dispatch. §3: pin frame inner width to `w`.
+                    ui.set_width(w);
+                    if paint_menu_row(ui, w, arrow_x, icon_for("draw.line"), "Line", nc, RowT::Plain).0
+                        { self.execute("draw.line"); ui.close_menu(); }
+                    if paint_menu_row(ui, w, arrow_x, icon_for("draw.rectangle"), "Rectangle", nc, RowT::Plain).0
+                        { self.execute("draw.rectangle"); ui.close_menu(); }
+                    // Circle — body runs remembered; ▸ opens the method flyout
+                    // (top-level, survives the dropdown closing — §2.1).
+                    let (cb, ca, crect) = paint_menu_row(ui, w, arrow_x,
+                        MenuIcon::Method("circle", &circle_key), "Circle", nc,
+                        RowT::CodeArrow(&circle_code, PP_ACCENT));
+                    if cb { self.execute("draw.circle"); ui.close_menu(); }
+                    if ca { self.open_flyout(FlyMenu::Method("circle".into()), crect); }
+                    // Arc
+                    let (ab, aa, arect) = paint_menu_row(ui, w, arrow_x,
+                        MenuIcon::Method("arc", &arc_key), "Arc", nc,
+                        RowT::CodeArrow(&arc_code, PP_ACCENT));
+                    if ab { self.execute("draw.arc"); ui.close_menu(); }
+                    if aa { self.open_flyout(FlyMenu::Method("arc".into()), arect); }
+                    for (name, id) in [
                         ("Ellipse",     "draw.ellipse"),
                         ("Ellipse Arc", "draw.ellipsearc"),
                         ("Polyline",    "draw.pline"),
                         ("Spline",      "draw.spline"),
                         ("Point",       "draw.point"),
-                    ]);
-                    // Hatch… — dialog special, hand-authored (unchanged).
-                    if ui.button("Hatch…").clicked() {
-                        self.run_command("hatch");
-                        ui.close_menu();
+                    ] {
+                        if paint_menu_row(ui, w, arrow_x, icon_for(id), name, nc, RowT::Plain).0
+                            { self.execute(id); ui.close_menu(); }
                     }
-                    if ui.button("Wall  (chained run — t = thickness)")
-                        .on_hover_text("Click points for a connected run; corners auto-join. Enter ends the run")
-                        .clicked()
-                    {
-                        self.run_command("wall");
-                        ui.close_menu();
-                    }
-                    ui.separator();
-                    // Blocks — the dialog collects the name; insert lists
-                    // the defined blocks as a submenu.
-                    if ui.button("Block…")
-                        .on_hover_text("Create a block from the selection \
-                                        (opens the Block dialog)")
-                        .clicked()
-                    {
-                        self.run_command("block");
-                        ui.close_menu();
-                    }
-                    let block_names: Vec<String> = self.doc.blocks.blocks.iter()
-                        .map(|b| b.name.clone()).collect();
-                    let mut insert_pick: Option<String> = None;
-                    ui.menu_button("Insert Block", |ui| {
-                        if block_names.is_empty() {
-                            ui.label("(no blocks defined)");
-                        }
-                        for n in &block_names {
-                            if ui.button(n).clicked() {
-                                insert_pick = Some(n.clone());
-                                ui.close_menu();
-                            }
-                        }
-                        pp_cap_ui(ui, "menu: Draw ▸ Insert Block");
-                    });
-                    if let Some(n) = insert_pick {
-                        self.run_command(&format!("insert {}", n));
-                        ui.close_menu();
-                    }
+                    if paint_menu_row(ui, w, arrow_x, icon_for("draw.hatch"), "Hatch…", nc, RowT::Plain).0
+                        { self.run_command("hatch"); ui.close_menu(); }
+                    // Wall (t = thickness) — muted parenthetical hint.
+                    if paint_menu_row(ui, w, arrow_x, icon_for("draw.wall"), "Wall", nc, RowT::Hint("(t = thickness)")).0
+                        { self.run_command("wall"); ui.close_menu(); }
+                    menu_divider(ui, w);   // group divider hairline (kept)
+                    if paint_menu_row(ui, w, arrow_x, icon_for("draw.block"), "Block…", nc, RowT::Plain).0
+                        { self.run_command("block"); ui.close_menu(); }
+                    // Insert Block ▸ — opens the block-name flyout (top-level, §2.1).
+                    let (ib, ia, irect) = paint_menu_row(ui, w, arrow_x, icon_for("draw.insert"), "Insert Block", nc, RowT::Arrow);
+                    if ia { self.open_flyout(FlyMenu::Insert, irect); }
+                    let _ = ib;
                     pp_cap_ui(ui, "menu: Draw");
                 });
-                ui.menu_button("Modify", |ui| {
-                    // Transform group — plain items via execute(id).
-                    self.menu_cmd_items(ui, &cmd_ctx, &[
-                        ("Move",     "modify.move"),
-                        ("Copy",     "modify.copy"),
-                        ("Rotate",   "modify.rotate"),
-                        ("Scale",    "modify.scale"),
-                        ("Mirror",   "modify.mirror"),
-                        ("Stretch",  "modify.stretch"),
-                        ("Align",    "modify.align"),
+                // Modify — custom rows (MENU_DROPDOWN). Every command has a Cmd
+                // glyph except Inspector (reserved slot). Fillet is the ONE method
+                // row: cyan (CODE) + ▸ hover flyout (MenuFlyout::Method), body runs
+                // the remembered method (§4). Explode/Inspector keep their hover
+                // tooltips. `cmd_ctx` predicates are all-default now (as in Draw) —
+                // dispatch straight through execute(id).
+                let _ = &cmd_ctx;
+                custom_menu(ui, "Modify", |ui| {
+                    let nc = PP_TEXT;
+                    let fillet_key  = self.current_method_key("fillet");
+                    let fillet_code = self.current_method_short("fillet");
+                    let (arrow_x, w) = menu_hug_geometry(ui, &[
+                        ("Move", RowT::Plain), ("Copy", RowT::Plain),
+                        ("Rotate", RowT::Plain), ("Scale", RowT::Plain),
+                        ("Mirror", RowT::Plain), ("Stretch", RowT::Plain),
+                        ("Align", RowT::Plain), ("Trim", RowT::Plain),
+                        ("Extend", RowT::Plain),
+                        ("Fillet", RowT::CodeArrow(&fillet_code, PP_ACCENT)),
+                        ("Chamfer", RowT::Plain), ("Offset", RowT::Plain),
+                        ("Join", RowT::Plain), ("Break", RowT::Plain),
+                        ("Lengthen", RowT::Plain), ("Reverse", RowT::Plain),
+                        ("Array…", RowT::Plain), ("Explode", RowT::Plain),
+                        ("Inspector…", RowT::Plain),
+                        ("Match Properties", RowT::Plain),
+                        ("Change Layer to Current", RowT::Plain),
+                        ("Erase", RowT::Plain),
                     ]);
-                    ui.separator();
-                    // Edit-geometry group — plain items via execute(id).
-                    self.menu_cmd_items(ui, &cmd_ctx, &[
-                        ("Trim",   "modify.trim"),
-                        ("Extend", "modify.extend"),
-                    ]);
-                    // Fillet — dynamic label reflecting the current method.
-                    self.menu_cmd_item_method(ui, &cmd_ctx, "Fillet", "modify.fillet", "fillet");
-                    self.menu_cmd_items(ui, &cmd_ctx, &[
-                        ("Chamfer",  "modify.chamfer"),
-                        ("Offset",   "modify.offset"),
-                        ("Join",     "modify.join"),
-                        ("Break",    "modify.break"),
-                        ("Lengthen", "modify.lengthen 1"),
-                        ("Reverse",  "modify.reverse"),
-                    ]);
-                    ui.separator();
-                    // Multi-instance / properties group. Array… (dialog),
-                    // Explode (custom tooltip), Inspector… (`props` — not a
-                    // registry command) stay hand-authored, interleaved.
-                    if ui.button("Array…").clicked() {
-                        self.array_open = true;
-                        ui.close_menu();
+                    ui.set_width(w);
+                    // Transform group. Icon via `icon_for` on the id's base (before
+                    // any arg, e.g. "modify.lengthen 1"); dispatch via the full id.
+                    let icon_key = |id: &'static str| id.split(' ').next().unwrap_or(id);
+                    for (name, id) in [
+                        ("Move", "modify.move"), ("Copy", "modify.copy"),
+                        ("Rotate", "modify.rotate"), ("Scale", "modify.scale"),
+                        ("Mirror", "modify.mirror"), ("Stretch", "modify.stretch"),
+                        ("Align", "modify.align"),
+                    ] {
+                        if paint_menu_row(ui, w, arrow_x, icon_for(icon_key(id)), name, nc, RowT::Plain).0
+                            { self.execute(id); ui.close_menu(); }
                     }
-                    if ui.button("Explode")
-                        .on_hover_text("Break selected block instances back \
-                                        into their component dobjects")
-                        .clicked()
-                    {
-                        self.run_command("explode");
-                        ui.close_menu();
+                    menu_divider(ui, w);
+                    // Edit-geometry group.
+                    for (name, id) in [("Trim", "modify.trim"), ("Extend", "modify.extend")] {
+                        if paint_menu_row(ui, w, arrow_x, icon_for(icon_key(id)), name, nc, RowT::Plain).0
+                            { self.execute(id); ui.close_menu(); }
                     }
-                    if ui.button("Inspector…")
-                        .on_hover_text("Edit common properties of the selected \
-                                        dobject(s) — layer, color, linetype, \
-                                        lineweight, and type-specific style")
-                        .clicked()
-                    {
-                        self.run_command("props");
-                        ui.close_menu();
+                    // Fillet — method row (cyan CODE + ▸ hover flyout, §4/§2.1).
+                    let (fb, fa, frect) = paint_menu_row(ui, w, arrow_x,
+                        MenuIcon::Method("fillet", &fillet_key), "Fillet", nc,
+                        RowT::CodeArrow(&fillet_code, PP_ACCENT));
+                    if fb { self.execute("modify.fillet"); ui.close_menu(); }
+                    if fa { self.open_flyout(FlyMenu::Method("fillet".into()), frect); }
+                    for (name, id) in [
+                        ("Chamfer", "modify.chamfer"), ("Offset", "modify.offset"),
+                        ("Join", "modify.join"), ("Break", "modify.break"),
+                        ("Lengthen", "modify.lengthen 1"), ("Reverse", "modify.reverse"),
+                    ] {
+                        if paint_menu_row(ui, w, arrow_x, icon_for(icon_key(id)), name, nc, RowT::Plain).0
+                            { self.execute(id); ui.close_menu(); }
                     }
-                    self.menu_cmd_items(ui, &cmd_ctx, &[
+                    menu_divider(ui, w);
+                    // Multi-instance / properties group.
+                    if paint_menu_row(ui, w, arrow_x, icon_for("modify.array"), "Array…", nc, RowT::Plain).0
+                        { self.array_open = true; ui.close_menu(); }
+                    let (eb, _, erect) = paint_menu_row(ui, w, arrow_x, icon_for("modify.explode"), "Explode", nc, RowT::Plain);
+                    ui.interact(erect, egui::Id::new(("modtip", "explode")), egui::Sense::hover())
+                        .on_hover_text("Break selected block instances back into their component dobjects");
+                    if eb { self.run_command("explode"); ui.close_menu(); }
+                    // Inspector… — `props`, not a registry command; reserved slot.
+                    let (ipb, _, iprect) = paint_menu_row(ui, w, arrow_x, MenuIcon::None, "Inspector…", nc, RowT::Plain);
+                    ui.interact(iprect, egui::Id::new(("modtip", "inspector")), egui::Sense::hover())
+                        .on_hover_text("Edit common properties of the selected dobject(s) — \
+                                        layer, color, linetype, lineweight, and type-specific style");
+                    if ipb { self.run_command("props"); ui.close_menu(); }
+                    for (name, id) in [
                         ("Match Properties", "modify.matchprop"),
                         ("Change Layer to Current", "modify.chlayer"),
-                    ]);
-                    ui.separator();
-                    self.menu_cmd_items(ui, &cmd_ctx, &[("Erase", "modify.erase")]);
+                    ] {
+                        if paint_menu_row(ui, w, arrow_x, icon_for(icon_key(id)), name, nc, RowT::Plain).0
+                            { self.execute(id); ui.close_menu(); }
+                    }
+                    menu_divider(ui, w);
+                    if paint_menu_row(ui, w, arrow_x, icon_for("modify.erase"), "Erase", nc, RowT::Plain).0
+                        { self.execute("modify.erase"); ui.close_menu(); }
                     pp_cap_ui(ui, "menu: Modify");
-                    menu_autoclose(ui, bar_rect);
                 });
-                ui.menu_button("View", |ui| {
-                    if ui.button("Zoom Extents (fit all)").clicked() {
-                        self.zoom_extents();
-                        ui.close_menu();
-                    }
-                    if ui.button("Zoom Window").clicked() {
-                        self.zoom_start("w");
-                        ui.close_menu();
-                    }
-                    if ui.button("Zoom Previous").clicked() {
-                        self.zoom_previous();
-                        ui.close_menu();
-                    }
-                    if ui.button("Reset View").clicked() {
+                // View — custom rows (MENU_DROPDOWN). None of the zoom commands
+                // have a glyph yet → all reserve the empty 20px slot (§1); labels
+                // kept verbatim ("Zoom Extents (fit all)" flagged for a trim).
+                custom_menu(ui, "View", |ui| {
+                    let nc = PP_TEXT;
+                    let (arrow_x, w) = menu_hug_geometry(ui, &[
+                        ("Zoom Extents", RowT::Plain),
+                        ("Zoom Window", RowT::Plain),
+                        ("Zoom Previous", RowT::Plain),
+                        ("Reset View", RowT::Plain),
+                    ]);
+                    ui.set_width(w);
+                    if paint_menu_row(ui, w, arrow_x, MenuIcon::None, "Zoom Extents", nc, RowT::Plain).0
+                        { self.zoom_extents(); ui.close_menu(); }
+                    if paint_menu_row(ui, w, arrow_x, MenuIcon::None, "Zoom Window", nc, RowT::Plain).0
+                        { self.zoom_start("w"); ui.close_menu(); }
+                    if paint_menu_row(ui, w, arrow_x, MenuIcon::None, "Zoom Previous", nc, RowT::Plain).0
+                        { self.zoom_previous(); ui.close_menu(); }
+                    if paint_menu_row(ui, w, arrow_x, MenuIcon::None, "Reset View", nc, RowT::Plain).0 {
                         self.view_push_history();
                         self.scale = 20.0;
                         self.world_offset = egui::vec2(0.0, 0.0);
                         ui.close_menu();
                     }
                     pp_cap_ui(ui, "menu: View");
-                    menu_autoclose(ui, bar_rect);
                 });
-                ui.menu_button("Formative", |ui| {
-                    if ui.button("Layers…").clicked() {
-                        self.layer_panel_open = !self.layer_panel_open;
-                        ui.close_menu();
-                    }
-                    if ui.button("Pens…").clicked() {
-                        self.pen_panel_open = !self.pen_panel_open;
-                        ui.close_menu();
-                    }
-                    ui.separator();
-                    // Dimension — a formative sub-category (not a top-level menu).
-                    ui.menu_button("Dimension", |ui| {
-                        // Smart dim auto-decides Linear / Radius / Diameter
-                        // from what the first click hits (single `dim`
-                        // command — no separate dimlinear/dimradius words).
-                        if ui.button("Dimension  (smart: linear · radius · diameter)")
-                            .on_hover_text(
-                                "Click a defining point for a linear dim, or a \
-                                 circle/arc for radius (press D for diameter)")
-                            .clicked()
-                        {
-                            self.run_command("dim");
-                            ui.close_menu();
-                        }
-                        ui.separator();
-                        if ui.button("Dimension Style…")
-                            .on_hover_text("Add or edit a dimension style \
-                                            (arrow size, text height, decimals, color)")
-                            .clicked()
-                        {
-                            self.run_command("dimstyle");
-                            ui.close_menu();
-                        }
-                        pp_cap_ui(ui, "menu: Formative ▸ Dimension");
-                    });
-                    // Styles — a formative sub-category. ONE home for every
-                    // style table. Managers first, then current-style switchers.
-                    ui.menu_button("Styles", |ui| {
-                        ui.label(egui::RichText::new("Managers").small().color(
-                            egui::Color32::from_rgb(150, 165, 185)));
-                        for (label, cmd, tip) in [
-                            ("Text Style…", "style",
-                             "Named text styles (font, default height)"),
-                            ("Dimension Style…", "dimstyle",
-                             "Arrow size, text height/placement, decimals, colors"),
-                            ("Wall Style…", "wallstyle",
-                             "Wall types (Dry Wall / Structural / …): thickness, poché fill, face color"),
-                        ] {
-                            if ui.button(label).on_hover_text(tip).clicked() {
-                                self.run_command(cmd);
-                                ui.close_menu();
-                            }
-                        }
-                        ui.separator();
-                        ui.label(egui::RichText::new("Current").small().color(
-                            egui::Color32::from_rgb(150, 165, 185)));
-                        // Snapshot names so the submenu closures don't borrow doc.
-                        let dim_names: Vec<(u32, String)> = self.doc.dim_styles.styles
-                            .iter().enumerate()
-                            .map(|(i, s)| (i as u32, s.name.clone())).collect();
-                        let wall_names: Vec<(u32, String)> = self.doc.wall_styles.styles
-                            .iter().enumerate()
-                            .map(|(i, s)| (i as u32, s.name.clone())).collect();
-                        let mut set_dim:  Option<u32> = None;
-                        let mut set_wall: Option<u32> = None;
-                        ui.menu_button(
-                            format!("Dim style:  {}", dim_names
-                                .get(self.current_dim_style as usize)
-                                .map(|(_, n)| n.as_str()).unwrap_or("STANDARD")),
-                            |ui| {
-                                for (id, name) in &dim_names {
-                                    if ui.selectable_label(
-                                        *id == self.current_dim_style, name).clicked()
-                                    {
-                                        set_dim = Some(*id);
-                                        ui.close_menu();
-                                    }
-                                }
-                            });
-                        ui.menu_button(
-                            format!("Wall style:  {}", wall_names
-                                .get(self.current_wall_style as usize)
-                                .map(|(_, n)| n.as_str()).unwrap_or("STANDARD")),
-                            |ui| {
-                                for (id, name) in &wall_names {
-                                    if ui.selectable_label(
-                                        *id == self.current_wall_style, name).clicked()
-                                    {
-                                        set_wall = Some(*id);
-                                        ui.close_menu();
-                                    }
-                                }
-                            });
-                        if let Some(id) = set_dim {
-                            self.current_dim_style = id;
-                            self.history.push(format!(
-                                "  dim style: '{}' set current",
-                                dim_names[id as usize].1));
-                        }
-                        if let Some(id) = set_wall {
-                            self.current_wall_style = id;
-                            // Same WlThk sync the Wall Style Manager's Set
-                            // Current does, so the next wall draws at the
-                            // style's thickness.
-                            if let Some(s) = self.doc.wall_styles.get(id) {
-                                self.env.WlThk = s.thickness;
-                                let _ = self.env.save();
-                            }
-                            self.history.push(format!(
-                                "  wall style: '{}' set current",
-                                wall_names[id as usize].1));
-                        }
-                        ui.separator();
-                        // Future style tables — visible intent, honestly disabled.
-                        ui.add_enabled(false, egui::Button::new("Opening Style…  (planned)"))
-                            .on_disabled_hover_text(
-                                "Door / window / niche styles riding on walls — \
-                                 see Smart_Dobjects.md §2.6");
-                        pp_cap_ui(ui, "menu: Formative ▸ Styles");
-                    });
+                // Formative — custom rows (MENU_DROPDOWN). Layers/Pens toggle their
+                // panels; Dimension + Styles open the generalized flyout (§9) — the
+                // Styles flyout itself nests the current dim/wall-style pickers.
+                custom_menu(ui, "Formative", |ui| {
+                    let nc = PP_TEXT;
+                    let (arrow_x, w) = menu_hug_geometry(ui, &[
+                        ("Layers…", RowT::Plain), ("Pens…", RowT::Plain),
+                        ("Dimension", RowT::Arrow), ("Styles", RowT::Arrow),
+                    ]);
+                    ui.set_width(w);
+                    if paint_menu_row(ui, w, arrow_x, MenuIcon::None, "Layers…", nc, RowT::Plain).0
+                        { self.layer_panel_open = !self.layer_panel_open; ui.close_menu(); }
+                    if paint_menu_row(ui, w, arrow_x, MenuIcon::None, "Pens…", nc, RowT::Plain).0
+                        { self.pen_panel_open = !self.pen_panel_open; ui.close_menu(); }
+                    menu_divider(ui, w);
+                    let (_db, da, drect) = paint_menu_row(ui, w, arrow_x,
+                        icon_for("formative.dimension"), "Dimension", nc, RowT::Arrow);
+                    if da { self.open_flyout(FlyMenu::Dimension, drect); }
+                    let (_sb, sa, srect) = paint_menu_row(ui, w, arrow_x,
+                        MenuIcon::None, "Styles", nc, RowT::Arrow);
+                    if sa { self.open_flyout(FlyMenu::Styles, srect); }
                     pp_cap_ui(ui, "menu: Formative");
                 });
-                ui.menu_button("Utilities", |ui| {
-                    if ui.button("Distance (2 clicks)").clicked() {
-                        self.run_command("dist");
-                        ui.close_menu();
-                    }
-                    if ui.button("List selected dobjects").clicked() {
-                        self.run_command("list");
-                        ui.close_menu();
-                    }
+                // Utilities — custom rows (MENU_DROPDOWN). Both inquiry commands
+                // have Cmd glyphs (Dist / List). Labels kept verbatim ("Distance
+                // (2 clicks)" flagged for a trim).
+                custom_menu(ui, "Utilities", |ui| {
+                    let nc = PP_TEXT;
+                    let (arrow_x, w) = menu_hug_geometry(ui, &[
+                        ("Distance", RowT::Plain),
+                        ("List", RowT::Plain),
+                    ]);
+                    ui.set_width(w);
+                    if paint_menu_row(ui, w, arrow_x, icon_for("util.dist"), "Distance", nc, RowT::Plain).0
+                        { self.run_command("dist"); ui.close_menu(); }
+                    if paint_menu_row(ui, w, arrow_x, icon_for("util.list"), "List", nc, RowT::Plain).0
+                        { self.run_command("list"); ui.close_menu(); }
                     pp_cap_ui(ui, "menu: Utilities");
-                    menu_autoclose(ui, bar_rect);
                 });
-                ui.menu_button("Tools", |ui| {
-                    ui.label(egui::RichText::new("Palettes").small().color(
-                        egui::Color32::from_rgb(150, 165, 185)));
-                    // NOTE: this toggles the command-LINE dock (`cmd_window_open`),
-                    // not a palette — the old "Command palette" label was wrong.
-                    ui.checkbox(&mut self.cmd_window_open,      "Command line");
-                    if ui.button("Command palette…   (Ctrl+Shift+P)")
-                        .on_hover_text("Search all commands by name or keyword; ↑/↓ to move, Enter to run")
-                        .clicked()
-                    {
-                        self.palette_open = true;
-                        self.palette_focus = true;
-                        self.palette_query.clear();
-                        self.palette_sel = 0;
+                // Tools — custom rows (MENU_DROPDOWN). §8 section headings +
+                // cyan-checkbox rows for the panel-visibility toggles; the Command
+                // palette shows its shortcut (right-aligned, §1); Debug tools opens
+                // the generalized flyout (§9). Checkbox rows omit `close_menu` so you
+                // can flip several without the menu closing.
+                custom_menu(ui, "Tools", |ui| {
+                    let nc = PP_TEXT;
+                    let (arrow_x, w) = menu_hug_geometry(ui, &[
+                        ("Palettes", RowT::Plain),
+                        ("Command line", RowT::Plain),
+                        ("Command palette…", RowT::Shortcut("Ctrl+Shift+P")),
+                        ("Layers", RowT::Plain), ("Pens", RowT::Plain),
+                        ("Inspector", RowT::Plain), ("DObjects list", RowT::Plain),
+                        ("Command rails", RowT::Plain),
+                        ("Draw rail (left)", RowT::Plain), ("Modify rail (left)", RowT::Plain),
+                        ("Specs rail", RowT::Arrow),
+                        ("Zoom rail", RowT::Plain),
+                        ("Dimension rail", RowT::Plain),
+                        ("Snap window", RowT::Plain), ("Toggle Grips", RowT::Plain),
+                        ("Session Recorder", RowT::Plain),
+                        ("Inquiry", RowT::Plain),
+                        ("Distance", RowT::Plain), ("List", RowT::Plain),
+                        ("Debug tools", RowT::Arrow),
+                    ]);
+                    ui.set_width(w);
+                    // §8 checkbox row: cyan check in the slot; click toggles, menu stays open.
+                    macro_rules! check_row { ($name:expr, $field:expr) => {
+                        if paint_menu_row(ui, w, arrow_x, MenuIcon::Check($field), $name, nc, RowT::Plain).0
+                            { $field = !$field; }
+                    }; }
+                    // §10 panel toggle: like check_row, but on OPEN it (a) records the
+                    // menu-launch anchor (adjacent-right, top-aligned to this row) so the
+                    // panel first opens beside the menu — not backward/left — and (b)
+                    // queues a bring-to-front so it opens ON TOP, never behind the
+                    // dropdown or other panels. `$id` must match the panel's dock id.
+                    macro_rules! panel_row { ($name:expr, $field:expr, $id:expr) => {{
+                        let (clk, _, r) = paint_menu_row(ui, w, arrow_x, MenuIcon::Check($field), $name, nc, RowT::Plain);
+                        if clk {
+                            $field = !$field;
+                            if $field {
+                                self.menu_launch_anchor.insert($id, egui::pos2(r.right() + 8.0, r.top()));
+                                self.raise_windows.push($id);
+                            }
+                        }
+                    }}; }
+                    menu_heading_row(ui, w, "Palettes");
+                    panel_row!("Command line", self.cmd_window_open, "Command line");
+                    if paint_menu_row(ui, w, arrow_x, MenuIcon::None, "Command palette…", nc, RowT::Shortcut("Ctrl+Shift+P")).0 {
+                        self.palette_open = true; self.palette_focus = true;
+                        self.palette_query.clear(); self.palette_sel = 0;
                         ui.close_menu();
                     }
-                    ui.checkbox(&mut self.layers_window_open,   "Layers");
-                    ui.checkbox(&mut self.pens_window_open,     "Pens");
-                    ui.checkbox(&mut self.info_window_open,     "Inspector");
-                    ui.checkbox(&mut self.dobjects_window_open, "DObjects list");
-                    ui.separator();
-                    menu_heading(ui, "Command rails");
-                    ui.checkbox(&mut self.draw_rail_open,   "Draw rail (left)");
-                    ui.checkbox(&mut self.modify_rail_open, "Modify rail (left)");
-                    ui.separator();
-                    if ui.button("Snap window").clicked() {
-                        self.snap_window_open = !self.snap_window_open;
-                        ui.close_menu();
-                    }
-                    if ui.button("Toggle Grips").clicked() {
-                        self.env.GrpEnb = !self.env.GrpEnb;
+                    panel_row!("Layers", self.layers_window_open, "Layers");
+                    panel_row!("Pens", self.pens_window_open, "Pens");
+                    panel_row!("Inspector", self.info_window_open, "Inspector");
+                    panel_row!("DObjects list", self.dobjects_window_open, "DObjects");
+                    menu_divider(ui, w);
+                    menu_heading_row(ui, w, "Command rails");
+                    check_row!("Draw rail (left)", self.draw_rail_open);
+                    check_row!("Modify rail (left)", self.modify_rail_open);
+                    // Specs rail ▸ — submenu: All (whole rail) + per-bar show/hide (§9 flyout).
+                    let (_srb, sra, srrect) = paint_menu_row(ui, w, arrow_x, MenuIcon::None, "Specs rail", nc, RowT::Arrow);
+                    if sra { self.open_flyout(FlyMenu::SpecsRail, srrect); }
+                    // Zoom rail (CANVAS_RAIL §4) — canvas icon-rail; cyan-check toggle,
+                    // persisted to env.ZmRail.
+                    if paint_menu_row(ui, w, arrow_x, MenuIcon::Check(self.zoom_rail_open), "Zoom rail", nc, RowT::Plain).0 {
+                        self.zoom_rail_open = !self.zoom_rail_open;
+                        self.env.ZmRail = self.zoom_rail_open;
                         let _ = self.env.save();
-                        ui.close_menu();
                     }
-                    if ui.button("Text Style…").clicked() {
-                        crate::dbg_event!(self,
-                            crate::dbg_recorder::DbgEvent::MenuClick {
-                                path: "Tools → Text Style…".into() });
-                        self.run_command("style");
-                        ui.close_menu();
+                    // Dimension rail (CANVAS_RAIL §6b) — second canvas icon-rail.
+                    if paint_menu_row(ui, w, arrow_x, MenuIcon::Check(self.dim_rail_open), "Dimension rail", nc, RowT::Plain).0 {
+                        self.dim_rail_open = !self.dim_rail_open;
+                        self.env.DmRail = self.dim_rail_open;
+                        let _ = self.env.save();
                     }
-                    ui.separator();
-                    if ui.checkbox(&mut self.dbg_window_open,
-                        "🛰 Session Recorder").clicked() {
-                        crate::dbg_event!(self,
-                            crate::dbg_recorder::DbgEvent::MenuClick {
-                                path: format!(
-                                    "Tools → 🛰 Session Recorder ({})",
-                                    if self.dbg_window_open { "open" } else { "close" }) });
-                        ui.close_menu();
+                    menu_divider(ui, w);
+                    check_row!("Snap window", self.snap_window_open);
+                    if paint_menu_row(ui, w, arrow_x, MenuIcon::None, "Toggle Grips", nc, RowT::Plain).0 {
+                        self.env.GrpEnb = !self.env.GrpEnb; let _ = self.env.save(); ui.close_menu();
                     }
-                    ui.separator();
-                    menu_heading(ui, "Inquiry");
-                    if ui.button("Distance (2 clicks)").clicked() {
-                        self.run_command("dist");
-                        ui.close_menu();
+                    // (Text Style… removed — it lives in Formative → Styles now.)
+                    menu_divider(ui, w);
+                    // Session Recorder — a §8 toggle row that also anchors + raises (§10).
+                    let (sr_clk, _, sr_r) = paint_menu_row(ui, w, arrow_x,
+                        MenuIcon::Check(self.dbg_window_open), "Session Recorder", nc, RowT::Plain);
+                    if sr_clk {
+                        self.dbg_window_open = !self.dbg_window_open;
+                        if self.dbg_window_open {
+                            self.menu_launch_anchor.insert("Session Recorder", egui::pos2(sr_r.right() + 8.0, sr_r.top()));
+                            self.raise_windows.push("Session Recorder");
+                        }
+                        crate::dbg_event!(self, crate::dbg_recorder::DbgEvent::MenuClick {
+                            path: format!("Tools → Session Recorder ({})",
+                                if self.dbg_window_open { "open" } else { "close" }) });
                     }
-                    if ui.button("List selected dobjects").clicked() {
-                        self.run_command("list");
-                        ui.close_menu();
-                    }
-                    ui.separator();
-                    // ---- Debug tools submenu --------------------------
-                    // All diagnostic / development toggles live here in
-                    // one place. Adding new debug instruments? Put the
-                    // toggle here, not on the toolbar.
-                    ui.menu_button("Debug tools", |ui| {
-                        ui.checkbox(&mut self.screen_stats_open, "Screen Stats")
-                            .on_hover_text(
-                                "Renderer's view of the doc: total / in viewport / drawn / skipped");
-                        ui.checkbox(&mut self.debug_open, "Render mode (CPU/GPU + APX)")
-                            .on_hover_text("CPU/GPU toggle, APX (draft display), render stats");
-                        ui.checkbox(&mut self.trim_debug_open, "Trim Debug Log")
-                            .on_hover_text("Log every click + state transition during trim/extend");
-                        ui.checkbox(&mut self.hatch_debug_open, "Hatch Debug Log")
-                            .on_hover_text("Log dialog + pick-point + apply + render for hatch");
-                        ui.checkbox(&mut self.ui_inspect, "UI inspect (element sizes)")
-                            .on_hover_text("Devtools ruler: hover any panel element to read its \
-                                exact w×h + position, to compare the build against the design spec");
-                        ui.checkbox(&mut self.cmd_dump_open, "Command registry dump")
-                            .on_hover_text("Phase-2 verify: list every command the registry was \
-                                derived from (id / dispatch / title / category / icon)");
-                        ui.separator();
-                        // Spatial index — rebuild + status
-                        let idx_label = if self.index_dirty || self.index.is_none() {
-                            "Rebuild spatial index ⟲"
-                        } else {
-                            "Spatial index ✓ (fresh)"
-                        };
-                        if ui.button(idx_label).clicked() {
-                            self.ensure_index();
-                            ui.close_menu();
-                        }
-                        ui.separator();
-                        // Intersection visualizer (diagnostic — shows ∩
-                        // points so the user can verify a query).
-                        menu_heading(ui, "Intersect visualizer");
-                        if ui.button("∩ view (whole viewport)").clicked() {
-                            self.intersect_view_pending = true;
-                            ui.close_menu();
-                        }
-                        let click_lbl = if self.intersect_pending_click {
-                            "∩ click — waiting for click…"
-                        } else {
-                            "∩ click — arm for next click"
-                        };
-                        if ui.button(click_lbl).clicked() {
-                            self.intersect_pending_click = !self.intersect_pending_click;
-                            ui.close_menu();
-                        }
-                        if ui.button("Clear ∩ overlay").clicked() {
-                            self.intersections.clear();
-                            self.last_intersect_label.clear();
-                            ui.close_menu();
-                        }
-                        ui.separator();
-                        // Destructive — moved to Debug tools because it
-                        // wipes the entire document with no confirmation.
-                        if ui.button("Clear all dobjects (DESTRUCTIVE)").clicked() {
-                            self.clear_all();
-                            self.history.push("  cleared".into());
-                            ui.close_menu();
-                        }
-                        pp_cap_ui(ui, "menu: Tools ▸ Debug tools");
-                    });
+                    menu_divider(ui, w);
+                    menu_heading_row(ui, w, "Inquiry");
+                    if paint_menu_row(ui, w, arrow_x, icon_for("util.dist"), "Distance", nc, RowT::Plain).0
+                        { self.run_command("dist"); ui.close_menu(); }
+                    if paint_menu_row(ui, w, arrow_x, icon_for("util.list"), "List", nc, RowT::Plain).0
+                        { self.run_command("list"); ui.close_menu(); }
+                    menu_divider(ui, w);
+                    // Debug tools ▸ — generalized flyout (§9): toggles, index, ∩, clear.
+                    let (_gb, ga, grect) = paint_menu_row(ui, w, arrow_x, MenuIcon::None, "Debug tools", nc, RowT::Arrow);
+                    if ga { self.open_flyout(FlyMenu::Debug, grect); }
                     pp_cap_ui(ui, "menu: Tools");
                 });
-                ui.menu_button("Help", |ui| {
-                    if ui.button("Command help").clicked() {
-                        self.run_command("help");
-                        ui.close_menu();
-                    }
-                    if ui.button("About RUST_CAD").clicked() {
-                        self.history.push(
-                            "  RUST_CAD — pure-Rust 2-D CAD math workbench".into());
-                        self.history.push(
-                            "  github.com/HSI-Lighting/RUST-AutoRASM".into());
+                // Help — custom rows (MENU_DROPDOWN). Neither command has a glyph
+                // yet → both reserve the empty 20px slot (§1).
+                custom_menu(ui, "Help", |ui| {
+                    let nc = PP_TEXT;
+                    let (arrow_x, w) = menu_hug_geometry(ui, &[
+                        ("Command help", RowT::Plain),
+                        ("About RUST_CAD", RowT::Plain),
+                    ]);
+                    ui.set_width(w);
+                    if paint_menu_row(ui, w, arrow_x, MenuIcon::None, "Command help", nc, RowT::Plain).0
+                        { self.run_command("help"); ui.close_menu(); }
+                    if paint_menu_row(ui, w, arrow_x, MenuIcon::None, "About RUST_CAD", nc, RowT::Plain).0 {
+                        self.history.push("  RUST_CAD — pure-Rust 2-D CAD math workbench".into());
+                        self.history.push("  github.com/HSI-Lighting/RUST-AutoRASM".into());
                         ui.close_menu();
                     }
                     pp_cap_ui(ui, "menu: Help");
-                    menu_autoclose(ui, bar_rect);
                 });
+                // SPECS RAIL (SPEC_RAIL_MENTOR) — after Help, on the same category row.
+                if self.specs_rail_open { self.specs_rail(ui); }
             });
                     });
                 });
@@ -22332,6 +26698,7 @@ impl eframe::App for CadApp {
                 }
             });
         });
+        self.raise_after_show("DObjects", ctx, &resp);
         self.process_dock_after_show("DObjects", ctx, resp);
         self.dobjects_window_open = dobjects_open;
 
@@ -22562,37 +26929,81 @@ impl eframe::App for CadApp {
         // ---- left command rails + right Inspector dock — added BEFORE the
         // command bar so the rails + dock span full height (menu → status) and
         // the command bar stays confined to the CENTER column (WORKSPACE_SYSTEM).
-        self.render_command_rails(ctx);
+        self.render_draw_rail(ctx);       // NEW vertical Draw rail (leftmost)
+        self.render_modify_rail(ctx);     // NEW vertical Modify rail (next)
+        self.render_command_rails(ctx);   // reopen handles for collapsed rails
         if self.info_panel_open {
             self.render_info_panel(ctx);
         }
         // Command palette (Phase 7) — registry-driven; also handles Ctrl+Shift+P.
         self.render_command_palette(ctx);
+        self.render_menu_flyouts(ctx);  // generalized top-level dropdown flyouts (§9)
 
-        // ---- Command bar — rendered through the UNIFIED dock host (dock.rs),
-        // the same swappable engine the Inspector uses. Floats by default
-        // (lower-left); drag its header to the bottom edge to dock it as the
-        // AutoCAD-style command strip above the status bar. Because it renders
-        // after the left rails + right Inspector, the docked strip is confined
-        // to the CENTER column (WORKSPACE_SYSTEM). The history/prompt/input body
-        // is `command_bar_body` — one implementation for both docking modes.
-        {
-            let cfg = crate::dock::DockConfig {
-                id: "command", title: "Command", badge: None,
-                dock_region: crate::dock::DockRegion::Bottom,
-                size: 150.0, min: 96.0, max: 320.0,
-                resizable: true, flush_body: false, float_w: 720.0, float_max_h_frac: 0.5,
+        // ---- Command bar — DOCKED-ONLY reserved bottom strip (COMMAND_BAR §3,
+        // revised): the bottom analog of the canvas rails' top dock. Added AFTER
+        // the status bar (which is bottommost) so it sits BETWEEN the canvas and
+        // the status bar, pill fully visible. No float / drag / dock host. Fixed
+        // height (§7). A visual left grip (§2, no move handle) whose right-click
+        // opens the sticky "Close command bar" flyout.
+        if self.cmd_window_open {
+            use crate::theme::color as tc;
+            // §7 height COMPUTED from the mono line height so 3 whole lines fit.
+            let line_h = {
+                let fid = ctx.style().text_styles
+                    .get(&egui::TextStyle::Monospace).cloned()
+                    .unwrap_or_else(|| egui::FontId::monospace(13.0));
+                ctx.fonts(|f| f.row_height(&fid))
             };
-            let mut state = self.cmd_dock_state;
-            let mut open = self.cmd_window_open;
-            crate::dock::HOST.show(ctx, &cfg, &mut state, &mut open, |ui, cap| {
-                self.command_bar_body(ui, cap);
-            });
-            self.cmd_dock_state = state;
-            self.cmd_window_open = open;
+            let bar_h = CMD_PAD_TOP + CMD_HIST_LINES as f32 * line_h
+                + CMD_PAD_TOP + CMD_PILL_H + CMD_PAD_BELOW;
+            let cmd_panel = egui::TopBottomPanel::bottom("command")
+                .exact_height(bar_h)
+                // No hard stroke between canvas and command bar — the top edge
+                // gets a soft drop shadow instead (COMMAND_BAR §3, painted below).
+                .frame(egui::Frame::none().fill(tc::SURFACE_1))
+                .show(ctx, |ui| {
+                    let h = ui.available_height();   // known panel height for the body
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 0.0;
+                        // §2 visual grip strip (no drag / no move cursor).
+                        let (grip_rect, gresp) = ui.allocate_exact_size(
+                            egui::vec2(16.0, h), egui::Sense::click());
+                        let p = ui.painter_at(grip_rect);
+                        p.rect_filled(grip_rect, 0.0, tc::BORDER);   // #34414B strip
+                        let ppp = ui.ctx().pixels_per_point();
+                        let snap = |v: f32| (v * ppp).round() / ppp;
+                        let (ln_w, ln_h, pitch) = (5.0_f32, 1.5_f32, 3.0_f32);
+                        let lx = snap(grip_rect.center().x - ln_w * 0.5);
+                        let ty = snap(grip_rect.top() + 6.0);        // pinned to TOP
+                        for i in 0..5 {
+                            let y = snap(ty + i as f32 * pitch);
+                            p.rect_filled(egui::Rect::from_min_size(
+                                egui::pos2(lx, y), egui::vec2(ln_w, ln_h)), 0.0, tc::SURFACE_1);
+                        }
+                        if gresp.secondary_clicked() {
+                            self.open_flyout_sticky(FlyMenu::CommandBar, grip_rect);
+                        }
+                        // Body fills the rest at the full (known) height.
+                        ui.vertical(|ui| self.command_bar_body(ui, None));
+                    });
+                });
+            // Soft drop shadow on the command bar's canvas-facing (top) edge,
+            // full width, on a Middle-order painter so the bands fall onto the
+            // canvas above the bar (COMMAND_BAR §3).
+            paint_top_shadow(
+                &ctx.layer_painter(egui::LayerId::new(
+                    egui::Order::Middle, egui::Id::new("command_bar_shadow"))),
+                cmd_panel.response.rect, 6);
         }
+        // F1 Command history dialog (§9) — floating over everything.
+        self.render_cmd_history(ctx);
 
         // ---- central panel: canvas --------------------------------------
+        // Canvas rails (CANVAS_RAIL_MENTOR §1) — a RESERVED top dock added just
+        // before the CentralPanel (after the left rails + Inspector) so it spans
+        // only the centre column and pushes the canvas down, below the menu bar.
+        self.canvas_rails(ctx);
+
         egui::CentralPanel::default().show(ctx, |ui| {
             let avail = ui.available_size();
             let (resp, painter) =
@@ -23458,34 +27869,30 @@ impl eframe::App for CadApp {
                         return;
                     }
 
-                    // Hatch pick-point — consumes the click before any
-                    // other handler. BPOLY-style pipeline: tries a
-                    // self-closed containing dobject first; falls
-                    // through to ray-cast + boundary trace + island
-                    // detect + materialise if needed.
-                    //
-                    // Session stays ARMED across clicks: each pick
-                    // creates one hatch, then we re-fill
-                    // pending_hatch_pattern from the session snapshot
-                    // and update the prompt for the next pick.
-                    // Enter / Esc ends the session.
+                    // Hatch SELECT method (dialog-armed) — a click TOGGLES the
+                    // clicked object in the hatch boundary (accumulate; no Shift
+                    // needed). Feeds `hatch_boundary`, never general selection.
+                    if self.hatch_dialog_open && self.hatch_select_armed {
+                        if let Some(i) = self.nearest_entity_under(
+                            click_world, 10.0 / self.scale as f64)
+                        {
+                            self.hatch_toggle_boundary(i);
+                        }
+                        let p = self.hatch_prompt();
+                        self.set_prompt(p);
+                        return;
+                    }
+                    // Hatch PICK-POINT method (dialog-armed) — a click DESIGNATES
+                    // the region under the cursor into `hatch_boundary` (does NOT
+                    // commit). BPOLY-style pipeline (cheap dobject → else async
+                    // trace). Clicks accumulate; **Apply / Enter** commits.
                     if self.hatch_pick_point_armed {
                         self.hatch_dbg(format!(
-                            "pick-point click at world ({:.3}, {:.3})",
+                            "pick-point designate at world ({:.3}, {:.3})",
                             world.x, world.y));
-                        self.apply_pick_point_hatch(world);
-                        // Restore the pattern for the next click in
-                        // this session; refresh the prompt so the user
-                        // knows we're still waiting for picks.
-                        if let Some(pat) = self.hatch_pick_point_session.clone() {
-                            self.pending_hatch_pattern = pat;
-                            let style = self.hatch_pick_point_session.as_ref()
-                                .and_then(|(n, _, _)| n.clone())
-                                .unwrap_or_else(|| "SOLID".to_string());
-                            self.set_prompt(format!(
-                                "hatch ({}): click another region OR Enter to finish  [Esc=cancel]",
-                                style));
-                        }
+                        self.designate_pick_point(world);
+                        let p = self.hatch_prompt();
+                        self.set_prompt(p);
                         return;
                     }
 
@@ -24254,7 +28661,10 @@ impl eframe::App for CadApp {
                                 self.add_dobject(Geom::Polyline(Polyline {
                                     vertices: verts, closed: true, widths,
                                 }), "canvas (auto-closed on first vertex)");
-                                self.update_pline_prompt();
+                                // Close ends the PLINE command — exit to idle
+                                // (matches the typed/clicked Close). #009.
+                                self.tool = Tool::None;
+                                self.clear_prompt();
                             } else {
                                 if self.tool == Tool::Polyline && !self.pending.is_empty() {
                                     let new_bulge = if self.pline_mode == PlineMode::Arc {
@@ -24281,12 +28691,57 @@ impl eframe::App for CadApp {
                                     self.handle_dim_click(click_world);
                                     true
                                 } else { false };
-                                if !dim_handled {
+                                // RECTANGLE Width by TWO picked points: the click
+                                // captures the 1st point, the next click the 2nd —
+                                // their distance is the pen width. Typing a number
+                                // still works (handled in run_command). These
+                                // clicks must NOT place a rectangle corner.
+                                let rect_w_handled = match (self.tool, self.rect_sub) {
+                                    (Tool::Rectangle, RectSub::Width) => {
+                                        self.rect_sub = RectSub::WidthP2(click_world);
+                                        self.rect_set_prompt();
+                                        true
+                                    }
+                                    (Tool::Rectangle, RectSub::WidthP2(p1)) => {
+                                        let w = (click_world - p1).len();
+                                        self.rect_width = w;
+                                        self.rect_sub = RectSub::None;
+                                        self.history.push(format!(
+                                            "  rectangle: line width = {:.3} (2 points)", w));
+                                        self.rect_set_prompt();
+                                        true
+                                    }
+                                    _ => false,
+                                };
+                                if !dim_handled && !rect_w_handled {
+                                    // Remember the LINE chain's first point so
+                                    // Close can return to it (pending only keeps
+                                    // the current anchor).
+                                    if self.tool == Tool::Line && self.pending.is_empty() {
+                                        self.line_chain_start = Some(click_world);
+                                    }
+                                    // Clicking to place the first corner abandons
+                                    // any half-typed RECTANGLE sub-command (so the
+                                    // entry can't linger and eat the next keyword).
+                                    if self.tool == Tool::Rectangle && self.pending.is_empty() {
+                                        self.rect_sub = RectSub::None;
+                                    }
                                     self.pending.push(click_world);
                                     if self.tool == Tool::Polyline {
                                         self.update_pline_prompt();
                                     }
                                     self.try_finalise();
+                                    // Advance the live prompt to the new step so
+                                    // the command pill tracks progress (LINE
+                                    // first→next point, etc.). Polyline keeps its
+                                    // own richer prompt; Dim uses dim_draft;
+                                    // Rectangle shows its settings tag.
+                                    if self.tool == Tool::Rectangle {
+                                        self.rect_set_prompt();
+                                    } else if self.tool != Tool::Polyline && self.tool != Tool::None {
+                                        self.set_prompt(current_hint(
+                                            self.tool, self.arc_method, self.pending.len()));
+                                    }
                                 }
                             }
                         }
@@ -24738,6 +29193,9 @@ impl eframe::App for CadApp {
                         paint_dobject_with_style(&painter, rect, self, e, color);
                         drawn += 1;
                     }
+                    // Sharp corners for chains of WIDE separate Lines (bevel-fill the
+                    // shared vertices, since separate lines can't miter per-segment).
+                    self.paint_line_corner_fills(&painter, rect);
                 }
                 RenderMode::Gpu => {
                     // GPU path. Pipelines: CIRCLE / ARC / ELLIPSE (analytic ring
@@ -24762,9 +29220,10 @@ impl eframe::App for CadApp {
                     let mut fills:    Vec<FillVertex>      = Vec::new();
                     let ox = self.world_offset.x as f64;
                     let oy = self.world_offset.y as f64;
-                    // Default hairline half-width in WORLD units (~1.6px stroke);
-                    // the shader also enforces a screen minimum.
-                    let half_w = 0.8_f32 / self.scale.max(1e-6);
+                    // Per-dobject half-width now follows the resolved lineweight
+                    // (§3 "show lineweights") — computed inside the loop from
+                    // `lineweight_px`. (0.25mm default → ~0.8 world half = the old
+                    // hairline, so existing drawings are unchanged.)
                     let snap_col = egui::Color32::from_rgb(120, 240, 255);
                     let sel_col  = egui::Color32::from_rgb(255, 200, 80);
                     for i in candidate_iter {
@@ -24799,6 +29258,8 @@ impl eframe::App for CadApp {
                             | ((color.b() as u32) <<  8)
                             |  (color.a() as u32);
                         let sc = self.scale.max(1e-6);
+                        // §3 "show lineweights": world half-width from the resolved pen.
+                        let half_w = self.lineweight_px(e) * 0.5 / sc;
                         // Non-continuous linetype → emit DASHES (world polylines
                         // → dash walk → LINE pipeline), matching the CPU
                         // paint_dobject_with_style path. Covers every stroked
@@ -25041,6 +29502,9 @@ impl eframe::App for CadApp {
                 }
                 RenderMode::Apx => {}   // handled by the APX branch above (keeps the match exhaustive)
             } } // close `match self.render_mode` and outer `else` from APX branch
+            // HATCH_DIALOG §5 — live hatch preview on the boundary (mode-agnostic
+            // overlay; drawn on top of the committed geometry).
+            self.render_hatch_live_preview(&painter, rect);
             // Parametric DOF overlay: tint under-defined geometry blue and
             // fully-defined geometry black-ish, SolidWorks style. Reads the
             // per-handle map cached by render_param_panel earlier this frame.
@@ -25934,6 +30398,19 @@ impl eframe::App for CadApp {
                 }
             }
             if self.tool != Tool::None {
+                // Off-canvas (cursor over a rail / outside the canvas): the
+                // hover-gated preview below won't run, so keep the in-progress
+                // pline/spline's committed geometry + dots visible here (only
+                // the rubber-band, which needs the cursor, is hidden).
+                if resp.hover_pos().is_none() {
+                    match self.tool {
+                        Tool::Polyline =>
+                            self.draw_pline_committed_preview(&painter, rect, preview_col),
+                        Tool::Spline =>
+                            self.draw_spline_committed_preview(&painter, rect, preview_col),
+                        _ => {}
+                    }
+                }
                 if let Some(raw_cursor) = resp.hover_pos() {
                     // The preview must agree with what the click will
                     // actually commit, in the SAME priority the capture
@@ -25951,6 +30428,18 @@ impl eframe::App for CadApp {
                     let dash = egui::Stroke::new(1.0, preview_col);
                     let hint = egui::Stroke::new(0.5, preview_col.gamma_multiply(0.45));
 
+                    // RECTANGLE Width-by-2-points: rubber-band from the 1st point
+                    // to the cursor, with the live distance (= pen width).
+                    if let RectSub::WidthP2(p1) = self.rect_sub {
+                        let p1s = self.w2s(p1, rect);
+                        painter.circle_filled(p1s, 4.0, preview_col);
+                        painter.line_segment([p1s, cursor], dash);
+                        painter.text(cursor + egui::vec2(12.0, -12.0),
+                            egui::Align2::LEFT_BOTTOM,
+                            format!("w={:.3}", (cw - p1).len()),
+                            crate::theme::typ::data_value(), preview_col);
+                    }
+
                     // Tool::Line + Tool::Circle + Tool::Ellipse — independent
                     // of arc_method.
                     match (self.tool, self.pending.as_slice()) {
@@ -25958,12 +30447,23 @@ impl eframe::App for CadApp {
                             painter.line_segment([self.w2s(*a, rect), cursor], dash);
                         }
                         (Tool::Rectangle, [a]) => {
-                            // Rubber-band rectangle from the first corner to
-                            // the (constrained) cursor — the shape the click
-                            // will commit.
-                            let a_s = self.w2s(*a, rect);
-                            let r = egui::Rect::from_two_pos(a_s, cursor);
-                            painter.rect_stroke(r, 0.0, dash);
+                            // Rubber-band the shape the click will commit — the
+                            // styled outline (fillet/chamfer) sampled to points.
+                            // With a Dimension lock the size is fixed at L×W but
+                            // mirrors into the quadrant of the cursor, so the
+                            // second click picks the direction.
+                            let b = match self.rect_dim {
+                                Some((l, w)) => {
+                                    let sx = if cw.x >= a.x { 1.0 } else { -1.0 };
+                                    let sy = if cw.y >= a.y { 1.0 } else { -1.0 };
+                                    Vec2::new(a.x + sx * l, a.y + sy * w)
+                                }
+                                None => cw,
+                            };
+                            let pts = self.rect_preview_pts(*a, b, rect);
+                            for seg in pts.windows(2) {
+                                painter.line_segment([seg[0], seg[1]], dash);
+                            }
                         }
                         (Tool::Wall, [a]) => {
                             // Ghost = the wall the user is about to
@@ -26047,7 +30547,7 @@ impl eframe::App for CadApp {
                                     }
                                 }
                                 fill_width_strip(&painter, rect, self, &cl,
-                                    preview_col.gamma_multiply(0.40));
+                                    false, preview_col.gamma_multiply(0.40));
                             }
                             let solid = egui::Stroke::new(
                                 1.0, preview_col.gamma_multiply(0.7));
@@ -26883,7 +31383,12 @@ impl eframe::App for CadApp {
             || self.fillet_state     != FilletState::Off
             || self.chamfer_state    != ChamferState::Off
             || self.picking_source
-            || self.intersect_pending_click;
+            || self.intersect_pending_click
+            // Prompt-driven flows run with tool == None, so include them here or
+            // their live prompt gets wiped every frame (CIRCLE "blinked" blank).
+            || self.cmd_flow.is_some()
+            || self.zoom_state != ZoomState::Off
+            || self.var_set_pending.is_some();
         if !any_edit_active && !self.current_prompt.is_empty() {
             self.clear_prompt();
         }
@@ -27428,6 +31933,7 @@ fn fill_width_strip(
     rect: egui::Rect,
     app: &CadApp,
     cl: &[(Vec2, f64)],
+    closed: bool,
     color: egui::Color32,
 ) {
     let m = cl.len();
@@ -27458,6 +31964,11 @@ fn fill_width_strip(
         painter.add(egui::Shape::convex_polygon(scr, color, egui::Stroke::NONE));
     };
     const MITER_LIMIT: f64 = 8.0;
+    // Half-width with a hairline floor (~1px) so an explicitly 0-width segment
+    // still renders as a thin line instead of vanishing in a mixed-width or
+    // closing run — the "0-width segment gets removed" case.
+    let min_h = 0.5 / (app.scale as f64).max(1e-6);
+    let hw = |w: f64| (w * 0.5).max(min_h);
     // Per-segment unit direction.
     let seg_dir: Vec<Vec2> = (0..m - 1).map(|k| unit(cl[k + 1].0 - cl[k].0)).collect();
     // Per-vertex miter decision + shared left/right miter points. A vertex
@@ -27470,7 +31981,7 @@ fn fill_width_strip(
     for k in 1..m - 1 {
         let (da, db) = (seg_dir[k - 1], seg_dir[k]);
         if da.len() < 0.5 || db.len() < 0.5 { continue; }
-        let h = cl[k].1 * 0.5;
+        let h = hw(cl[k].1);
         let (na, nb) = (perp(da), perp(db));
         let l = isect(cl[k].0 + na * h, da, cl[k].0 + nb * h, db);
         let r = isect(cl[k].0 - na * h, da, cl[k].0 - nb * h, db);
@@ -27481,14 +31992,33 @@ fn fill_width_strip(
             }
         }
     }
+    // CLOSED polyline: the first and last centerline points are the SAME vertex
+    // (v0), so mitre the closing segment (m-2) into the first segment (0) there.
+    // Without this the close corner is two butt-caps → a broken/notched joint.
+    if closed && m >= 3 {
+        let (da, db) = (seg_dir[m - 2], seg_dir[0]);
+        if da.len() >= 0.5 && db.len() >= 0.5 {
+            let h = hw(cl[0].1);
+            let (na, nb) = (perp(da), perp(db));
+            let l = isect(cl[0].0 + na * h, da, cl[0].0 + nb * h, db);
+            let r = isect(cl[0].0 - na * h, da, cl[0].0 - nb * h, db);
+            if let (Some(lp), Some(rp)) = (l, r) {
+                let dmax = (lp - cl[0].0).len().max((rp - cl[0].0).len());
+                if dmax <= MITER_LIMIT * h {
+                    mitered[0] = true;     ml[0] = lp;     mr[0] = rp;
+                    mitered[m - 1] = true; ml[m - 1] = lp; mr[m - 1] = rp;
+                }
+            }
+        }
+    }
     // Segment quads — mitered corners reuse the SHARED apex (seamless edge);
     // non-mitered corners use the segment's own normal (bevel).
     for k in 0..m - 1 {
         let dseg = seg_dir[k];
         if dseg.len() < 0.5 { continue; }
         let n = perp(dseg);
-        let h0 = cl[k].1 * 0.5;
-        let h1 = cl[k + 1].1 * 0.5;
+        let h0 = hw(cl[k].1);
+        let h1 = hw(cl[k + 1].1);
         let (l0, r0) = if mitered[k] { (ml[k], mr[k]) }
                        else { (cl[k].0 + n * h0, cl[k].0 - n * h0) };
         let (l1, r1) = if mitered[k + 1] { (ml[k + 1], mr[k + 1]) }
@@ -27500,12 +32030,24 @@ fn fill_width_strip(
         if mitered[k] { continue; }
         let (da, db) = (seg_dir[k - 1], seg_dir[k]);
         if da.len() < 0.5 || db.len() < 0.5 { continue; }
-        let h = cl[k].1 * 0.5;
+        let h = hw(cl[k].1);
         let (na, nb) = (perp(da), perp(db));
         fill_hull(&[
             cl[k].0 + na * h, cl[k].0 - na * h,
             cl[k].0 + nb * h, cl[k].0 - nb * h, cl[k].0,
         ]);
+    }
+    // Bevel fill at the CLOSED join vertex (v0) when it didn't mitre.
+    if closed && m >= 3 && !mitered[0] {
+        let (da, db) = (seg_dir[m - 2], seg_dir[0]);
+        if da.len() >= 0.5 && db.len() >= 0.5 {
+            let h = hw(cl[0].1);
+            let (na, nb) = (perp(da), perp(db));
+            fill_hull(&[
+                cl[0].0 + na * h, cl[0].0 - na * h,
+                cl[0].0 + nb * h, cl[0].0 - nb * h, cl[0].0,
+            ]);
+        }
     }
 }
 
@@ -27519,7 +32061,7 @@ fn draw_polyline_widths(
     color: egui::Color32,
 ) {
     let cl = polyline_width_centerline(p);
-    fill_width_strip(painter, rect, app, &cl, color);
+    fill_width_strip(painter, rect, app, &cl, p.closed, color);
 }
 
 /// Render a DObject honouring its style.linetype (resolved through
@@ -27658,6 +32200,36 @@ fn graphical_linetype_combo(
     picked
 }
 
+/// Convex hull (Andrew's monotone chain) of SCREEN points, CCW — used by
+/// `paint_line_corner_fills` to bevel-fill a shared line vertex.
+fn convex_hull_px(pts: &[egui::Pos2]) -> Vec<egui::Pos2> {
+    let mut p: Vec<egui::Pos2> = pts.to_vec();
+    p.sort_by(|a, b| a.x.partial_cmp(&b.x).unwrap_or(std::cmp::Ordering::Equal)
+        .then(a.y.partial_cmp(&b.y).unwrap_or(std::cmp::Ordering::Equal)));
+    p.dedup_by(|a, b| (a.x - b.x).abs() < 1e-3 && (a.y - b.y).abs() < 1e-3);
+    if p.len() < 3 { return p; }
+    let cross = |o: egui::Pos2, a: egui::Pos2, b: egui::Pos2|
+        (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x);
+    let mut lower: Vec<egui::Pos2> = Vec::new();
+    for &pt in &p {
+        while lower.len() >= 2 && cross(lower[lower.len() - 2], lower[lower.len() - 1], pt) <= 0.0 {
+            lower.pop();
+        }
+        lower.push(pt);
+    }
+    let mut upper: Vec<egui::Pos2> = Vec::new();
+    for &pt in p.iter().rev() {
+        while upper.len() >= 2 && cross(upper[upper.len() - 2], upper[upper.len() - 1], pt) <= 0.0 {
+            upper.pop();
+        }
+        upper.push(pt);
+    }
+    lower.pop();
+    upper.pop();
+    lower.extend(upper);
+    lower
+}
+
 fn paint_dobject_with_style(
     painter: &egui::Painter,
     rect: egui::Rect,
@@ -27675,17 +32247,19 @@ fn paint_dobject_with_style(
     } else {
         d.style.linetype
     };
+    // §3 "show lineweights": stroke width follows the dobject's resolved pen.
+    let width = app.lineweight_px(d);
     let pattern = match app.doc.linetypes.get(lt_id) {
         Some(lt) if !lt.is_continuous() => lt.pattern.clone(),
         _ => {
-            draw_dobject(painter, rect, app, &d.geom, color);
+            draw_dobject_thick(painter, rect, app, &d.geom, color, width);
             return;
         }
     };
     // Effective px scale = camera px/unit × per-dobject linetype scale.
     let lt_scale = if d.style.linetype_scale > 1e-6 { d.style.linetype_scale } else { 1.0 };
     let scale_px = app.scale * lt_scale;
-    let stroke = egui::Stroke::new(1.6, color);
+    let stroke = egui::Stroke::new(width, color);
     match &d.geom {
         // Stroked geometry: tessellate to world polylines (curves sampled),
         // then walk the full pattern. Wall/Hatch/Text/Dimension/BlockRef
@@ -27698,7 +32272,7 @@ fn paint_dobject_with_style(
                 paint_pattern_polyline(painter, &pts, &pattern, scale_px, stroke);
             }
         }
-        _ => draw_dobject(painter, rect, app, &d.geom, color),
+        _ => draw_dobject_thick(painter, rect, app, &d.geom, color, width),
     }
 }
 
@@ -28172,8 +32746,12 @@ fn dim_render_geometry(d: &cad_kernel::Dim, style: &cad_kernel::DimStyle) -> Dim
             g
         }
         DimKind::Radius { center, on_circle, leader_end } => {
+            // ONE radius line, centre → arc edge, arrow at the edge. The pick
+            // point (`leader_end`) only positions the TEXT — it must NOT add a
+            // second leader segment (that segment tracked the cursor and, when
+            // the text sat along the radius line, overlapped it as a doubled
+            // "dragging line").
             g.leaders.push((*center, *on_circle));
-            g.leaders.push((*on_circle, *leader_end));
             let radial = (*on_circle - *center).normalized();
             g.arrows.push((*on_circle, -radial));
             let outward = (*leader_end - *center).normalized();
@@ -28181,9 +32759,11 @@ fn dim_render_geometry(d: &cad_kernel::Dim, style: &cad_kernel::DimStyle) -> Dim
             g
         }
         DimKind::Diameter { center, on_circle, leader_end } => {
+            // ONE diameter line through the centre, arrows at both ends. As
+            // with radius, `leader_end` positions the text only — no extra
+            // leader segment to the text.
             let opp = *center * 2.0 - *on_circle;
             g.leaders.push((*on_circle, opp));
-            g.leaders.push((*on_circle, *leader_end));
             let radial = (*on_circle - *center).normalized();
             g.arrows.push((*on_circle, -radial));
             g.arrows.push((opp,         radial));

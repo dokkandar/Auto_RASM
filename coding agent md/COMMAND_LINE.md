@@ -1,3 +1,5 @@
+> ⚠️ **Superseded for UI design by `mentor MD/COMMAND_BAR_MENTOR.md`.** Historical / functional reference only — do NOT use this file for UI-design rules. See `mentor MD/_INDEX.md`.
+
 # Command Line — architecture spec
 
 The command line is a **first-class subsystem**, not an afterthought. It must be

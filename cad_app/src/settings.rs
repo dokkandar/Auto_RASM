@@ -190,6 +190,26 @@ pub struct UserEnv {
     pub XrLdMd: u8,
     /// Path for temporary xref copies (empty → system temp dir).
     pub XrTmpP: String,
+
+    // ---- canvas rails (floating icon-rails, CANVAS_RAIL_MENTOR) ----
+    /// Zoom rail visible (Tools → "Zoom rail"). The first canvas icon-rail.
+    pub ZmRail: bool,
+    /// Remembered Zoom-rail screen position (logical px). `-1` on either
+    /// axis = "unset". (Legacy — the rails now dock, position is derived.)
+    pub ZmRlX: f32,
+    pub ZmRlY: f32,
+    /// Dimension rail visible (Tools → "Dimension rail"). Second canvas rail.
+    pub DmRail: bool,
+    /// Canvas-rail dock order (comma-separated rail keys, e.g. "dim,zoom").
+    /// Empty → canonical default order. Reordered by dragging rails in the dock.
+    pub CnvRlO: String,
+    /// Draw-rail tool order (comma-separated command ids, e.g. "draw.line,…").
+    /// Empty → the DRAW_RAIL_MENTOR §3 default. Edited by add / remove / reorder /
+    /// reset in the vertical Draw rail.
+    pub DrwRlO: String,
+    /// Modify-rail tool order (same encoding as `DrwRlO`, `modify.*` ids). Empty
+    /// → the MODIFY_CMDS default order.
+    pub ModRlO: String,
 }
 
 impl Default for UserEnv {
@@ -235,6 +255,13 @@ impl Default for UserEnv {
             LodAnc: 0,
             XrLdMd: 2,
             XrTmpP: String::new(),
+            ZmRail: true,        // first rail — default on so it's visible
+            ZmRlX: -1.0,         // unset → default anchor
+            ZmRlY: -1.0,
+            DmRail: true,        // second rail — default on so it's visible
+            CnvRlO: String::new(),   // empty → canonical default order
+            DrwRlO: String::new(),   // empty → DRAW_RAIL §3 default order
+            ModRlO: String::new(),   // empty → MODIFY_CMDS default order
         }
     }
 }
@@ -319,6 +346,14 @@ impl UserEnv {
         push_u8(&mut s, "LodAnc", self.LodAnc);
         push_u8(&mut s, "XrLdMd", self.XrLdMd);
         push_str(&mut s, "XrTmpP", &self.XrTmpP);
+        let push_f32 = |s: &mut String, k: &str, v: f32| s.push_str(&format!("{} = {}\n", k, v));
+        push_bool(&mut s, "ZmRail", self.ZmRail);
+        push_f32(&mut s, "ZmRlX", self.ZmRlX);
+        push_f32(&mut s, "ZmRlY", self.ZmRlY);
+        push_bool(&mut s, "DmRail", self.DmRail);
+        push_str(&mut s, "CnvRlO", &self.CnvRlO);
+        push_str(&mut s, "DrwRlO", &self.DrwRlO);
+        push_str(&mut s, "ModRlO", &self.ModRlO);
         fs::write(&path, s)
     }
 
@@ -383,6 +418,13 @@ impl UserEnv {
             "LodAnc" => if let Ok(v) = val.parse() { self.LodAnc = v; }
             "XrLdMd" => if let Ok(v) = val.parse() { self.XrLdMd = v; }
             "XrTmpP" => self.XrTmpP = val.to_string(),
+            "ZmRail" => if let Some(v) = parse_bool(val) { self.ZmRail = v; }
+            "ZmRlX"  => if let Ok(v) = val.parse() { self.ZmRlX = v; }
+            "ZmRlY"  => if let Ok(v) = val.parse() { self.ZmRlY = v; }
+            "DmRail" => if let Some(v) = parse_bool(val) { self.DmRail = v; }
+            "CnvRlO" => self.CnvRlO = val.to_string(),
+            "DrwRlO" => self.DrwRlO = val.to_string(),
+            "ModRlO" => self.ModRlO = val.to_string(),
             _ => {}     // unknown — forward-compatible
         }
     }

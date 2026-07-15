@@ -1,3 +1,5 @@
+> ⚠️ **Superseded for UI design by `mentor MD/COMMAND_BAR_MENTOR.md`.** Historical / functional reference only — do NOT use this file for UI-design rules. See `mentor MD/_INDEX.md`.
+
 # RUST_CAD — How the Command Line Works (current implementation)
 
 > Handoff doc for another coding agent. This describes the command line **as it

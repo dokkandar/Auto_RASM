@@ -1,3 +1,5 @@
+> ⚠️ **Superseded for UI design by `mentor MD/MENU_DROPDOWN_MENTOR.md` + `mentor MD/METHOD_ACCESS_MENTOR.md`.** Historical / functional reference only — do NOT use this file for UI-design rules; the command-wiring content below remains valid functional reference. See `mentor MD/_INDEX.md`.
+
 # RUST_CAD — Top Menu Bar (wiring to command line, kernel & libraries)
 
 > Instruction doc for another coding agent. Documents the top **menu bar**

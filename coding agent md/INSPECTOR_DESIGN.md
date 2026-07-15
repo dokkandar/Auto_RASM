@@ -1,3 +1,5 @@
+> ⚠️ **Superseded for UI design by `mentor MD/INSPECTOR_DESIGN_MENTOR.md`.** Historical / functional reference only — do NOT use this file for UI-design rules. See `mentor MD/_INDEX.md`.
+
 # INSPECTOR — Design Rule (single source for the panel)
 
 > ⚠️ **Superseded by INSPECTOR_DESIGN_MENTOR.md** (`mentor MD/INSPECTOR_DESIGN_MENTOR.md`).
