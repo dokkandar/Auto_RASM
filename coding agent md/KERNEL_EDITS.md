@@ -14,6 +14,44 @@
 
 ---
 
+## Entry 027 — WP6.1 / §5: move the current-specs stamp OUT of `Document::push`
+
+- **Date:** 2026-07-15
+- **Area:** `cad_kernel/src/document.rs::push` (kernel) + `cad_app/src/app.rs`
+  (`stamp_fresh_style`, `add_dobject`, the hatch commit) + the 3 kernel push tests.
+- **Why (DOKKANDAR_MERGE_SPEC §4, owner Fix A):** `push` stamped `current_color/
+  linetype/lineweight` + inherited the active layer, inferring "brand-new draw"
+  from the STYLE SIGNATURE (fully-default = fresh). A default-styled **COPY** has
+  the identical signature, so copy/paste/array/mirror silently re-coloured the
+  copy the moment the user set a current colour with nothing selected. `push`
+  can't see caller intent — wrong layer to decide fresh-vs-derived. Must land
+  before Change #1 (`duplicate_dobjects`), whose output flows through `push`.
+- **Change:** `Document::push` is now a **pure append** (stamp + inherit removed).
+  New app-layer `CadApp::stamp_fresh_style(&mut Style)` applies current-specs +
+  active-layer to a still-fully-default style, called ONLY from the **fresh
+  interactive-draw** commits.
+- **Call-site audit (required, done):** all `Document::push` / `add_dobject`
+  callers classified —
+  - **FRESH (stamp):** `add_dobject` (every interactive line/circle/arc/…/text/
+    point draw) + the **hatch fill** commit (`apply_hatch`, app.rs ~7140).
+  - **DERIVED / loaded (no stamp — the fix):** the 6 copy paths (`apply_copy/
+    rotate/scale/mirror`, `commit_paste`, `generate_array`), `apply_offset*`,
+    `apply_explode`, `apply_trim_pick`, `apply_fillet_*`, `apply_join`,
+    `apply_block_create`, block-task-recorder temps, `poll_hatch_worker`'s
+    synthetic invisible boundary (explicit layer + `visible=false`), pedit,
+    hatch-trace, DXF load, param-editor, the `default()` demo seed. AutoCAD-correct.
+  - Ambiguous → no stamp (none needed after classification).
+- **Tests:** `push_inherits_active_layer` → renamed `push_is_pure_append_no_layer_
+  inherit` (asserts push does NOT inherit); `invisible_layer_hides_dobject` +
+  `locked_layer_blocks_selection_but_renders` now set the layer explicitly.
+- **Risk:** medium — kernel contract change touching every push. Mitigated by the
+  full audit + `stamp_fresh_style` only stamping a still-default style. `cargo
+  build` green; `cargo test -p cad_kernel` 187 passed.
+- **Status:** implemented, builds + kernel tests green. Precedes the dokkandar
+  merge (WP6.2–6.4).
+
+---
+
 ## Entry 026 — TEXT: dockable editor panel replaces the "Enter text" popup
 
 - **Date:** 2026-07-14

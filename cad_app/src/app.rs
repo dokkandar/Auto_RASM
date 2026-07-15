@@ -7137,10 +7137,14 @@ impl CadApp {
             self.hatch_dbg(format!(
                 "  pushing Hatch dobject: pattern={}, scale={:.3}, angle={:.2}, {} boundary handle(s)",
                 pattern_label, pat_scale, pat_angle, loop_count));
-            self.doc.push(cad_kernel::Hatch {
+            // §5/WP6.1: a fresh HATCH is an interactive draw → stamp current
+            // specs + active layer here (moved out of the now-dumb Document::push).
+            let mut hd: DObject = cad_kernel::Hatch {
                 boundary_handles: handles,
                 pattern,
-            }.into());
+            }.into();
+            self.stamp_fresh_style(&mut hd.style);
+            self.doc.push(hd);
             self.gpu_dirty = true;
             self.index_dirty = true;
             self.hatch_last_idx = Some(self.doc.dobjects.len() - 1);
@@ -19839,10 +19843,39 @@ impl CadApp {
     }
 
     #[track_caller]
+    /// §5 / WP6.1 (DOKKANDAR_MERGE_SPEC §4): apply the current Specs-rail defaults
+    /// (color / linetype / lineweight) + the active layer to a BRAND-NEW dobject's
+    /// style. This moved OUT of `Document::push` (which mis-stamped default-styled
+    /// COPIES) into the app layer, where "fresh interactive draw" intent is known.
+    /// Called ONLY from the fresh-draw commits: `add_dobject` + the hatch commit.
+    /// Copies / paste / array / mirror / load push straight through the now-dumb
+    /// `Document::push` and are never stamped. Only a still-fully-default style is
+    /// stamped (never clobbers an explicitly-styled object).
+    fn stamp_fresh_style(&self, style: &mut cad_kernel::Style) {
+        let fresh_default = style.layer == cad_kernel::LayerTable::LAYER_ZERO
+            && style.color == cad_kernel::Color::ByLayer
+            && style.linetype == cad_kernel::LinetypeTable::CONTINUOUS
+            && style.linetype_scale == 1.0
+            && style.lineweight == cad_kernel::Lineweight::ByLayer
+            && style.visible;
+        if fresh_default {
+            style.color      = self.doc.current_color;
+            style.linetype   = self.doc.current_linetype;
+            style.lineweight = self.doc.current_lineweight;
+        }
+        if style.layer == cad_kernel::LayerTable::LAYER_ZERO
+            && self.doc.layers.active != cad_kernel::LayerTable::LAYER_ZERO
+        {
+            style.layer = self.doc.layers.active;
+        }
+    }
+
     fn add_dobject(&mut self, geom: Geom, origin: &str) {
         let d = describe(&geom);
         let kind = dobject_kind_name(&geom).to_string();
-        let i = self.doc.push(DObject::new(geom));
+        let mut dobj = DObject::new(geom);
+        self.stamp_fresh_style(&mut dobj.style);   // §5/WP6.1 fresh-draw stamp
+        let i = self.doc.push(dobj);
         let handle = self.doc.dobjects[i].handle;
         crate::dbg_event!(self, crate::dbg_recorder::DbgEvent::DocPush {
             index:     i,
