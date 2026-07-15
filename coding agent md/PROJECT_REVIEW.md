@@ -1,5 +1,25 @@
 # PROJECT REVIEW — RUST-AutoRASM (for an incoming AI agent)
 
+> **2026-07-15 (evening) — post-merge stabilization batch PUSHED to origin.**
+> After the dokkandar merge (below), a run of Farzad-bug / kernel-hardening
+> batches shipped (all on `windows-ui-session-2026-06-20`, pushed):
+> - **DXF data-loss fixes** — reader **TEXT** arm (`8a66c15`, text + dimensions-as-
+>   labels no longer dropped on import) and **SPLINE** writer+reader round-trip
+>   (`93edc2b`, rational + non-rational). *Still open (tomorrow+): DXF BlockRef
+>   INSERT/BLOCKS, full DIMENSION entity, property gaps 420/370/48.*
+> - **Command-hijack** (`7b041fe`) — `supersede_active_command` now cancels a
+>   parked BLOCK/INSERT + menu actions supersede first; WP0.1 anti-drift test.
+> - **Kernel panics** (`d93de48`) — stale-grid snap OOB filter (P2) + near-zero-
+>   sweep `split_at` clamp guards (G3).
+> - **GPU fail-soft** (`fe9f6d9`, GP4/WP1.7) — fallible GL init + poison-tolerant
+>   PaintCallback locks + main-thread auto-revert to CPU with a notice; GLES
+>   shader variants deferred.
+> - **Test hygiene** (`66e5bee`) — stale `layer_round_trip` fixture fixed post-
+>   WP6.1 (`cargo test --workspace` green).
+> - Logged in `KERNEL_EDITS.md #031–#033`. `cargo build --release` 0 errors;
+>   workspace tests green. **NOT started (tomorrow): drawing-undo / B11** — its
+>   prompt is `kernel mentor MD/WP_DRAW_UNDO_PROMPT.md`.
+
 > **2026-07-15 — DOKKANDAR MERGE (Phase 6) landed locally (not pushed).** Merged
 > `dokkandar/main` (`git merge`, **0 conflicts**, gate `duplicate_dobjects(&` == 6,
 > all our rails/command-bar/hatch/dock/text work intact) + kernel §5 fix. Commits:
