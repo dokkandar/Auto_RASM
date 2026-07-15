@@ -444,6 +444,40 @@ fn build_entity(kind: &str, fields: &[(i32, String)], doc: &Document) -> Option<
                 style:    cad_kernel::TextStyleTable::STANDARD,
             })
         }
+        "SPLINE" => {
+            // Round-trip mirror of the writer. Walk fields in order (like
+            // LWPOLYLINE): 71 = degree, 10/20 = control points (paired, in order),
+            // 41 = weights (in control-point order). Code 40 (knots) is IGNORED —
+            // the Spline constructor rebuilds a clamped-uniform knot vector, so a
+            // foreign non-uniform spline re-fits to clamped-uniform (v1 interop
+            // debt). Defensive: the constructors PANIC on degenerate input.
+            let Some(degree) = get_i(71) else { return None; };   // degree missing
+            let degree = degree as usize;
+            let mut ctrl: Vec<Vec2> = Vec::new();
+            let mut weights: Vec<f64> = Vec::new();
+            let mut cur: Option<Vec2> = None;
+            for (c, v) in fields {
+                match *c {
+                    10 => {
+                        if let Some(p) = cur.take() { ctrl.push(p); }
+                        cur = Some(Vec2 { x: v.parse().unwrap_or(0.0), y: 0.0 });
+                    }
+                    20 => { if let Some(p) = cur.as_mut() { p.y = v.parse().unwrap_or(0.0); } }
+                    41 => weights.push(v.parse().unwrap_or(1.0)),
+                    _  => {}   // 40 (knots) and everything else ignored
+                }
+            }
+            if let Some(p) = cur.take() { ctrl.push(p); }
+            // Guard the panicking constructors: need ctrl.len() > degree (and
+            // non-empty). A negative/huge degree fails this too.
+            if ctrl.is_empty() || ctrl.len() <= degree { return None; }
+            let spline = if weights.len() == ctrl.len() {
+                cad_kernel::Spline::new(degree, ctrl, weights)          // rational
+            } else {
+                cad_kernel::Spline::new_bspline(degree, ctrl)           // non-rational
+            };
+            Geom::Spline(spline)
+        }
         "LWPOLYLINE" => {
             let count = get_i(90).unwrap_or(0) as usize;
             let flags = get_i(70).unwrap_or(0);
@@ -728,10 +762,47 @@ fn write_entity(s: &mut String, d: &DObject, doc: &Document) {
         // export hatches yet — skip silently so a round-trip with a
         // hatch in the doc just drops the hatch but otherwise succeeds.
         Geom::Hatch(_) => {}
-        // DXF SPLINE entity needs: flags / degree / knots / weights /
-        // control points / fit points / fit tolerance. v1 doesn't
-        // export it yet — skip silently. Round-trip in RSM works.
-        Geom::Spline(_) => {}
+        // DXF SPLINE. Emit degree + control points + weights + a valid
+        // clamped-uniform knot vector. The reader IGNORES the 40 knots and
+        // rebuilds them (clamped-uniform), so foreign NON-uniform splines re-fit
+        // to clamped-uniform on import — documented v1 interop debt. 70 flags:
+        // 8 = planar, | 4 = rational (any weight ≠ 1).
+        Geom::Spline(sp) => {
+            common(s, "SPLINE");
+            let n = sp.control_points.len();
+            let deg = sp.degree;
+            let rational = sp.weights.len() == n
+                && sp.weights.iter().any(|w| (w - 1.0).abs() > 1e-12);
+            pair_i(s, 70, 8 | if rational { 4 } else { 0 });
+            pair_i(s, 71, deg as i32);
+            let knot_count = n + deg + 1;
+            pair_i(s, 72, knot_count as i32);   // number of knots
+            pair_i(s, 73, n as i32);            // number of control points
+            pair_i(s, 74, 0);                   // number of fit points
+            // Clamped-uniform knot vector normalized to [0,1]: deg+1 leading 0s,
+            // deg+1 trailing 1s, interior evenly spaced.
+            let interior = knot_count.saturating_sub(2 * (deg + 1)); // = n - deg - 1
+            for k in 0..knot_count {
+                let v = if k < deg + 1 {
+                    0.0
+                } else if k >= knot_count - (deg + 1) {
+                    1.0
+                } else {
+                    (k - deg) as f64 / (interior as f64 + 1.0)
+                };
+                pair_f(s, 40, v);
+            }
+            // Weights (rational only) — one 41 per control point, in order.
+            if rational {
+                for w in &sp.weights { pair_f(s, 41, *w); }
+            }
+            // Control points, in order.
+            for p in &sp.control_points {
+                pair_f(s, 10, p.x);
+                pair_f(s, 20, p.y);
+                pair_f(s, 30, 0.0);
+            }
+        }
         // Wall — DXF has no native wall entity. Export the two side
         // lines as LINE entities so the geometry round-trips
         // visually. The "smart" centerline+thickness link is lost on
@@ -996,6 +1067,53 @@ mod tests {
             assert!((t.angle - 30.0_f64.to_radians()).abs() < 1e-6);
             assert_eq!(t.h_align, cad_kernel::TextHAlign::Right);
         } else { panic!("expected Text, got a different geom"); }
+    }
+
+    #[test]
+    fn spline_rational_round_trip() {
+        // WP1.8 / B3: degree-3 rational spline, 5 ctrl pts, one weight ≠ 1.
+        let ctrl = vec![
+            Vec2::new(0.0, 0.0), Vec2::new(1.0, 2.0), Vec2::new(3.0, 3.0),
+            Vec2::new(5.0, 1.0), Vec2::new(6.0, -1.0),
+        ];
+        let weights = vec![1.0, 1.0, 2.5, 1.0, 1.0];
+        let mut doc = Document::default();
+        doc.push(DObject::new(Geom::Spline(
+            cad_kernel::Spline::new(3, ctrl.clone(), weights.clone()))));
+        let back = round_trip(&doc);
+        assert_eq!(back.dobjects.len(), 1, "spline was dropped on import");
+        if let Geom::Spline(s) = &back.dobjects[0].geom {
+            assert_eq!(s.degree, 3);
+            assert_eq!(s.control_points.len(), ctrl.len());
+            for (a, b) in s.control_points.iter().zip(&ctrl) {
+                assert!((a.x - b.x).abs() < 1e-9 && (a.y - b.y).abs() < 1e-9);
+            }
+            assert_eq!(s.weights.len(), weights.len());
+            for (a, b) in s.weights.iter().zip(&weights) {
+                assert!((a - b).abs() < 1e-9, "weight {} != {}", a, b);
+            }
+        } else { panic!("expected Spline"); }
+    }
+
+    #[test]
+    fn spline_bspline_round_trip() {
+        // Non-rational path: all weights 1.0 → writer omits 41 → reader rebuilds
+        // via new_bspline. degree 3, 5 ctrl pts.
+        let ctrl = vec![
+            Vec2::new(0.0, 0.0), Vec2::new(2.0, 4.0), Vec2::new(4.0, 0.0),
+            Vec2::new(6.0, 4.0), Vec2::new(8.0, 0.0),
+        ];
+        let mut doc = Document::default();
+        doc.push(DObject::new(Geom::Spline(
+            cad_kernel::Spline::new_bspline(3, ctrl.clone()))));
+        let back = round_trip(&doc);
+        assert_eq!(back.dobjects.len(), 1, "b-spline was dropped on import");
+        if let Geom::Spline(s) = &back.dobjects[0].geom {
+            assert_eq!(s.degree, 3);
+            assert_eq!(s.control_points.len(), ctrl.len());
+            assert!(s.weights.iter().all(|w| (w - 1.0).abs() < 1e-9),
+                "non-rational weights must all be 1.0");
+        } else { panic!("expected Spline"); }
     }
 
     #[test]
