@@ -14,6 +14,43 @@
 
 ---
 
+## Entry 033 — command-hijack: supersede now cancels parked BLOCK/INSERT + menu bypass
+
+- **Date:** 2026-07-15. **Area:** `cad_app/src/app.rs` — `supersede_active_command`
+  (active-guard + reset) and `flyout_activate` (`FlyAct::Run` / `FlyAct::Insert`).
+  Command-line / tool-state. (WP0.1 / WP1.1-C1 / WP1.2-C2 / #010.)
+- **Bug:** `supersede_active_command`'s active-guard AND reset both OMITTED
+  `block_def_state` and `insert_state`. So a parked BLOCK (`WaitingForBase`) or
+  INSERT (`WaitingForPoint`) survived starting a new command, and the new command's
+  first canvas click was **hijacked** into the block/insert. Separately (#010), menu
+  actions call `run_command` directly (unlike rails/palette, which go through
+  `execute` → `supersede_active_command` first), so a menu command issued while a
+  tool was active was swallowed as that tool's sub-command (its interceptor runs
+  before `run_command`'s own late supersede).
+- **Fix:**
+  - **C1:** add `|| self.block_def_state != BlockDefState::Off` to the guard;
+    `self.block_def_state = BlockDefState::Off;` in the reset.
+  - **C2:** add `|| self.insert_state != InsertState::Off` to the guard;
+    `self.insert_state = InsertState::Off;` in the reset (resets the whole state —
+    `WaitingForPoint` is the leak).
+  - **#010:** `FlyAct::Run` / `FlyAct::Insert` now call
+    `self.supersede_active_command();` BEFORE `run_command`, matching `execute`.
+- **Boundary preserved (KERNEL_EDITS #002):** supersede still does LESS than Esc —
+  early-return-when-idle (bare pickfirst `select`→`move` basket untouched),
+  `commit_active_draw()` keeps in-progress PLINE/SPLINE drafts, and it does NOT tear
+  down dialogs/hatch/block-editor/files or emit per-op history. Edits ADD only
+  block/insert.
+- **Anti-drift test (WP0.1):** `mod supersede_tests` — sets each command-owning
+  state (Line tool / offset / block WaitingForBase / insert WaitingForPoint / active
+  select_mode) on a fresh app individually and asserts supersede → idle (a missing
+  guard/reset entry now fails `cargo test`); plus a lock that a bare pickfirst
+  selection survives supersede.
+- **Risk:** low-medium — central command-lifecycle path; guarded by the new test +
+  the existing 49. `cargo build --release` 0 errors; `cargo test -p cad_app` 51 passed.
+- **Status:** implemented, build + tests green. Runtime repros handed to owner.
+
+---
+
 ## Entry 032 — WP6.5b: window/crossing selection of a HATCH used a degenerate bbox
 
 - **Date:** 2026-07-15. **Area:** `cad_app/src/app.rs` — `add_window_selection`

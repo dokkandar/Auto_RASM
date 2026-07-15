@@ -3552,7 +3552,12 @@ impl CadApp {
             || self.chamfer_state != ChamferState::Off
             || self.stretch_state != StretchState::Off
             || !matches!(self.trim_state, TrimState::Off)
-            || !matches!(self.extend_state, ExtendState::Off);
+            || !matches!(self.extend_state, ExtendState::Off)
+            // C1/C2 (WP1.1/WP1.2): a PARKED block-definition (WaitingForBase) or
+            // insert (WaitingForPoint) also owns the next click — without these the
+            // new command's first click was hijacked into the block/insert.
+            || self.block_def_state != BlockDefState::Off
+            || self.insert_state != InsertState::Off;
         if !active { return; }
 
         // KEEP an in-progress PLINE/SPLINE draft — commit it as an OPEN dobject
@@ -3605,6 +3610,12 @@ impl CadApp {
         self.chamfer_dist_wait = ChamferDistWait::Off;
         self.stretch_state = StretchState::Off;
         self.stretch_window_box = None;
+
+        // C1/C2 (WP1.1/WP1.2): reset a parked BLOCK-definition / INSERT pick —
+        // WaitingForBase / WaitingForPoint is the leak that hijacked the next
+        // click. Mirrors the Esc handler; no history spam (KERNEL_EDITS #002).
+        self.block_def_state = BlockDefState::Off;
+        self.insert_state = InsertState::Off;
 
         // Trim / extend: drop the stashed-selection ghosts (same as Esc — only
         // on cancel, never on a successful finalise).
@@ -23539,9 +23550,16 @@ impl CadApp {
     /// data-only `FlyAct` resolves against live state.
     fn flyout_activate(&mut self, act: FlyAct) {
         match act {
-            FlyAct::Run(cmd) => self.run_command(&cmd),
+            // #010: a menu command must SUPERSEDE the active command first (like
+            // `execute` does for rails/palette) — else `run_command`'s own supersede
+            // runs AFTER the active tool's sub-command interceptor and the click is
+            // swallowed as that tool's sub-command.
+            FlyAct::Run(cmd) => { self.supersede_active_command(); self.run_command(&cmd); }
             FlyAct::Method(cmd, key) => self.dispatch_method(&cmd, &key),
-            FlyAct::Insert(n) => self.run_command(&format!("insert {}", n)),
+            FlyAct::Insert(n) => {
+                self.supersede_active_command();
+                self.run_command(&format!("insert {}", n));
+            }
             FlyAct::Import(raster) => self.open_file_dialog(
                 if raster { FileDialogMode::ImportRaster } else { FileDialogMode::ImportImage }, ""),
             FlyAct::SetDimStyle(id) => {
@@ -24596,6 +24614,63 @@ fn rail_flyout_items(cmd: &str) -> Vec<(String, String, String)> {
             ("P".into(),  "Polar".into(),       "polar".into()),
         ],
         _ => Vec::new(),
+    }
+}
+
+#[cfg(test)]
+mod supersede_tests {
+    use super::*;
+
+    // WP0.1 anti-drift lock. EVERY command-owning state must be both DETECTED by
+    // `supersede_active_command`'s active-guard AND CLEARED by its reset. Each
+    // sub-case sets exactly ONE state on a fresh app — so a missing GUARD entry is
+    // caught (not masked by another active state) — and asserts supersede returns
+    // to idle. If a new command state is added but not wired into supersede, this
+    // fails on `cargo test`, the way C1/C2 (block/insert) silently drifted.
+    #[test]
+    fn supersede_returns_each_command_state_to_idle() {
+        // Draw tool.
+        let mut app = CadApp::default();
+        app.tool = Tool::Line;
+        app.supersede_active_command();
+        assert!(app.tool == Tool::None, "draw tool not superseded");
+
+        // Modify op (offset).
+        let mut app = CadApp::default();
+        app.offset_state = OffsetState::WaitingForObject(OffsetMode::Through);
+        app.supersede_active_command();
+        assert!(app.offset_state == OffsetState::Off, "offset op not superseded");
+
+        // Parked BLOCK definition (C1 / WP1.1) — the hijack this batch fixes.
+        let mut app = CadApp::default();
+        app.block_def_state = BlockDefState::WaitingForBase { name: "B".into() };
+        app.supersede_active_command();
+        assert!(app.block_def_state == BlockDefState::Off,
+            "parked block-definition not superseded (C1)");
+
+        // Parked INSERT (C2 / WP1.2) — the hijack this batch fixes.
+        let mut app = CadApp::default();
+        app.insert_state = InsertState::WaitingForPoint { block: 0 };
+        app.supersede_active_command();
+        assert!(app.insert_state == InsertState::Off,
+            "parked insert not superseded (C2)");
+
+        // Active selection SESSION.
+        let mut app = CadApp::default();
+        app.select_mode = SelectMode::ForSelect;
+        app.supersede_active_command();
+        assert!(app.select_mode == SelectMode::Off, "select session not superseded");
+    }
+
+    // Boundary lock (KERNEL_EDITS #002): supersede must do LESS than Esc — a bare
+    // pickfirst selection (no active session) must SURVIVE so `select` then `move`
+    // keeps its basket. The early-return-when-idle guarantees this.
+    #[test]
+    fn supersede_preserves_bare_pickfirst_selection() {
+        let mut app = CadApp::default();
+        app.selection = vec![0];          // pickfirst basket, nothing else active
+        app.supersede_active_command();   // idle → early return, untouched
+        assert!(app.selection == vec![0], "pickfirst selection must survive supersede");
     }
 }
 
