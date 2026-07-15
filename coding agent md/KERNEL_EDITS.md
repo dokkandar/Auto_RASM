@@ -14,6 +14,70 @@
 
 ---
 
+## Entry 030 — WP6.4: extension tracking (EXT/OTRACK) + draw-commit fix [merge]
+
+- **Date:** 2026-07-15. **Source:** dokkandar `eb8259c` + `dd9e74e`, brought via
+  the merge (below); verified/reconciled against our divergent tree.
+- **What:** `TrackAnchor{origin,dir}` + `track_anchor` field + acquire (`from_line_
+  end`, END-snap on a Line during a point-pick) + consume (`track_project`) +
+  green dashed guide render. Priority **osnap > extension-track > CARD > grid >
+  raw**.
+- **Our-tree reconciliation (verified post-merge):**
+  - The `from_line_end` **1e-6 phantom guard** (geom.rs-adjacent, app.rs:733)
+    survived — END hits from phantom sources (in-progress pline/block) carry an
+    index from the wrong slice; the guard rejects them.
+  - **BOTH** shadowed `click_world` bindings resolve through `track_project`: the
+    preview/edit path (app.rs:28601 `.or_else(track_project)`) AND the draw-branch
+    path (app.rs:29365 `track_project(world).unwrap_or_else(apply_constraints)`).
+    The §4.4 fix (dd9e74e) makes the COMMITTED draw point use the tracked ray, not
+    the raw pointer — confirmed present on the second binding in our merged tree.
+- **Risk:** low — additive snap step; no per-kind radius change. Release build green.
+- **Status:** merged + verified. Runtime check (draw A→B, new LINE, hover B, move
+  out → lands on the ray) handed to owner (§6 checklist).
+
+---
+
+## Entry 029 — WP6.3: array memory-budget guard + APX auto-switch [merge]
+
+- **Date:** 2026-07-15. **Source:** dokkandar `eb8259c` (merge). **Area:**
+  `generate_array` (app.rs ~20996) + `const ARRAY_MEM_BUDGET_BYTES` (~34154, 1.5 GB).
+- **What:** before the array fill loop, compute `ceiling = ARRAY_MEM_BUDGET_BYTES /
+  size_of::<DObject>()`; if the requested count exceeds it, **refuse gracefully**
+  ("! array DROPPED — …× … ≈ N MB exceeds the … MB budget") through the history
+  channel, doc untouched — instead of an OOM force-close. Ceiling tracks the struct
+  size at call time.
+- **Risk:** low — pure pre-check; independent of the future polar-array work.
+- **Status:** merged + verified present. Runtime check (absurd grid → refusal, no
+  crash) handed to owner.
+
+---
+
+## Entry 028 — WP6.2: `duplicate_dobjects` hatch remap (6 paths) + mirror winding [merge]
+
+- **Date:** 2026-07-15. **Source:** dokkandar `eb8259c` (`duplicate_dobjects` + the
+  6 copy-path calls) via the merge; **mirror fixes WP1.6/WP2.3 authored here**.
+- **What (merged):** free fn `duplicate_dobjects(&…)` does the two-pass old→new
+  **hatch boundary-handle remap** so a copied hatch points at the copied boundary,
+  not the original. Wired into all **six** copy paths — gate
+  `grep -c "duplicate_dobjects(&"` == **6** (apply_copy / apply_rotate_or_copy /
+  apply_scale_or_copy / apply_mirror keep-branch / commit_paste / generate_array).
+  Its output pushes through the now-dumb `Document::push` (Entry 027) so copies are
+  never re-stamped. Block-editor `btr` explode deliberately untouched.
+- **Mirror-winding fixes folded into the mirror path (`cad_kernel/geom.rs::mirrored`):**
+  - **WP1.6 [M-P1]:** Polyline arm now negates each per-vertex bulge (`-v.bulge`) —
+    reflection reverses arc winding (matches the Wall arm). Was: bulge copied
+    unchanged → mirrored arcs curved the wrong way.
+  - **WP2.3 [M-P4]:** EllipseArc arm negates `start_param` + `sweep_param` — the
+    reconstructed minor axis (`major'.perp()·ratio`) flips sign under reflection, so
+    param θ→−θ; negating preserves the reflected endpoints and sweeps the mirror-
+    image side. Was: params unchanged → arc on the wrong quadrant.
+- **Risk:** medium — copy behaviour + kernel geometry. `cargo test -p cad_kernel`
+  187 passed; release build green.
+- **Status:** merged + fixes applied. Runtime hatch-copy-on-6-paths + mirror-bulge
+  checks handed to owner (§6 checklist).
+
+---
+
 ## Entry 027 — WP6.1 / §5: move the current-specs stamp OUT of `Document::push`
 
 - **Date:** 2026-07-15

@@ -1,5 +1,20 @@
 # PROJECT REVIEW — RUST-AutoRASM (for an incoming AI agent)
 
+> **2026-07-15 — DOKKANDAR MERGE (Phase 6) landed locally (not pushed).** Merged
+> `dokkandar/main` (`git merge`, **0 conflicts**, gate `duplicate_dobjects(&` == 6,
+> all our rails/command-bar/hatch/dock/text work intact) + kernel §5 fix. Commits:
+> `126a4af` WP6.1 (Document::push → pure append; stamp fresh draws at app layer via
+> `stamp_fresh_style`), `452131d` the merge, then WP6.2 mirror fixes. WP6.2
+> `duplicate_dobjects` hatch remap (6 paths) + WP1.6 polyline-bulge / WP2.3
+> ellipse-arc-handedness mirror fixes; WP6.3 array memory guard; WP6.4 extension
+> tracking + §4.4 tracked-commit fix (both `click_world` bindings). See
+> `KERNEL_EDITS.md #027–#030` + `kernel mentor MD/DOKKANDAR_MERGE_SPEC.md`.
+> `cargo build --release` 0 errors; `cargo test -p cad_kernel` 187 passed. The §6
+> **runtime** checklist (hatch-copy 6 paths, §5 red-copy, mirror-bulge, ext-track
+> lands on ray, array-guard) is handed to the owner. **Not pushed** (owner pushes).
+> Also parked locally (pre-merge WIP): dock-stacking Phase 1 + Text-dialog issues
+> (see `TEXT_DIALOG_ISSUES_FOR_MENTOR.md`).
+
 Read this first. It is a status + orientation brief so another agent can pick up
 the project without re-discovering everything. It states **what the project is,
 how it's built, what's done, what's in flight, what's parked, and the rules that
