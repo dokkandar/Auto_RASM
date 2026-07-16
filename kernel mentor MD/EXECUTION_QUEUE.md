@@ -55,10 +55,16 @@ Resolved ones move to a struck line with the outcome.
 |---|---|---|---|
 | ✅ **B2** | Command-hijack | WP0.1 + C1 + C2 + menu-bypass #010 | done `7b041fe` |
 | ✅ **B3** | DXF SPLINE round-trip | WP1.8-2 (farzad §1 spline) | done `93edc2b` |
-| ⏸ **B4** | DXF BlockRef INSERT-preserve | WP1.8-4 (farzad §1 blockref explode) | **in progress — owner deferred runtime verify; resume after** |
+| ✅ **B4** | DXF BlockRef INSERT-preserve | WP1.8-4 — BLOCKS section + BlockRef→INSERT (inverse mentor-verified); owner-confirmed AutoRASM⇄AutoRASM block identity | `ec5a260` |
+| — | **DXF interop findings** (owner AutoCAD testing) | 3 issues root-caused + mentor-ruled | `DXF_INTEROP_RULING_MENTOR.md` |
+| ✅ **D1** | AutoCAD-openable DXF | interop #1 — **owner-confirmed: files OPEN in AutoCAD** (3 passes: tables/handles/`100`/`330` → OBJECTS+`390` plot-style → synthesize layer "0"). Finding: app default layer is "LAYER B" not "0". | local `ff956da`→`b83f124`→`a145bea` — **unpushed** |
+| ⏳ D3(dim) | Real `DIMENSION`+`DIMSTYLE` | interop #2b — current arm is TEXT-only (all geom lost, report's "LINE+TEXT" corrected) | approved; deferred |
+| ⏳ A1 | Block-define + hidden dobjects | interop #2A (cad_app) — RESHAPED: first find WHY the hatch was hidden | product ruling pending |
+| ⏳ A2 | Nested-insert repro | interop #3 (cad_app) — INCONCLUSIVE; repro before any WP | on hold |
 | ✅ **B14** | Kill the two panics | P2 (snap OOB) + G3 (arc-split clamp) | done `d93de48` |
 | ✅ **B23→GP4** | GPU crash fallback | GP4 (fallible init + CPU auto-revert; GLES shader variant deferred) | done `fe9f6d9` |
-| ⏳ B5 | DXF HATCH round-trip | WP1.8-3 (farzad §1 hatch) — large; resume after B4 verified | to write |
+| ✅ **D2(hatch)** | Write DXF `HATCH` (was B5) | interop #2B / farzad §1 — SOLID + polyline loops; **kernel resolver shared** (cad_app delegates → render/DXF unified, mentor-verified); write-only; owner-confirmed in AutoCAD | local `5839654` — **unpushed** |
+| ⏳ D2b | Consolidate hatch loop-helpers | `TODO(consolidate)` (app.rs:6268) — app still duplicates `tessellate_circle/ellipse_loop`, `closed_dobject_polygon`, `*_is_effectively_closed`, `append_arc_world_samples` (~37 sites) vs kernel; fold onto kernel versions. DRY cleanup, not a correctness risk (verbatim lifts). | tracked; low priority |
 | ⏳ B6 | DXF DIMENSION entity | WP1.8-5 (farzad §1 dim geometry) | to write |
 | ⏳ B7 | DXF props + RSM hardening | WP4.4 (farzad §1: truecolor 420 / lineweight 370 / ltscale 48; visible-vs-frozen; RSM checksum; xref bounds) | to write |
 | ⏳ B8 | RSM field persistence | WP2.9 (farzad §1: insulation / block params / cut_edges) | to write |
@@ -74,7 +80,7 @@ Resolved ones move to a struck line with the outcome.
 | ⏳ B17 | Scale/mirror winding remainder | WP2.4 (P5 scale zero/negative guard) — P1/P4 already done | to write |
 | ⏳ B18 | Chamfer parity/degeneracy | WP2.5 (farzad §4: walls, d1=d2=0 bridge, collinear check, first-click validate) | to write |
 | ⏳ B19 | Trim/extend gaps | WP2.6 (farzad §3: EllipseArc/Circle/Ellipse extend, arc wrong-end, polyline interior, spline/hatch cutters, extend logging) | to write |
-| ⏳ B20 | Selection outline-only | WP2.8 (farzad §5 fill-interior select) | to write |
+| ⏸ B20 | Selection outline-only | WP2.8 (farzad §5) | **DEFERRED (owner, 2026-07-16) — NOT a quick fix.** `Geom::distance_to_point` (geom.rs:1124) is shared by SELECTION (app.rs:20631/20688 — wants outline-only), SNAP activation (snap.rs:284 — wants interior-inclusive so hover-inside-circle activates CEN snap), and TRIM/EXTEND pick (app.rs:30898). Making it outline-only regresses center-snap-from-interior + shifts trim-pick. Correct fix = a SELECTION-SPECIFIC `outline_distance_to_point` used only in `nearest_entity_under`, leaving the kernel fn interior-inclusive — a careful cross-subsystem change, not a one-liner. Revisit if worth it. |
 | ⏳ B21 | Polar array construction | P3 (OPEN_ISSUES polar-array stub) | to write |
 | ⏳ B22 | Async epoch + lifecycle | WP0.3 (A1/A2/A3 epoch guard) + WP4.2 (A4 join, A5 ordering, A6 shared-cancel, A7 reset, A8 recorder unbounded, A9 recorder desync) | to write |
 | ⏳ B23 | GPU crash fallback | WP1.7 (GP4 no-CPU-fallback panic) | to write |
@@ -91,25 +97,27 @@ Resolved ones move to a struck line with the outcome.
 
 ## Completeness matrix — every source item is accounted for
 
+*(status refreshed 2026-07-16 to match the runlist)*
+
 **farzad Bugs Report:**
-- §1 Save/Load: DXF text ✅B1 · DXF spline ⏳B3 · DXF hatch ⏳B4 · DXF dim geometry ⏳B6 · BlockRef explode ⏳B5 · RSM insulation/params/cut_edges ⏳B8 · RSM checksum ⏳B7 · DXF truecolor/lw/ltscale ⏳B7 · DXF visible/frozen conflate ⏳B7 · RSM xref bounds ⏳B7
-- §2 Undo/Redo: drawing undo ⏳B11 · layer-op undo ⏳B12 · parametric redo-clear ⏳B12 · offset internal-undo ⏳B12 · error-rollback cleanup (17) ⏳B13 · hatch snapshot interleave ⏳B13 · do_undo derived-state ⏳B13
-- §3 Trim/Extend: spline/hatch cutters ⏳B19 · ellipsearc/circle/ellipse extend ⏳B19 · arc wrong-end ⏳B19 · polyline interior ⏳B19 · extend logging ⏳B19
-- §4 Fillet/Chamfer: chamfer walls ⏳B18 · d1=d2=0 bridge ⏳B18 · chamfer collinear ⏳B18 · first-click validate ⏳B18 · status_msg missing ⏳B9
-- §5 Selection: fill-interior select ⏳B20
-- §6 Partially-implemented table: all rows map to the §1–§5 items above (no new work)
+- §1 Save/Load: DXF text ✅ · DXF spline ✅ · BlockRef ✅ · **AutoCAD-openable ✅D1** · DXF hatch ⏳D2 · DXF dim geometry ⏳D3 · RSM insulation/params/cut_edges ⏳B8 · RSM checksum ⏳B7 · DXF truecolor/lw/ltscale ⏳B7 · DXF visible/frozen conflate ⏳B7 · RSM xref bounds ⏳B7
+- §2 Undo/Redo: **ALL ✅** — drawing undo ✅B11 · layer-op undo ✅B12 · parametric redo-clear ✅B12 · offset internal-undo ✅B12(already-correct) · error-rollback cleanup ✅B13 · do_undo derived-state ✅B13 · hatch snapshot interleave ⏳B13b (LOW, split out)
+- §3 Trim/Extend: ⏳B19 (all)
+- §4 Fillet/Chamfer: ⏳B18 (all) · status_msg missing ⏳B9
+- §5 Selection: fill-interior select ⏸B20 (DEFERRED — distance_to_point coupling)
 - §7 Architecture: Rule 10 status_msg ⏳B9/B31 · Rule 4 clarify ⏳B31
 
-**farzad Performance Report:**
-- #1 no instance cache ⏳B24/B25 · #2 uncond repaint ⏳B24 · #3 CPU O(N) ⏳B26 · #4 snap cache ⏳B27 · #5 PER/TAN 20× 🔎B27 (already per-kind — verify&close) · #6 pick O(N) ⏳B26 · #7 color-in-loop ⏳B28 · #8 bbox recheck ⏳B26 · #9 pulse repaint ⏳B28 · #10 per-layer cache ⏳B25 · #11 view-indep entities ⏳B28
+**farzad Performance Report:** ALL ⏳ (perf cluster B24–B29 not started) — #1 ⏳B24/B25 · #2 ⏳B24 · #3 ⏳B26 · #4 ⏳B27 · #5 🔎B27 (already fixed) · #6 ⏳B26 · #7 ⏳B28 · #8 ⏳B26 · #9 ⏳B28 · #10 ⏳B25 · #11 ⏳B28
 
 **Kernel-mentor findings (KERNEL_REVIEW_FINDINGS):**
-- C1 ⏳B2 · C2 ⏳B2 · C3 ⏳B30
-- G1 ⏳B15 · G2 ⏳B15 · G3 ⏳B14 · G4 ⏳B15 · G5 ⏳B16 · G6 ⏳B16 · G7 ⏳B16 · G8 ⏳B15 · G9 ⏳B16
-- A1 ⏳B22 · A2 ⏳B22 · A3 ⏳B10/B22 · A4 ⏳B22 · A5 ⏳B22 · A6 ⏳B22 · A7 ⏳B22 · A8 ⏳B22 · A9 ⏳B22
-- GP1 ⏳B24 · GP2 ⏳B29 · GP3 ⏳B29 · GP4 ⏳B23 · GP5 ⏳B29 · GP6 ⏳B29 · GP7 ⏳B29 · GP8 ⏳B29 · GP9 ⏳B24
-- P1 ✅B0 · P2 ⏳B14 · P3 ⏳B21 · P4 ✅B0 · P5 ⏳B17 · P6 ⏳B10 · P7 ⏳B30 · P8 INFO (no action)
-- KERNEL_EDITS audit: menu-bypass ⏳B2 · transient hatch boundaries ⏳B30 · thin test coverage → addressed by per-batch tests
+- C1 ✅B2 · C2 ✅B2 · C3 ⏳B30
+- G1 ⏳B15 · G2 ⏳B15 · **G3 ✅B14** · G4 ⏳B15 · G5 ⏳B16 · G6 ⏳B16 · G7 ⏳B16 · G8 ⏳B15 · G9 ⏳B16
+- A1–A9 ⏳B22 (async epoch+lifecycle, not started)
+- **GP4 ✅** · GP1 ⏳B24 · GP9 ⏳B24 · GP2/3/5/6/7/8 ⏳B29
+- P1 ✅B0 · **P2 ✅B14** · P3 ⏳B21 · P4 ✅B0 · P5 ⏳B17 · P6 ⏳B10 · P7 ⏳B30 · P8 INFO
+- KERNEL_EDITS audit: menu-bypass ✅B2 · transient hatch boundaries ⏳B30
+
+**DONE tally:** farzad §2 (undo) fully closed; §1 save-side (text/spline/blockref/AutoCAD-open) done; all 3 crashes (P2/G3/GP4) + hijack (C1/C2) + mirror (P1/P4) done. **Remaining:** §1 fidelity (hatch/dim/props/RSM), §3/§4 modify gaps, kernel tolerances (G-series), async (A-series), the whole perf cluster, docs.
 
 **Nothing dropped.** Items marked INFO or 🔎 need no code change (documented why).
 As batches land, their row flips to ✅ with the commit.

@@ -1,5 +1,37 @@
 # PROJECT REVIEW — RUST-AutoRASM (for an incoming AI agent)
 
+> **2026-07-16 — DXF INTEROP MILESTONE (block INSERT + D1 + D2) PUSHED to
+> origin.** Farzad §1 interop, kernel-mentor-ruled (`kernel mentor MD/
+> DXF_INTEROP_RULING_MENTOR.md` + `WP_DXF_D1/D2` prompts). Six commits
+> `ec5a260 → 5839654` on `windows-ui-session-2026-06-20`; `cargo build
+> --release` 0 errors; suites green (cad_kernel 194, cad_io 36, cad_app 62).
+> - **Block INSERT** (`ec5a260`) — the writer exploded `BlockRef`s to world-space
+>   entities, losing block identity. Now writes a BLOCKS section + emits each
+>   instance as an `INSERT` (exact inverse of the reader's decode, incl. the
+>   mirror/π-rotation factoring). Owner-verified in AutoRASM.
+> - **D1 — AutoCAD-openable DXF** (`ff956da`/`b83f124`/`a145bea`, owner-verified
+>   in AutoCAD). Our minimal DXF was rejected by AutoCAD's DXFIN in three gates,
+>   fixed iteratively: (1) full AC1015 TABLES (VPORT/LTYPE/LAYER/STYLE/VIEW/UCS/
+>   APPID/DIMSTYLE/BLOCK_RECORD) + synthesized hex handles (`5`, `$HANDSEED`=max+1)
+>   + `100` subclass markers + `330` ownership; (2) an OBJECTS section (root dict
+>   → ACAD_PLOTSTYLENAME → a Normal `ACDBPLACEHOLDER`) + layer `390` plot-style
+>   pointer + `$PSTYLEMODE`; (3) synthesize the mandatory default layer **"0"**
+>   (this codebase's default layer is "LAYER B", not "0"). Handles are write-time
+>   only, never persisted; the reader ignores handles/100/new tables so it stays
+>   green. See [`project_autorasm_dxf_autocad` memory] for the full gate list.
+> - **D2 — SOLID hatch export** (`5839654`, owner-verified: fill appears in
+>   AutoCAD). Writer dropped every hatch (`Geom::Hatch(_) => {}`). Added a SHARED
+>   kernel resolver `cad_kernel::resolve_hatch_loops(hatch, doc)` (new
+>   `hatch_resolve.rs`, a verbatim lift of cad_app's private resolver);
+>   `App::resolve_hatch_loops` now DELEGATES to it so render + DXF resolve fill
+>   loops identically. The DXF arm emits a real `AcDbHatch` SOLID (boundary
+>   polyline paths). WRITE-ONLY / SOLID only — no HATCH reader, named/line
+>   patterns deferred. App's other loop helpers left with a `TODO(consolidate)`
+>   (flagged to the mentor) rather than migrating ~37 call sites.
+> - **Still open (own WPs):** D3 real DIMENSION+DIMSTYLE (today only the TEXT
+>   label exports); A1 hidden-hatch-not-selected-into-block (cad_app, needs a
+>   product ruling — D2 can't put a hatch into a block that never contained it).
+
 > **2026-07-16 — UNDO CLUSTER (B11 + B12 + B13) PUSHED to origin.** Three
 > Farzad-Bugs-§2 undo batches on `windows-ui-session-2026-06-20`, all in
 > `cad_app/src/app.rs`, all with `cad_app` tests (suite 62/62 green,
