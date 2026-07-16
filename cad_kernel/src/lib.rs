@@ -45,6 +45,7 @@ pub mod dim;
 pub mod wallstyle;
 pub mod block;
 pub mod blockdiff;
+pub mod hatch_resolve;
 
 // Convenience re-exports
 pub use math::{approx_eq, approx_zero, norm_angle, Vec2, EPS};
@@ -53,6 +54,7 @@ pub use text::{HAlign as TextHAlign, Text, TextStyle, TextStyleTable, VAlign as 
 pub use dim::{Dim, DimKind, DimStyle, DimStyleTable, LinearOrtho};
 pub use wallstyle::{WallStyle, WallStyleTable};
 pub use block::{Block, BlockParam, BlockRef, BlockTable, ParamVector, MAX_BLOCK_PARAMS};
+pub use hatch_resolve::resolve_hatch_loops;
 pub use blockdiff::{diff_blocks, BlockDiff, ParamCluster};
 pub use join::{bulge_arc, bulge_from_arc};
 pub mod patterns;

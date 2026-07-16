@@ -6261,33 +6261,19 @@ impl CadApp {
     /// user deleted a boundary) are silently skipped, so the hatch
     /// just shrinks rather than crashing.
     fn resolve_hatch_loops(&self, h: &cad_kernel::Hatch) -> Vec<Vec<Vec2>> {
-        let mut loops: Vec<Vec<Vec2>> = Vec::with_capacity(h.boundary_handles.len());
-        for handle in &h.boundary_handles {
-            let Some(d) = self.doc.find_by_handle(*handle) else { continue; };
-            // Any closed boundary dobject is fair game now —
-            // Polyline (closed), Circle, Ellipse. Open dobjects and
-            // arcs would need boundary-traversal (chain into a loop);
-            // queued for the pick-point slice.
-            let loop_verts: Option<Vec<Vec2>> = match &d.geom {
-                Geom::Polyline(p) if polyline_is_effectively_closed(p) => {
-                    Some(closed_dobject_polygon(&d.geom))
-                }
-                Geom::Circle(c) => {
-                    Some(tessellate_circle_loop(c.center, c.radius, 64))
-                }
-                Geom::Ellipse(e) => {
-                    Some(tessellate_ellipse_loop(e, 64))
-                }
-                Geom::Spline(s) if spline_is_effectively_closed(s) => {
-                    Some(closed_dobject_polygon(&d.geom))
-                }
-                _ => None,
-            };
-            if let Some(v) = loop_verts {
-                loops.push(v);
-            }
-        }
-        loops
+        // Delegates to the SHARED kernel resolver (cad_kernel::resolve_hatch_loops)
+        // so on-screen RENDER and DXF EXPORT compute hatch fill loops from the
+        // exact same code — the whole point of promoting it to the kernel.
+        //
+        // TODO(consolidate): the app still keeps its own copies of the loop
+        // helpers — closed_dobject_polygon / tessellate_circle_loop /
+        // tessellate_ellipse_loop / polyline_is_effectively_closed /
+        // spline_is_effectively_closed / append_arc_world_samples — because the
+        // island detector, pattern renderer and pick-point finder also use them
+        // (~37 call sites). Fold those onto the kernel versions in a follow-up
+        // (flagged to the kernel mentor). The kernel resolver is a verbatim lift
+        // of the loop above, so behavior is unchanged.
+        cad_kernel::resolve_hatch_loops(h, &self.doc)
     }
 
     /// Paint a hatch — solid fill of its resolved boundary loops with

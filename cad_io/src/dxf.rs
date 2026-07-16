@@ -1067,11 +1067,48 @@ fn write_entity(s: &mut String, d: &DObject, doc: &Document, h: &mut HandleGen, 
                 }
             }
         }
-        // DXF HATCH is a substantial entity with pattern, seed point,
-        // boundary edge data, and seed loop topology. MVP does NOT
-        // export hatches yet — skip silently so a round-trip with a
-        // hatch in the doc just drops the hatch but otherwise succeeds.
-        Geom::Hatch(_) => {}
+        // DXF HATCH — SOLID fill v1 (D2). The kernel resolves the hatch's
+        // boundary handles into world-space vertex loops (shared with the app
+        // renderer, so fill matches on screen and on export); each loop is
+        // written as a POLYLINE boundary path. Named/line patterns and a HATCH
+        // *reader* are deferred (write-only). An empty resolution → write
+        // nothing (as before), so a hatch whose boundaries were deleted just
+        // vanishes rather than emitting a degenerate entity.
+        Geom::Hatch(hatch) => {
+            let loops = cad_kernel::resolve_hatch_loops(hatch, doc);
+            // Drop a repeated closing vertex per loop; skip degenerate (<3) loops.
+            let loops: Vec<&[cad_kernel::Vec2]> = loops.iter().map(|l| {
+                let mut n = l.len();
+                if n >= 2 && (l[0] - l[n - 1]).len() < 1e-9 { n -= 1; }
+                &l[..n]
+            }).filter(|l| l.len() >= 3).collect();
+            if !loops.is_empty() {
+                common(s, h, "HATCH");
+                pair(s, 100, "AcDbHatch");
+                pair_f(s, 10, 0.0); pair_f(s, 20, 0.0); pair_f(s, 30, 0.0);  // elevation
+                pair_f(s, 210, 0.0); pair_f(s, 220, 0.0); pair_f(s, 230, 1.0); // normal +Z
+                pair(s, 2, "SOLID");        // hatch pattern name
+                pair_i(s, 70, 1);           // 1 = solid fill
+                pair_i(s, 71, 0);           // 0 = non-associative
+                pair_i(s, 91, loops.len() as i32);   // number of boundary paths
+                for (li, lp) in loops.iter().enumerate() {
+                    // path type flag: 2 = polyline; bit 0 (=1) marks external.
+                    let ext = if li == 0 { 1 } else { 0 };
+                    pair_i(s, 92, 2 | ext);
+                    pair_i(s, 72, 0);       // has_bulge = 0 (already tessellated)
+                    pair_i(s, 73, 1);       // is_closed = 1
+                    pair_i(s, 93, lp.len() as i32);  // number of vertices
+                    for v in lp.iter() {
+                        pair_f(s, 10, v.x);
+                        pair_f(s, 20, v.y);
+                    }
+                    pair_i(s, 97, 0);       // number of source boundary objects
+                }
+                pair_i(s, 75, 1);           // hatch style: 1 = outermost
+                pair_i(s, 76, 1);           // pattern type: 1 = predefined
+                pair_i(s, 98, 0);           // number of seed points
+            }
+        }
         // DXF SPLINE. Emit degree + control points + weights + a valid
         // clamped-uniform knot vector. The reader IGNORES the 40 knots and
         // rebuilds them (clamped-uniform), so foreign NON-uniform splines re-fit
@@ -1507,6 +1544,72 @@ mod tests {
             "the INSERT must survive as a BlockRef");
         assert!(back.dobjects.iter().any(|d| matches!(d.geom, Geom::Line(_))),
             "the model-space LINE must survive");
+    }
+
+    // D2: SOLID HATCH is written (write-only — the reader has no HATCH arm yet,
+    // by design, so these assert the emitted group codes, not a round-trip).
+    fn closed_rect_poly(x0: f64, y0: f64, x1: f64, y1: f64) -> Polyline {
+        Polyline {
+            vertices: vec![
+                PolyVertex { pos: Vec2::new(x0, y0), bulge: 0.0 },
+                PolyVertex { pos: Vec2::new(x1, y0), bulge: 0.0 },
+                PolyVertex { pos: Vec2::new(x1, y1), bulge: 0.0 },
+                PolyVertex { pos: Vec2::new(x0, y1), bulge: 0.0 },
+            ],
+            closed: true,
+            widths: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn hatch_solid_writes_boundary_path() {
+        let mut doc = Document::default();
+        let rect = DObject::new(Geom::Polyline(closed_rect_poly(0.0, 0.0, 4.0, 3.0)));
+        let handle = rect.handle;
+        doc.push(rect);
+        doc.push(DObject::new(Geom::Hatch(cad_kernel::Hatch {
+            boundary_handles: vec![handle],
+            pattern: cad_kernel::HatchPattern::Solid,
+        })));
+        let dxf = write_dxf(&doc);
+        assert!(dxf.contains("\nHATCH\n"), "HATCH entity emitted");
+        assert!(dxf.contains("\nAcDbHatch\n"), "AcDbHatch subclass marker");
+        assert!(dxf.contains("\n2\nSOLID\n"), "SOLID pattern name");
+        assert!(dxf.contains("\n91\n1\n"), "exactly one boundary loop");
+        // 4-corner rect → duplicate close dropped → 93 = 4 boundary vertices.
+        assert!(dxf.contains("\n93\n4\n"), "boundary loop has 4 vertices");
+        // A boundary vertex (4,3) is present.
+        assert!(dxf.contains("\n10\n4\n20\n3\n"), "boundary vertex (4,3) written");
+    }
+
+    #[test]
+    fn hatch_two_loops_outer_and_hole() {
+        let mut doc = Document::default();
+        let outer = DObject::new(Geom::Polyline(closed_rect_poly(0.0, 0.0, 10.0, 10.0)));
+        let outer_h = outer.handle;
+        doc.push(outer);
+        let hole = DObject::new(Geom::Circle(Circle { center: Vec2::new(5.0, 5.0), radius: 2.0 }));
+        let hole_h = hole.handle;
+        doc.push(hole);
+        doc.push(DObject::new(Geom::Hatch(cad_kernel::Hatch {
+            boundary_handles: vec![outer_h, hole_h],
+            pattern: cad_kernel::HatchPattern::Solid,
+        })));
+        let dxf = write_dxf(&doc);
+        assert!(dxf.contains("\n91\n2\n"), "two boundary loops (outer + hole)");
+        assert!(dxf.contains("\n93\n64\n"), "circle hole loop has 64 vertices");
+    }
+
+    #[test]
+    fn hatch_with_no_resolvable_boundary_writes_nothing() {
+        let mut doc = Document::default();
+        // Hatch referencing a handle that isn't in the doc → resolves empty.
+        doc.push(DObject::new(Geom::Hatch(cad_kernel::Hatch {
+            boundary_handles: vec![u64::MAX],
+            pattern: cad_kernel::HatchPattern::Solid,
+        })));
+        let dxf = write_dxf(&doc);
+        assert!(!dxf.contains("\nHATCH\n"), "empty hatch emits no entity");
     }
 
     #[test]
