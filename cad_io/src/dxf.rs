@@ -818,8 +818,23 @@ fn write_tables(s: &mut String, doc: &Document, h: &mut HandleGen, obj: &ObjectH
     }
     pair(s, 0, "ENDTAB");
 
-    // ---- LAYER (layer "0" is always present in doc.layers) ----
-    let ly_tbl = begin_table(s, h, "LAYER", doc.layers.len() as i32);
+    // ---- LAYER (AutoCAD REQUIRES the default layer "0") ----
+    // This codebase's default layer is NOT named "0" (e.g. "LAYER B"), and a
+    // user can rename/remove "0", so synthesize a canonical "0" whenever the
+    // document lacks one — else AutoCAD aborts: "Missing Default entry 0 in
+    // SymbolTable:LAYER".
+    let has_zero = doc.layers.layers.iter().any(|l| l.name == "0");
+    let layer_count = doc.layers.len() as i32 + if has_zero { 0 } else { 1 };
+    let ly_tbl = begin_table(s, h, "LAYER", layer_count);
+    if !has_zero {
+        begin_record(s, h, "LAYER", &ly_tbl, "AcDbLayerTableRecord", 5);
+        pair(s, 2, "0");                 // white / Continuous / thawed / unlocked
+        pair_i(s, 70, 0);
+        pair_i(s, 62, 7);
+        pair(s, 6, "Continuous");
+        pair_i(s, 370, -3);
+        pair(s, 390, &obj.placeholder);
+    }
     for layer in &doc.layers.layers {
         begin_record(s, h, "LAYER", &ly_tbl, "AcDbLayerTableRecord", 5);
         pair(s, 2, &layer.name);
@@ -1214,8 +1229,14 @@ mod tests {
     fn empty_doc_round_trip() {
         let doc = Document::default();
         let back = round_trip(&doc);
-        // Layer "0" + 3 default linetypes round-trip.
-        assert_eq!(back.layers.len(), doc.layers.len());
+        // The writer synthesizes the AutoCAD-required default layer "0" when the
+        // document lacks one (this codebase's default layer is NOT "0"), so a
+        // round-trip gains exactly that layer and then stays stable.
+        let had_zero = doc.layers.layers.iter().any(|l| l.name == "0");
+        let expected = doc.layers.len() + if had_zero { 0 } else { 1 };
+        assert_eq!(back.layers.len(), expected);
+        assert!(back.layers.layers.iter().any(|l| l.name == "0"),
+            "round-trip must contain the default layer \"0\"");
         assert!(back.dobjects.is_empty());
     }
 
@@ -1463,6 +1484,10 @@ mod tests {
         ] {
             assert!(dxf.contains(needle), "written DXF missing {needle:?}");
         }
+        // AutoCAD requires the default layer "0"; the default doc has no such
+        // layer, so the writer must synthesize it.
+        assert!(dxf.contains("AcDbLayerTableRecord\n2\n0\n"),
+            "LAYER table must contain the default layer \"0\"");
         // A hex handle (group code 5) is present somewhere.
         assert!(dxf.contains("\n5\n"), "no group-5 handle present");
         // Section order must be HEADER < TABLES < BLOCKS < ENTITIES.
