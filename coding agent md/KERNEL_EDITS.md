@@ -14,6 +14,59 @@
 
 ---
 
+## Entry 036 — undo-robustness: error-rollback derived state + underlay cache
+
+- **Date:** 2026-07-16. **Area:** `cad_app/src/app.rs` — new `rollback_doc`
+  helper + 15 modify-op error paths; `do_undo` / `do_redo`. Tool-state / undo.
+  (Farzad Bugs §2. The third §2 item — hatch-preview snapshot interleave — is
+  DEFERRED as B13b and NOT touched here.)
+- **FIX 1 — error-rollback left derived state stale.** 15 modify-op error paths
+  (offset / trim ×3 / extend ×3 / fillet ×4 / chamfer ×4) rolled back a failed
+  op with the inline `if let Some(prev) = self.undo_stack.pop() { self.doc =
+  prev; }`. That restores `self.doc` but leaves the spatial index, GPU buffers,
+  and cached `intersections` keyed to the *aborted* mutation — so hit-tests /
+  draws could serve WRONG results until the next real mutation dirtied them.
+  Added `fn rollback_doc(&mut self)` (next to `do_undo`) that pops the snapshot
+  AND does `intersections.clear(); index_dirty = true; gpu_dirty = true;`, and
+  replaced all 15 inline sites with `self.rollback_doc();`. **All 15 were the
+  identical single-line form** `{ self.doc = prev; }` — none had extra cleanup
+  *inside* the block, so none needed extra-line preservation; the trailing
+  `history.push` / `return false` / `fillet_radius_too_big` statements sit
+  *after* the block and are untouched. Deliberately did NOT touch the offset-`u`
+  branch (~4867, B12/Entry 035) or `do_undo`/`do_redo` (those already set the
+  flags) — `rollback_doc` is error-unwind only and creates NO redo entry.
+- **FIX 2 — `do_undo`/`do_redo` didn't refresh the underlay texture cache.**
+  `underlay_tex` is keyed by `underlay_sig` (a cheap signature: image count +
+  `Arc::as_ptr(&img.data)` + `insert.x`, computed by `sync_underlay_textures`).
+  Because a snapshot `clone()` preserves the raster `Arc` identity, an undo/redo
+  can restore a *different* image set whose recomputed signature collides
+  (Arc-pointer ABA — a freed image's address reused), leaving the sync's
+  early-return path serving stale textures. `do_undo` can't call
+  `sync_underlay_textures` inline (it needs `&egui::Context`), so both `do_undo`
+  and `do_redo` now set `self.underlay_sig = u64::MAX` after restoring the doc —
+  a poison value the recomputed real sig won't match, forcing a rebuild on the
+  next frame's sync. Cost: an undo/redo re-decodes underlays once; negligible
+  when no raster underlays are loaded (the common case), accepted per the task.
+- **Block-lookup cache:** the task asked to verify whether a persistent
+  block-lookup cache exists. **It does not** — blocks live in
+  `self.doc.blocks.blocks` (inside the `Document`) and are looked up live via
+  `doc.blocks.find(name)`; undo restores the whole `doc`, so there's no separate
+  app-side cache to invalidate. Noted and skipped, as instructed.
+- **Tests (`cad_app::undo_fix_tests`, +2):** `rollback_doc_invalidates_derived_state`
+  (after `rollback_doc`, `index_dirty == true` and `intersections` empty);
+  `undo_redo_invalidate_underlay_sig` (`do_undo` and `do_redo` both set
+  `underlay_sig == u64::MAX`). Suite 62/62 green.
+- **Risk:** low. FIX 1 strictly *adds* invalidation on an error path (can only
+  make derived state fresher, never staler); FIX 2 forces a cache rebuild that
+  was previously skipped. `cargo build --release` green; `cargo test -p cad_app`
+  green.
+- **Status:** implemented, local, committed — awaiting owner in-app verify
+  (a failed fillet/trim/offset then a pick near the aborted region hit-tests
+  the ORIGINAL geometry; undo/redo across a raster-underlay import/detach shows
+  the correct underlay immediately).
+
+---
+
 ## Entry 035 — undo-correctness: layer ops / offset `u` / parametric solve
 
 - **Date:** 2026-07-16. **Area:** `cad_app/src/app.rs` — `render_layer_panel`,

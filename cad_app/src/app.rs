@@ -15403,6 +15403,15 @@ impl CadApp {
                 self.intersections.clear();
                 self.index_dirty = true;
                 self.gpu_dirty = true;
+                // FIX 2: the raster-underlay texture cache is keyed by a cheap
+                // signature (`sync_underlay_textures`: count + Arc-ptr + insert.x)
+                // that an undo can leave matching a DIFFERENT image set — an
+                // Arc-pointer ABA across a snapshot round-trip — so the sync would
+                // early-return with the WRONG textures. Poison the stored sig so
+                // the recomputed real sig can't match it and the cache rebuilds.
+                // (`sync_underlay_textures` needs `ctx`, unavailable here, so we
+                // can't resync inline — force it next frame instead.)
+                self.underlay_sig = u64::MAX;
                 crate::dbg_event!(self,
                     crate::dbg_recorder::DbgEvent::UndoFired {
                         from_depth,
@@ -15433,6 +15442,10 @@ impl CadApp {
                 self.intersections.clear();
                 self.index_dirty = true;
                 self.gpu_dirty = true;
+                // FIX 2 (symmetric with do_undo): invalidate the underlay
+                // texture signature so a raster set restored by redo is rebuilt
+                // rather than served stale from the ABA-colliding cache.
+                self.underlay_sig = u64::MAX;
                 crate::dbg_event!(self,
                     crate::dbg_recorder::DbgEvent::RedoFired {
                         from_depth,
@@ -15444,6 +15457,24 @@ impl CadApp {
                 ));
             }
             None => self.history.push("  ! nothing to redo".into()),
+        }
+    }
+
+    /// Error-path rollback for a modify op that snapshotted, then FAILED.
+    /// Pops the just-pushed snapshot back into `self.doc` and — unlike the old
+    /// inline `{ self.doc = prev; }` — also invalidates the derived state that
+    /// hangs off the doc: the spatial index, the GPU buffers, and the cached
+    /// intersection set. Without this the restored doc is correct but the index
+    /// / GPU / intersections stay keyed to the aborted mutation and can serve
+    /// WRONG hit-tests or draw stale geometry until the next real mutation.
+    /// (This is NOT undo — no redo entry is created; it just unwinds a failed
+    /// operation's own snapshot.)
+    fn rollback_doc(&mut self) {
+        if let Some(prev) = self.undo_stack.pop() {
+            self.doc = prev;
+            self.intersections.clear();
+            self.index_dirty = true;
+            self.gpu_dirty = true;
         }
     }
 
@@ -18121,7 +18152,7 @@ impl CadApp {
                 self.gpu_dirty = true;
             }
             Err(msg) => {
-                if let Some(prev) = self.undo_stack.pop() { self.doc = prev; }
+                self.rollback_doc();
                 self.history.push(format!("  ! offset: {}", msg));
             }
         }
@@ -18613,14 +18644,14 @@ impl CadApp {
             Some(Geom::Polyline(_)));
         if cutter_geoms.is_empty() && !target_is_polyline {
             // No OTHER dobjects to cut against → roll back, fail.
-            if let Some(prev) = self.undo_stack.pop() { self.doc = prev; }
+            self.rollback_doc();
             self.history.push(format!(
                 "  ! trim #{}: no other cutters available (target is the only candidate)",
                 target_idx));
             return false;
         }
         let Some(target) = self.doc.dobjects.get(target_idx) else {
-            if let Some(prev) = self.undo_stack.pop() { self.doc = prev; }
+            self.rollback_doc();
             return false;
         };
         let target_style = target.style;
@@ -18657,7 +18688,7 @@ impl CadApp {
                 true
             }
             Err(msg) => {
-                if let Some(prev) = self.undo_stack.pop() { self.doc = prev; }
+                self.rollback_doc();
                 // Surface the kernel error in BOTH history and the trim
                 // debug log — the user needs the actual reason to diagnose
                 // "trim silently fails" (the bug your 268-cutter log
@@ -18710,13 +18741,13 @@ impl CadApp {
             }
         }
         if boundary_geoms.is_empty() {
-            if let Some(prev) = self.undo_stack.pop() { self.doc = prev; }
+            self.rollback_doc();
             self.history.push(format!(
                 "  ! extend #{}: no other boundaries available", target_idx));
             return false;
         }
         let Some(target) = self.doc.dobjects.get(target_idx) else {
-            if let Some(prev) = self.undo_stack.pop() { self.doc = prev; }
+            self.rollback_doc();
             return false;
         };
         match target.geom.extend_to(&boundary_geoms, pick, edge_mode) {
@@ -18733,7 +18764,7 @@ impl CadApp {
                 true
             }
             Err(msg) => {
-                if let Some(prev) = self.undo_stack.pop() { self.doc = prev; }
+                self.rollback_doc();
                 self.history.push(format!("  ! extend #{}: {}", target_idx, msg));
                 false
             }
@@ -19233,7 +19264,7 @@ impl CadApp {
                 self.gpu_dirty = true;
             }
             Err(msg) => {
-                if let Some(prev) = self.undo_stack.pop() { self.doc = prev; }
+                self.rollback_doc();
                 self.history.push(format!("  ! {}", msg));
                 self.fillet_radius_too_big(&msg);
             }
@@ -19269,7 +19300,7 @@ impl CadApp {
                 self.gpu_dirty = true;
             }
             Err(msg) => {
-                if let Some(prev) = self.undo_stack.pop() { self.doc = prev; }
+                self.rollback_doc();
                 self.history.push(format!("  ! {}", msg));
                 self.fillet_radius_too_big(&msg);
             }
@@ -19294,7 +19325,7 @@ impl CadApp {
                 self.gpu_dirty = true;
             }
             Err(msg) => {
-                if let Some(prev) = self.undo_stack.pop() { self.doc = prev; }
+                self.rollback_doc();
                 self.history.push(format!("  ! {}", msg));
                 self.fillet_radius_too_big(&msg);
             }
@@ -19387,7 +19418,7 @@ impl CadApp {
                 self.gpu_dirty = true;
             }
             Err(msg) => {
-                if let Some(prev) = self.undo_stack.pop() { self.doc = prev; }
+                self.rollback_doc();
                 self.history.push(format!("  ! fillet: {}", msg));
                 self.fillet_radius_too_big(msg);
             }
@@ -19442,7 +19473,7 @@ impl CadApp {
                 self.gpu_dirty = true;
             }
             Err(msg) => {
-                if let Some(prev) = self.undo_stack.pop() { self.doc = prev; }
+                self.rollback_doc();
                 self.history.push(format!("  ! {}", msg));
                 self.chamfer_dist_too_big(&msg);
             }
@@ -19480,7 +19511,7 @@ impl CadApp {
                 self.gpu_dirty = true;
             }
             Err(msg) => {
-                if let Some(prev) = self.undo_stack.pop() { self.doc = prev; }
+                self.rollback_doc();
                 self.history.push(format!("  ! {}", msg));
                 self.chamfer_dist_too_big(&msg);
             }
@@ -19506,7 +19537,7 @@ impl CadApp {
                 self.gpu_dirty = true;
             }
             Err(msg) => {
-                if let Some(prev) = self.undo_stack.pop() { self.doc = prev; }
+                self.rollback_doc();
                 self.history.push(format!("  ! {}", msg));
                 self.chamfer_dist_too_big(&msg);
             }
@@ -19554,7 +19585,7 @@ impl CadApp {
                 self.gpu_dirty = true;
             }
             Err(msg) => {
-                if let Some(prev) = self.undo_stack.pop() { self.doc = prev; }
+                self.rollback_doc();
                 self.history.push(format!("  ! chamfer: {}", msg));
                 self.chamfer_dist_too_big(msg);
             }
@@ -24813,6 +24844,34 @@ mod undo_fix_tests {
             crate::param_editor::geom_signature(&app.doc),
             crate::param_editor::geom_signature(&before),
             "geometry-moving solve: different signature → snapshot taken + redo cleared");
+    }
+
+    // FIX 1: rollback_doc restores the doc AND invalidates the derived state
+    // (spatial index + cached intersections) so a modify op that snapshots then
+    // FAILS can't keep serving stale hit-tests / intersections.
+    #[test]
+    fn rollback_doc_invalidates_derived_state() {
+        let mut app = CadApp::default();
+        app.snapshot_doc();                       // what a modify op pushes before mutating
+        app.index_dirty = false;                  // pretend the index was freshly rebuilt
+        app.intersections.push(Vec2::new(1.0, 2.0)); // and intersections were cached
+        app.rollback_doc();
+        assert!(app.index_dirty, "rollback must mark the spatial index dirty");
+        assert!(app.intersections.is_empty(), "rollback must clear cached intersections");
+    }
+
+    // FIX 2: do_undo / do_redo poison the underlay-texture signature so a raster
+    // set restored from history is rebuilt, not served stale from the cache.
+    #[test]
+    fn undo_redo_invalidate_underlay_sig() {
+        let mut app = CadApp::default();
+        app.snapshot_doc();                       // give do_undo something to pop
+        app.underlay_sig = 0x1234;                // a "current" signature
+        app.do_undo();
+        assert_eq!(app.underlay_sig, u64::MAX, "do_undo must poison underlay_sig");
+        app.underlay_sig = 0x5678;                // reset before the symmetric redo
+        app.do_redo();
+        assert_eq!(app.underlay_sig, u64::MAX, "do_redo must poison underlay_sig");
     }
 }
 
