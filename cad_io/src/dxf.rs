@@ -601,20 +601,27 @@ fn build_entity(kind: &str, fields: &[(i32, String)], doc: &Document) -> Option<
 /// extra tables, so the DXF still round-trips through the reader unchanged.
 ///
 /// Scope = openability. Real `HATCH` / `DIMENSION` fidelity is out of scope
-/// (D2/D3) — those arms are unchanged. There is no OBJECTS section yet; if a
-/// given AutoCAD build demands one (e.g. layer `390` plot-style pointers), that
-/// is the next iteration.
+/// (D2/D3) — those arms are unchanged. A minimal OBJECTS section (root
+/// dictionary + `ACAD_PLOTSTYLENAME` → a `Normal` plot-style placeholder) is
+/// emitted so AC1015 LAYER records can carry the mandatory `390` plot-style
+/// pointer AutoCAD demands ("Did not receive PlotStyleName").
 pub fn write_dxf(doc: &Document) -> String {
-    // Build the body (TABLES → BLOCKS → ENTITIES) FIRST so every handle is
-    // allocated before we emit `$HANDSEED = max+1` in the HEADER.
+    // Build the body (TABLES → BLOCKS → ENTITIES → OBJECTS) FIRST so every handle
+    // is allocated before we emit `$HANDSEED = max+1` in the HEADER.
     let mut h = HandleGen::new();
+    // The plot-style placeholder is referenced by every LAYER (`390`) in TABLES
+    // yet defined in OBJECTS (written last), so its handle set is reserved up
+    // front. Reserving them first just makes them the lowest handles — order in
+    // the file doesn't matter, only uniqueness + coherent back-pointers.
+    let obj = ObjectHandles::alloc(&mut h);
     let mut body = String::with_capacity(64 * 1024);
-    let brt = write_tables(&mut body, doc, &mut h);
+    let brt = write_tables(&mut body, doc, &mut h, &obj);
     write_blocks(&mut body, doc, &mut h, &brt);   // MUST precede ENTITIES —
                                                   // read_dxf dispatches sections
                                                   // in file order; an INSERT
                                                   // resolves its block by name.
     write_entities(&mut body, doc, &mut h, &brt);
+    write_objects(&mut body, &obj);               // after ENTITIES (standard order)
 
     let mut s = String::with_capacity(body.len() + 512);
     write_header(&mut s, &h);
@@ -664,6 +671,69 @@ impl BlockRecords {
     }
 }
 
+/// Handles for the minimal OBJECTS graph AC1015 needs so LAYER records can
+/// reference a plot style (`390`): the root named-object dictionary, the empty
+/// `ACAD_GROUP` dictionary, the `ACAD_PLOTSTYLENAME` dictionary, and the single
+/// `Normal` plot-style placeholder every layer points at.
+struct ObjectHandles {
+    root:        String,
+    group:       String,
+    psns:        String,
+    placeholder: String,
+}
+impl ObjectHandles {
+    fn alloc(h: &mut HandleGen) -> Self {
+        ObjectHandles {
+            root:        h.alloc(),
+            group:       h.alloc(),
+            psns:        h.alloc(),
+            placeholder: h.alloc(),
+        }
+    }
+}
+
+/// OBJECTS section: the root named-object dictionary, an empty `ACAD_GROUP`, and
+/// the `ACAD_PLOTSTYLENAME` dictionary whose default + `Normal` entry point at a
+/// single `ACDBPLACEHOLDER`. LAYER records reference this placeholder via `390`.
+/// (The reader skips the whole section via `skip_to_endsec`.)
+fn write_objects(s: &mut String, o: &ObjectHandles) {
+    pair(s, 0, "SECTION");
+    pair(s, 2, "OBJECTS");
+
+    // Root (named object) dictionary.
+    pair(s, 0, "DICTIONARY");
+    pair(s, 5, &o.root);
+    pair(s, 330, "0");
+    pair(s, 100, "AcDbDictionary");
+    pair_i(s, 281, 1);
+    pair(s, 3, "ACAD_GROUP");         pair(s, 350, &o.group);
+    pair(s, 3, "ACAD_PLOTSTYLENAME"); pair(s, 350, &o.psns);
+
+    // ACAD_GROUP — empty dictionary.
+    pair(s, 0, "DICTIONARY");
+    pair(s, 5, &o.group);
+    pair(s, 330, &o.root);
+    pair(s, 100, "AcDbDictionary");
+    pair_i(s, 281, 1);
+
+    // ACAD_PLOTSTYLENAME — dictionary WITH DEFAULT → the Normal placeholder.
+    pair(s, 0, "ACDBDICTIONARYWITHDEFAULT");
+    pair(s, 5, &o.psns);
+    pair(s, 330, &o.root);
+    pair(s, 100, "AcDbDictionary");
+    pair_i(s, 281, 1);
+    pair(s, 3, "Normal"); pair(s, 350, &o.placeholder);
+    pair(s, 100, "AcDbDictionaryWithDefault");
+    pair(s, 340, &o.placeholder);
+
+    // The single Normal plot-style placeholder.
+    pair(s, 0, "ACDBPLACEHOLDER");
+    pair(s, 5, &o.placeholder);
+    pair(s, 330, &o.psns);
+
+    pair(s, 0, "ENDSEC");
+}
+
 fn write_header(s: &mut String, h: &HandleGen) {
     pair(s, 0, "SECTION");
     pair(s, 2, "HEADER");
@@ -671,6 +741,7 @@ fn write_header(s: &mut String, h: &HandleGen) {
     pair(s, 9, "$HANDSEED");    pair(s, 5, &h.seed());  // > every handle in the file
     pair(s, 9, "$INSUNITS");    pair_i(s, 70, 0);       // unitless
     pair(s, 9, "$DWGCODEPAGE"); pair(s, 3, "ANSI_1252");
+    pair(s, 9, "$PSTYLEMODE");  pair_i(s, 290, 1);      // color-dependent plot styles
     pair(s, 0, "ENDSEC");
 }
 
@@ -701,7 +772,7 @@ fn begin_record(s: &mut String, h: &mut HandleGen, kind: &str, owner: &str,
     rh
 }
 
-fn write_tables(s: &mut String, doc: &Document, h: &mut HandleGen) -> BlockRecords {
+fn write_tables(s: &mut String, doc: &Document, h: &mut HandleGen, obj: &ObjectHandles) -> BlockRecords {
     pair(s, 0, "SECTION");
     pair(s, 2, "TABLES");
 
@@ -765,9 +836,10 @@ fn write_tables(s: &mut String, doc: &Document, h: &mut HandleGen) -> BlockRecor
             .map(|l| l.name.clone()).unwrap_or_else(|| "Continuous".into());
         pair(s, 6, &lt_name);
         pair_i(s, 370, -3);           // lineweight = default
-        // NOTE: R2000 layers can carry a 390 plot-style hard-pointer into an
-        // OBJECTS section. We emit no OBJECTS section yet, so 390 is omitted —
-        // revisit if a target AutoCAD rejects the file for it.
+        // 390 = hard-pointer to this layer's plot-style name object. AutoCAD's
+        // AC1015 LAYER reader REQUIRES it ("Did not receive PlotStyleName") — it
+        // points at the single Normal placeholder in the OBJECTS section.
+        pair(s, 390, &obj.placeholder);
     }
     pair(s, 0, "ENDTAB");
 
@@ -1385,6 +1457,9 @@ mod tests {
             "\nDIMSTYLE\n", "\nSTANDARD\n",
             "\nAcDbEntity\n", "\nAcDbSymbolTableRecord\n",
             "\nAcDbLine\n", "\nAcDbBlockReference\n",
+            // OBJECTS graph so LAYER 390 plot-style pointers resolve.
+            "\nOBJECTS\n", "\nACAD_PLOTSTYLENAME\n", "\nACDBPLACEHOLDER\n",
+            "\n390\n",
         ] {
             assert!(dxf.contains(needle), "written DXF missing {needle:?}");
         }
