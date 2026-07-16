@@ -14,6 +14,46 @@
 
 ---
 
+## Entry 034 — WP1.9 / B11: per-command undo for drawing tools
+
+- **Date:** 2026-07-15. **Area:** `cad_app/src/app.rs` — new `add_dobject_undoable`
+  helper + a snapshot at LINE/WALL chain-start. Tool-state / undo.
+- **Bug (Farzad §2, P0):** drawing tools committed with NO undo snapshot
+  (`add_dobject` doesn't snapshot), so drawing several objects then Ctrl+Z reverted
+  them ALL to some earlier unrelated snapshot. Modify ops already snapshot once at
+  op start; draws didn't.
+- **Design (AutoCAD-like, per spec):** exactly ONE `snapshot_doc()` per finished
+  drawing operation, before the first mutation. NOT inside `add_dobject` (LINE
+  commits per-segment; that would give per-segment undo + fight the mid-draw "U").
+- **Placement:**
+  - **`add_dobject_undoable(geom, origin)`** = `snapshot_doc()` + `add_dobject`.
+    Switched the **16 single-commit draw sites** to it: circle (center-radius),
+    rectangle (2-corner + W×H), point, ellipse, ellipse-arc, arc, the polyline
+    commit paths (open finish + typed/Enter/auto Close), the spline commit paths
+    (finish + Close), single-line text, dimension, and command-line `add`.
+  - **LINE + WALL are chained** (a segment per click) → snapshot at **chain START**
+    (first click, `pending.is_empty()`), per-segment `add_dobject` stays PLAIN → one
+    Ctrl+Z reverts the whole run.
+  - **Multi-line text** (`commit_text_dialog`) snapshots ONCE before its per-line
+    loop; `commit_text_line` stays plain → one undo per Apply.
+  - **Left PLAIN (already snapshot / must not double-count):** `flow_finish_circle`
+    (TTR/2P/3P), `apply_insert` + `place_parametric_insert` (all snapshot already),
+    and everything **hatch** (manages its own undo, KERNEL_EDITS #021).
+- **Preserved:** mid-draw "U" (`command_internal_undo`, pre-commit only); Esc/
+  supersede committing a PLINE/SPLINE draft is one undoable op; `snapshot_doc`
+  clears redo.
+- **Judgment calls (flagged):** WALL treated like LINE (chained → chain-start
+  snapshot; the spec listed only LINE but Wall chains identically); multi-line
+  text Apply = one undo. Both follow the "one snapshot per finished operation"
+  invariant.
+- **Tests (`draw_undo_tests`):** 3 circles → 3 undos (3→2→1→0); multi-segment LINE
+  → one undo removes the whole line; polyline → one undo; draw-after-op → undo
+  removes only the last draw. `cargo build --release` 0 errors; `cargo test -p
+  cad_app` 56 passed.
+- **Status:** implemented, build + tests green. Runtime handed to owner.
+
+---
+
 ## Entry 033 — command-hijack: supersede now cancels parked BLOCK/INSERT + menu bypass
 
 - **Date:** 2026-07-15. **Area:** `cad_app/src/app.rs` — `supersede_active_command`

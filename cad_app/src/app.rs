@@ -4184,7 +4184,7 @@ impl CadApp {
                     } else {
                         let b = Vec2::new(a.x + w, a.y + h);
                         let g = self.rect_geom(a, b);
-                        self.add_dobject(g, "canvas (W×H)");
+                        self.add_dobject_undoable(g, "canvas (W×H)");
                         self.history.push(format!(
                             "  ▭ rectangle {}×{} from ({:.3},{:.3})",
                             w, h, a.x, a.y));
@@ -4589,7 +4589,7 @@ impl CadApp {
                 "c" | "close" => {
                     if self.pending.len() >= 2 {
                         let (verts, widths) = self.drain_pline_pending(true);
-                        self.add_dobject(Geom::Polyline(Polyline {
+                        self.add_dobject_undoable(Geom::Polyline(Polyline {
                             vertices: verts, closed: true, widths,
                         }), "canvas");
                         // Exit the tool — the next command starts from idle.
@@ -5102,7 +5102,7 @@ impl CadApp {
             }
         }
         match parsed {
-            Ok(Command::Add(e))   => self.add_dobject(e, "command"),
+            Ok(Command::Add(e))   => self.add_dobject_undoable(e, "command"),
             Ok(Command::Delete(i)) => {
                 if i < self.doc.dobjects.len() {
                     self.doc.dobjects.remove(i);
@@ -10699,6 +10699,10 @@ impl CadApp {
         let style_id = self.text_input_dialog_style_id;
         let halign   = self.text_dialog_halign;
         let dy = height * 1.5;
+        // WP1.9/B11: one undo entry for the whole Apply (which may place several
+        // stacked lines) — snapshot ONCE here; `commit_text_line` stays plain.
+        // `body.trim()` is non-empty (guarded above), so ≥1 line will place.
+        self.snapshot_doc();
         let mut placed = 0usize;
         for (i, line) in body.split('\n').enumerate() {
             let t = line.trim_end();
@@ -19845,7 +19849,7 @@ impl CadApp {
                         center, on_circle, leader_end: click,
                     },
                 };
-                self.add_dobject(
+                self.add_dobject_undoable(
                     Geom::Dimension(Dim {
                         kind: dim_kind,
                         style: self.current_dim_style,
@@ -19884,7 +19888,7 @@ impl CadApp {
         } else {
             cad_kernel::TextStyleTable::STANDARD
         };
-        self.add_dobject(
+        self.add_dobject_undoable(
             Geom::Text(cad_kernel::Text {
                 position: pos,
                 height,
@@ -19927,6 +19931,18 @@ impl CadApp {
         {
             style.layer = self.doc.layers.active;
         }
+    }
+
+    /// WP1.9 / B11: commit a FINISHED single-object draw WITH its own undo entry —
+    /// snapshot ONCE (before mutating), then add. One Ctrl+Z reverts exactly this
+    /// object. Use for single-commit draws (circle / rect / arc / ellipse / point /
+    /// text / dim / polyline / spline commit / block-add). Do NOT use for: the LINE
+    /// and WALL per-segment commits (they snapshot at chain-START instead so the
+    /// whole run is one undo), the circle-flow / insert paths (already snapshot),
+    /// or anything hatch-related (manages its own undo).
+    fn add_dobject_undoable(&mut self, geom: Geom, origin: &str) {
+        self.snapshot_doc();
+        self.add_dobject(geom, origin);
     }
 
     fn add_dobject(&mut self, geom: Geom, origin: &str) {
@@ -20663,7 +20679,7 @@ impl CadApp {
     fn commit_active_draw(&mut self) -> bool {
         if self.tool == Tool::Polyline && self.pending.len() >= 2 {
             let (verts, widths) = self.drain_pline_pending(false);
-            self.add_dobject(Geom::Polyline(Polyline {
+            self.add_dobject_undoable(Geom::Polyline(Polyline {
                 vertices: verts, closed: false, widths,
             }), "canvas");
             true
@@ -20675,7 +20691,7 @@ impl CadApp {
             let ctrls: Vec<Vec2> = self.pending.drain(..).collect();
             self.pending_bulges.clear();
             let spline = cad_kernel::Spline::new_bspline(degree, ctrls);
-            self.add_dobject(Geom::Spline(spline), "canvas");
+            self.add_dobject_undoable(Geom::Spline(spline), "canvas");
             true
         } else {
             false
@@ -20715,7 +20731,7 @@ impl CadApp {
             self.pending_widths.clear();
             let degree = 3.min(ctrls.len() - 1);
             let spline = cad_kernel::Spline::new_bspline(degree, ctrls);
-            self.add_dobject(Geom::Spline(spline), "canvas (closed)");
+            self.add_dobject_undoable(Geom::Spline(spline), "canvas (closed)");
             self.tool = Tool::None;                  // exit like PLINE Close
             self.clear_prompt();
             self.history.push("  ✔ spline: closed".into());
@@ -20857,7 +20873,7 @@ impl CadApp {
                         "  ! rectangle: corners are collinear (zero width or height)".into());
                 } else {
                     let g = self.rect_geom(a, b);
-                    self.add_dobject(g, tag);
+                    self.add_dobject_undoable(g, tag);
                 }
             }
             (Tool::Wall, 2) => {
@@ -20926,7 +20942,7 @@ impl CadApp {
             (Tool::Point, 1) => {
                 let loc = self.pending[0];
                 self.pending.clear();
-                self.add_dobject(Geom::Point(Point {
+                self.add_dobject_undoable(Geom::Point(Point {
                     location: loc, style: 0, size: 0.0,
                 }), "canvas");
             }
@@ -20939,7 +20955,7 @@ impl CadApp {
                 let r = c.dist(p);
                 self.pending.clear();
                 if r > EPS {
-                    self.add_dobject(Geom::Circle(Circle { center: c, radius: r }), "canvas");
+                    self.add_dobject_undoable(Geom::Circle(Circle { center: c, radius: r }), "canvas");
                 } else {
                     self.history.push("  ! circle has zero radius".into());
                 }
@@ -20961,7 +20977,7 @@ impl CadApp {
                 let v_hat = major.normalized().perp();
                 let semi_minor = (mp - c).dot(v_hat).abs();
                 match ellipse_center_major_minor(c, me, semi_minor) {
-                    Some(el) => self.add_dobject(Geom::Ellipse(el), "canvas"),
+                    Some(el) => self.add_dobject_undoable(Geom::Ellipse(el), "canvas"),
                     None => self.history.push(
                         "  ! ellipse: degenerate inputs (zero major or minor)".into()),
                 }
@@ -20993,7 +21009,7 @@ impl CadApp {
                 let t_end   = el.nearest_param(ep);
                 let sweep_raw = (t_end - t_start).rem_euclid(std::f64::consts::TAU);
                 let sweep = if sweep_raw < 1e-6 { std::f64::consts::TAU } else { sweep_raw };
-                self.add_dobject(Geom::EllipseArc(EllipseArc {
+                self.add_dobject_undoable(Geom::EllipseArc(EllipseArc {
                     ellipse:     el,
                     start_param: t_start.rem_euclid(std::f64::consts::TAU),
                     sweep_param: sweep,
@@ -21021,7 +21037,7 @@ impl CadApp {
                 };
                 let tag = format!("canvas ({})", self.arc_method.name());
                 match arc_opt {
-                    Some(arc) => self.add_dobject(Geom::Arc(arc), &tag),
+                    Some(arc) => self.add_dobject_undoable(Geom::Arc(arc), &tag),
                     None => self.history.push(
                         "  ! could not build arc (collinear / zero radius)".into()
                     ),
@@ -24623,6 +24639,76 @@ fn rail_flyout_items(cmd: &str) -> Vec<(String, String, String)> {
 }
 
 #[cfg(test)]
+mod draw_undo_tests {
+    use super::*;
+
+    fn circle(x: f64) -> Geom {
+        Geom::Circle(Circle { center: Vec2::new(x, 0.0), radius: 1.0 })
+    }
+
+    // WP1.9/B11: each single-object draw is its OWN undo entry — 3 circles undo
+    // one at a time (3→2→1→0).
+    #[test]
+    fn each_single_object_draw_is_one_undo() {
+        let mut app = CadApp::default();
+        let base = app.doc.dobjects.len();
+        app.add_dobject_undoable(circle(0.0), "t");
+        app.add_dobject_undoable(circle(3.0), "t");
+        app.add_dobject_undoable(circle(6.0), "t");
+        assert_eq!(app.doc.dobjects.len(), base + 3);
+        app.do_undo(); assert_eq!(app.doc.dobjects.len(), base + 2);
+        app.do_undo(); assert_eq!(app.doc.dobjects.len(), base + 1);
+        app.do_undo(); assert_eq!(app.doc.dobjects.len(), base);
+    }
+
+    // A multi-segment LINE = ONE undo: snapshot at chain START (the first-click
+    // handler), then PLAIN per-segment commits — so one Ctrl+Z removes the whole
+    // chain, not one segment.
+    #[test]
+    fn multi_segment_line_is_one_undo() {
+        let mut app = CadApp::default();
+        let base = app.doc.dobjects.len();
+        app.snapshot_doc();   // ← chain-start snapshot (what the first click does)
+        app.add_dobject(Geom::Line(Line { a: Vec2::new(0.0,0.0), b: Vec2::new(1.0,0.0) }), "seg");
+        app.add_dobject(Geom::Line(Line { a: Vec2::new(1.0,0.0), b: Vec2::new(2.0,0.0) }), "seg");
+        app.add_dobject(Geom::Line(Line { a: Vec2::new(2.0,0.0), b: Vec2::new(3.0,0.0) }), "seg");
+        assert_eq!(app.doc.dobjects.len(), base + 3);
+        app.do_undo();
+        assert_eq!(app.doc.dobjects.len(), base, "one Ctrl+Z must remove the WHOLE line");
+    }
+
+    // A polyline is one object → one undo.
+    #[test]
+    fn polyline_is_one_undo() {
+        let mut app = CadApp::default();
+        let base = app.doc.dobjects.len();
+        app.add_dobject_undoable(Geom::Polyline(Polyline {
+            vertices: vec![
+                PolyVertex { pos: Vec2::new(0.0,0.0), bulge: 0.0 },
+                PolyVertex { pos: Vec2::new(2.0,0.0), bulge: 0.0 },
+                PolyVertex { pos: Vec2::new(2.0,2.0), bulge: 0.0 },
+            ],
+            closed: false, widths: Vec::new(),
+        }), "t");
+        assert_eq!(app.doc.dobjects.len(), base + 1);
+        app.do_undo();
+        assert_eq!(app.doc.dobjects.len(), base);
+    }
+
+    // A draw after a prior operation: Ctrl+Z removes ONLY the last draw.
+    #[test]
+    fn draw_after_op_undoes_only_the_draw() {
+        let mut app = CadApp::default();
+        app.add_dobject_undoable(circle(0.0), "first");
+        let after_first = app.doc.dobjects.len();
+        app.add_dobject_undoable(circle(5.0), "second");
+        assert_eq!(app.doc.dobjects.len(), after_first + 1);
+        app.do_undo();
+        assert_eq!(app.doc.dobjects.len(), after_first, "only the last draw is undone");
+    }
+}
+
+#[cfg(test)]
 mod gpu_failsoft_tests {
     use super::*;
 
@@ -26685,7 +26771,7 @@ impl eframe::App for CadApp {
             if trimmed == "c" || trimmed == "close" || trimmed == "closed" {
                 if self.pending.len() >= 2 {
                     let (verts, widths) = self.drain_pline_pending(true);
-                    self.add_dobject(Geom::Polyline(Polyline {
+                    self.add_dobject_undoable(Geom::Polyline(Polyline {
                         vertices: verts, closed: true, widths,
                     }), "canvas (closed)");
                     self.cmd.clear();
@@ -29570,7 +29656,7 @@ impl eframe::App for CadApp {
                                 };
                             if auto_closed {
                                 let (verts, widths) = self.drain_pline_pending(true);
-                                self.add_dobject(Geom::Polyline(Polyline {
+                                self.add_dobject_undoable(Geom::Polyline(Polyline {
                                     vertices: verts, closed: true, widths,
                                 }), "canvas (auto-closed on first vertex)");
                                 // Close ends the PLINE command — exit to idle
@@ -29630,7 +29716,17 @@ impl eframe::App for CadApp {
                                     // Close can return to it (pending only keeps
                                     // the current anchor).
                                     if self.tool == Tool::Line && self.pending.is_empty() {
+                                        // WP1.9/B11: one undo entry for the WHOLE line
+                                        // chain — snapshot at chain START, not on each
+                                        // per-segment add_dobject.
+                                        self.snapshot_doc();
                                         self.line_chain_start = Some(click_world);
+                                    }
+                                    // WP1.9/B11: WALL chains like LINE (a segment per
+                                    // click) — snapshot when a fresh run starts so one
+                                    // Ctrl+Z reverts the whole run.
+                                    if self.tool == Tool::Wall && self.pending.is_empty() {
+                                        self.snapshot_doc();
                                     }
                                     // Clicking to place the first corner abandons
                                     // any half-typed RECTANGLE sub-command (so the
