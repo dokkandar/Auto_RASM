@@ -3534,6 +3534,15 @@ impl CadApp {
     /// per-op history spam. ZOOM is deliberately absent: it is a transparent
     /// view op that must survive across commands. See KERNEL_EDITS.md #002.
     fn supersede_active_command(&mut self) {
+        // A2: a NEW command must cancel any in-flight hatch-trace worker and
+        // drop its result (Background-Ops I-3) — else a trace that finishes
+        // after the switch drops invisible boundary polylines into the doc and
+        // re-enters the hatch prompt. This runs BEFORE the `active` guard on
+        // purpose: an async hatch trace leaves `tool == None` and every guarded
+        // `*_state` Off (there is no `Tool::Hatch`), so `active` is false and
+        // the early-return below would otherwise skip the cancel entirely.
+        self.cancel_hatch_worker();
+
         // Nothing running → do nothing. Crucially this leaves a bare pickfirst
         // selection untouched (no active session), so `select` then `move`
         // keeps its selection.
@@ -7253,6 +7262,25 @@ impl CadApp {
     /// `poll_hatch_worker` drains the result the frame after the
     /// worker finishes.
     ///
+    /// Cancel any in-flight hatch-trace worker and DROP its receiver, so a
+    /// completed-but-undrained `Success` can never materialize after the user
+    /// cancelled — the Background-Ops invariant I-3 ("cancel = drop the
+    /// result"). Setting `op_cancel` only makes the worker exit sooner; dropping
+    /// the receiver (`hatch_worker = None`) is what guarantees `poll_hatch_worker`
+    /// won't apply the stale result (it early-returns when `hatch_worker` is
+    /// None). Single-sourced so Esc, `supersede_active_command`, and
+    /// spawn-replace all cancel identically. Returns whether a worker was
+    /// actually running (cheap no-op when idle). See `Background_Ops_Pattern.md`.
+    fn cancel_hatch_worker(&mut self) -> bool {
+        if self.hatch_worker.is_some() {
+            self.op_cancel.store(true, Ordering::Relaxed);
+            self.hatch_worker = None;
+            true
+        } else {
+            false
+        }
+    }
+
     /// Replaces any existing in-flight worker (cancel old + spawn
     /// new). The previous worker's result is silently discarded — its
     /// receiver gets dropped.
@@ -7266,9 +7294,7 @@ impl CadApp {
         // If a worker is already running, cancel it. The old thread
         // will exit at its next cancel-check; its send will fail
         // harmlessly because we drop the receiver here.
-        if self.hatch_worker.is_some() {
-            self.op_cancel.store(true, Ordering::Relaxed);
-            self.hatch_worker = None;
+        if self.cancel_hatch_worker() {
             self.hatch_dbg("  (cancelled previous in-flight hatch worker)");
         }
         // Build the pattern args from the current pick-point session
@@ -7318,38 +7344,56 @@ impl CadApp {
         // consumes the trace's vertex loops, not the src indices.
         let scope_for_thread: Vec<usize> = (0..scoped_n).collect();
         thread::spawn(move || {
-            let mut log: Vec<String> = Vec::new();
-            log.push(format!(
-                "  worker started: seed=({:.3},{:.3}), {} dobjects in viewport scope ({} total)",
-                seed.x, seed.y, scope_for_thread.len(), doc_snapshot.dobjects.len()));
-            // Single end-to-end call — tessellates only viewport dobjects,
-            // splits at intersections, traces. Cancellable between phases.
-            let tb = crate::hatch_trace::trace_boundary_at_in_view_cancellable(
-                &doc_snapshot, &scope_for_thread, seed, &cancel_for_thread);
-            if cancel_for_thread.load(Ordering::Relaxed) {
-                let _ = tx.send(HatchWorkerResult::Cancelled { log_lines: log });
-                return;
-            }
-            match tb {
-                Some(tb) => {
-                    log.push(format!(
-                        "  worker: traced outer {} verts, {} island(s)",
-                        tb.outer.len(), tb.islands.len()));
-                    let mut loops = Vec::with_capacity(1 + tb.islands.len());
-                    loops.push(tb.outer);
-                    loops.extend(tb.islands);
-                    let _ = tx.send(HatchWorkerResult::Success {
-                        loops, log_lines: log,
-                    });
+            // A3: run the PURE trace under catch_unwind so a panic in the
+            // geometry surfaces as a Failure the main thread can fall back from,
+            // instead of the worker thread dying silently and the hatch just
+            // vanishing. The body only READS doc_snapshot and RETURNS a value —
+            // nothing is left half-written (invariant I-1), so AssertUnwindSafe
+            // is sound. Exactly one `tx.send` happens, outside the unwind guard.
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let mut log: Vec<String> = Vec::new();
+                log.push(format!(
+                    "  worker started: seed=({:.3},{:.3}), {} dobjects in viewport scope ({} total)",
+                    seed.x, seed.y, scope_for_thread.len(), doc_snapshot.dobjects.len()));
+                // Single end-to-end call — tessellates only viewport dobjects,
+                // splits at intersections, traces. Cancellable between phases.
+                let tb = crate::hatch_trace::trace_boundary_at_in_view_cancellable(
+                    &doc_snapshot, &scope_for_thread, seed, &cancel_for_thread);
+                if cancel_for_thread.load(Ordering::Relaxed) {
+                    return HatchWorkerResult::Cancelled { log_lines: log };
                 }
-                None => {
-                    log.push("  worker: trace produced no boundary".to_string());
-                    let _ = tx.send(HatchWorkerResult::Failure {
-                        reason: "trace returned None".into(),
-                        log_lines: log,
-                    });
+                match tb {
+                    Some(tb) => {
+                        log.push(format!(
+                            "  worker: traced outer {} verts, {} island(s)",
+                            tb.outer.len(), tb.islands.len()));
+                        let mut loops = Vec::with_capacity(1 + tb.islands.len());
+                        loops.push(tb.outer);
+                        loops.extend(tb.islands);
+                        HatchWorkerResult::Success { loops, log_lines: log }
+                    }
+                    None => {
+                        log.push("  worker: trace produced no boundary".to_string());
+                        HatchWorkerResult::Failure {
+                            reason: "trace returned None".into(),
+                            log_lines: log,
+                        }
+                    }
                 }
-            }
+            }));
+            let result = match outcome {
+                Ok(r) => r,
+                Err(panic) => {
+                    let msg = panic.downcast_ref::<&str>().map(|s| (*s).to_string())
+                        .or_else(|| panic.downcast_ref::<String>().cloned())
+                        .unwrap_or_else(|| "unknown panic".to_string());
+                    HatchWorkerResult::Failure {
+                        reason: format!("hatch worker panicked: {}", msg),
+                        log_lines: vec![format!("  worker PANIC: {}", msg)],
+                    }
+                }
+            };
+            let _ = tx.send(result);
         });
         self.hatch_worker = Some(HatchWorker {
             seed, pattern, active_layer, cancel, rx,
@@ -7371,11 +7415,16 @@ impl CadApp {
             Ok(r) => r,
             Err(mpsc::TryRecvError::Empty) => return,
             Err(mpsc::TryRecvError::Disconnected) => {
-                // Worker thread died without sending (e.g. panic).
-                // Clear the field and log; don't fall back blindly.
-                self.hatch_dbg("  worker disconnected without result (likely cancelled or panicked)");
-                self.hatch_worker = None;
-                return;
+                // A3: the worker died WITHOUT sending a result. With the
+                // catch_unwind wrapper a panic now sends Failure, so a bare
+                // disconnect is rare — but treat it as a Failure (not a silent
+                // clear) so the cheap-path (auto-islands) fallback still runs,
+                // instead of the hatch just vanishing.
+                self.hatch_dbg("  worker disconnected without result — treating as failure (panic?)");
+                HatchWorkerResult::Failure {
+                    reason: "hatch worker disconnected (panicked?)".into(),
+                    log_lines: Vec::new(),
+                }
             }
         };
         // Take ownership of the worker so we can mutate `self.doc` etc.
@@ -24763,6 +24812,59 @@ mod draw_undo_tests {
 }
 
 #[cfg(test)]
+mod hatch_cancel_tests {
+    use super::*;
+
+    /// A stand-in in-flight worker. The channel's connected/disconnected state
+    /// is irrelevant to cancellation (cancel never receives — it just drops the
+    /// receiver), so we let the Sender drop.
+    fn dummy_worker(app: &CadApp) -> HatchWorker {
+        let (_tx, rx) = mpsc::channel::<HatchWorkerResult>();
+        HatchWorker {
+            seed: Vec2::new(0.0, 0.0),
+            pattern: cad_kernel::HatchPattern::Solid,
+            active_layer: app.doc.layers.active,
+            cancel: StdArc::new(AtomicBool::new(false)),
+            rx,
+        }
+    }
+
+    // The shared cancel helper (used by Esc/A1, supersede/A2, spawn-replace):
+    // drops the receiver AND sets op_cancel, and reports it did so.
+    #[test]
+    fn cancel_hatch_worker_drops_receiver_and_sets_flag() {
+        let mut app = CadApp::default();
+        app.op_cancel.store(false, Ordering::Relaxed);
+        app.hatch_worker = Some(dummy_worker(&app));
+        let cancelled = app.cancel_hatch_worker();
+        assert!(cancelled, "helper reports it cancelled a running worker");
+        assert!(app.hatch_worker.is_none(), "worker (receiver) dropped → no stale apply");
+        assert!(app.op_cancel.load(Ordering::Relaxed), "op_cancel set");
+    }
+
+    #[test]
+    fn cancel_hatch_worker_is_noop_when_idle() {
+        let mut app = CadApp::default();
+        app.op_cancel.store(false, Ordering::Relaxed);
+        assert!(!app.cancel_hatch_worker(), "no worker → returns false");
+        assert!(!app.op_cancel.load(Ordering::Relaxed), "op_cancel untouched when idle");
+    }
+
+    // A2: a new command (supersede) cancels an in-flight trace even though a lone
+    // hatch trace leaves `active == false` (no Tool::Hatch; hatch state isn't in
+    // the active guard) — so the cancel must run before the early return.
+    #[test]
+    fn supersede_cancels_in_flight_hatch_worker() {
+        let mut app = CadApp::default();
+        app.op_cancel.store(false, Ordering::Relaxed);
+        app.hatch_worker = Some(dummy_worker(&app));
+        app.supersede_active_command();
+        assert!(app.hatch_worker.is_none(), "supersede drops the in-flight worker");
+        assert!(app.op_cancel.load(Ordering::Relaxed), "supersede set op_cancel");
+    }
+}
+
+#[cfg(test)]
 mod undo_fix_tests {
     use super::*;
 
@@ -26382,6 +26484,11 @@ impl eframe::App for CadApp {
             // reset at op start). When async/threading lands, this
             // is the signal the worker thread reads to bail out.
             self.op_cancel.store(true, Ordering::Relaxed);
+            // A1: DROP the hatch-trace worker's receiver too, so a
+            // completed-but-undrained Success can't materialize after Esc
+            // (Background-Ops I-3). The op_cancel above only speeds the worker's
+            // exit; dropping the receiver is what makes the cancel correct.
+            self.cancel_hatch_worker();
             self.hatch_pick_point_armed = false;
             self.hatch_pick_point_session = None;
             self.hatch_select_armed = false;

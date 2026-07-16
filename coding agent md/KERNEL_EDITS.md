@@ -14,6 +14,57 @@
 
 ---
 
+## Entry 037 — async hatch worker: cancel = drop the result (I-3)
+
+- **Date:** 2026-07-16. **Area:** `cad_app/src/app.rs` — hatch background-op
+  cancel/supersede/panic paths. Tool-state / async. (Kernel-review A1/A2/A3;
+  `kernel mentor MD/Background_Ops_Pattern.md` I-3.)
+- **Problem:** the async hatch-trace worker could materialize a **cancelled or
+  superseded** `Success` into `self.doc`, violating the Background-Ops invariant
+  "cancel = drop the result." `hatch_worker = None` was set only at spawn-replace
+  + poll-disconnect; Esc set `op_cancel` but not the worker; `supersede_active_
+  command` touched neither; and a panicked worker (channel `Disconnected`) made
+  the hatch silently vanish instead of falling back.
+- **Shared helper (proposed + added):** `fn cancel_hatch_worker(&mut self) ->
+  bool` — sets `op_cancel` **and drops the receiver** (`hatch_worker = None`),
+  returns whether a worker was running. Dropping the receiver is the actual fix:
+  `poll_hatch_worker` early-returns when `hatch_worker` is None, so an
+  undrained `Success` can never apply. Single-sources the three cancel sites.
+- **A1 (Esc):** after the existing `op_cancel.store(true)` in the global Esc
+  handler, call `self.cancel_hatch_worker()`. A completed-but-undrained result
+  can't apply post-Esc.
+- **A2 (supersede):** call `self.cancel_hatch_worker()` at the **top** of
+  `supersede_active_command`, BEFORE the `if !active { return; }` guard.
+  **Deviation from the prompt** (which said "after the early-return"): there is
+  no `Tool::Hatch` and no hatch field in the `active` guard, so a lone in-flight
+  trace leaves `active == false` — a cancel placed after the early-return would
+  be unreachable for the exact A2 repro. Placing it first is correct and a
+  cheap no-op when idle.
+- **A3 (panic → fallback):** (1) the spawned thread body now runs inside
+  `std::panic::catch_unwind(AssertUnwindSafe(..))`, RETURNS a `HatchWorkerResult`,
+  and does exactly one `tx.send` outside the guard; a panic becomes a `Failure`
+  (with the downcast message). Sound because the body only READS the doc
+  snapshot (I-1) — nothing half-written. (2) `poll_hatch_worker`'s `Disconnected`
+  arm now yields a `Failure` (flows into the match) instead of a silent clear, so
+  the cheap-path (auto-islands) fallback runs.
+- **Scope / deliberately NOT changed:** no generation/epoch token (dropping the
+  receiver is sufficient; only residual is a harmless same-frame Esc race).
+  Deferred to B22b: worker `JoinHandle` (A4), `op_cancel` Ordering (A5),
+  shared-cancel orphan (A6), recorder unbounded/desync (A8/A9).
+- **Tests (`cad_app::hatch_cancel_tests`, 3):** helper drops receiver + sets
+  flag; helper no-op when idle; `supersede_active_command` cancels an in-flight
+  worker (A2, with a dummy `HatchWorker` over an `mpsc::channel`). A1/A3 are
+  review-verified (Esc drives the big global handler; panic path needs a real
+  thread) — both route through the tested helper / the Failure fallback.
+- **Risk:** low. Cancel now strictly drops more (can't apply a stale result);
+  panic degrades to the existing cheap-path fallback instead of vanishing.
+  `cargo build --release` green; `cargo test -p cad_app` 65/65 green.
+- **Status:** implemented, local, committed — awaiting owner runtime verify
+  (Esc just as a trace finishes → no hatch drop-in; new command mid-trace → no
+  late hatch).
+
+---
+
 ## Entry 036 — undo-robustness: error-rollback derived state + underlay cache
 
 - **Date:** 2026-07-16. **Area:** `cad_app/src/app.rs` — new `rollback_doc`
