@@ -21,9 +21,9 @@ Resolved ones move to a struck line with the outcome.
 - ~~**D1 — Next batch.**~~ **RESOLVED → (a) drawing-tool undo.** B11 handed off
   (`WP_DRAW_UNDO_PROMPT.md`), awaiting the coding agent. Async-epoch (b) + resume-DXF
   (c) remain queued for after.
-- **D2 — Push the milestone?** Unpushed local stack `8a66c15 → fe9f6d9` (DXF
-  TEXT/SPLINE, test-fix, command-hijack, both panics, GP4) is coherent + all-green.
-  Push to **origin** now (never dokkandar), or keep accumulating? *Your cadence call.*
+- ~~**D2 — Push the milestone?**~~ **RESOLVED → pushed** to `origin` through
+  `2151808` (incl. the `kernel mentor MD/` review trail + PROJECT_REVIEW). dokkandar
+  untouched (`dd9e74e`). B11 (`685badb`) is a NEW unpushed commit on top.
 - **D3 — DXF cluster resume timing.** B4 (BlockRef) is scoped + inverse-verified,
   prompt ready, `dxf.rs` clean — implement whenever; its INSERT **runtime**
   verification was deferred ("check later"). B5 (HATCH) follows.
@@ -64,9 +64,10 @@ Resolved ones move to a struck line with the outcome.
 | ⏳ B8 | RSM field persistence | WP2.9 (farzad §1: insulation / block params / cut_edges) | to write |
 | ⏳ B9 | Error channel | WP0.4 (farzad §4/§7 `status_msg` missing) — foundation | to write |
 | ⏳ B10 | Never silently swallow | WP2.7 (P6 hatch parser defaults + A3 worker-panic message + surface failures) | to write |
-| ▶ **B11** | Drawing-tool undo | WP1.9 (farzad §2 no per-draw undo) | **HANDED OFF — `WP_DRAW_UNDO_PROMPT.md`** (agent runs tomorrow) |
-| ⏳ B12 | Undo coverage | WP2.2 (farzad §2: layer-op undo, parametric redo-clear, offset internal-undo redo) | to write |
-| ⏳ B13 | Undo robustness | farzad §2 remainder: error-rollback state cleanup (17 sites), hatch-preview snapshot interleave, `do_undo` derived-state invalidation | to write |
+| ✅ **B11** | Drawing-tool undo | WP1.9 (farzad §2) — per-command undo; LINE+WALL chain-start; hatch/insert/circle-flow left plain (mentor-verified, no double-snapshot) | local `685badb` |
+| ✅ **B12** | Undo coverage | WP2.2 (farzad §2): layer-op undo + parametric redo-clear (FIX C conditional snapshot, mentor-verified) done; offset internal-undo was ALREADY correct on live path (`committed_active`→`do_undo`) — farzad's 4864 site is shadowed/polyline-only | local `3934f92` |
+| ✅ **B13** | Undo robustness | farzad §2: `rollback_doc()` helper on 15/15 sites + `do_undo`/`do_redo` `underlay_sig` sentinel (Arc-ptr ABA fix, mentor-verified) | local `ad6732d` |
+| ⏳ B13b | Hatch-preview snapshot interleave | farzad §2 (LOW): `hatch_preview_snap` vs a mid-preview `snapshot_doc` ordering — split out of B13 (needs hatch-lifecycle care) | to write |
 | ⏳ B14 | Kill the panics | WP1.4 (P2 snap OOB) + WP1.5 (G3 arc-split clamp) | to write |
 | ⏳ B15 | Kernel tolerance foundation + sweep | WP0.2 + WP2.1 (G1 Newton, G2 circle-circle, G4 fillet, G8 predicates) | to write |
 | ⏳ B16 | Geometry edge cases | WP4.1 (G5 arc-chord, G6 arc-join wrap, G7 newton dedup, G9 ellipse nearest_param) | to write |

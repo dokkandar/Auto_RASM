@@ -1,5 +1,37 @@
 # PROJECT REVIEW — RUST-AutoRASM (for an incoming AI agent)
 
+> **2026-07-16 — UNDO CLUSTER (B11 + B12 + B13) PUSHED to origin.** Three
+> Farzad-Bugs-§2 undo batches on `windows-ui-session-2026-06-20`, all in
+> `cad_app/src/app.rs`, all with `cad_app` tests (suite 62/62 green,
+> `cargo build --release` 0 errors). Logged `KERNEL_EDITS.md #034–#036`.
+> - **B11 — per-command drawing undo** (`685badb`, WP1.9). Drawing tools
+>   committed with NO snapshot, so Ctrl+Z reverted *all* recent draws to some
+>   earlier snapshot. Added `add_dobject_undoable` (snapshot once per finished
+>   single-object draw) + a snapshot at LINE/WALL **chain-start** — so one
+>   Ctrl+Z undoes a whole multi-segment line while mid-draw "U"
+>   (`command_internal_undo`) still steps back segments. Hatch left alone (owns
+>   its undo). `KERNEL_EDITS #034`.
+> - **B12 — undo coverage** (`3934f92`). (A) **Layer ops** (add / delete+remap /
+>   👁❄🔒 toggles / color / linetype / rename) had no undo — added guarded
+>   `snapshot_doc()` at each real mutation (toggles deferred out of the
+>   `get_mut` borrow; pure active-layer *selection* not snapshotted). (B)
+>   **Offset `u`** hardened to mirror `do_undo` (bounded redo push + selection
+>   clear) — *finding:* that 4864 branch is shadowed by `command_internal_undo`
+>   §3 (already `do_undo`) except while `tool==Polyline`, so the live path was
+>   already correct; the edit is defensive. (C) **Parametric solve** no longer
+>   clears redo on *every* solve — snapshots the pre-solve state only when
+>   `geom_signature` actually changed. `KERNEL_EDITS #035`.
+> - **B13 — undo robustness** (`ad6732d`). (1) 15 modify-op error paths rolled
+>   back with an inline `undo_stack.pop() { self.doc = prev }` that restored the
+>   doc but left the spatial index / GPU / cached intersections stale (wrong
+>   hit-tests until the next mutation) → new `rollback_doc()` helper routes all
+>   15. (2) `do_undo`/`do_redo` now poison `underlay_sig` so a raster underlay
+>   restored from history rebuilds instead of serving stale textures (Arc-ptr
+>   ABA in the cache signature). No app-side block-lookup cache exists (blocks
+>   live in `doc`). `KERNEL_EDITS #036`.
+> - **Deferred (tracked as B13b):** hatch-preview snapshot interleave — NOT
+>   touched in this cluster.
+
 > **2026-07-15 (evening) — post-merge stabilization batch PUSHED to origin.**
 > After the dokkandar merge (below), a run of Farzad-bug / kernel-hardening
 > batches shipped (all on `windows-ui-session-2026-06-20`, pushed):
