@@ -4865,7 +4865,16 @@ impl CadApp {
                     if self.offset_applied_count == 0 {
                         self.history.push("  ! offset: nothing to undo in this command".into());
                     } else if let Some(prev) = self.undo_stack.pop() {
+                        // FIX B: mirror do_undo — stash the current doc on the redo
+                        // stack (bounded) BEFORE restoring, so the offset `u` no
+                        // longer breaks redo. Then clear the picks (the restored
+                        // older doc invalidates them). Offset re-picks its source by
+                        // click, so this doesn't break offsetting again.
+                        if self.redo_stack.len() >= UNDO_STACK_CAP { self.redo_stack.remove(0); }
+                        self.redo_stack.push(self.doc.clone());
                         self.doc = prev;
+                        self.selection.clear();
+                        self.selected = None;
                         self.offset_applied_count -= 1;
                         self.intersections.clear();
                         self.index_dirty = true;
@@ -11265,6 +11274,7 @@ impl CadApp {
                             self.layer_name_counter += 1;
                             name = format!("Layer{}", self.layer_name_counter);
                         }
+                        self.snapshot_doc();   // FIX A: undo for "add layer"
                         let id = self.doc.layers.add(Layer {
                             name,
                             ..Layer::layer_zero()
@@ -11283,6 +11293,7 @@ impl CadApp {
                         {
                             let name = self.doc.layers.get(active)
                                 .map(|l| l.name.clone()).unwrap_or_default();
+                            self.snapshot_doc();   // FIX A: undo for "delete layer" (+ remap)
                             if self.doc.layers.remove(active) {
                                 self.history.push(format!(
                                     "  - layer '{}' (#{}) deleted; active → 0", name, active
@@ -11323,6 +11334,10 @@ impl CadApp {
                 let mut new_active: Option<LayerId> = None;
                 let mut rename_commit: Option<(LayerId, String)> = None;
                 let mut rename_cancel = false;
+                // FIX A: a 👁/❄/🔒 toggle can't `snapshot_doc()` inline (it holds a
+                // &mut layer). Capture (layer, which, new-value) and apply it WITH a
+                // snapshot after the loop — 0=visible, 1=frozen, 2=locked.
+                let mut toggle_change: Option<(LayerId, u8, bool)> = None;
                 // Color edits can't intern into self.doc.truecolors directly
                 // because the layer loop holds &mut self.doc.layers. Capture
                 // (layer_id, packed_rgb) here; intern + assign after the loop.
@@ -11386,7 +11401,7 @@ impl CadApp {
                                         .on_hover_text("Visible")
                                         .changed()
                                     {
-                                        layer.visible = v;
+                                        toggle_change = Some((id, 0, v));   // FIX A: deferred
                                     }
 
                                     // ----- freeze toggle ------------------
@@ -11395,7 +11410,7 @@ impl CadApp {
                                         .on_hover_text("Frozen (like hidden, also skipped on regen)")
                                         .changed()
                                     {
-                                        layer.frozen = f;
+                                        toggle_change = Some((id, 1, f));
                                     }
 
                                     // ----- lock toggle --------------------
@@ -11404,7 +11419,7 @@ impl CadApp {
                                         .on_hover_text("Locked — Dobjects render but can't be selected")
                                         .changed()
                                     {
-                                        layer.locked = l;
+                                        toggle_change = Some((id, 2, l));
                                     }
 
                                     // ----- color swatch -------------------
@@ -11484,13 +11499,27 @@ impl CadApp {
 
                 // Apply deferred mutations (made outside the borrow chain).
                 if let Some(id) = new_active {
+                    // Pure active-layer SELECTION — no doc mutation, NO snapshot.
                     self.doc.layers.active = id;
                     self.history.push(format!("  active layer → #{}", id));
+                }
+                // FIX A: apply a 👁/❄/🔒 toggle WITH one undo snapshot.
+                if let Some((id, which, val)) = toggle_change {
+                    self.snapshot_doc();
+                    if let Some(layer) = self.doc.layers.get_mut(id) {
+                        match which {
+                            0 => layer.visible = val,
+                            1 => layer.frozen  = val,
+                            _ => layer.locked  = val,
+                        }
+                    }
+                    self.gpu_dirty = true;
                 }
                 // Color edits captured during the layer loop — intern into
                 // the truecolor table, then assign the ref. Two stages
                 // because we couldn't borrow `doc.truecolors` mutably
                 // inside the &mut layer scope.
+                if !color_change.is_empty() { self.snapshot_doc(); }   // FIX A: undo
                 for (id, packed_rgb) in color_change.drain(..) {
                     let idx = self.doc.truecolors.intern(packed_rgb);
                     if let Some(l) = self.doc.layers.get_mut(id) {
@@ -11498,6 +11527,7 @@ impl CadApp {
                     }
                 }
                 // Apply linetype changes (deferred to escape borrow chain).
+                if !linetype_change.is_empty() { self.snapshot_doc(); }   // FIX A: undo
                 for (id, lt_id) in linetype_change.drain(..) {
                     if let Some(l) = self.doc.layers.get_mut(id) {
                         let lt_name = self.doc.linetypes.get(lt_id)
@@ -11510,6 +11540,13 @@ impl CadApp {
                 }
                 if let Some((id, new_name)) = rename_commit {
                     let trimmed = new_name.trim().to_string();
+                    // FIX A: snapshot ONLY when the rename will actually change the
+                    // name (non-empty, different, not a duplicate) — a no-op /
+                    // rejected rename must not take a wasted undo entry / clear redo.
+                    let will_change = !trimmed.is_empty()
+                        && self.doc.layers.get(id).map(|l| l.name != trimmed).unwrap_or(false)
+                        && self.doc.layers.find(&trimmed).is_none();
+                    if will_change { self.snapshot_doc(); }
                     if !trimmed.is_empty() && self.doc.layers.rename(id, &trimmed) {
                         self.history.push(format!("  layer #{} renamed → '{}'", id, trimmed));
                     } else {
@@ -24709,6 +24746,77 @@ mod draw_undo_tests {
 }
 
 #[cfg(test)]
+mod undo_fix_tests {
+    use super::*;
+
+    fn circ(x: f64) -> Geom { Geom::Circle(Circle { center: Vec2::new(x, 0.0), radius: 1.0 }) }
+
+    // FIX A: adding a layer is undoable.
+    #[test]
+    fn layer_add_is_undoable() {
+        let mut app = CadApp::default();
+        let n = app.doc.layers.len();
+        app.snapshot_doc();
+        app.doc.layers.add(Layer { name: "TESTLAYER".into(), ..Layer::layer_zero() });
+        assert_eq!(app.doc.layers.len(), n + 1);
+        app.do_undo();
+        assert_eq!(app.doc.layers.len(), n, "add layer must be undoable");
+    }
+
+    // FIX A: a visibility toggle is undoable.
+    #[test]
+    fn layer_visibility_toggle_is_undoable() {
+        let mut app = CadApp::default();
+        let id = app.doc.layers.add(Layer { name: "VIS".into(), ..Layer::layer_zero() });
+        let v0 = app.doc.layers.get(id).unwrap().visible;
+        app.snapshot_doc();
+        if let Some(l) = app.doc.layers.get_mut(id) { l.visible = !v0; }
+        assert_eq!(app.doc.layers.get(id).unwrap().visible, !v0);
+        app.do_undo();
+        assert_eq!(app.doc.layers.get(id).unwrap().visible, v0, "visibility toggle must revert");
+    }
+
+    // FIX B: an in-command offset `u` must preserve redo + clear the selection.
+    // The LIVE path for a typed `u` during offset is `command_internal_undo`
+    // section 3 (`committed_active`) → `do_undo()` (the earlier 4864 offset-
+    // sub-command branch is shadowed by the `u` intercept at ~3791 and is only
+    // reachable while tool == Polyline). This pins the behavior on the real path.
+    #[test]
+    fn offset_u_pushes_redo_and_clears_selection() {
+        let mut app = CadApp::default();
+        app.offset_state = OffsetState::WaitingForObject(OffsetMode::Through);
+        app.offset_applied_count = 1;
+        app.cmd_undo_base = Some(app.undo_stack.len()); // depth captured at offset start
+        app.selection = vec![0];
+        app.selected = Some(0);
+        app.redo_stack.clear();
+        app.snapshot_doc();                             // an in-command offset result
+        app.doc.dobjects.push(DObject::new(circ(1.0))); // the "offset result" geometry
+        app.run_command("u");
+        assert!(!app.redo_stack.is_empty(), "offset `u` must push redo (was breaking it)");
+        assert!(app.selection.is_empty() && app.selected.is_none(),
+            "offset `u` must clear the selection");
+    }
+
+    // FIX C: the snapshot guard uses geom_signature — a no-op solve leaves the doc
+    // signature UNCHANGED (→ no snapshot → redo preserved); a real solve changes it.
+    #[test]
+    fn parametric_solve_guard_detects_geom_change() {
+        let mut app = CadApp::default();
+        let before = app.doc.clone();
+        assert_eq!(
+            crate::param_editor::geom_signature(&app.doc),
+            crate::param_editor::geom_signature(&before),
+            "no-op solve: equal signature → no snapshot → redo preserved");
+        app.doc.dobjects.push(DObject::new(circ(9.0)));
+        assert_ne!(
+            crate::param_editor::geom_signature(&app.doc),
+            crate::param_editor::geom_signature(&before),
+            "geometry-moving solve: different signature → snapshot taken + redo cleared");
+    }
+}
+
+#[cfg(test)]
 mod gpu_failsoft_tests {
     use super::*;
 
@@ -35988,7 +36096,10 @@ impl CadApp {
             // keep a clean copy so a conflicting constraint can be rolled back
             // WITHOUT leaving the geometry half-solved ("half is gone").
             let before = self.doc.clone();
-            self.snapshot_doc();
+            // FIX C: do NOT snapshot unconditionally — a no-op / rejected solve
+            // would permanently clear the redo branch. Snapshot only on a
+            // geometry-CHANGING success (below); the conflict path restores
+            // `before` and takes no snapshot at all.
             let out = crate::param_editor::solve_doc(&mut self.doc, &self.parametric);
             let full_trace = out.trace.lines.join("\n");
             let converged = out.converged;
@@ -35998,16 +36109,24 @@ impl CadApp {
             if let (Some(lbl), false) = (just_added_label.as_ref(), converged) {
                 if just_added > 0 {
                     // The just-added constraint(s) conflict / over-define the
-                    // sketch. Restore geometry, drop them, and undo the snapshot
-                    // (SolidWorks: "would over-define the sketch").
+                    // sketch. Restore geometry + drop them. No snapshot was taken,
+                    // so redo is untouched (SolidWorks: "would over-define").
                     self.doc = before;
-                    self.undo_stack.pop();
                     let keep = self.parametric.constraints.len().saturating_sub(just_added);
                     self.parametric.constraints.truncate(keep);
                 }
                 self.parametric.status =
                     format!("⚠ '{lbl}' conflicts / over-defines — NOT applied (use ✖ to free up constraints first)");
             } else {
+                // Success: snapshot the PRE-solve state ONLY if the solve actually
+                // moved geometry — a no-op solve must NOT clear redo.
+                if crate::param_editor::geom_signature(&self.doc)
+                    != crate::param_editor::geom_signature(&before)
+                {
+                    if self.undo_stack.len() >= UNDO_STACK_CAP { self.undo_stack.remove(0); }
+                    self.undo_stack.push(before);
+                    self.redo_stack.clear();
+                }
                 self.history.push(format!("  parametric: {}", msg));
                 self.parametric.status = msg;
             }

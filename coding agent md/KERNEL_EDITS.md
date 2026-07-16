@@ -14,6 +14,66 @@
 
 ---
 
+## Entry 035 — undo-correctness: layer ops / offset `u` / parametric solve
+
+- **Date:** 2026-07-16. **Area:** `cad_app/src/app.rs` — `render_layer_panel`,
+  the offset `u` sub-command (~4864), and the `do_solve` block (~35996).
+  Tool-state / undo. (Farzad Bugs §2.)
+- **FIX A — layer ops had no undo.** Add-layer, delete-layer (+ its dobject
+  remap), the 👁/❄/🔒 visible/freeze/lock toggles, and layer color / linetype /
+  rename all mutated `self.doc` with **no** `snapshot_doc()`, so a layer change
+  couldn't be undone (and a later Ctrl+Z jumped past it). Placement:
+  - Add / delete: `self.snapshot_doc()` immediately **before** the
+    `layers.add(..)` / `layers.remove(..)` mutation (once per user action).
+  - Toggles: the checkbox writes happen **inside** `layers.get_mut(id)`, so
+    `snapshot_doc()` (a `&mut self` method) can't be called there — the borrow
+    is live. Deferred the mutation via a new `toggle_change: Option<(LayerId,
+    u8, bool)>` (0=visible/1=frozen/2=locked) captured in the loop, then applied
+    **after** the loop with one snapshot in front.
+  - Color / linetype: already deferred (`color_change` / `linetype_change`
+    vecs) — snapshot **before** each drain, guarded `if !…is_empty()` so it
+    fires only when a change is actually pending (not every frame).
+  - Rename (deferred `rename_commit`): snapshot only when the rename **will
+    change** the name (non-empty, differs from current, not a duplicate) — a
+    no-op / rejected rename must not take a wasted undo entry or clear redo.
+  - **NOT snapshotted:** pure active-layer selection (`new_active`) — it's a UI
+    selection, not a doc mutation.
+- **FIX B — offset in-command `u`.** The offset sub-command branch (~4864) did
+  `self.doc = self.undo_stack.pop()` with no redo push and no selection clear.
+  Hardened it to mirror `do_undo` (bounded `redo_stack.push(self.doc.clone())`
+  before restoring; then `selection.clear()` / `selected = None`).
+  **Finding for the mentor:** this branch is **shadowed** — a typed `u` during
+  offset is caught by the `u` intercept at ~3791 → `command_internal_undo`
+  section 3 (`committed_active`, ~3418), which already calls `do_undo()` (redo
+  preserved + selection cleared). The 4864 branch is only reachable while
+  `tool == Polyline`, so in practice FIX B's bug was already handled correctly
+  on the live path; the 4864 edit is defensive hardening of the legacy branch.
+  The regression test pins the **live** path.
+- **FIX C — parametric solve nuked redo every solve.** `do_solve` took
+  `before = doc.clone()`, then **unconditionally** `snapshot_doc()` (which
+  clears redo) on *every* solve, and on a conflict did `doc = before;
+  undo_stack.pop()` — restoring the doc but never the redo it had already
+  wiped. Removed the unconditional snapshot and the conflict-path pop. Now:
+  conflict → `self.doc = before;` (no snapshot); success → snapshot the
+  **pre-solve** state (bounded undo push of `before` + `redo_stack.clear()`)
+  **only if** `param_editor::geom_signature(&self.doc) != geom_signature(&before)`
+  — i.e. only when the solve actually moved geometry. A no-op solve now leaves
+  undo/redo untouched.
+- **Tests (`cad_app::undo_fix_tests`, 4):** layer add undoable; layer
+  visibility toggle undoable; offset `u` (live path) pushes redo + clears
+  selection; parametric guard detects geom change via `geom_signature`. All
+  green (60/60 in the bin suite).
+- **Risk:** low. FIX A adds snapshots at previously-unguarded mutation sites
+  (strictly more undo granularity, no behaviour lost); FIX B is defensive on a
+  shadowed branch; FIX C removes redo-clobbering and only snapshots on real
+  change. `cargo build --release` green; `cargo test -p cad_app` green.
+- **Status:** implemented, local, committed — awaiting owner in-app verify
+  (layer add/toggle/rename undoable; offset `u` still returns to "Select
+  object" and can offset again with redo intact; solve then Ctrl+Z/Ctrl+Y
+  round-trips; a no-op solve doesn't kill a pending redo).
+
+---
+
 ## Entry 034 — WP1.9 / B11: per-command undo for drawing tools
 
 - **Date:** 2026-07-15. **Area:** `cad_app/src/app.rs` — new `add_dobject_undoable`
