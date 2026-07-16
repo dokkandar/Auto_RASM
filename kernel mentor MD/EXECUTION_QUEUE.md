@@ -75,14 +75,15 @@ Resolved ones move to a struck line with the outcome.
 | ✅ **B13** | Undo robustness | farzad §2: `rollback_doc()` helper on 15/15 sites + `do_undo`/`do_redo` `underlay_sig` sentinel (Arc-ptr ABA fix, mentor-verified) | local `ad6732d` |
 | ⏳ B13b | Hatch-preview snapshot interleave | farzad §2 (LOW): `hatch_preview_snap` vs a mid-preview `snapshot_doc` ordering — split out of B13 (needs hatch-lifecycle care) | to write |
 | ⏳ B14 | Kill the panics | WP1.4 (P2 snap OOB) + WP1.5 (G3 arc-split clamp) | to write |
-| ⏳ B15 | Kernel tolerance foundation + sweep | WP0.2 + WP2.1 (G1 Newton, G2 circle-circle, G4 fillet, G8 predicates) | to write |
+| ▶ **B15** | Kernel tolerance foundation + sweep | WP0.2 `scaled_tol` helper + G1 (Newton residual, parameterized) + G2 (circle-circle) + G4 (fillet); exemplar = `intersect_line_circle:202`. G8 → B16 | **HANDED OFF — `WP_TOLERANCE_SWEEP_PROMPT.md`** |
 | ⏳ B16 | Geometry edge cases | WP4.1 (G5 arc-chord, G6 arc-join wrap, G7 newton dedup, G9 ellipse nearest_param) | to write |
 | ⏳ B17 | Scale/mirror winding remainder | WP2.4 (P5 scale zero/negative guard) — P1/P4 already done | to write |
 | ⏳ B18 | Chamfer parity/degeneracy | WP2.5 (farzad §4: walls, d1=d2=0 bridge, collinear check, first-click validate) | to write |
 | ⏳ B19 | Trim/extend gaps | WP2.6 (farzad §3: EllipseArc/Circle/Ellipse extend, arc wrong-end, polyline interior, spline/hatch cutters, extend logging) | to write |
 | ⏸ B20 | Selection outline-only | WP2.8 (farzad §5) | **DEFERRED (owner, 2026-07-16) — NOT a quick fix.** `Geom::distance_to_point` (geom.rs:1124) is shared by SELECTION (app.rs:20631/20688 — wants outline-only), SNAP activation (snap.rs:284 — wants interior-inclusive so hover-inside-circle activates CEN snap), and TRIM/EXTEND pick (app.rs:30898). Making it outline-only regresses center-snap-from-interior + shifts trim-pick. Correct fix = a SELECTION-SPECIFIC `outline_distance_to_point` used only in `nearest_entity_under`, leaving the kernel fn interior-inclusive — a careful cross-subsystem change, not a one-liner. Revisit if worth it. |
 | ⏳ B21 | Polar array construction | P3 (OPEN_ISSUES polar-array stub) | to write |
-| ⏳ B22 | Async epoch + lifecycle | WP0.3 (A1/A2/A3 epoch guard) + WP4.2 (A4 join, A5 ordering, A6 shared-cancel, A7 reset, A8 recorder unbounded, A9 recorder desync) | to write |
+| ✅ **B22** | Async hatch-worker cancel correctness | A1/A2/A3 — shared `cancel_hatch_worker()` (drops receiver, I-3) on Esc + supersede + spawn-replace; A2 correctly placed BEFORE the `active` guard (agent caught mentor's wrong placement); A3 catch_unwind→Failure→cheap-path. Mentor-verified. | local `6b6b165` |
+| ⏳ B22b | Async lifecycle hygiene | A4 JoinHandle, A5 Ordering, A6 shared-cancel orphan, A8/A9 recorder unbounded/desync — deferred from B22 (hygiene, not data-integrity) | to write |
 | ⏳ B23 | GPU crash fallback | WP1.7 (GP4 no-CPU-fallback panic) | to write |
 | ⏳ B24 | Perf: dirty-tracking foundation | WP3.1 (GP1 selection thrash, GP9 stale-hatch, Perf #1/#2) — **gate for all caching** | to write |
 | ⏳ B25 | Perf: instance caching | WP3.2 (Perf #1 no-cache, #10 per-layer) | to write |

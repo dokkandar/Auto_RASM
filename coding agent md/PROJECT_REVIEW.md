@@ -1,5 +1,22 @@
 # PROJECT REVIEW — RUST-AutoRASM (for an incoming AI agent)
 
+> **2026-07-16 — ASYNC HATCH CANCEL FIX (A1/A2/A3) PUSHED to origin.** Commit
+> `6b6b165` on `windows-ui-session-2026-06-20`; `cargo test -p cad_app` 65/65;
+> `cargo build --release` 0 errors. `KERNEL_EDITS.md #037` (tool-state/async).
+> The async hatch-trace worker could materialize a **cancelled/superseded**
+> `Success` into `self.doc`, breaking Background-Ops invariant I-3
+> ("cancel = drop the result"). Fixes: new shared helper `cancel_hatch_worker()`
+> (sets `op_cancel` AND drops the receiver → `poll_hatch_worker` early-returns
+> when None, so a stale result can't apply), called from Esc (A1) and — before
+> the `active` early-return, since a lone trace leaves `active == false` (no
+> `Tool::Hatch`) — from `supersede_active_command` (A2). A3: the worker body runs
+> under `catch_unwind` and a panic becomes a `Failure`, and poll's `Disconnected`
+> arm now falls back to the cheap auto-islands path instead of the hatch silently
+> vanishing. NO generation token (dropping the receiver suffices). Deferred to
+> **B22b** (mentor queued `WP_ASYNC_EPOCH_PROMPT.md`): worker JoinHandle (A4),
+> `op_cancel` Ordering (A5), shared-cancel orphan (A6), recorder A8/A9. Owner
+> runtime verify pending (Esc as a trace finishes; new command mid-trace).
+
 > **2026-07-16 — DXF INTEROP MILESTONE (block INSERT + D1 + D2) PUSHED to
 > origin.** Farzad §1 interop, kernel-mentor-ruled (`kernel mentor MD/
 > DXF_INTEROP_RULING_MENTOR.md` + `WP_DXF_D1/D2` prompts). Six commits
