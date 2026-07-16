@@ -591,6 +591,9 @@ pub fn write_dxf(doc: &Document) -> String {
     let mut s = String::with_capacity(64 * 1024);
     write_header(&mut s);
     write_tables(&mut s, doc);
+    write_blocks(&mut s, doc);      // MUST precede ENTITIES — read_dxf dispatches
+                                    // sections in file order, and an INSERT in
+                                    // ENTITIES resolves its block by name.
     write_entities(&mut s, doc);
     s.push_str("0\nEOF\n");
     s
@@ -664,6 +667,31 @@ fn write_tables(s: &mut String, doc: &Document) {
     }
     pair(s, 0, "ENDTAB");
 
+    pair(s, 0, "ENDSEC");
+}
+
+/// BLOCKS section: one `BLOCK…ENDBLK` per definition, so `read_blocks` can
+/// rebuild `doc.blocks` and INSERTs in ENTITIES resolve by name. Each block's
+/// contained dobjects go through `write_entity` (a nested `BlockRef` therefore
+/// emits a nested INSERT recursively). Gated by `is_real_block` — the SAME
+/// predicate the reader uses to drop pseudo-blocks — so we never emit a block
+/// the reader would silently discard (write/read symmetry).
+fn write_blocks(s: &mut String, doc: &Document) {
+    pair(s, 0, "SECTION");
+    pair(s, 2, "BLOCKS");
+    for blk in &doc.blocks.blocks {
+        if !is_real_block(&blk.name) { continue; }
+        pair(s, 0, "BLOCK");
+        pair(s, 2, &blk.name);
+        pair_f(s, 10, blk.base.x);
+        pair_f(s, 20, blk.base.y);
+        pair_f(s, 30, 0.0);
+        pair_i(s, 70, 0);           // block-type flags: 0 = plain (non-anon/xref)
+        for cd in &blk.dobjects {
+            write_entity(s, cd, doc);
+        }
+        pair(s, 0, "ENDBLK");
+    }
     pair(s, 0, "ENDSEC");
 }
 
@@ -861,22 +889,36 @@ fn write_entity(s: &mut String, d: &DObject, doc: &Document) {
             pair(s, 1, &d.formatted_text(st));
         }
         Geom::BlockRef(br) => {
-            // V1 DXF POLICY (documented interop debt): block instances
-            // are written EXPLODED — each contained dobject transformed
-            // into world space and emitted as a plain entity. The block
-            // identity is lost in DXF (RSM keeps it); BLOCK/INSERT
-            // round-trip is the "DXF parity" roadmap item. Recursion
-            // handles nested blocks; cycles can't exist (see block.rs).
+            // INSERT — the EXACT inverse of read_dxf's INSERT decode. The
+            // reader factors negative axis scales into `mirror_x` + a π
+            // rotation adjustment (extra = π when sy < 0), keeping scale
+            // MAGNITUDES in 41/42, so we reconstruct signed 41/42/50 here:
+            //   reader:  mirror_x = (sx<0) != (sy<0);  extra = (sy<0)?π:0;
+            //            scale=|sx|; scale_y=|sy|; rotation = rad(50)+extra
+            //   writer:  non-mirror → sx=+scale, sy=+scale_y, rot=rotation
+            //            mirror     → sx=+scale, sy=-scale_y, rot=rotation−π
+            // Read back: mirror case gives sx>0, sy<0 → mirror_x=true,
+            //            extra=π, rotation=(rotation−π)+π=rotation. Exact.
+            // A dangling block id → skip the entity (the reader would also
+            // drop an INSERT whose block name doesn't resolve).
             if let Some(blk) = doc.blocks.get(br.block) {
-                for cd in &blk.dobjects {
-                    let mut inst = cd.clone();
-                    inst.geom = br.transform_geom(&cd.geom, blk.base);
-                    // ByBlock content takes the instance's color.
-                    if matches!(inst.style.color, Color::ByBlock) {
-                        inst.style.color = d.style.color;
-                    }
-                    write_entity(s, &inst, doc);
-                }
+                common(s, "INSERT");
+                pair(s, 2, &blk.name);
+                pair_f(s, 10, br.insert.x);
+                pair_f(s, 20, br.insert.y);
+                pair_f(s, 30, 0.0);
+                let sx = br.scale;
+                let (sy, rot) = if br.mirror_x {
+                    (-br.scale_y, br.rotation - std::f64::consts::PI)
+                } else {
+                    ( br.scale_y, br.rotation)
+                };
+                // Emit 41/42/50 UNCONDITIONALLY — the reader's defaults
+                // (1.0/1.0/0°) only apply when absent, so writing them
+                // explicitly guarantees the exact inverse.
+                pair_f(s, 41, sx);
+                pair_f(s, 42, sy);
+                pair_f(s, 50, rot.to_degrees());
             }
         }
     }
@@ -988,6 +1030,134 @@ mod tests {
         match &inner[0].geom {
             Geom::BlockRef(br) => assert_eq!(br.block, doc.blocks.find("B").unwrap()),
             other => panic!("expected BlockRef to B, got {other:?}"),
+        }
+    }
+
+    // ---- BLOCK / INSERT write→read round-trip (the writer is the inverse of
+    //      the reader's INSERT decode; these pin the mirror/rotation math) ----
+
+    /// A CHAIR block (one line (0,0)→(4,0), base at origin) plus its id.
+    fn doc_with_chair() -> (Document, u32) {
+        let mut doc = Document::default();
+        let line = DObject::new(Geom::Line(Line {
+            a: Vec2::new(0.0, 0.0), b: Vec2::new(4.0, 0.0),
+        }));
+        let bid = doc.blocks.add(Block {
+            name: "CHAIR".into(),
+            base: Vec2::new(0.0, 0.0),
+            dobjects: vec![line],
+            smart: false,
+            params: Vec::new(),
+            cut_edges: Vec::new(),
+        });
+        (doc, bid)
+    }
+
+    fn only_blockref(doc: &Document) -> &BlockRef {
+        match &doc.dobjects[0].geom {
+            Geom::BlockRef(br) => br,
+            other => panic!("expected BlockRef, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn block_insert_round_trip_preserves_ref() {
+        // A plain (non-mirrored) instance: rotation 30°, uniform scale 2.0.
+        let (mut doc, bid) = doc_with_chair();
+        let rot = 30.0_f64.to_radians();
+        doc.push(DObject::new(Geom::BlockRef(BlockRef {
+            block: bid,
+            insert: Vec2::new(10.0, 5.0),
+            scale: 2.0, scale_y: 2.0,
+            rotation: rot,
+            mirror_x: false,
+            param_values: [0.0; cad_kernel::MAX_BLOCK_PARAMS],
+        })));
+        let back = round_trip(&doc);
+
+        // Block definition survives (identity NOT exploded away).
+        assert_eq!(back.blocks.blocks.len(), 1, "CHAIR block must round-trip");
+        let bid2 = back.blocks.find("CHAIR").expect("CHAIR");
+        assert_eq!(back.blocks.blocks[bid2 as usize].dobjects.len(), 1,
+            "block's line must survive");
+        // The instance stayed a single BlockRef (not exploded into a line).
+        assert_eq!(back.dobjects.len(), 1, "instance must stay ONE BlockRef");
+        let br = only_blockref(&back);
+        assert_eq!(br.block, bid2);
+        assert_eq!(br.insert, Vec2::new(10.0, 5.0));
+        assert!((br.scale   - 2.0).abs() < 1e-9);
+        assert!((br.scale_y - 2.0).abs() < 1e-9);
+        assert!((br.rotation - rot).abs() < 1e-9, "rotation must round-trip");
+        assert!(!br.mirror_x, "non-mirrored must stay non-mirrored");
+    }
+
+    #[test]
+    fn mirrored_block_insert_round_trip() {
+        // The MIRROR case — catches a wrong inverse (sign/π-rotation handling).
+        let (mut doc, bid) = doc_with_chair();
+        let rot = 40.0_f64.to_radians();
+        doc.push(DObject::new(Geom::BlockRef(BlockRef {
+            block: bid,
+            insert: Vec2::new(-3.0, 7.0),
+            scale: 1.5, scale_y: 1.5,
+            rotation: rot,
+            mirror_x: true,
+            param_values: [0.0; cad_kernel::MAX_BLOCK_PARAMS],
+        })));
+        let back = round_trip(&doc);
+
+        assert_eq!(back.dobjects.len(), 1, "mirrored instance must stay ONE BlockRef");
+        let br = only_blockref(&back);
+        assert_eq!(br.block, back.blocks.find("CHAIR").unwrap());
+        assert_eq!(br.insert, Vec2::new(-3.0, 7.0));
+        assert!((br.scale   - 1.5).abs() < 1e-9);
+        assert!((br.scale_y - 1.5).abs() < 1e-9);
+        assert!(br.mirror_x, "mirror flag must round-trip");
+        assert!((br.rotation - rot).abs() < 1e-9,
+            "mirrored rotation must round-trip exactly (writer −π ↔ reader +π)");
+    }
+
+    #[test]
+    fn nested_block_insert_round_trip() {
+        // FRAME contains a BlockRef of CHAIR → proves recursive INSERT emission
+        // inside the BLOCKS section (a nested INSERT written for a block's own
+        // contained BlockRef) round-trips.
+        let (mut doc, chair) = doc_with_chair();
+        let nested = DObject::new(Geom::BlockRef(BlockRef {
+            block: chair,
+            insert: Vec2::new(1.0, 0.0),
+            scale: 1.0, scale_y: 1.0,
+            rotation: 0.0,
+            mirror_x: false,
+            param_values: [0.0; cad_kernel::MAX_BLOCK_PARAMS],
+        }));
+        let frame = doc.blocks.add(Block {
+            name: "FRAME".into(),
+            base: Vec2::new(0.0, 0.0),
+            dobjects: vec![nested],
+            smart: false,
+            params: Vec::new(),
+            cut_edges: Vec::new(),
+        });
+        doc.push(DObject::new(Geom::BlockRef(BlockRef {
+            block: frame,
+            insert: Vec2::new(0.0, 0.0),
+            scale: 1.0, scale_y: 1.0,
+            rotation: 0.0,
+            mirror_x: false,
+            param_values: [0.0; cad_kernel::MAX_BLOCK_PARAMS],
+        })));
+        let back = round_trip(&doc);
+
+        assert_eq!(back.blocks.blocks.len(), 2, "CHAIR + FRAME must both round-trip");
+        let frame2 = back.blocks.find("FRAME").expect("FRAME");
+        let chair2 = back.blocks.find("CHAIR").expect("CHAIR");
+        let inner = &back.blocks.blocks[frame2 as usize].dobjects;
+        assert_eq!(inner.len(), 1, "FRAME's nested BlockRef must survive");
+        match &inner[0].geom {
+            Geom::BlockRef(br) => assert_eq!(br.block, chair2,
+                "nested ref must resolve back to CHAIR"),
+            other => panic!("expected nested BlockRef, got {other:?}"),
         }
     }
 
