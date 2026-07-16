@@ -912,7 +912,11 @@ fn per_to_ellipse(from: Vec2, el: &Ellipse) -> Vec<(Vec2, Option<Vec2>)> {
         let d2 = u * (-a * t.cos()) + v * (-b * t.sin());
         (pt - from).dot(d2) + dp.dot(dp)
     };
-    newton_roots_periodic(f, fd, 8).into_iter()
+    // Preserve the historical fixed residual (this is a length² residual, so it
+    // has the same scale bug as circle∩ellipse — TODO(B16): pass a char²-scaled
+    // tolerance). Kept at 1e-6 here to avoid changing snap behavior outside this
+    // WP's reviewed scope / test spec.
+    newton_roots_periodic(f, fd, 8, 1e-6).into_iter()
         .map(|t| (el.point_at(t), None))
         .collect()
 }
@@ -962,7 +966,9 @@ fn tan_to_ellipse(from: Vec2, el: &Ellipse) -> Vec<(Vec2, Option<Vec2>)> {
         let d2 = u * (-a * t.cos()) + v * (-b * t.sin());
         cross(from - pt, d2)
     };
-    newton_roots_periodic(f, fd, 8).into_iter()
+    // Length² residual — same scale caveat as `per_to_ellipse`. TODO(B16):
+    // char²-scale. Kept at the historical 1e-6 for now (out of this WP's scope).
+    newton_roots_periodic(f, fd, 8, 1e-6).into_iter()
         .map(|t| (el.point_at(t), None))
         .collect()
 }

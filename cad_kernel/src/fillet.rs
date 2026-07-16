@@ -21,7 +21,7 @@
 
 use std::f64::consts::{PI, TAU};
 
-use crate::math::{Vec2, EPS};
+use crate::math::{scaled_tol, Vec2, EPS};
 use crate::geom::{Arc, Geom, Line, PolyVertex, Polyline};
 use crate::join::{bulge_arc, bulge_from_arc};
 use crate::modify::{ChamferOut, FilletOut};
@@ -141,6 +141,14 @@ fn loci_intersect(a: &Locus, b: &Locus) -> Vec<Vec2> {
 }
 
 fn line_line(p0: Vec2, d0: Vec2, p1: Vec2, d1: Vec2) -> Option<Vec2> {
+    // G4: NORMALIZE the directions before the parallel test. Callers pass raw
+    // (un-normalized) segment vectors (`piece_intersect`), so `denom` otherwise
+    // scaled with |d0|·|d1| — at large segment lengths a genuinely non-parallel
+    // pair could still fall under the fixed 1e-12 and be dropped. With unit
+    // directions `denom` is `sin(angle)`, scale-invariant. `t` is then in the
+    // same (unit) units, so `p0 + d0*t` still lands on the intersection.
+    let d0 = d0.normalized();
+    let d1 = d1.normalized();
     let denom = d0.cross(d1);
     if denom.abs() < 1e-12 { return None; }
     let t = (p1 - p0).cross(d1) / denom;
@@ -215,8 +223,11 @@ fn solve_fillet(
                 let (Some(tp1), Some(tp2)) =
                     (p1.tangent_point(center, r), p2.tangent_point(center, r))
                 else { continue };
-                if ((tp1 - center).len() - r).abs() > 1e-6 { continue; }
-                if ((tp2 - center).len() - r).abs() > 1e-6 { continue; }
+                // G4: accept the tangent points with a radius-relative tolerance
+                // — `(tp - center).len()` carries noise ~ r·1e-16, so a fixed
+                // 1e-6 rejected valid fillets at large radius.
+                if ((tp1 - center).len() - r).abs() > scaled_tol(r) { continue; }
+                if ((tp2 - center).len() - r).abs() > scaled_tol(r) { continue; }
                 let score = center.dist(corner);
                 if best_any.map_or(true, |x| score < x.0) {
                     best_any = Some((score, center, tp1, tp2));
@@ -856,6 +867,24 @@ mod tests {
 
     fn line(ax: f64, ay: f64, bx: f64, by: f64) -> Geom {
         Geom::Line(Line { a: Vec2::new(ax, ay), b: Vec2::new(bx, by) })
+    }
+
+    // G4 scale regression: a non-axis-aligned corner so the tangent-point radius
+    // check and the line_line denom carry coordinate-proportional noise. An r=5
+    // fillet must stay VALID at 1×, 1e3×, 1e6× (pre-fix: absolute 1e-6 / 1e-12
+    // dropped it at scale).
+    #[test]
+    fn fillet_scale_invariant_diagonal_corner() {
+        for s in [1.0, 1e3, 1e6] {
+            let l1 = line(0.0, 0.0, 100.0 * s, 20.0 * s);
+            let l2 = line(0.0, 0.0, 20.0 * s, 100.0 * s);
+            let p1 = Vec2::new(50.0 * s, 10.0 * s);
+            let p2 = Vec2::new(10.0 * s, 50.0 * s);
+            let r  = 5.0 * s;
+            let out = fillet_geoms(&l1, p1, &l2, p2, r);
+            assert!(out.is_ok(), "fillet must succeed at scale {s}: {:?}", out.as_ref().err());
+            assert!(out.unwrap().arc.is_some(), "fillet must produce an arc at scale {s}");
+        }
     }
 
     #[test]
