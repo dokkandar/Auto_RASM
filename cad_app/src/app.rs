@@ -1528,6 +1528,27 @@ pub struct CadApp {
     /// (the GL-thread callback can't mutate self, so the main thread polls the
     /// renderer's `init_error` each frame — GP4/WP1.7).
     gpu_reverted_to_cpu: bool,
+    /// O(1) "is dobject `i` selected?" lookup for the DRAW LOOP, rebuilt once
+    /// per frame.
+    ///
+    /// ⚠️ This exists because `self.selection.contains(&i)` is a LINEAR SCAN of a
+    /// Vec, and the draw loop ran it PER DRAWN DOBJECT PER FRAME at four sites.
+    /// Measured by 3D_Factory on a real 1.5M-dobject session: 141,766 drawn ×
+    /// 52,650 selected = 7.46 BILLION comparisons → a 21,815 ms frame. The same
+    /// frame with nothing selected drew in 25.2 ms. Window-select a few tens of
+    /// thousands of dobjects and the app froze for ~20 seconds — which also made
+    /// MOVE unusable, since the selection the command needs was the very thing
+    /// that froze the frame.
+    ///
+    /// The allocation is REUSED across frames (`clear` + `resize`, no realloc),
+    /// so the per-frame cost is an O(n) memset (~0.1 ms at 1.5M) plus
+    /// O(selection) to fill — instead of O(drawn × selection).
+    ///
+    /// INVARIANT: rebuilt from `self.selection` immediately after the viewport
+    /// candidate query, before the draw loop, and read ONLY within that loop.
+    /// Nothing between those two points may mutate `selection` (verified), or
+    /// the mask goes stale for a frame and highlights the wrong dobjects.
+    sel_mask: Vec<bool>,
     gpu_dirty:    bool,
     /// Cached per-hatch WORLD-space render geometry, keyed by dobject handle.
     /// Hatch generation (pattern scanline-clip, solid ear-clip) is EXPENSIVE;
@@ -3139,6 +3160,7 @@ impl Default for CadApp {
             gpu_reverted_to_cpu: false,
             debug_open:   false,
             gpu_renderer: StdArc::new(Mutex::new(GpuShapeRenderer::default())),
+            sel_mask:     Vec::new(),
             gpu_dirty:    true,
             layer_panel_open:   true,
             layer_rename:       None,
@@ -25100,6 +25122,78 @@ mod hatch_move_tests {
     }
 }
 
+// Ported by hand from 3D_Factory `bf50412` (dokkandar/simLUX @ 3d-factory).
+// Their commits do NOT cherry-pick — unrelated history + a 3D-laden diff context
+// — so the design was reimplemented here; this bench came with it, because it is
+// the proof.
+#[cfg(test)]
+mod sel_mask_tests {
+    // ⭐ THE FREEZE, from 3D_Factory's real 1.5M session:
+    //     🐢 SLOW FRAME    27.5 ms  (draw    25.2)  candidates=143856 drawn=141766
+    //     🐢 SLOW FRAME 21817.5 ms  (draw 21815.4)  candidates=143856 drawn=141766
+    // Identical work, 800× slower — the only difference was 52,650 selected
+    // dobjects. `selection.contains(&i)` is a LINEAR Vec scan and the draw loop
+    // ran it per drawn dobject: 141,766 × 52,650 = 7.46 BILLION comparisons.
+    //
+    // Measures the mask (what the draw loop now does) against the old scan.
+    #[test]
+    #[ignore = "benchmark: --ignored --nocapture"]
+    fn selection_lookup_mask_vs_linear_scan() {
+        let drawn = 141_766usize;
+        let n = 1_500_000usize;
+        for sel_n in [0usize, 43_840, 52_650] {
+            let selection: Vec<usize> = (0..sel_n).map(|i| i * 7 % n).collect();
+
+            // OLD: linear Vec scan per drawn dobject.
+            let t = std::time::Instant::now();
+            let mut hits = 0usize;
+            for i in 0..drawn {
+                if selection.contains(&i) { hits += 1; }
+            }
+            let scan_ms = t.elapsed().as_secs_f64() * 1000.0;
+            std::hint::black_box(hits);
+
+            // NEW: build the mask once, then O(1) per dobject.
+            let t = std::time::Instant::now();
+            let mut mask = vec![false; n];
+            for &i in &selection { mask[i] = true; }
+            let mut hits2 = 0usize;
+            for i in 0..drawn {
+                if mask[i] { hits2 += 1; }
+            }
+            let mask_ms = t.elapsed().as_secs_f64() * 1000.0;
+            std::hint::black_box(hits2);
+
+            println!(
+                "{drawn} drawn × {sel_n:>6} selected → scan {scan_ms:>9.1} ms · \
+                 mask {mask_ms:>5.2} ms ({:.0}× faster)",
+                if mask_ms > 0.0 { scan_ms / mask_ms } else { 0.0 });
+        }
+    }
+
+    // CORRECTNESS (not a bench — this one runs in CI): the mask must answer
+    // exactly what `selection.contains()` answered, including out-of-range
+    // indices, which `get().copied().unwrap_or(false)` must report as false
+    // rather than panic.
+    #[test]
+    fn mask_agrees_with_linear_scan() {
+        let n = 64usize;
+        let selection: Vec<usize> = vec![0, 7, 8, 63, 100];   // 100 is OUT OF RANGE
+        let mut mask = vec![false; n];
+        for &i in &selection {
+            if let Some(m) = mask.get_mut(i) { *m = true; }   // out-of-range ignored
+        }
+        for i in 0..n {
+            assert_eq!(
+                mask.get(i).copied().unwrap_or(false),
+                selection.contains(&i),
+                "mask and linear scan disagree at {i}");
+        }
+        assert!(!mask.get(9999).copied().unwrap_or(false),
+            "an out-of-range probe must be false, not a panic");
+    }
+}
+
 // A hatch has NO geometry of its own — `Geom::Hatch::{rotated,scaled,mirrored}`
 // are kernel no-ops, so the fill only follows if the BOUNDARY transforms. These
 // cover the in-place transforms beyond `apply_move` (see hatch_move_tests).
@@ -30585,6 +30679,18 @@ impl eframe::App for CadApp {
                 };
             let in_viewport = candidates.len();
 
+            // ---- SELECTION MASK (3D_Factory bf50412) ---------------------
+            // Built ONCE per frame so the draw loop's "is this selected?" test
+            // is O(1) instead of a linear `Vec` scan per drawn dobject. This is
+            // the difference between a 25 ms frame and a 21,815 ms one. See the
+            // `sel_mask` field comment. Must stay AFTER the candidate query and
+            // BEFORE the draw loop — nothing in between mutates `selection`.
+            self.sel_mask.clear();
+            self.sel_mask.resize(self.doc.dobjects.len(), false); // reuses the alloc
+            for &i in &self.selection {
+                if let Some(m) = self.sel_mask.get_mut(i) { *m = true; }
+            }
+
             // ---- Hatch geometry cache (the perf fix) ---------------------
             // Hatch generation (pattern scanline-clip, solid ear-clip) is the
             // expensive part; without caching it re-ran for EVERY hatch EVERY
@@ -30732,7 +30838,7 @@ impl eframe::App for CadApp {
                     };
                     // Selection / snap highlight wins over per-dobject
                     // color so the user can still pick out selected items.
-                    let in_selection = self.selection.contains(&i);
+                    let in_selection = self.sel_mask.get(i).copied().unwrap_or(false);
                     let color = if self.selected == Some(i) || in_selection {
                         egui::Color32::from_rgb(255, 200, 80)
                     } else if snap_source == Some(i) {
@@ -30812,7 +30918,7 @@ impl eframe::App for CadApp {
                         // none of that matters.
                         if let Geom::Hatch(_) = &e.geom {
                             let color = if self.selected == Some(i)
-                                || self.selection.contains(&i)
+                                || self.sel_mask.get(i).copied().unwrap_or(false)
                             {
                                 egui::Color32::from_rgb(255, 200, 80)
                             } else if snap_source == Some(i) {
@@ -30869,7 +30975,7 @@ impl eframe::App for CadApp {
                             continue;
                         }
                         let bbox_px = (emax.x - emin.x).max(emax.y - emin.y) as f32 * self.scale;
-                        let in_selection = self.selection.contains(&i);
+                        let in_selection = self.sel_mask.get(i).copied().unwrap_or(false);
                         if bbox_px < 1.0
                             && self.selected != Some(i)
                             && snap_source != Some(i)
@@ -31037,7 +31143,7 @@ impl eframe::App for CadApp {
                             skipped += 1;
                             continue;
                         }
-                        let in_selection = self.selection.contains(&i);
+                        let in_selection = self.sel_mask.get(i).copied().unwrap_or(false);
                         let color = if self.selected == Some(i) || in_selection {
                             sel_col
                         } else if snap_source == Some(i) {

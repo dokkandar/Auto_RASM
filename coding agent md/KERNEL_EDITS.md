@@ -14,6 +14,72 @@
 
 ---
 
+## Entry 043 — sel_mask: O(1) selection lookup in the draw loop (3D_Factory bf50412)
+
+- **Date:** 2026-07-17. **Area:** `cad_app/src/app.rs` — `CadApp.sel_mask` (new
+  field), the per-frame rebuild after the viewport candidate query, and the four
+  draw-loop read sites. Render/highlight path (tool-state adjacent → logged).
+- **Provenance:** reimplemented BY HAND from 3D_Factory `bf50412`
+  (`dokkandar/simLUX` @ `3d-factory`, remote `factory`, fetch-only). **Their
+  commits do NOT cherry-pick** — unrelated history (fresh `git init`, no merge
+  base) plus a 3D-laden diff context (`factory::FactoryState`,
+  `light3d_renderer`, `active_view`) that cannot anchor here. All 7 recommended
+  cherry-picks were probed and ALL conflicted. Design taken, code re-written.
+- **The bug.** `self.selection.contains(&i)` is a LINEAR SCAN of a `Vec`, and the
+  CPU draw loop ran it **per drawn dobject, per frame**, at **four** sites
+  (previously :30769, :30849, :30906, :31074). Cost was O(drawn × selected).
+- **The fix.** `sel_mask: Vec<bool>`, rebuilt ONCE per frame right after the
+  candidate query; the draw test becomes
+  `self.sel_mask.get(i).copied().unwrap_or(false)` — O(1). The allocation is
+  REUSED (`clear` + `resize`, no realloc).
+- **INVARIANT (documented on the field):** the mask is rebuilt from
+  `self.selection` after the candidate query and read ONLY inside the draw loop.
+  **Nothing between those points may mutate `selection`** — verified by
+  inspection over that range at the time of writing. If a future edit mutates the
+  selection mid-render, the mask goes stale and highlights the wrong dobjects.
+- **Scope — the other 5 `selection.contains()` sites were deliberately LEFT**
+  (:5303, :5366, :7820, :7900, :8038). They are not in the per-frame multiplier.
+  **Note for a follow-up (NOT this entry):** `add_all_to_selection` (:7900) is
+  itself **O(n²) in document size** — `for i in 0..len { if
+  !selection.contains(&i) }` — with no selection needed to trigger it. 3D_Factory
+  did not flag this one; it's a one-shot hang rather than a per-frame one.
+- **⚠️ MEASUREMENT CORRECTION — their headline is a DEBUG number.** Measured here
+  via the ported bench (`sel_mask_tests::selection_lookup_mask_vs_linear_scan`):
+
+  | build | 141,766 drawn × 52,650 selected | mask | ratio |
+  |---|---|---|---|
+  | **release (what we ship)** | **1,583 ms** | 0.13 ms | **12,029×** |
+  | debug (their documented cmd — no `--release`) | 70,559 ms | 2.12 ms | 33,223× |
+  | *their reported figure* | *24,591 ms* | *1.34 ms* | *18,360×* |
+
+  Profiles are identical (`lto=true, codegen-units=1`; neither repo overrides
+  `[profile.dev]`), so the gap is build config + machine: our debug **brackets
+  their number from above** and our release **from below** → their bench is
+  **debug-tier on a ~2–3× faster machine**. Whether their real-app 21,815 ms
+  dump was likewise a debug run, or a release run where interleaved draw work
+  evicts the 421 KB selection `Vec` from cache (the isolated bench keeps it hot),
+  is **undetermined** — both are plausible and I did not verify their app's build.
+  **In OUR release build the same scan costs ~1.6 s, not ~21.8 s.** Still a
+  catastrophic frame (~94 frames' worth) and still worth fixing; the *asymptotics*
+  (O(drawn × selected) → O(1)) are build-independent, which is the real argument.
+  **Systematic caveat for the rest of that report:** their other absolute figures
+  (index rebuild 417 ms, undo clone 78 ms) are likely debug-tier too — expect
+  materially smaller release numbers. Ratios hold; absolute urgency shifts.
+- **Scale note:** measured at 1.5M dobjects / 52k selected. Owner sessions this
+  week show **3–8 dobjects**, so this is insurance against real drawings, not a
+  change anyone will feel today.
+- **Tests:** `sel_mask_tests::mask_agrees_with_linear_scan` (runs in CI — the
+  mask must answer EXACTLY what `contains()` answered, incl. an out-of-range
+  probe returning false rather than panicking) + the `#[ignore]`d bench above.
+  Suite **79 passed**; kernel 203 (untouched); `--release` 0 errors.
+- **Risk:** low. Pure lookup swap; identical semantics by construction and by
+  test. The one failure mode is the staleness invariant above.
+- **Status:** implemented, local, committed — awaiting owner runtime verify
+  (selection highlight still correct on click / window-select / alt-remove, CPU
+  and GPU paths, incl. a selected hatch).
+
+---
+
 ## Entry 042 — rotate/scale/mirror carry a hatch's boundary (finishes #040)
 
 - **Date:** 2026-07-17. **Area:** `cad_app/src/app.rs` — transform target
