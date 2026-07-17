@@ -18778,6 +18778,7 @@ impl CadApp {
 
     /// Returns true iff the extend actually mutated the document.
     fn apply_extend_pick(&mut self, bounds: &[usize], target_idx: usize, pick: Vec2) -> bool {
+        let before_dobj_count = self.doc.dobjects.len();
         self.snapshot_doc();
         let edge_mode = self.env.EdgMod;
         // Same self-exclusion rule as trim. BlockRef boundaries are
@@ -18794,12 +18795,23 @@ impl CadApp {
                 "  ! extend #{}: no other boundaries available", target_idx));
             return false;
         }
-        let Some(target) = self.doc.dobjects.get(target_idx) else {
-            self.rollback_doc();
-            return false;
+        // Clone the target geom so the immutable borrow of `self.doc` is
+        // released before the `&mut self` diagnostics call below.
+        let target_geom = match self.doc.dobjects.get(target_idx) {
+            Some(d) => d.geom.clone(),
+            None => { self.rollback_doc(); return false; }
         };
-        match target.geom.extend_to(&boundary_geoms, pick, edge_mode) {
+        // FIX 4: diagnostics parity with apply_trim_pick — log the target geom,
+        // the end the pick will grow, and the boundary set BEFORE the kernel
+        // call. Pure logging, no behavior change.
+        let kind = dobject_kind_name(&target_geom);
+        let end_hint = extend_end_hint(&target_geom, pick);
+        self.trim_dbg(format!(
+            "  extend #{} ({}) pick=({:.3},{:.3}) → grow {} end; {} boundary geom(s), EdgMod={}",
+            target_idx, kind, pick.x, pick.y, end_hint, boundary_geoms.len(), edge_mode));
+        match target_geom.extend_to(&boundary_geoms, pick, edge_mode) {
             Ok(new_geom) => {
+                let new_kind = dobject_kind_name(&new_geom);
                 if let Some(d) = self.doc.dobjects.get_mut(target_idx) {
                     d.geom = new_geom;
                 }
@@ -18809,11 +18821,31 @@ impl CadApp {
                 self.intersections.clear();
                 self.index_dirty = true;
                 self.gpu_dirty = true;
+                crate::dbg_event!(self,
+                    crate::dbg_recorder::DbgEvent::ApplyOp {
+                        name: "apply_extend_pick".into(),
+                        before_dobj_count,
+                        after_dobj_count: self.doc.dobjects.len(),
+                        success: true,
+                        detail: format!(
+                            "target #{} ({}→{}), bounds={:?}, pick=({:.3},{:.3}), end={}, EdgMod={}",
+                            target_idx, kind, new_kind, bounds, pick.x, pick.y, end_hint, edge_mode),
+                    });
                 true
             }
             Err(msg) => {
                 self.rollback_doc();
                 self.history.push(format!("  ! extend #{}: {}", target_idx, msg));
+                self.trim_dbg(format!(
+                    "  ! extend_to Err on #{} ({}): {}", target_idx, kind, msg));
+                crate::dbg_event!(self,
+                    crate::dbg_recorder::DbgEvent::ApplyOp {
+                        name: "apply_extend_pick".into(),
+                        before_dobj_count,
+                        after_dobj_count: self.doc.dobjects.len(),
+                        success: false,
+                        detail: format!("target #{} ({}) Err: {}", target_idx, kind, msg),
+                    });
                 false
             }
         }
@@ -22377,6 +22409,25 @@ fn bulge_from_three_points(p1: Vec2, p2: Vec2, p3: Vec2) -> f64 {
 /// failing on the second click.
 fn geom_is_filletable(g: &Geom) -> bool {
     matches!(g, Geom::Line(_) | Geom::Arc(_) | Geom::Polyline(_) | Geom::Wall(_))
+}
+
+/// Diagnostics only (extend logging): which END of a directional geom the pick
+/// is nearer — the end the kernel's `extend_to` will grow (it uses the same
+/// nearer-endpoint rule). "n/a" for geoms with no directional ends.
+fn extend_end_hint(g: &Geom, pick: Vec2) -> &'static str {
+    let ends = match g {
+        Geom::Line(l)        => Some((l.a, l.b)),
+        Geom::Arc(a)         => Some(a.endpoints()),
+        Geom::EllipseArc(ea) => Some(ea.endpoints()),
+        Geom::Wall(w)        => Some((w.start, w.end)),
+        Geom::Polyline(p) if p.vertices.len() >= 2 =>
+            Some((p.vertices[0].pos, p.vertices[p.vertices.len() - 1].pos)),
+        _ => None,
+    };
+    match ends {
+        Some((start, end)) => if pick.dist(end) <= pick.dist(start) { "END" } else { "START" },
+        None => "n/a",
+    }
 }
 
 fn dobject_kind_name(g: &Geom) -> &'static str {

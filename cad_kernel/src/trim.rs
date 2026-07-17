@@ -573,7 +573,57 @@ impl Geom {
                     }))
                 } else { Err("extend wall: unexpected non-Line result") }
             }
-            _ => Err("extend: only Line / Arc / Wall are supported in v1"),
+            // FIX 1: elliptical arc — the elliptical analogue of the Arc arm, but
+            // worked in PARAMETER space (start_param/sweep_param), not geometric
+            // angle. `target_infinite` is the full underlying ellipse (see
+            // `extended_for_edgemode`), so `hits` are points on that ellipse; map
+            // each to its ellipse parameter to grow the swept range to the nearest
+            // boundary past the picked end. All ellipse∩{line,arc,circle,ellipse}
+            // intersections already exist, so no new intersection code is needed.
+            Geom::EllipseArc(ea) => {
+                if ea.ellipse.semi_major() < EPS { return Err("extend: degenerate ellipse arc"); }
+                let tau = std::f64::consts::TAU;
+                // Parameter of a hit (a point ON the ellipse), relative to the
+                // arc's start_param, wrapped to [0, TAU).
+                let to_local = |p: Vec2| -> f64 {
+                    (ea.ellipse.nearest_param(p) - ea.start_param).rem_euclid(tau)
+                };
+                let (e1, e2) = ea.endpoints();
+                let at_end = pick.dist(e2) < pick.dist(e1);
+                if at_end {
+                    // Grow the sweep forward: smallest param past the current end.
+                    let candidate = hits.iter().map(|&p| to_local(p))
+                        .filter(|&t| t > ea.sweep_param + EPS).fold(f64::INFINITY, f64::min);
+                    if candidate.is_infinite() || candidate >= tau {
+                        return Err("extend: no boundary intersection past the ellipse-arc end");
+                    }
+                    Ok(Geom::EllipseArc(EllipseArc {
+                        ellipse: ea.ellipse,
+                        start_param: ea.start_param,
+                        sweep_param: candidate,
+                    }))
+                } else {
+                    // Grow the start backward: largest param < 0 (wrap the far side).
+                    let candidate = hits.iter().map(|&p| {
+                        let raw = to_local(p);
+                        if raw > ea.sweep_param + EPS { raw - tau } else { raw }
+                    }).filter(|&t| t < -EPS).fold(f64::NEG_INFINITY, f64::max);
+                    if candidate.is_infinite() {
+                        return Err("extend: no boundary intersection before the ellipse-arc start");
+                    }
+                    let new_start = (ea.start_param + candidate).rem_euclid(tau);
+                    Ok(Geom::EllipseArc(EllipseArc {
+                        ellipse: ea.ellipse,
+                        start_param: new_start,
+                        sweep_param: ea.sweep_param - candidate,
+                    }))
+                }
+            }
+            // FIX 2: closed curves are genuinely unextendable — say so precisely
+            // instead of the old generic "only Line/Arc/Wall" message.
+            Geom::Circle(_)  => Err("extend: can't extend a closed circle"),
+            Geom::Ellipse(_) => Err("extend: can't extend a closed ellipse"),
+            _ => Err("extend: unsupported target type (spline/hatch extend not yet supported)"),
         }
     }
 

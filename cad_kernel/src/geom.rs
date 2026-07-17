@@ -1892,6 +1892,43 @@ mod transform_tests {
     }
 
     #[test]
+    fn extend_ellipse_arc_grows_sweep_to_boundary() {
+        // Quarter ellipse arc (a=5, b=3): (5,0) → (0,3), swept CCW in PARAMETER
+        // space. Vertical boundary at x=-2 crosses the full ellipse in the
+        // upper-left quadrant (param ≈ 1.98 rad). Picking just past the (0,3) end
+        // must grow the sweep to reach it (start_param unchanged).
+        let ell = Ellipse { center: Vec2::ZERO, major: Vec2::new(5.0, 0.0), ratio: 0.6 };
+        let ea = Geom::EllipseArc(EllipseArc {
+            ellipse: ell, start_param: 0.0, sweep_param: std::f64::consts::FRAC_PI_2,
+        });
+        let boundary = Geom::Line(Line { a: Vec2::new(-2.0, -10.0), b: Vec2::new(-2.0, 10.0) });
+        let pick = Vec2::new(-0.5, 3.0);   // just past the (0,3) end
+        let out = ea.extend_to(&[boundary], pick, true).unwrap();
+        if let Geom::EllipseArc(a) = out {
+            assert!(a.start_param.abs() < 1e-9, "start moved: {}", a.start_param);
+            assert!(a.sweep_param > std::f64::consts::FRAC_PI_2,
+                "sweep didn't grow: {}", a.sweep_param);
+            assert!(a.sweep_param < std::f64::consts::PI,
+                "sweep overshot: {}", a.sweep_param);
+        } else { panic!("expected EllipseArc, got {out:?}"); }
+    }
+
+    #[test]
+    fn extend_closed_circle_and_ellipse_report_precisely() {
+        // A boundary that CROSSES the target (so `hits` is non-empty and the
+        // match arm is reached, not the earlier "no intersection" guard).
+        let boundary = Geom::Line(Line { a: Vec2::new(2.0, -10.0), b: Vec2::new(2.0, 10.0) });
+        let circle = Geom::Circle(Circle { center: Vec2::ZERO, radius: 5.0 });
+        let ell = Geom::Ellipse(Ellipse { center: Vec2::ZERO, major: Vec2::new(5.0, 0.0), ratio: 0.6 });
+        assert_eq!(
+            circle.extend_to(&[boundary.clone()], Vec2::new(5.0, 0.0), true).err(),
+            Some("extend: can't extend a closed circle"));
+        assert_eq!(
+            ell.extend_to(&[boundary], Vec2::new(5.0, 0.0), true).err(),
+            Some("extend: can't extend a closed ellipse"));
+    }
+
+    #[test]
     fn document_level_apply_trim_pick_shape() {
         // Simulate what apply_trim_pick does in cad_app: trim target,
         // remove it from the Document, push the surviving pieces. Confirms
