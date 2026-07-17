@@ -495,10 +495,18 @@ pub fn chamfer_geoms(
     let tp2 = walk_from_corner(&pc2, corner, p2, d2)
         .ok_or_else(|| "chamfer: distance exceeds object 2".to_string())?;
 
+    // FIX 1: d1≈d2≈0 → tp1==tp2==corner, so the bridge line is zero-length.
+    // Emit no bridge (like fillet's `arc: None` for r=0): g1_new/g2_new still
+    // trim to the sharp corner, giving a clean corner with no stray segment.
+    let bridge = if (tp1 - tp2).len() < EPS {
+        None
+    } else {
+        Some(Geom::Line(Line { a: tp1, b: tp2 }))
+    };
     Ok(ChamferOut {
         g1_new: rebuild_side(&ctx1, &pc1, tp1, p1),
         g2_new: rebuild_side(&ctx2, &pc2, tp2, p2),
-        bridge: Geom::Line(Line { a: tp1, b: tp2 }),
+        bridge,
     })
 }
 
@@ -960,12 +968,40 @@ mod tests {
         let l2 = line(0.0, 0.0, 0.0, 10.0);
         let out = chamfer_geoms(&l1, Vec2::new(8.0, 0.0),
                                 &l2, Vec2::new(0.0, 8.0), 2.0, 3.0).unwrap();
-        if let Geom::Line(br) = out.bridge {
+        if let Some(Geom::Line(br)) = out.bridge {
             // bridge connects (2,0) and (0,3) in some order.
             let ok = (br.a.dist(Vec2::new(2.0, 0.0)) < 1e-6 && br.b.dist(Vec2::new(0.0, 3.0)) < 1e-6)
                   || (br.b.dist(Vec2::new(2.0, 0.0)) < 1e-6 && br.a.dist(Vec2::new(0.0, 3.0)) < 1e-6);
             assert!(ok, "bridge was {:?}", br);
-        } else { panic!(); }
+        } else { panic!("expected Some(Line) bridge"); }
+    }
+
+    #[test]
+    fn chamfer_zero_distance_has_no_bridge() {
+        // FIX 1: d1=d2=0 → a clean SHARP corner, no zero-length bridge segment.
+        let l1 = line(0.0, 0.0, 10.0, 0.0);
+        let l2 = line(0.0, 0.0, 0.0, 10.0);
+        let out = chamfer_geoms(&l1, Vec2::new(8.0, 0.0),
+                                &l2, Vec2::new(0.0, 8.0), 0.0, 0.0).unwrap();
+        assert!(out.bridge.is_none(), "d1=d2=0 must yield no bridge");
+        // Both sides still trim to the shared sharp corner at the origin.
+        if let Geom::Line(a) = out.g1_new {
+            assert!(a.a.dist(Vec2::ZERO) < 1e-9 || a.b.dist(Vec2::ZERO) < 1e-9,
+                "g1 must meet the corner (0,0)");
+        } else { panic!("g1_new should be a Line"); }
+        if let Geom::Line(b) = out.g2_new {
+            assert!(b.a.dist(Vec2::ZERO) < 1e-9 || b.b.dist(Vec2::ZERO) < 1e-9,
+                "g2 must meet the corner (0,0)");
+        } else { panic!("g2_new should be a Line"); }
+    }
+
+    #[test]
+    fn chamfer_nonzero_distance_has_bridge() {
+        let l1 = line(0.0, 0.0, 10.0, 0.0);
+        let l2 = line(0.0, 0.0, 0.0, 10.0);
+        let out = chamfer_geoms(&l1, Vec2::new(8.0, 0.0),
+                                &l2, Vec2::new(0.0, 8.0), 5.0, 5.0).unwrap();
+        assert!(out.bridge.is_some(), "d1=d2=5 must yield a bridge");
     }
 
     #[test]

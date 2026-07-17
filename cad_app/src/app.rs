@@ -19497,9 +19497,13 @@ impl CadApp {
                     if let Some(d) = self.doc.dobjects.get_mut(idx1) { d.geom = out.g1_new; }
                     if let Some(d) = self.doc.dobjects.get_mut(idx2) { d.geom = out.g2_new; }
                 }
-                let mut bridge = DObject::new(out.bridge);
-                bridge.style = style1;
-                self.doc.push(bridge);
+                // Skip a None bridge — a d1=d2=0 chamfer is a clean sharp corner
+                // (g1_new/g2_new already trimmed), so there's no segment to add.
+                if let Some(bridge_geom) = out.bridge {
+                    let mut bridge = DObject::new(bridge_geom);
+                    bridge.style = style1;
+                    self.doc.push(bridge);
+                }
                 self.history.push(format!(
                     "  ⌐ chamfer ✓ d=({}, {}) between #{} and #{} ({})",
                     d1_dist, d2_dist, idx1, idx2, if trim { "trim" } else { "no-trim" }));
@@ -19608,9 +19612,13 @@ impl CadApp {
                     if let Some(d) = self.doc.dobjects.get_mut(idx1) { d.geom = out.g1_new; }
                     if let Some(d) = self.doc.dobjects.get_mut(idx2) { d.geom = out.g2_new; }
                 }
-                let mut bridge = DObject::new(out.bridge);
-                bridge.style = style1;
-                self.doc.push(bridge);
+                // Skip a None bridge — a d1=d2=0 chamfer is a clean sharp corner
+                // (g1_new/g2_new already trimmed), so there's no segment to add.
+                if let Some(bridge_geom) = out.bridge {
+                    let mut bridge = DObject::new(bridge_geom);
+                    bridge.style = style1;
+                    self.doc.push(bridge);
+                }
                 self.history.push(format!(
                     "  ⌐ chamfer ✓ d=({}, {}) between #{} and #{} ({})",
                     d1_dist, d2_dist, idx1, idx2,
@@ -22345,6 +22353,15 @@ fn bulge_from_three_points(p1: Vec2, p2: Vec2, p3: Vec2) -> f64 {
 /// Short, capitalised label for a Dobject's underlying geometry. Used
 /// in dialog/window titles where the user wants to know "what kind of
 /// dobject am I editing?" without reading a full describe() line.
+/// Whether a geom can be a fillet/chamfer pick. Mirrors `cad_kernel`'s
+/// `geom_piece_ctx` (Line / Arc / Polyline) plus Wall, which the app routes
+/// through the Line path. Used to reject an invalid FIRST pick
+/// (Text/Spline/Circle/…) up front instead of silently advancing and only
+/// failing on the second click.
+fn geom_is_filletable(g: &Geom) -> bool {
+    matches!(g, Geom::Line(_) | Geom::Arc(_) | Geom::Polyline(_) | Geom::Wall(_))
+}
+
 fn dobject_kind_name(g: &Geom) -> &'static str {
     match g {
         Geom::Line(_)       => "Line",
@@ -24808,6 +24825,33 @@ mod draw_undo_tests {
         assert_eq!(app.doc.dobjects.len(), after_first + 1);
         app.do_undo();
         assert_eq!(app.doc.dobjects.len(), after_first, "only the last draw is undone");
+    }
+}
+
+#[cfg(test)]
+mod fillet_pick_validation_tests {
+    use super::*;
+
+    // FIX 2: the first-click validation predicate. A WaitingForFirst click only
+    // advances to WaitingForSecond when this is true, so a Text/Spline/Circle/…
+    // pick can no longer be silently accepted (and fail on the second click).
+    #[test]
+    fn geom_is_filletable_only_line_arc_polyline_wall() {
+        let line = Geom::Line(Line { a: Vec2::ZERO, b: Vec2::new(1.0, 0.0) });
+        let arc  = Geom::Arc(Arc { center: Vec2::ZERO, radius: 1.0, start_angle: 0.0, sweep_angle: 1.0 });
+        let poly = Geom::Polyline(Polyline {
+            vertices: vec![
+                PolyVertex { pos: Vec2::ZERO, bulge: 0.0 },
+                PolyVertex { pos: Vec2::new(1.0, 0.0), bulge: 0.0 },
+            ],
+            closed: false, widths: Vec::new(),
+        });
+        let circle = Geom::Circle(Circle { center: Vec2::ZERO, radius: 1.0 });
+        assert!(geom_is_filletable(&line), "Line is filletable");
+        assert!(geom_is_filletable(&arc),  "Arc is filletable");
+        assert!(geom_is_filletable(&poly), "Polyline is filletable");
+        assert!(!geom_is_filletable(&circle),
+            "a Circle is NOT filletable — a WaitingForFirst click on it must not advance");
     }
 }
 
@@ -29651,9 +29695,22 @@ impl eframe::App for CadApp {
                                 }
                             }
                             (FilletState::WaitingForFirst(r), Some(i)) => {
-                                self.fillet_state = FilletState::WaitingForSecond(r, i, click_world);
-                                self.history.push(format!(
-                                    "  fillet — first = #{}. Click SECOND object (or another segment of the same polyline).", i));
+                                // FIX 2: validate the FIRST pick is filletable
+                                // before advancing — otherwise an invalid type
+                                // (Text/Spline/Circle/…) is silently accepted and
+                                // only errors on the SECOND click.
+                                if self.doc.dobjects.get(i)
+                                    .map(|d| geom_is_filletable(&d.geom)).unwrap_or(false)
+                                {
+                                    self.fillet_state = FilletState::WaitingForSecond(r, i, click_world);
+                                    self.history.push(format!(
+                                        "  fillet — first = #{}. Click SECOND object (or another segment of the same polyline).", i));
+                                } else {
+                                    let kind = self.doc.dobjects.get(i)
+                                        .map(|d| dobject_kind_name(&d.geom)).unwrap_or("?");
+                                    self.history.push(format!(
+                                        "  fillet — can't fillet a {kind} (pick a line, arc, polyline, or wall)."));
+                                }
                             }
                             (FilletState::WaitingForSecond(r, i1, p1), Some(i2)) => {
                                 self.apply_fillet(r, i1, p1, i2, click_world);
@@ -29691,10 +29748,21 @@ impl eframe::App for CadApp {
                                 }
                             }
                             (ChamferState::WaitingForFirst(d1, d2), Some(i)) => {
-                                self.chamfer_state =
-                                    ChamferState::WaitingForSecond(d1, d2, i, click_world);
-                                self.history.push(format!(
-                                    "  chamfer — first = #{}. Click SECOND object (or another segment of the same polyline).", i));
+                                // FIX 2: reject an unfilletable FIRST pick up front
+                                // (mirror of the fillet path).
+                                if self.doc.dobjects.get(i)
+                                    .map(|d| geom_is_filletable(&d.geom)).unwrap_or(false)
+                                {
+                                    self.chamfer_state =
+                                        ChamferState::WaitingForSecond(d1, d2, i, click_world);
+                                    self.history.push(format!(
+                                        "  chamfer — first = #{}. Click SECOND object (or another segment of the same polyline).", i));
+                                } else {
+                                    let kind = self.doc.dobjects.get(i)
+                                        .map(|d| dobject_kind_name(&d.geom)).unwrap_or("?");
+                                    self.history.push(format!(
+                                        "  chamfer — can't chamfer a {kind} (pick a line, arc, polyline, or wall)."));
+                                }
                             }
                             (ChamferState::WaitingForSecond(d1, d2, i1, p1), Some(i2)) => {
                                 self.apply_chamfer(d1, d2, i1, p1, i2, click_world);

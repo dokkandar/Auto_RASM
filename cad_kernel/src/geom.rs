@@ -2612,10 +2612,10 @@ mod fillet_chamfer_join_tests {
             assert!(approx_eq(l.a.x, 0.0));
             assert!(approx_eq(l.a.y, 2.0));
         } else { panic!() }
-        if let Geom::Line(l) = out.bridge {
+        if let Some(Geom::Line(l)) = out.bridge {
             assert!(approx_eq(l.a.x, 1.0)); assert!(approx_eq(l.a.y, 0.0));
             assert!(approx_eq(l.b.x, 0.0)); assert!(approx_eq(l.b.y, 2.0));
-        } else { panic!() }
+        } else { panic!("expected Some(Line) bridge") }
     }
 
     // --- join: collinear lines -------------------------------------------

@@ -14,6 +14,52 @@
 
 ---
 
+## Entry 038 — chamfer: no zero-length bridge + validate the first pick
+
+- **Date:** 2026-07-17. **Area:** `cad_app/src/app.rs` — chamfer bridge consumer
+  (apply_chamfer_general/_lines) + fillet/chamfer first-click handler. Tool-state.
+  (The pure-kernel `ChamferOut.bridge → Option<Geom>` change is geometry, logged
+  in the commit, no entry needed; this entry covers the APP-side edits per the
+  task.) Farzad §4 (mentor-narrowed).
+- **FIX 1 — zero-length chamfer bridge.** `chamfer_geoms`/`chamfer_lines` built
+  `bridge: Geom::Line{tp1,tp2}`; at d1≈d2≈0 both tangent points collapse to the
+  corner, so the bridge was a **zero-length line** dobject. Kernel: changed
+  `ChamferOut.bridge` to `Option<Geom>` (mirrors `FilletOut::arc == None` for
+  r=0) — `None` when `(tp1−tp2).len() < EPS`. **App consumers** (`apply_chamfer_
+  general` ~19500, `apply_chamfer_lines` ~19611) now only `doc.push` a `Some`
+  bridge: `if let Some(bridge_geom) = out.bridge { … }`. g1_new/g2_new still trim
+  to the sharp corner, so d1=d2=0 = clean sharp corner, no stray segment.
+  (`apply_chamfer_corner`/`_poly_all` don't touch `ChamferOut`.)
+- **FIX 2 — first-pick validation (was MISSING).** The canvas handler advanced
+  `FilletState/ChamferState::WaitingForFirst → WaitingForSecond` on any hit
+  (~29662 / ~29703) with NO geom-type check, so a Text/Spline/Circle/… first
+  pick was silently accepted and only errored on the SECOND click. Added a free
+  helper `geom_is_filletable(g) = matches!(g, Line|Arc|Polyline|Wall)` and gate
+  both advance sites on it; an invalid pick pushes a status message
+  ("can't fillet/chamfer a {kind} — pick a line, arc, polyline, or wall.") and
+  STAYS in WaitingForFirst. Accepts Line/Arc/Polyline (== `geom_piece_ctx`) plus
+  Wall — Wall is included deliberately to preserve today's wall behavior (it
+  routes to the kernel's "Walls use the Line path" message), not reject walls
+  early.
+- **STALE items (confirmed, NO change):** (a) "chamfer doesn't support Walls" —
+  `geom_piece_ctx` (fillet.rs:~382) errors with "Walls use the Line path"; walls
+  are handled via that path. (b) "chamfer_lines lacks collinear check" — not the
+  live path (the app routes through `chamfer_geoms`), and collinear there hits
+  "objects do not meet" (fillet.rs:~491). Both left untouched.
+- **Tests:** kernel — `chamfer_zero_distance_has_no_bridge` (d1=d2=0 → bridge
+  None, both sides meet the corner) + `chamfer_nonzero_distance_has_bridge`
+  (d1=d2=5 → Some); app — `geom_is_filletable_only_line_arc_polyline_wall` (the
+  full click path isn't unit-testable, so the validation predicate is tested
+  directly). cad_kernel 201, cad_app 66, `--release` 0 errors.
+- **Risk:** low. FIX 1 removes a degenerate dobject (strictly fewer stray
+  entities); FIX 2 only blocks a first pick that would have failed on the second
+  click anyway, now with a clearer message.
+- **Status:** implemented, local, committed — awaiting owner runtime verify
+  (chamfer 0/0 → clean sharp corner, no stray segment; clicking a Text/Spline as
+  the first fillet/chamfer object is rejected in place).
+
+---
+
 ## Entry 037 — async hatch worker: cancel = drop the result (I-3)
 
 - **Date:** 2026-07-16. **Area:** `cad_app/src/app.rs` — hatch background-op
