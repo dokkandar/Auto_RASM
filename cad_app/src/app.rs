@@ -3672,7 +3672,27 @@ impl CadApp {
         if self.select_mode != SelectMode::Off { self.cancel_selection(); }
     }
 
+    /// Timing wrapper — measures how long a command takes to EXECUTE and stamps
+    /// it onto the `CmdRun` event, so a dump answers "what made the app hang?"
+    /// instead of only "what was typed". Wrapping is required: the dispatcher has
+    /// ~27 early-return intercepts, so there is no single tail to time.
+    ///
+    /// Re-entrancy safe: `run_command` calls ITSELF (46 sites — a select session
+    /// rewrites `p`/`l`/`d` into `run_command("previous")` &co). We remember the
+    /// event index BEFORE the inner call pushes its `CmdRun`, then patch from
+    /// there. A nested call stamps its own event; the outer stamps its own, whose
+    /// time legitimately INCLUDES the nested one.
+    ///
+    /// Ported from 3D_Factory `5aaa09e`.
     fn run_command(&mut self, raw: &str) {
+        let t0   = std::time::Instant::now();
+        let from = self.dbg.events.len();
+        self.run_command_inner(raw);
+        let us = t0.elapsed().as_micros() as u64;
+        self.dbg.patch_cmd_elapsed_at(from, us);
+    }
+
+    fn run_command_inner(&mut self, raw: &str) {
         // Echo the line into the history. A TOP-LEVEL command (typed at the
         // idle "command:" prompt) reads "command: circle"; a reply to an
         // active prompt reads "> 50". Both then stack upward in the history.
@@ -3695,6 +3715,7 @@ impl CadApp {
                 Err(e) => format!("ParseErr({})", e),
             },
             source:        crate::dbg_recorder::CmdSource::Typed,
+            elapsed_us:    None, // stamped by the `run_command` wrapper once it returns
         });
 
         // ---- SYSVAR value entry (after `setvar NAME` or a bare var name) ----
@@ -25124,6 +25145,93 @@ mod hatch_move_tests {
                 "boundary moved by exactly the move vector (once, not doubled)"),
             _ => panic!(),
         }
+    }
+}
+
+// A dump said WHEN a command ran, never HOW LONG it took — so it could show the
+// app hanging and give no clue which command did it. Ported from 3D_Factory
+// `5aaa09e`.
+#[cfg(test)]
+mod cmd_timing_tests {
+    use super::*;
+    use crate::dbg_recorder::{DbgEvent, CmdSource, format_event_oneline};
+
+    fn cmd_event(raw: &str) -> DbgEvent {
+        DbgEvent::CmdRun {
+            raw: raw.to_string(),
+            parsed_debug: "Test".to_string(),
+            source: CmdSource::Typed,
+            elapsed_us: None,
+        }
+    }
+
+    fn elapsed_of(app: &CadApp, raw: &str) -> Option<u64> {
+        app.dbg.events.iter().find_map(|r| match &r.event {
+            DbgEvent::CmdRun { raw: r2, elapsed_us, .. } if r2 == raw => Some(*elapsed_us),
+            _ => None,
+        }).flatten()
+    }
+
+    #[test]
+    fn a_command_records_its_execution_time() {
+        let mut app = CadApp::default();
+        app.dbg.recording = true;
+        app.dbg.session_started = Some(std::time::Instant::now());
+        app.run_command("line");
+        assert!(elapsed_of(&app, "line").is_some(),
+            "every command must record HOW LONG it took, not just when it ran");
+    }
+
+    // THE RE-ENTRANCY TRAP. `run_command` calls itself (46 sites), so patching
+    // "the last CmdRun" would let a NESTED call steal the OUTER command's slot
+    // and both would read wrong. Patching by event INDEX is what prevents it:
+    // each caller stamps the first UNSTAMPED CmdRun at/after its own start.
+    #[test]
+    fn nested_commands_each_get_their_own_time() {
+        let mut app = CadApp::default();
+        app.dbg.recording = true;
+        app.dbg.session_started = Some(std::time::Instant::now());
+        let loc = std::panic::Location::caller();
+
+        let from_outer = app.dbg.events.len();
+        app.dbg.push(cmd_event("outer"), loc);
+        let from_nested = app.dbg.events.len();
+        app.dbg.push(cmd_event("nested"), loc);
+
+        // Unwinds inner-first, exactly like the real call stack.
+        app.dbg.patch_cmd_elapsed_at(from_nested, 5);
+        app.dbg.patch_cmd_elapsed_at(from_outer, 99);
+
+        assert_eq!(elapsed_of(&app, "nested"), Some(5),
+            "the nested command keeps its OWN time");
+        assert_eq!(elapsed_of(&app, "outer"), Some(99),
+            "the outer command keeps its own time — the nested call must not \
+             steal its slot (this is what 'patch the last CmdRun' would break)");
+    }
+
+    // µs / ms / ⚠ SLOW thresholds. 16 ms = one frame at 60 Hz — past that the
+    // user SEES the stall, so it must be skimmable in a dump.
+    #[test]
+    fn slow_commands_are_flagged_in_the_dump() {
+        let render = |us: u64| {
+            format_event_oneline(&DbgEvent::CmdRun {
+                raw: "x".into(), parsed_debug: "X".into(),
+                source: CmdSource::Typed, elapsed_us: Some(us),
+            })
+        };
+        assert!(render(24).contains("24 µs"), "sub-ms shows µs: {}", render(24));
+        assert!(!render(24).contains("SLOW"), "a fast command is not flagged");
+        assert!(render(41_300).contains("41.3 ms"), "ms past 1 ms: {}", render(41_300));
+        assert!(render(41_300).contains("⚠ SLOW"), "past one frame it is flagged");
+        assert!(!render(15_999).contains("SLOW"), "just under one frame is not flagged");
+        assert!(render(16_000).contains("⚠ SLOW"), "exactly one frame IS flagged");
+
+        // An unmeasured event must render exactly as before — no stray marker.
+        let none = format_event_oneline(&DbgEvent::CmdRun {
+            raw: "x".into(), parsed_debug: "X".into(),
+            source: CmdSource::Typed, elapsed_us: None,
+        });
+        assert!(!none.contains("⏱"), "an unmeasured command shows no timing: {none}");
     }
 }
 
