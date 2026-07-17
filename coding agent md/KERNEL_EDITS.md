@@ -14,6 +14,39 @@
 
 ---
 
+## Entry 040 — move a hatch now moves its boundary (app-level, kernel-sanctioned)
+
+- **Date:** 2026-07-17. **Area:** `cad_app/src/app.rs` — `apply_move` + new
+  `move_targets_with_hatch_boundaries`. Tool-state / modify. (Owner-reported.)
+- **Problem:** selecting a hatch and `move`-ing it did NOTHING — the hatch
+  appeared selected (real `SEL [n]`) but never moved, which read as a "fake
+  selection." Root cause: a `Hatch` has no geometry of its own — it references
+  its boundary dobjects by handle — so `Geom::Hatch::translated` (geom.rs:1100)
+  is a documented no-op. The kernel comment (geom.rs:625-629) states the intended
+  model AND the fix: "Hatch transforms are NO-OPS … the hatch follows its
+  boundary dobjects … To 'move a hatch', select its boundary too (or **do that
+  automatically at the app level — TODO follow-up**)."
+- **Fix (fulfils that TODO):** `apply_move` now moves the selection PLUS the
+  boundary dobjects of any selected hatch (resolved via `doc.index_of_handle`,
+  de-duplicated against the selection). Helper `move_targets_with_hatch_
+  boundaries`. The hatch and its boundary stay **SEPARATE dobjects** — nothing is
+  merged/unified (per owner's explicit constraint); the transform just widens to
+  cover the boundary so the fill follows.
+- **Scope:** MOVE only (the reported op). Rotate/scale/mirror have the SAME
+  kernel no-op and still need the same treatment — flagged as a follow-up (each
+  applies a different transform, so they can't share `apply_move`'s translate
+  loop directly, but can reuse the `move_targets_with_hatch_boundaries` index
+  set).
+- **Not B24.** B24 (Entry 039, hatch render-cache invalidation) is correct and
+  unrelated — this is transform semantics.
+- **Tests (`cad_app::hatch_move_tests`, 2):** select only the hatch → boundary
+  translates + both stay separate dobjects; select both → boundary moves exactly
+  once (de-dup). Suite 70/70; `--release` 0 errors.
+- **Status:** implemented, local, committed — awaiting owner runtime verify
+  (select a hatch, move → fill moves; boundary + hatch remain 2 dobjects).
+
+---
+
 ## Entry 039 — hatch cache: invalidate on geometry, not selection (B24)
 
 - **Date:** 2026-07-17. **Area:** `cad_app/src/app.rs` — `hatch_cache`

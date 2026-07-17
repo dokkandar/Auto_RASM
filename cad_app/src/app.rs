@@ -7819,7 +7819,14 @@ impl CadApp {
     fn apply_move(&mut self, v: Vec2) {
         if v.len() < EPS { return; }
         self.snapshot_doc();
-        for &i in &self.selection {
+        // A Hatch has NO geometry of its own — it references its boundary
+        // dobjects by handle, so `Geom::Hatch::translated` is a no-op (see
+        // geom.rs: "Hatch transforms are NO-OPS … do that automatically at the
+        // app level — TODO"). Fulfil that TODO: when a selected object is a
+        // hatch, ALSO translate its boundary dobjects so the fill moves with it.
+        // The hatch and its boundary stay SEPARATE dobjects — nothing is merged.
+        let targets = self.move_targets_with_hatch_boundaries();
+        for &i in &targets {
             if let Some(d) = self.doc.dobjects.get_mut(i) {
                 *d = d.translated(v);
             }
@@ -7832,6 +7839,31 @@ impl CadApp {
         self.intersections.clear();
         self.index_dirty = true;
         self.gpu_dirty   = true;
+    }
+
+    /// The selection PLUS the boundary dobjects of any selected hatch (resolved
+    /// by handle, de-duplicated). A hatch can't transform itself — its fill is
+    /// defined by these boundary dobjects — so any transform (move/rotate/scale/
+    /// mirror) of a hatch must also transform them. They remain separate
+    /// dobjects; this only widens WHICH dobjects the transform touches.
+    fn move_targets_with_hatch_boundaries(&self) -> Vec<usize> {
+        let mut targets: Vec<usize> = self.selection.clone();
+        let mut seen: std::collections::HashSet<usize> =
+            self.selection.iter().copied().collect();
+        let mut extra: Vec<cad_kernel::Handle> = Vec::new();
+        for &i in &self.selection {
+            if let Some(d) = self.doc.dobjects.get(i) {
+                if let Geom::Hatch(h) = &d.geom {
+                    extra.extend(h.boundary_handles.iter().copied());
+                }
+            }
+        }
+        for handle in extra {
+            if let Some(bi) = self.doc.index_of_handle(handle) {
+                if seen.insert(bi) { targets.push(bi); }
+            }
+        }
+        targets
     }
 
     /// Add every dobject index to the selection. Used by the `all` sub-command.
@@ -24905,6 +24937,65 @@ mod draw_undo_tests {
         assert_eq!(app.doc.dobjects.len(), after_first + 1);
         app.do_undo();
         assert_eq!(app.doc.dobjects.len(), after_first, "only the last draw is undone");
+    }
+}
+
+#[cfg(test)]
+mod hatch_move_tests {
+    use super::*;
+
+    fn doc_with_hatch(app: &mut CadApp) -> (usize, usize) {
+        let rect = DObject::new(Geom::Polyline(Polyline {
+            vertices: vec![
+                PolyVertex { pos: Vec2::new(0.0, 0.0), bulge: 0.0 },
+                PolyVertex { pos: Vec2::new(4.0, 0.0), bulge: 0.0 },
+                PolyVertex { pos: Vec2::new(4.0, 3.0), bulge: 0.0 },
+                PolyVertex { pos: Vec2::new(0.0, 3.0), bulge: 0.0 },
+            ],
+            closed: true, widths: Vec::new(),
+        }));
+        let bhandle = rect.handle;
+        let bidx = app.doc.push(rect);
+        let hatch = DObject::new(Geom::Hatch(cad_kernel::Hatch {
+            boundary_handles: vec![bhandle],
+            pattern: cad_kernel::HatchPattern::Solid,
+        }));
+        let hidx = app.doc.push(hatch);
+        (bidx, hidx)
+    }
+
+    // Selecting ONLY the hatch and moving it must move its boundary too (so the
+    // fill follows) — while both remain SEPARATE dobjects (nothing merged).
+    #[test]
+    fn moving_a_hatch_also_moves_its_boundary() {
+        let mut app = CadApp::default();
+        let (bidx, hidx) = doc_with_hatch(&mut app);
+        app.selection = vec![hidx];
+        app.apply_move(Vec2::new(10.0, 5.0));
+        match &app.doc.dobjects[bidx].geom {
+            Geom::Polyline(p) => assert!(
+                (p.vertices[0].pos - Vec2::new(10.0, 5.0)).len() < 1e-9,
+                "hatch boundary must translate with the hatch"),
+            other => panic!("boundary should stay a Polyline, got {other:?}"),
+        }
+        assert!(matches!(app.doc.dobjects[hidx].geom, Geom::Hatch(_)),
+            "the hatch stays a separate Hatch dobject (not merged)");
+    }
+
+    // If BOTH the hatch and its boundary are selected, the boundary must move
+    // exactly ONCE (the de-dup guard), not twice.
+    #[test]
+    fn hatch_and_boundary_both_selected_moves_boundary_once() {
+        let mut app = CadApp::default();
+        let (bidx, hidx) = doc_with_hatch(&mut app);
+        app.selection = vec![bidx, hidx];
+        app.apply_move(Vec2::new(2.0, 0.0));
+        match &app.doc.dobjects[bidx].geom {
+            Geom::Polyline(p) => assert!(
+                (p.vertices[0].pos - Vec2::new(2.0, 0.0)).len() < 1e-9,
+                "boundary moved by exactly the move vector (once, not doubled)"),
+            _ => panic!(),
+        }
     }
 }
 
