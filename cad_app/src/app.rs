@@ -1534,7 +1534,12 @@ pub struct CadApp {
     /// caching it means it runs once per doc change instead of every frame,
     /// which is what makes many/dense hatches usable. Colour is applied at
     /// draw time (not baked in), so selection/snap highlight still work.
-    /// Invalidated wholesale whenever `gpu_dirty` is observed (doc mutated).
+    /// Invalidated wholesale ONLY on a GEOMETRY change — cleared in
+    /// `ensure_index` when the spatial index rebuilds (`index_dirty`). It must
+    /// NOT clear on a pure selection/highlight/camera change (`gpu_dirty`
+    /// alone), or clicking/box-selecting a dense-hatch drawing re-generates
+    /// every hatch and stutters (B24 / GP1). Hatch fill depends only on
+    /// boundary-dobject geometry, which always sets `index_dirty`.
     hatch_cache: HashMap<cad_kernel::Handle, HatchCacheEntry>,
 
     // ---- Layer panel (Slice B) ----
@@ -20141,6 +20146,13 @@ impl CadApp {
         let (cells_total, idx_entries, cell_size) = g.stats();
         self.index = Some(g);
         self.index_dirty = false;
+        // B24: the hatch-fill cache is a function of boundary-dobject GEOMETRY,
+        // which is exactly what dirties the spatial index. Invalidate it here —
+        // in lockstep with the index rebuild — so it clears on geometry change
+        // but NOT on a pure selection/highlight/camera change (which sets
+        // `gpu_dirty` only). This runs before the per-frame hatch rebuild
+        // (ensure_index is called at ~:30218, the hatch block is ~:30236+).
+        self.hatch_cache.clear();
         let ms = t.elapsed().as_secs_f64() * 1000.0;
         let avg = if !self.doc.dobjects.is_empty() {
             idx_entries as f64 / self.doc.dobjects.len() as f64
@@ -24893,6 +24905,48 @@ mod draw_undo_tests {
         assert_eq!(app.doc.dobjects.len(), after_first + 1);
         app.do_undo();
         assert_eq!(app.doc.dobjects.len(), after_first, "only the last draw is undone");
+    }
+}
+
+#[cfg(test)]
+mod hatch_cache_invalidation_tests {
+    use super::*;
+
+    // Build the spatial index once so `ensure_index` early-returns when clean
+    // (its clean-path guard is `!index_dirty && index.is_some()`).
+    fn app_with_index() -> CadApp {
+        let mut app = CadApp::default();
+        app.index_dirty = true;
+        app.ensure_index();
+        assert!(app.index.is_some());
+        app
+    }
+
+    // GP1: a pure SELECTION/highlight change (gpu_dirty, NOT index_dirty) must
+    // NOT invalidate the hatch cache — else clicking a dense-hatch drawing
+    // re-generates every hatch and stutters.
+    #[test]
+    fn selection_change_keeps_hatch_cache() {
+        let mut app = app_with_index();
+        app.hatch_cache.insert(42u64, HatchCacheEntry::default());
+        // Selection changed: render-dirty but geometry unchanged.
+        app.gpu_dirty = true;
+        app.index_dirty = false;
+        app.ensure_index();   // the invalidation point (Option B)
+        assert!(app.hatch_cache.contains_key(&42u64),
+            "selection change must NOT clear the hatch cache");
+    }
+
+    // GP9: a GEOMETRY change (index_dirty — a boundary added/moved/edited) MUST
+    // invalidate the hatch cache, else the fill goes stale.
+    #[test]
+    fn geometry_change_clears_hatch_cache() {
+        let mut app = app_with_index();
+        app.hatch_cache.insert(42u64, HatchCacheEntry::default());
+        app.index_dirty = true;   // geometry mutated
+        app.ensure_index();
+        assert!(app.hatch_cache.is_empty(),
+            "geometry change must clear the hatch cache");
     }
 }
 
@@ -30234,7 +30288,10 @@ impl eframe::App for CadApp {
             // only). `hatch_building` drives the left-corner "building…" note.
             let mut hatch_building = 0usize;
             if self.render_mode != RenderMode::Apx {
-                if std::mem::take(&mut self.gpu_dirty) { self.hatch_cache.clear(); }
+                // B24: the cache is invalidated in `ensure_index` (geometry
+                // change), NOT here on `gpu_dirty` — a pure selection/highlight
+                // change must not re-generate every hatch (GP1 thrash). See the
+                // `hatch_cache` field comment.
                 let pending: Vec<usize> = candidates.iter().copied().filter(|&i| {
                     self.doc.dobjects.get(i).map_or(false, |d|
                         matches!(d.geom, Geom::Hatch(_))

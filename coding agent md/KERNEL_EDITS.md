@@ -14,6 +14,52 @@
 
 ---
 
+## Entry 039 — hatch cache: invalidate on geometry, not selection (B24)
+
+- **Date:** 2026-07-17. **Area:** `cad_app/src/app.rs` — `hatch_cache`
+  invalidation (`ensure_index` + the per-frame hatch block ~:30249). Render /
+  tool-state invalidation. (Kernel-review GP1/GP9; foundation for the perf
+  cluster.)
+- **Problem:** the hatch-fill cache was cleared by
+  `if std::mem::take(&mut self.gpu_dirty) { self.hatch_cache.clear(); }` in the
+  render frame — but `gpu_dirty` is set by BOTH geometry AND selection/highlight.
+  So clicking / box-selecting / deselecting on a dense-hatch drawing re-generated
+  every hatch and stuttered — the exact freeze the cache exists to prevent (GP1).
+- **Invariant (the spec):** clear `hatch_cache` ONLY when doc geometry changes
+  (a dobject that is/bounds a hatch was added/deleted/moved/edited); NEVER on a
+  pure selection / highlight / camera change.
+- **Option chosen: B (piggyback on the spatial-index rebuild).** Cleared the
+  cache inside `ensure_index` on the rebuild path (right after `index_dirty =
+  false`), and REMOVED the `take(gpu_dirty)` clear in the hatch block. Rationale:
+  `index_dirty` is a **load-bearing** geometry-change signal — the spatial index
+  MUST rebuild on any geometry mutation or hit-testing breaks, so it is already
+  set reliably at every geometry site (verified: the hatch new-AND-edit paths
+  both set `index_dirty`, `apply_hatch` :7220/:7236; moving a boundary sets the
+  trio). Option A (a new `hatch_geom_dirty` flag swept through ~56 `index_dirty`
+  sites) has identical COVERAGE but far more touch-points and a real risk of
+  missing a site → stale hatch. B is 2 edits, no sweep. Verified `ensure_index`
+  (~:30218) runs before the hatch block (~:30249) in the frame.
+- **`gpu_dirty` preserved for its render job:** still set by selection/geometry
+  and reset in the GPU render callbacks (:30418/:30930); its only *reader* was
+  the removed line, so it is now a set-but-unread flag kept for the future
+  instance-highlight update (per task). The per-frame hatch-gen budget,
+  keep-alive repaint, and APX skip are untouched.
+- **Tests (`cad_app::hatch_cache_invalidation_tests`, 2):** GP1 — populate cache,
+  selection change (`gpu_dirty`, not `index_dirty`) → `ensure_index` leaves the
+  cache; GP9 — populate cache, geometry change (`index_dirty`) → `ensure_index`
+  clears it. Suite 68/68 green; `--release` 0 errors.
+- **Scope / NOT changed (→ B25):** instance-buffer caching (farzad #1), gating
+  the unconditional `request_repaint` (farzad #2). B24 is only the
+  hatch-invalidation split.
+- **Risk:** low. Strictly narrows WHEN the cache clears (geometry only), so it
+  can only reduce regeneration — and the one tricky case (hatch pattern edit in
+  place) sets `index_dirty`, so it still invalidates.
+- **Status:** implemented, local, committed — awaiting owner runtime verify
+  (dense-hatch box-select/click/Esc → no stutter; move a hatch boundary → fill
+  updates, no stale fill).
+
+---
+
 ## Entry 038 — chamfer: no zero-length bridge + validate the first pick
 
 - **Date:** 2026-07-17. **Area:** `cad_app/src/app.rs` — chamfer bridge consumer
