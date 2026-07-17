@@ -10164,6 +10164,11 @@ impl CadApp {
         WatchedState {
             tool:               format!("{:?}", self.tool),
             select_mode:        format!("{:?}", self.select_mode),
+            move_state:         format!("{:?}", self.move_state),
+            copy_state:         format!("{:?}", self.copy_state),
+            rotate_state:       format!("{:?}", self.rotate_state),
+            scale_state:        format!("{:?}", self.scale_state),
+            mirror_state:       format!("{:?}", self.mirror_state),
             trim_state:         format!("{:?}", self.trim_state),
             extend_state:       format!("{:?}", self.extend_state),
             fillet_state:       format!("{:?}", self.fillet_state),
@@ -25119,6 +25124,69 @@ mod hatch_move_tests {
                 "boundary moved by exactly the move vector (once, not doubled)"),
             _ => panic!(),
         }
+    }
+}
+
+// The recorder must SEE the five core modifiers. Before this, a dump of a MOVE
+// showed `⌨ CMD "move" → Move` and then silence — the one state that was live was
+// the one field `WatchedState` never carried. Owners reported "move does nothing";
+// it worked fine and was invisible. Ported from 3D_Factory `ffa8365`.
+#[cfg(test)]
+mod watched_modifier_state_tests {
+    use super::*;
+
+    fn recording_app() -> CadApp {
+        let mut app = CadApp::default();
+        app.dbg.recording = true;
+        app.dbg.session_started = Some(std::time::Instant::now());
+        app.dbg_poll_state();          // establish the baseline frame
+        app
+    }
+
+    fn dump_after_poll(app: &mut CadApp) -> String {
+        app.dbg_poll_state();
+        app.dbg.events.iter()
+            .map(|r| crate::dbg_recorder::format_event_oneline(&r.event))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    // The headline: a MOVE is reconstructable from a dump alone.
+    #[test]
+    fn move_state_transitions_are_recorded() {
+        let mut app = recording_app();
+        app.move_state = MoveState::WaitingForBase;
+        let dump = dump_after_poll(&mut app);
+        assert!(dump.contains("move_state"),
+            "a move_state transition must appear in the dump; got:\n{dump}");
+        assert!(dump.contains("WaitingForBase"),
+            "the dump must name the state it moved TO; got:\n{dump}");
+    }
+
+    // All five, not just move — copy/rotate/scale/mirror had the same blind spot.
+    #[test]
+    fn all_five_core_modifiers_are_watched() {
+        let mut app = recording_app();
+        app.copy_state   = CopyState::WaitingForBase;
+        app.rotate_state = RotateState::WaitingForPivot;
+        app.scale_state  = ScaleState::WaitingForPivot;
+        app.mirror_state = MirrorState::WaitingForA;
+        let dump = dump_after_poll(&mut app);
+        for field in ["copy_state", "rotate_state", "scale_state", "mirror_state"] {
+            assert!(dump.contains(field),
+                "{field} must be watched — it was one of the five blind spots;\n{dump}");
+        }
+    }
+
+    // A quiet frame must stay quiet: the poller emits ONLY on change, so adding
+    // five fields must not spam a dump that previously had nothing to say.
+    #[test]
+    fn unchanged_modifier_state_emits_nothing() {
+        let mut app = recording_app();
+        let before = app.dbg.events.len();
+        app.dbg_poll_state();
+        assert_eq!(app.dbg.events.len(), before,
+            "an unchanged frame must emit no state events");
     }
 }
 

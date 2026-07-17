@@ -469,7 +469,7 @@ impl DbgRecorder {
 
 /// One-line summary of an event for the text dump. Verbose enough to
 /// read at a glance, terse enough that 1000 events fit on screen.
-fn format_event_oneline(e: &DbgEvent) -> String {
+pub fn format_event_oneline(e: &DbgEvent) -> String {
     match e {
         DbgEvent::SessionStart { reason } =>
             format!("◆ SESSION START — {}", reason),
@@ -594,6 +594,19 @@ fn format_event_oneline(e: &DbgEvent) -> String {
 pub struct WatchedState {
     pub tool:                String,
     pub select_mode:         String,
+    // The FIVE CORE MODIFIERS. They were MISSING from the watched set, which is
+    // why a dump of a MOVE showed the command being typed and then nothing — the
+    // one state that was live was the one state the recorder never printed. Users
+    // reported "move does nothing"; it was working fine and invisible. A
+    // move/copy/rotate/scale/mirror is now reconstructable from a dump alone.
+    //
+    // Ported from 3D_Factory `ffa8365` (the modifier half only — that commit also
+    // adds `active_view`, which is 3D-viewport state we do not have).
+    pub move_state:          String,
+    pub copy_state:          String,
+    pub rotate_state:        String,
+    pub scale_state:         String,
+    pub mirror_state:        String,
     pub trim_state:          String,
     pub extend_state:        String,
     pub fillet_state:        String,
@@ -720,6 +733,11 @@ pub fn diff_watched(
         n += 1;
     }
     diff_field!("select_mode",       select_mode);
+    diff_field!("move_state",        move_state);
+    diff_field!("copy_state",        copy_state);
+    diff_field!("rotate_state",      rotate_state);
+    diff_field!("scale_state",       scale_state);
+    diff_field!("mirror_state",      mirror_state);
     diff_field!("trim_state",        trim_state);
     diff_field!("extend_state",      extend_state);
     diff_field!("fillet_state",      fillet_state);
