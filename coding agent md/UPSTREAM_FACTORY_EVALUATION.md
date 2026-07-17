@@ -151,6 +151,43 @@ than resolving the conflict, and reviewable.
 
 ---
 
+## 4b. ⛔ THE HANDOFF'S §7 LIST IS INCOMPLETE — §3.1 is in a "leave behind" commit
+
+**Found while porting. This is the single most important finding of the review.**
+
+The handoff's **§3.1** ("the five core modifiers were NEVER watched") is the
+recorder feature it argues hardest for — *"Users reported 'move does nothing'; it
+was working fine and invisible."* It attributes §3.1 to **`5aaa09e`**.
+
+**`5aaa09e` does not contain it.** That commit is per-command timing only.
+
+`git log -S move_state factory/3d-factory -- cad_app/src/dbg_recorder.rs` names
+the sole source: **`ffa8365`** — *"active view: track it, show it in the header,
+log it in the recorder"*. And **`ffa8365` is listed in their own §7 as a 3D commit
+to LEAVE BEHIND**:
+
+> "The 3D commits (`cf4b079`, `6a6ecb6`, `d54ad70`, `07120ac`, `c3a370b`,
+> `db712c8`, `3fe73c7`, `869bec5`, **`ffa8365`**) are the ones to leave behind."
+
+**Following their instructions literally delivers NONE of §3.1** — the feature the
+owner explicitly asked for, and the one that would have saved this week's hatch
+move/copy/rotate/mirror debugging (every dump we read was structurally incapable
+of showing the state we were chasing).
+
+**Why it happened (not carelessness):** `ffa8365` bundles two unrelated things —
+`active_view` (genuinely 3D) and the five modifier states (zero 3D dependency).
+It got filed as "3D" by its title. **Resolution:** took the modifier half, skipped
+`active_view`. Landed in `8ba21ba`.
+
+**Consequence for the rest of the port:** their §-numbers → commit mapping is
+**not trustworthy**; verify each feature with `git log -S <symbol>` before
+assuming a listed commit contains it. Their *technical* analysis has been
+accurate 5/5; their *commit bookkeeping* has now been wrong once, in the most
+expensive possible place. Worth telling them — their §7 is what any other
+downstream consumer will follow.
+
+---
+
 ## 5. Recommended structure — 4 phases, reordered from theirs
 
 **Their order is by win size. Mine is by risk, and by instruments-before-claims.**
