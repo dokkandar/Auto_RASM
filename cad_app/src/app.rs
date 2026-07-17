@@ -7847,6 +7847,7 @@ impl CadApp {
             crate::dbg_recorder::DbgEvent::SelectChange {
                 basket_before,
                 basket_after: self.selection.clone(),
+                n_before: 0, n_after: 0,   // stamped by push() from the real vec lengths
                 cause: format!("click_select(i={}, shift={}, alt={}, fresh={})",
                     i, shift, alt, fresh),
             });
@@ -8089,6 +8090,7 @@ impl CadApp {
             crate::dbg_recorder::DbgEvent::SelectChange {
                 basket_before,
                 basket_after: self.selection.clone(),
+                n_before: 0, n_after: 0,   // stamped by push() from the real vec lengths
                 cause: format!(
                     "add_window_selection  p1=({:.3},{:.3}) p2=({:.3},{:.3})  \
                      window_bbox=({:.3},{:.3})→({:.3},{:.3})  shift={} remove_mode={} \
@@ -10326,6 +10328,7 @@ impl CadApp {
                 active_tool:      format!("{:?}", self.tool),
                 selection_before: p.selection_before,
                 selection_after,
+                n_before: 0, n_after: 0,   // stamped by push() from the real vec lengths
                 app_action_taken: action_taken,
                 outcome_summary:  verdict,
             });
@@ -10943,6 +10946,18 @@ impl CadApp {
                         std::panic::Location::caller());
                 }
             });
+            ui.add_space(4.0);
+            // Count dobjects ONLY — for HEAVY tasks. A gesture prints its
+            // selection TWICE, so at 1M selected a dump is ~11 MB and cannot be
+            // pasted. On, the index lists are dropped AT CAPTURE and only the
+            // COUNT is kept, so the dump stays flat (~175 bytes) regardless of
+            // selection size — the geometry snapshot still carries real coords.
+            ui.checkbox(&mut self.dbg.counts_only,
+                "# Count dobjects ONLY (drop index lists — for million-dobject dumps)")
+                .on_hover_text(
+                    "Keeps the NUMBER of selected/affected dobjects, never the \
+                     lists. Turn on before recording a heavy-selection session so \
+                     the dump stays pasteable. Off by default.");
             ui.add_space(4.0);
             ui.label(format!(
                 "Status: {}  ·  {} events  ·  {} snapshots",
@@ -25320,6 +25335,97 @@ mod snapshot_cap_tests {
             let us = t.elapsed().as_micros();
             let bytes = app.dbg.dump_text().len();
             println!("{n:>8} dobjects → {us} µs · dump {bytes} bytes");
+        }
+    }
+}
+
+// A heavy-selection gesture prints its basket TWICE, so a 1M-dobject dump is
+// ~11 MB and cannot be pasted. Count-only drops the index lists AT CAPTURE and
+// keeps only the number, so dump size is independent of selection size. Ported
+// from 3D_Factory `64cdbc4`.
+#[cfg(test)]
+mod counts_only_tests {
+    use crate::dbg_recorder::{DbgEvent, DbgRecorder};
+
+    fn rec() -> DbgRecorder {
+        let mut r = DbgRecorder::default();
+        r.recording = true;
+        r.session_started = Some(std::time::Instant::now());
+        r
+    }
+
+    fn sel_change(n: usize) -> DbgEvent {
+        DbgEvent::SelectChange {
+            basket_before: vec![],
+            basket_after: (0..n).collect(),
+            n_before: 0, n_after: 0,
+            cause: "window".into(),
+        }
+    }
+
+    // Count-only keeps the NUMBER and drops the list — at CAPTURE, so the
+    // recorder's own memory is bounded too, not just the dump text.
+    #[test]
+    fn counts_only_drops_the_list_but_keeps_the_number() {
+        let mut r = rec();
+        r.counts_only = true;
+        r.push(sel_change(50_000), std::panic::Location::caller());
+        match &r.events[0].event {
+            DbgEvent::SelectChange { basket_after, n_after, .. } => {
+                assert!(basket_after.is_empty(), "the list must be dropped AT CAPTURE");
+                assert_eq!(*n_after, 50_000, "…but the count survives");
+            }
+            _ => panic!("wrong event"),
+        }
+        let dump = r.dump_text();
+        let sel_line = dump.lines().find(|l| l.contains("✓ SEL")).unwrap();
+        assert!(sel_line.contains("✓ SEL 0 → 50000 dobject(s)"), "counts: {sel_line}");
+        assert!(!sel_line.contains("[0,"), "no index list on the SEL line: {sel_line}");
+    }
+
+    // Off by default → the full lists, exactly as before. A debugging aid must
+    // not silently change what a normal session records.
+    #[test]
+    fn off_by_default_keeps_the_full_list() {
+        let mut r = rec();
+        assert!(!r.counts_only, "must default OFF");
+        r.push(sel_change(3), std::panic::Location::caller());
+        match &r.events[0].event {
+            DbgEvent::SelectChange { basket_after, n_after, .. } => {
+                assert_eq!(basket_after.len(), 3, "lists preserved when off");
+                assert_eq!(*n_after, 3, "count stamped either way");
+            }
+            _ => panic!("wrong event"),
+        }
+        assert!(r.dump_text().contains("[0, 1, 2]"));
+    }
+
+    // ⭐ THE POINT. Count-only must make dump size independent of selection size.
+    #[test]
+    fn dump_size_stops_scaling_with_the_selection() {
+        let big = |counts_only: bool| {
+            let mut r = rec();
+            r.counts_only = counts_only;
+            r.push(sel_change(100_000), std::panic::Location::caller());
+            r.dump_text().len()
+        };
+        let verbose = big(false);
+        let counted = big(true);
+        assert!(counted < 400, "counts-only dump must stay tiny, got {counted} bytes");
+        assert!(verbose > 100 * counted,
+            "the verbose dump should dwarf it ({verbose} vs {counted})");
+    }
+
+    #[test]
+    #[ignore = "benchmark: --ignored --nocapture"]
+    fn measure_dump_size() {
+        for n in [916usize, 100_000, 1_000_000] {
+            let mut a = rec(); a.counts_only = false;
+            a.push(sel_change(n), std::panic::Location::caller());
+            let mut b = rec(); b.counts_only = true;
+            b.push(sel_change(n), std::panic::Location::caller());
+            println!("  {n:>9} selected → verbose {:>9} bytes · counts-only {:>4} bytes",
+                     a.dump_text().len(), b.dump_text().len());
         }
     }
 }
