@@ -54,9 +54,18 @@
 - **Risk:** low. FIX 1 removes a degenerate dobject (strictly fewer stray
   entities); FIX 2 only blocks a first pick that would have failed on the second
   click anyway, now with a clearer message.
-- **Status:** implemented, local, committed — awaiting owner runtime verify
-  (chamfer 0/0 → clean sharp corner, no stray segment; clicking a Text/Spline as
-  the first fillet/chamfer object is rejected in place).
+- **Status:** implemented, local, committed. FIX 2 owner-verified (Text/Spline
+  first pick shows the reject message). See follow-up below.
+- **Follow-up (owner testing, 2026-07-17):** owner reported "chamfer doesn't work
+  when d1=0; it shouldn't ask for d2 — auto-set d2=0." Two app-side additions:
+  (1) **Distance flow** — in both chamfer distance-entry handlers (WaitingD1 at
+  ~4436 typed + ~27026 Enter/keep), a first distance `< EPS` now auto-sets d2=0,
+  skips the D2 prompt, and goes straight to picking (AutoCAD-style: distance 0 =
+  sharp corner). (2) **Force trim at 0/0** — a d1=d2=0 chamfer is a sharp corner
+  that only exists by trimming the two objects to their meeting point (bridge is
+  now `None`); with no-trim mode that was a silent no-op ("doesn't work"), so
+  `apply_chamfer_general`/`_lines` now force `trim = TrmMd || (d1<EPS && d2<EPS)`.
+  Build/tests green; awaiting owner re-verify.
 
 ---
 

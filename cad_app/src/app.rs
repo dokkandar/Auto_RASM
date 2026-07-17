@@ -4433,6 +4433,19 @@ impl CadApp {
                         }
                     }
                 };
+                // A first distance of 0 = a clean SHARP CORNER (AutoCAD-style):
+                // auto-set d2 = 0 and SKIP the second-distance prompt — no point
+                // asking, and it goes straight to picking the two objects.
+                if d1 < cad_kernel::EPS {
+                    self.env.ChmDs1 = 0.0;
+                    self.env.ChmDs2 = 0.0;
+                    let _ = self.env.save();
+                    self.chamfer_state = ChamferState::WaitingForFirst(0.0, 0.0);
+                    self.chamfer_dist_wait = ChamferDistWait::Off;
+                    self.history.push("  chamfer: first distance 0 → sharp corner (d2 = 0)".into());
+                    self.refresh_chamfer_prompt();
+                    return;
+                }
                 self.chamfer_dist_wait = ChamferDistWait::WaitingD2(d1);
                 self.history.push(format!("  chamfer: first distance → {}", d1));
                 self.set_prompt(format!(
@@ -19490,7 +19503,10 @@ impl CadApp {
         let g2 = db.geom.clone();
         let style1 = da.style;
         self.snapshot_doc();
-        let trim = self.env.TrmMd;
+        // A d1=d2=0 chamfer is a SHARP CORNER — it only exists by trimming the
+        // two objects to their meeting point (there's no bridge segment). Force
+        // trim for that case, else no-trim mode + no bridge = a silent no-op.
+        let trim = self.env.TrmMd || (d1_dist < cad_kernel::EPS && d2_dist < cad_kernel::EPS);
         match cad_kernel::chamfer_geoms(&g1, pick1, &g2, pick2, d1_dist, d2_dist) {
             Ok(out) => {
                 if trim {
@@ -19605,7 +19621,8 @@ impl CadApp {
         };
         let style1 = da.style;
         self.snapshot_doc();
-        let trim = self.env.TrmMd;
+        // See apply_chamfer_general: a d1=d2=0 sharp corner must trim to meet.
+        let trim = self.env.TrmMd || (d1_dist < cad_kernel::EPS && d2_dist < cad_kernel::EPS);
         match cad_kernel::chamfer_lines(&l1, pick1, &l2, pick2, d1_dist, d2_dist) {
             Ok(out) => {
                 if trim {
@@ -27025,11 +27042,21 @@ impl eframe::App for CadApp {
                 match self.chamfer_dist_wait {
                     ChamferDistWait::WaitingD1 => {
                         let d1 = self.env.ChmDs1;
-                        self.chamfer_dist_wait = ChamferDistWait::WaitingD2(d1);
-                        self.history.push(format!(
-                            "  chamfer: first distance kept at {}", d1));
-                        self.set_prompt(format!(
-                            "chamfer: second distance <{}> (Enter = same as first)  [Esc=cancel]", d1));
+                        if d1 < cad_kernel::EPS {
+                            // Default d1 is 0 → sharp corner; auto d2 = 0, skip prompt.
+                            self.env.ChmDs2 = 0.0;
+                            let _ = self.env.save();
+                            self.chamfer_state = ChamferState::WaitingForFirst(0.0, 0.0);
+                            self.chamfer_dist_wait = ChamferDistWait::Off;
+                            self.history.push("  chamfer: first distance 0 → sharp corner (d2 = 0)".into());
+                            self.refresh_chamfer_prompt();
+                        } else {
+                            self.chamfer_dist_wait = ChamferDistWait::WaitingD2(d1);
+                            self.history.push(format!(
+                                "  chamfer: first distance kept at {}", d1));
+                            self.set_prompt(format!(
+                                "chamfer: second distance <{}> (Enter = same as first)  [Esc=cancel]", d1));
+                        }
                     }
                     ChamferDistWait::WaitingD2(d1) => {
                         self.env.ChmDs1 = d1;
