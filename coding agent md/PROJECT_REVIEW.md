@@ -1,5 +1,27 @@
 # PROJECT REVIEW — RUST-AutoRASM (for an incoming AI agent)
 
+> **2026-07-17 — CHAMFER + EXTEND fixes PUSHED to origin.** Three commits on
+> `windows-ui-session-2026-06-20`, all owner-verified in-app; `cargo test
+> -p cad_kernel` 203, `-p cad_app` 66; `--release` 0 errors.
+> - **Chamfer degenerate + first-pick** (`5cac57a`, KERNEL_EDITS #038): `ChamferOut.
+>   bridge → Option<Geom>` (d1=d2=0 → `None`, no zero-length bridge; mirrors
+>   `FilletOut::arc` r=0); all consumers guard `Some`. Fillet/chamfer first click
+>   now validates the geom is filletable (`Line/Arc/Polyline/Wall`) — a
+>   Text/Spline/Circle first pick is rejected in place instead of failing on the
+>   second click.
+> - **Chamfer d1=0 flow** (`8e52049`, from owner testing): entering/keeping a
+>   first distance of 0 auto-sets d2=0 and SKIPS the second-distance prompt
+>   (AutoCAD-style sharp corner); `apply_chamfer_*` force trim when d1=d2=0 (a
+>   sharp corner only exists by trimming to the meeting point — no-trim + no
+>   bridge was a silent no-op).
+> - **Extend gaps** (`3798783`, Farzad §3, cad_kernel — no KERNEL_EDITS): new
+>   `EllipseArc` extend arm in `extend_to` (parameter-space analogue of the Arc
+>   arm; needed NO new intersection code — ellipse∩{line,arc,circle,ellipse} all
+>   already exist). Explicit `Circle`/`Ellipse` "can't extend a closed …" errors
+>   + a clearer catch-all. `apply_extend_pick` gained trim-parity diagnostics
+>   (pure logging). LEFT (noted): arc/polyline wrong-end tangent heuristic (FIX 3,
+>   risk > reward). OUT (→ B19b): spline/hatch-as-cutter, polyline interior extend.
+
 > **2026-07-17 — KERNEL SCALE-TOLERANCE FIX (WP0.2/G1/G2/G4) PUSHED to origin.**
 > Commit `8e3120a` on `windows-ui-session-2026-06-20`; `cargo test -p cad_kernel`
 > 199 (194 prior + 5 scale tests, no regression); `--release` 0 errors. NO
