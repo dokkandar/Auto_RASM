@@ -4,7 +4,66 @@ A living list of bugs that are NOT fully fixed and jobs not finished. Updated as
 work progresses. Ask any time and I'll give you the current list.
 
 Branch: `windows-ui-session-2026-06-20`
-Last updated: 2026-07 (Modify rail complete)
+Last updated: 2026-07-17 (hatch selection/pickability logged)
+
+## 🐞 OPEN — Hatch is effectively UNPICKABLE (owner-reported, 2026-07-17)
+
+**Symptoms (owner):** "click on hatch doesn't select" (but clicking the boundary
+selects it fine); "showing 2 selections but alt+click doesn't remove the hatch";
+earlier framed as "click but never select" / "selection is fake". Worse "after a
+few copy or move on the hatch."
+
+**Diagnosis so far (session dumps confirm):** the hatch and its boundary sit on
+top of each other and share a bbox — **every click returns the BOUNDARY, never
+the hatch**. So the hatch can't be selected, and therefore can't be alt-removed
+either (alt+click correctly removes the *boundary*, which isn't what the user
+meant). The selection itself is NOT fake — dumps show real `SEL [n]` events.
+
+**Owner's chosen behavior: option A (AutoCAD-like)** — click *on the boundary
+line* → select the boundary; click *in the fill interior, away from the edge* →
+select the hatch.
+
+**Key finding: A is ALREADY the coded rule** in `nearest_entity_under`
+(`cad_app/src/app.rs`): main pass returns any real object within the ~10px pick
+tolerance ("clicked the line"); only if nothing is hit does the hatch fallback
+(~:20751) test point-in-fill and return the hatch. So this is NOT a rewrite —
+it's finding why the hatch never wins. Two candidate blockers, needing OPPOSITE
+fixes (undetermined — owner test pending):
+1. **Pick tolerance swallows the fill.** `tol_world = 10.0 / scale`; zoomed out
+   that's ~10 *world* units, and the dump's shape is only ~30 units across — so a
+   click 8 units inside the fill is still "within 10px of the boundary line" and
+   the boundary legitimately wins. Hatch unreachable at that zoom.
+   → Fix: make the fill pickable independent of zoom (e.g. prefer the hatch when
+   the click is inside its fill and the only competitor is that hatch's OWN
+   boundary), instead of a world-scaled tolerance swallowing it.
+2. **The hatch doesn't resolve at all.** The fallback does `resolve_hatch_loops(h)`
+   and **skips the hatch entirely when the loops are empty** (`if loops.is_empty()
+   { continue; }`). If `boundary_handles` stop resolving — plausible **after
+   copies** — the hatch is unpickable at ANY zoom. Would also explain the
+   copy/move-specific reports.
+   → Fix: repair handle resolution / copy remap.
+
+**Deciding test (10 s):** zoom IN so the fill is large, click **dead centre of
+the fill** far from any boundary line. Selects the hatch → cause (1). Still
+doesn't → cause (2). (A dump of that single click answers it: `hit=Some(<hatch>)`
+vs `Some(<boundary>)`/`None`.)
+
+**Related structural note:** `Geom::Hatch::bbox()` returns a **degenerate
+(0,0)→(0,0)** bbox (a Hatch can't resolve its own boundary without the Document),
+so hatches are invisible to the spatial index and ALL hatch picking goes through
+the O(N) fallback that re-resolves every hatch's loops per click. That's also a
+perf sink (part of the perf cluster B24 founded) — a real resolved bbox for
+hatches in the index would fix pick cost *and* reduce reliance on the fallback.
+
+**NOT caused by:** B24 (`0e8a809`, hatch render-cache invalidation) or the hatch
+move fix (`eb4e36c`) — both verified correct and unrelated (`git blame` shows the
+pick path last touched 2026-06-20/22).
+
+**Also still open (same root cause, deferred):** `rotate` / `scale` / `mirror` on
+a hatch are still NO-OPS — `Geom::Hatch::{translated,rotated,…}` are documented
+no-ops (geom.rs:625-630). `apply_move` was fixed (KERNEL_EDITS #040) to also
+transform the hatch's boundary dobjects; the other three transform ops need the
+same treatment (they can reuse `move_targets_with_hatch_boundaries`).
 
 ## 🔧 TOOL-LAYER FOLLOW-UP — Polar array geometry (command-line exception)
 - **Polar array is a UI-only stub — NOT complete.** The Modify rail's Array
