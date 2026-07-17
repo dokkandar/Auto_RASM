@@ -100,34 +100,54 @@ frame-time instrumentation never surfaced it. Same fix shape (mask or
 
 ---
 
-## 4. ⛔ Their §7 procedure does not run here — blocker
+## 4. ⛔ RESOLVED BY MEASUREMENT — cherry-pick is IMPOSSIBLE. Reimplement.
 
-```bash
-git remote add factory <this repo>   # <- literally unfilled in the doc
-git cherry-pick bf50412
+**Update 2026-07-17, after the owner supplied the remote** (`factory` =
+`https://github.com/dokkandar/simLUX.git`, branch `3d-factory`). Fetched; all
+eight commits are now reachable. **I probed every recommended cherry-pick on a
+throwaway branch. ALL SEVEN CONFLICT. Zero apply clean.**
+
+```
+bf50412: ❌ CONFLICT — cad_app/src/app.rs
+0bb22a6: ❌ CONFLICT — cad_app/src/app.rs
+5aaa09e: ❌ CONFLICT — cad_app/src/app.rs
+64cdbc4: ❌ CONFLICT — cad_app/src/app.rs, cad_app/src/dbg_recorder.rs
+27d0ba5: ❌ CONFLICT — cad_app/src/app.rs, cad_app/src/dbg_recorder.rs
+72aca9a: ❌ CONFLICT — cad_app/src/app.rs
+f06e976: ❌ CONFLICT — cad_app/src/app.rs, cad_kernel/src/spatial.rs
 ```
 
-- **We have no `factory` remote.** Only `origin` (HSI-Lighting/RUST-AutoRASM) and
-  `dokkandar`.
-- **All eight commits are unreachable** — `bf50412 f06e976 0bb22a6 5aaa09e
-  64cdbc4 27d0ba5 72aca9a 1c5dec5` all return ABSENT from `git cat-file`.
-- **The doc never gives the repo URL/path.** ← *ask the owner for this first.*
+**Why — and note the handoff's "zero 3D references" claim is true of the ADDED
+lines but NOT of the diff CONTEXT, which is what `git apply` matches on:**
 
-**And cherry-picking is likely to conflict even once we can fetch:**
+- `git merge-base bf50412 HEAD` → **no common ancestor** (as the owner said:
+  fresh `git init`, unrelated history). Cherry-pick is patch application; with no
+  shared base, every hunk must match our context **verbatim**.
+- **The context lines are 3D-laden.** `bf50412`'s `CadApp` struct hunk sits among
+  `factory: crate::factory::FactoryState`, `light3d_renderer`, and
+  `active_view: ActiveView` — **none of which exist in our tree.** The hunk cannot
+  anchor.
+- **The codebases have genuinely diverged:** our `app.rs` is **36,848** lines,
+  theirs **33,929** — ~2,900 apart. Their `cad_app/src/` carries `factory.rs`,
+  `light.rs`, `light3d.rs`, `simlux_io.rs`, which we do not have; we carry
+  `_archive`, which they do not. Their sites are at ~26,858–27,311; ours at
+  ~30,735–31,040.
+- **`bf50412` additionally lands on today's `92a5cdf`** (Perf #3/#6 changed that
+  exact draw loop + candidate threading).
 
-- **`bf50412` (§1) collides with today's `92a5cdf`.** My Perf #3/#6 work changed
-  the CPU draw loop and the candidate threading in **exactly** the 30735–31040
-  region where all four `contains()` sites live, plus the hover-pick block.
-- **`f06e976` (§2) overlaps `1c5dec5`** in `spatial.rs` — *they warn about this
-  themselves*, and we want `f06e976` but explicitly **not** `1c5dec5`.
-- Their fork is "a full copy of the simLUX workspace", not a branch of us — its
-  `app.rs` has diverged independently from our ~36k-line file all week.
+**RULING: reimplement each change by hand, using their diff as the design spec.**
+Their *designs* are the deliverable; their *commits* are not portable. Do not
+force-resolve seven conflicts across a 36.8k-line file — a mis-resolved
+`sel_mask` or a differing grid breaks picking **silently**, which is the worst
+failure mode we have.
 
-**Ruling: fetch and READ the diffs, then decide per-commit — cherry-pick only
-where the file region is untouched; otherwise reimplement their design by hand.**
-Their *designs* are the deliverable; their *commits* may not be portable. A
-silently mis-applied `sel_mask` or a differing grid breaks picking **quietly**,
-which is the worst failure mode we have.
+**The fixes themselves are small and clear** — `bf50412` is one `sel_mask:
+Vec<bool>` field, a 4-line per-frame rebuild, and four call sites swapped to
+`self.sel_mask.get(i).copied().unwrap_or(false)`. Reimplementing is *less* work
+than resolving the conflict, and reviewable.
+
+**Take their TESTS by hand too** — those port cleanly (they're self-contained
+`#[ignore]`d benches) and they are the actual proof.
 
 ---
 
