@@ -13977,13 +13977,22 @@ impl CadApp {
     /// (`V ± perp·half_w`): bounded by the half-width (no overshoot), straight-edged
     /// (no rounding), and it bridges the butt-cap gap → clean sharp corners like a
     /// polyline. Grouped per vertex + resolved colour; only wide lines participate.
-    fn paint_line_corner_fills(&self, painter: &egui::Painter, rect: egui::Rect) {
-        use std::collections::HashMap;
+    /// Vertex → cap-corner buckets for `paint_line_corner_fills`. Split out so
+    /// it is testable without an egui `Painter`.
+    ///
+    /// Perf #3: iterates the VIEWPORT CANDIDATES (already narrowed by the
+    /// spatial index at the call site), not the whole document — this ran over
+    /// every dobject every CPU frame. Every filter below is unchanged; only the
+    /// iteration set shrinks from N to viewport-visible.
+    fn line_corner_buckets(&self, rect: egui::Rect, candidates: &[usize])
+        -> HashMap<(i64, i64), Vec<(egui::Pos2, egui::Vec2, [u8; 4])>>
+    {
         // Quantize a world point to ~1/16 unit so shared endpoints bucket together.
         let q = |p: Vec2| ((p.x * 16.0).round() as i64, (p.y * 16.0).round() as i64);
         // vertex → (screen pos, perpendicular half-width offset, packed colour)
         let mut map: HashMap<(i64, i64), Vec<(egui::Pos2, egui::Vec2, [u8; 4])>> = HashMap::new();
-        for e in &self.doc.dobjects {
+        for &i in candidates {
+            let Some(e) = self.doc.dobjects.get(i) else { continue; };
             if !e.style.visible || !self.doc.layers.renders(e.style.layer) { continue; }
             let Geom::Line(l) = &e.geom else { continue; };
             let w = self.lineweight_px(e);
@@ -14001,6 +14010,13 @@ impl CadApp {
             map.entry(q(l.a)).or_default().push((a_s, perp, col));
             map.entry(q(l.b)).or_default().push((b_s, perp, col));
         }
+        map
+    }
+
+    fn paint_line_corner_fills(&self, painter: &egui::Painter, rect: egui::Rect,
+                               candidates: &[usize]) {
+        use std::collections::HashMap;
+        let map = self.line_corner_buckets(rect, candidates);
         for ends in map.values() {
             if ends.len() < 2 { continue; }
             // Group cap corners by colour; fill each colour with ≥2 lines.
@@ -24941,6 +24957,72 @@ mod draw_undo_tests {
 }
 
 #[cfg(test)]
+mod perf_candidate_tests {
+    use super::*;
+
+    /// A line WIDE enough to participate in corner fills: `lineweight_px` is
+    /// `mm / 0.25 * 1.6`, so 1.0 mm → 6.4 px (> the 2.0 px threshold).
+    fn wide_line(ax: f64, ay: f64, bx: f64, by: f64) -> DObject {
+        let mut d = DObject::new(Geom::Line(Line {
+            a: Vec2::new(ax, ay), b: Vec2::new(bx, by),
+        }));
+        d.style.lineweight = cad_kernel::Lineweight::Custom(1.0);
+        d
+    }
+
+    // Perf #3: the corner-fill pass iterates the VIEWPORT CANDIDATES, not the
+    // whole document. A wide line outside the candidate slice must contribute no
+    // corner bucket (it used to be picked up by scanning all N every CPU frame).
+    #[test]
+    fn line_corner_buckets_only_uses_candidates() {
+        let mut app = CadApp::default();
+        app.scale = 10.0;   // deterministic screen mapping
+        let rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(800.0, 600.0));
+        // Two wide lines meeting at the origin (in view).
+        let a = app.doc.push(wide_line(0.0, 0.0, 10.0, 0.0));
+        let b = app.doc.push(wide_line(0.0, 0.0, 0.0, 10.0));
+        // A third wide line far away with its own vertex (out of view).
+        let far = app.doc.push(wide_line(1000.0, 1000.0, 1010.0, 1000.0));
+        let far_key: (i64, i64) = (16_000, 16_000);   // q(p) = (p*16).round()
+
+        // Candidates = ONLY the in-view pair.
+        let map = app.line_corner_buckets(rect, &[a, b]);
+        assert_eq!(map.get(&(0, 0)).map(|v| v.len()), Some(2),
+            "the two in-view wide lines bucket together at the shared origin vertex");
+        assert!(!map.contains_key(&far_key),
+            "a wide line OUTSIDE the candidate slice must not be bucketed");
+
+        // Control: with it in the slice it IS bucketed — proving the candidate
+        // slice (not some other filter) is what excluded it.
+        let map_all = app.line_corner_buckets(rect, &[a, b, far]);
+        assert!(map_all.contains_key(&far_key),
+            "with the far line in candidates it IS bucketed");
+    }
+
+    // Perf #6 + render/pick PARITY: the hover preview now routes through
+    // `nearest_entity_under`, which skips invisible dobjects. The old hand-rolled
+    // loop ignored `style.visible` and could highlight something the render loop
+    // never drew (same class as KERNEL_EDITS #022).
+    #[test]
+    fn hover_pick_skips_hidden_dobject() {
+        let mut app = CadApp::default();
+        let mut hidden = wide_line(0.0, 0.0, 10.0, 0.0);
+        hidden.style.visible = false;
+        app.doc.push(hidden);
+        assert!(app.nearest_entity_under(Vec2::new(5.0, 0.0), 1.0).is_none(),
+            "a HIDDEN dobject under the cursor must never be hover-highlighted");
+    }
+
+    #[test]
+    fn hover_pick_finds_visible_dobject() {
+        let mut app = CadApp::default();
+        let i = app.doc.push(wide_line(0.0, 0.0, 10.0, 0.0));
+        assert_eq!(app.nearest_entity_under(Vec2::new(5.0, 0.0), 1.0), Some(i),
+            "positive control: a VISIBLE dobject under the cursor is picked");
+    }
+}
+
+#[cfg(test)]
 mod hatch_move_tests {
     use super::*;
 
@@ -30407,8 +30489,11 @@ impl eframe::App for CadApp {
                 if hatch_building > 0 { ctx.request_repaint(); }
             }
 
-            let candidate_iter: Box<dyn Iterator<Item = usize>> =
-                Box::new(candidates.into_iter());
+            // BORROW (not move) the candidate list — the CPU branch still needs
+            // it for `paint_line_corner_fills` after this iterator is consumed
+            // (Perf #3). Same set, same order; only the ownership changes.
+            let candidate_iter: Box<dyn Iterator<Item = usize> + '_> =
+                Box::new(candidates.iter().copied());
 
             // DObject supplying the active snap, if any — highlighted in cyan
             // so the user can see "this is what I'm anchoring against" even
@@ -30770,7 +30855,9 @@ impl eframe::App for CadApp {
                     }
                     // Sharp corners for chains of WIDE separate Lines (bevel-fill the
                     // shared vertices, since separate lines can't miter per-segment).
-                    self.paint_line_corner_fills(&painter, rect);
+                    // Perf #3: pass the viewport candidates — it used to rescan the
+                    // whole document every CPU frame.
+                    self.paint_line_corner_fills(&painter, rect, &candidates);
                 }
                 RenderMode::Gpu => {
                     // GPU path. Pipelines: CIRCLE / ARC / ELLIPSE (analytic ring
@@ -31280,16 +31367,23 @@ impl eframe::App for CadApp {
                 if let Some(cur) = resp.hover_pos() {
                     let world = self.s2w(cur, rect);
                     let tol_world = 10.0 / self.scale as f64;
-                    let mut best: Option<(usize, f64)> = None;
-                    for (i, e) in self.doc.dobjects.iter().enumerate() {
-                        let d = e.distance_to_point(world);
-                        if d < tol_world && best.map_or(true, |(_, bd)| d < bd) {
-                            best = Some((i, d));
+                    // Perf #6 + render/pick PARITY: use the canonical picker
+                    // instead of a hand-rolled O(N) scan of the whole document
+                    // every hover frame. `nearest_entity_under` narrows via the
+                    // spatial index, SKIPS `!style.visible` dobjects (the old
+                    // loop didn't — it could preview-highlight something the
+                    // render loop never drew, same class as KERNEL_EDITS #022),
+                    // and carries the hatch-fill / BlockRef fallbacks. It is also
+                    // EXACTLY what the picking_source CLICK uses (~:30092) with
+                    // the same tolerance, so the preview now matches what the
+                    // click will actually select.
+                    // Capture the index first so the &self borrow ends before we draw.
+                    let hit = self.nearest_entity_under(world, tol_world);
+                    if let Some(i) = hit {
+                        if let Some(e) = self.doc.dobjects.get(i) {
+                            draw_dobject(&painter, rect, self, &e.geom,
+                                        egui::Color32::from_rgb(120, 240, 255));
                         }
-                    }
-                    if let Some((i, _)) = best {
-                        draw_dobject(&painter, rect, self, &self.doc.dobjects[i].geom,
-                                    egui::Color32::from_rgb(120, 240, 255));
                     }
                 }
             }

@@ -14,6 +14,62 @@
 
 ---
 
+## Entry 041 — hot paths use the spatial-index candidates (Perf #3/#6)
+
+- **Date:** 2026-07-17. **Area:** `cad_app/src/app.rs` — `paint_line_corner_fills`
+  (+ new `line_corner_buckets`), the CPU render call site, and the
+  `picking_source` hover-preview block. Render / pick tool-state. (Farzad Perf
+  #3, #6; #8 verified & REJECTED.)
+- **Perf #3 — corner fills rescanned the whole doc every CPU frame.**
+  `paint_line_corner_fills` did `for e in &self.doc.dobjects` (all N) then
+  filtered to wide visible Lines — while the viewport candidates were already
+  computed at the call site. Now takes `candidates: &[usize]` and iterates those
+  (`for &i in candidates { let Some(e) = self.doc.dobjects.get(i) ... }`). EVERY
+  filter (visible / layer renders / `Geom::Line` / `w > 2.0`) and the
+  corner-bucketing/hull logic are unchanged — only the iteration set shrinks from
+  N to viewport-visible. **Note:** `candidates` was being MOVED into
+  `candidate_iter` (`candidates.into_iter()`), so it was NOT live at the call
+  site; changed to borrow (`Box<dyn Iterator<Item=usize> + '_>` +
+  `candidates.iter().copied()`) — same set/order, ownership only. The
+  map-building was split into `line_corner_buckets(rect, candidates)` so it's
+  testable without an egui `Painter`.
+- **Perf #6 — hover pick was an O(N) scan that ignored visibility.** The
+  `picking_source` hover block hand-rolled `for (i, e) in
+  self.doc.dobjects.iter().enumerate()` over the whole doc every hover frame and
+  did **not** check `style.visible` — so it could preview-highlight a dobject the
+  render loop never drew (render/pick parity violation, same class as
+  KERNEL_EDITS #022). Replaced with the canonical
+  `self.nearest_entity_under(world, tol_world)`, which narrows via
+  `index.query_near`, skips invisible dobjects, and carries the hatch-fill /
+  BlockRef fallbacks. **Parity bonus:** the `picking_source` CLICK already used
+  `nearest_entity_under` with the same `10.0/scale` tolerance (~:30092), so the
+  hover preview and the actual click now agree — they disagreed before. Index
+  captured first, then drawn (the `&self` borrow is fine — both borrows immutable).
+- **Perf #8 — VERIFIED & REJECTED, nothing changed.** Farzad calls the per-shape
+  viewport-bbox recheck (`if emax.x < v_min.x || emin.x > v_max.x || …`, ~:30650)
+  "redundant after query_bbox". It is NOT. Confirmed in `cad_kernel/src/spatial.rs`:
+  (a) `query_bbox` returns **cell-level** candidates — cells are larger than
+  objects, so false positives are inherent; (b) its **≥80%-coverage fast path**
+  (`if cells_t > 0 && (cells_q * 5) >= (cells_t * 4)`) returns
+  `(0..self.n_entities).collect()` — **every entity in the document**, unfiltered
+  — and that fires whenever the view covers most of the grid (i.e. zoomed out, a
+  very common case). In that path the per-shape bbox recheck is the ONLY viewport
+  filter; removing it would draw every dobject = a serious perf regression. Item
+  closed (same outcome as his Perf #5).
+- **Tests (`cad_app::perf_candidate_tests`, 3):** a wide line outside the
+  candidate slice contributes no corner bucket (+ a control proving the slice is
+  what excluded it); a HIDDEN dobject under the cursor is not hover-picked; a
+  visible one is (positive control). Suite 73/73; kernel 203 (untouched);
+  `--release` 0 errors.
+- **Risk:** low. #3 is behaviour-identical with a smaller iteration set. #6 is a
+  correctness improvement (stops highlighting invisible dobjects) that also
+  aligns hover with the click.
+- **Status:** implemented, local, committed — awaiting owner runtime verify
+  (large drawing, CPU mode smooth while panning with many wide lines; pick-hover
+  responsive and never highlights a hidden dobject).
+
+---
+
 ## Entry 040 — move a hatch now moves its boundary (app-level, kernel-sanctioned)
 
 - **Date:** 2026-07-17. **Area:** `cad_app/src/app.rs` — `apply_move` + new
