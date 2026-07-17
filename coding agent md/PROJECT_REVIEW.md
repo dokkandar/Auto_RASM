@@ -1,5 +1,28 @@
 # PROJECT REVIEW — RUST-AutoRASM (for an incoming AI agent)
 
+> **2026-07-17 — KERNEL SCALE-TOLERANCE FIX (WP0.2/G1/G2/G4) PUSHED to origin.**
+> Commit `8e3120a` on `windows-ui-session-2026-06-20`; `cargo test -p cad_kernel`
+> 199 (194 prior + 5 scale tests, no regression); `--release` 0 errors. NO
+> KERNEL_EDITS entry (pure cad_kernel geometry). Absolute epsilons didn't scale
+> with coordinate magnitude, so at survey scale (~1e6) real intersections /
+> tangents / fillets were silently dropped. Propagated the scale-relative pattern
+> `intersect_line_circle` already used:
+> - **WP0.2** `math::scaled_tol(m) = 1e-6·m.max(1.0)`; migrated the exemplar to it.
+> - **G2** `intersect_circle_circle` far/inside/tangent gates → `scaled_tol(r1.max(r2))`.
+> - **G4** fillet tangent-accept → `scaled_tol(r)`; `line_line` now normalizes its
+>   directions before the denom test (raw segment vectors made the parallel gate
+>   scale with length).
+> - **G1** `newton_roots_periodic` gained a `residual_tol` param.
+>   `intersect_circle_ellipse` passes `1e-6·char²` (squared-distance residual).
+>   **DEVIATION (flagged for mentor):** `intersect_ellipse_ellipse` passes a FIXED
+>   `1e-6` — its residual is the DIMENSIONLESS ellipse-implicit form (O(1) at any
+>   scale), so `char²` would admit false roots. The two `snap.rs` newton callers
+>   (length² residuals) kept at `1e-6` with `TODO(B16)`.
+> Scale tests (circle∩circle tangency, circle∩ellipse, ellipse∩ellipse, diagonal
+> r=5 fillet) all pass at 1×/1e3×/1e6×. **Open for mentor:** confirm the
+> ellipse∩ellipse fixed-`1e-6`; decide whether B16 sweeps the remaining fillet
+> `line_circle`/`circle_circle` cutoffs + the snap callers.
+
 > **2026-07-16 — ASYNC HATCH CANCEL FIX (A1/A2/A3) PUSHED to origin.** Commit
 > `6b6b165` on `windows-ui-session-2026-06-20`; `cargo test -p cad_app` 65/65;
 > `cargo build --release` 0 errors. `KERNEL_EDITS.md #037` (tool-state/async).
