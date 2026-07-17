@@ -10164,7 +10164,7 @@ impl CadApp {
         let loc = std::panic::Location::caller();
         let undo_d = self.undo_stack.len();
         let redo_d = self.redo_stack.len();
-        self.dbg.take_snapshot(&self.doc, "session start", undo_d, redo_d, loc);
+        self.dbg.take_snapshot(&self.doc, "session start", undo_d, redo_d, describe_verbose, loc);
         self.history.push(format!(
             "  🛰 recording started — every action will be captured"));
     }
@@ -10206,7 +10206,8 @@ impl CadApp {
             insert_state:       format!("{:?}", self.insert_state),
             block_pick_base:    self.block_dialog_pick_base,
             grip_drag:          self.grip_drag.is_some(),
-            selection:          self.selection.clone(),
+            // (no `selection` — it was an un-diffed per-frame clone; selection
+            // changes are recorded at the source as SelectChange. 3D_Factory 0bb22a6)
             queued_op:          format!("{:?}", self.queued_op),
             armed_window_inside: format!("{:?}", self.armed_window_inside),
             window_first:       format!("{:?}", self.window_first),
@@ -10358,6 +10359,7 @@ impl CadApp {
                 "auto cadence",
                 undo_d,
                 redo_d,
+                describe_verbose,
                 std::panic::Location::caller(),
             );
         }
@@ -10937,7 +10939,7 @@ impl CadApp {
                     let redo_d = self.redo_stack.len();
                     self.dbg.take_snapshot(
                         &self.doc, "manual snap",
-                        undo_d, redo_d,
+                        undo_d, redo_d, describe_verbose,
                         std::panic::Location::caller());
                 }
             });
@@ -22863,7 +22865,7 @@ fn list_full_details(g: &Geom) -> Vec<String> {
     out
 }
 
-fn describe_verbose(g: &Geom) -> String {
+pub(crate) fn describe_verbose(g: &Geom) -> String {
     match g {
         Geom::Line(l) => format!(
             "line  a=({:.3},{:.3})  b=({:.3},{:.3})  len={:.3}",
@@ -25232,6 +25234,93 @@ mod cmd_timing_tests {
             source: CmdSource::Typed, elapsed_us: None,
         });
         assert!(!none.contains("⏱"), "an unmeasured command shows no timing: {none}");
+    }
+}
+
+// Snapshots must be O(1) in drawing size — they used to clone the whole Document
+// (a clone nothing ever read), so an auto-snap at a million dobjects was a freeze.
+// Now they keep the first SNAP_GEOM_MAX dobjects' geometry and report the rest.
+// Ported from 3D_Factory `0bb22a6`.
+#[cfg(test)]
+mod snapshot_cap_tests {
+    use super::*;
+    use crate::dbg_recorder::SNAP_GEOM_MAX;
+
+    fn snap(app: &mut CadApp, tag: &str) {
+        app.dbg.take_snapshot(&app.doc, tag, 0, 0, describe_verbose,
+            std::panic::Location::caller());
+    }
+    fn app_with(n: usize) -> CadApp {
+        let mut app = CadApp::default();
+        app.doc.dobjects.clear();
+        for i in 0..n {
+            app.doc.push(cad_kernel::DObject::new(cad_kernel::Geom::Line(cad_kernel::Line {
+                a: Vec2::new(i as f64, 0.0),
+                b: Vec2::new(i as f64, 1.0),
+            })));
+        }
+        app.dbg.recording = true;
+        app.dbg.session_started = Some(std::time::Instant::now());
+        app
+    }
+
+    #[test]
+    fn snapshot_caps_geometry_at_twenty() {
+        let mut app = app_with(1_000);
+        snap(&mut app, "test");
+        let s = app.dbg.snapshots.last().unwrap();
+        assert_eq!(s.geom.len(), SNAP_GEOM_MAX, "capped at {SNAP_GEOM_MAX}");
+        assert_eq!(s.omitted, 980, "and it SAYS how many it dropped");
+        let dump = app.dbg.dump_text();
+        assert!(dump.contains("980 MORE OMITTED"),
+            "a capped dump must never look complete");
+        assert!(dump.contains("line  a=(0.000,0.000)"),
+            "real coordinates, for draw tests");
+    }
+
+    #[test]
+    fn small_drawings_are_captured_whole() {
+        let mut app = app_with(3);
+        snap(&mut app, "test");
+        let s = app.dbg.snapshots.last().unwrap();
+        assert_eq!(s.geom.len(), 3);
+        assert_eq!(s.omitted, 0);
+        assert!(!app.dbg.dump_text().contains("OMITTED"));
+    }
+
+    // ⭐ THE PERFORMANCE CONTRACT. Snapshotting must be O(1) in drawing size:
+    // 100k dobjects must capture no more geometry than 100 do, and the dump —
+    // which gets pasted into bug reports — must stay small.
+    #[test]
+    fn snapshotting_is_o1_in_drawing_size() {
+        let mut small = app_with(100);
+        snap(&mut small, "s");
+        let mut huge = app_with(100_000);
+        snap(&mut huge, "h");
+
+        let a = small.dbg.snapshots.last().unwrap();
+        let b = huge.dbg.snapshots.last().unwrap();
+        assert_eq!(a.geom.len(), SNAP_GEOM_MAX);
+        assert_eq!(b.geom.len(), SNAP_GEOM_MAX,
+            "a 1000× bigger drawing captures the SAME amount");
+        assert_eq!(b.omitted, 100_000 - SNAP_GEOM_MAX);
+
+        let dump = huge.dbg.dump_text();
+        assert!(dump.len() < 8_000,
+            "a 100k-dobject dump must stay readable, got {} bytes", dump.len());
+    }
+
+    #[test]
+    #[ignore = "benchmark: --ignored --nocapture"]
+    fn measure_snapshot_cost() {
+        for n in [1_000usize, 100_000, 1_000_000] {
+            let mut app = app_with(n);
+            let t = std::time::Instant::now();
+            snap(&mut app, "bench");
+            let us = t.elapsed().as_micros();
+            let bytes = app.dbg.dump_text().len();
+            println!("{n:>8} dobjects → {us} µs · dump {bytes} bytes");
+        }
     }
 }
 
