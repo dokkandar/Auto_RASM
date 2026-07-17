@@ -14,6 +14,56 @@
 
 ---
 
+## Entry 042 — rotate/scale/mirror carry a hatch's boundary (finishes #040)
+
+- **Date:** 2026-07-17. **Area:** `cad_app/src/app.rs` — transform target
+  resolution (tool state). Finishes what `eb4e36c` (Entry #040) started.
+- **The gap.** #040 made a hatch carry its boundary, but wired it into
+  `apply_move` ONLY. Rotate / scale / mirror still iterated `self.selection` raw,
+  so they stayed no-ops on a hatch — a hatch has NO geometry of its own (it IS
+  its boundary), so `Geom::Hatch::{rotated,scaled,mirrored}` are kernel no-ops
+  and the fill only follows if the boundary transforms. #040's own doc-comment
+  already said "any transform (move/rotate/scale/mirror) of a hatch must also
+  transform them" — this makes that true.
+- **Rename.** `move_targets_with_hatch_boundaries` →
+  `transform_targets_with_hatch_boundaries` (it is no longer move-specific).
+  Helper logic UNCHANGED — it was mentor-verified: resolves selection +
+  selected-hatch boundary handles, de-dups via `seen` (so hatch+boundary can't
+  double-transform), skips dangling handles.
+- **Wired into the three IN-PLACE paths** (all three resolved targets
+  identically — `for &i in &self.selection` → `get_mut(i)` — so no re-anchor was
+  needed): `apply_rotate`, `apply_scale`, and `apply_mirror`'s
+  `keep_original == false` branch. Each now uses the widened set exactly as
+  `apply_move` does. Hatch and boundary stay SEPARATE dobjects — nothing merged.
+- **COPY branches deliberately NOT widened** (owner ruling, agreed):
+  `apply_rotate_or_copy`/`apply_scale_or_copy` + `apply_mirror`'s
+  `keep_original` branch still build sources from `self.selection` →
+  `duplicate_dobjects`. A hatch copied alone still references the ORIGINAL
+  boundary (`duplicate_dobjects` only remaps handles INSIDE the duplicated set)
+  — the semantic the dokkandar merge documented, matching AutoCAD. Now covered
+  by a regression test so it can't drift.
+- **History count.** The in-place paths reported `self.selection.len()`; they now
+  report `targets.len()`, i.e. what was ACTUALLY transformed (a lone selected
+  hatch reports 2 — the hatch and the boundary that moved with it). Reporting the
+  selection count would contradict the transform. `apply_mirror` computes `n`
+  per-branch: copies count from the selection, the in-place flip from the
+  widened set. (`apply_move` pushes no history line, so nothing to match there.)
+- **Tests (`cad_app::hatch_transform_tests`, 5):** rotate/scale/mirror of a
+  lone hatch each transform the boundary; **dedup** — hatch AND boundary both
+  selected rotates the boundary exactly ONCE (90° CCW: (4,0)→(0,4); twice would
+  land (-4,0)); rotate-copy of a lone hatch adds exactly one dobject, a Hatch
+  still referencing the ORIGINAL boundary handle, original left in place.
+  Suite 78/78; `--release` 0 errors.
+- **Note for future test authors:** `CadApp::default()` seeds a 6-dobject DEMO
+  document (line/circle/arc/ellipse/point/polyline). Assert on indices returned
+  by the fixture, never on whole-document type counts.
+- **Risk:** low, and strictly a bug fix — the in-place transforms previously did
+  nothing visible to a hatch.
+- **Status:** implemented, local, committed — awaiting owner runtime verify
+  (hatch → rotate/scale/mirror, fill follows; hatch+boundary → once, not 2×).
+
+---
+
 ## Entry 041 — hot paths use the spatial-index candidates (Perf #3/#6)
 
 - **Date:** 2026-07-17. **Area:** `cad_app/src/app.rs` — `paint_line_corner_fills`

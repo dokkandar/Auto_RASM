@@ -7825,7 +7825,7 @@ impl CadApp {
         // app level — TODO"). Fulfil that TODO: when a selected object is a
         // hatch, ALSO translate its boundary dobjects so the fill moves with it.
         // The hatch and its boundary stay SEPARATE dobjects — nothing is merged.
-        let targets = self.move_targets_with_hatch_boundaries();
+        let targets = self.transform_targets_with_hatch_boundaries();
         for &i in &targets {
             if let Some(d) = self.doc.dobjects.get_mut(i) {
                 *d = d.translated(v);
@@ -7846,7 +7846,12 @@ impl CadApp {
     /// defined by these boundary dobjects — so any transform (move/rotate/scale/
     /// mirror) of a hatch must also transform them. They remain separate
     /// dobjects; this only widens WHICH dobjects the transform touches.
-    fn move_targets_with_hatch_boundaries(&self) -> Vec<usize> {
+    ///
+    /// Used by every IN-PLACE transform: `apply_move`, `apply_rotate`,
+    /// `apply_scale`, and `apply_mirror`'s `keep_original == false` branch.
+    /// The COPY branches deliberately do NOT use it — a hatch copied alone
+    /// still references the ORIGINAL boundary (see `duplicate_dobjects`).
+    fn transform_targets_with_hatch_boundaries(&self) -> Vec<usize> {
         let mut targets: Vec<usize> = self.selection.clone();
         let mut seen: std::collections::HashSet<usize> =
             self.selection.iter().copied().collect();
@@ -19833,11 +19838,15 @@ impl CadApp {
     }
 
     /// Rotate the current selection in place by `angle` around `pivot`.
+    /// A selected hatch also rotates its boundary dobjects — a hatch has no
+    /// geometry of its own, so `Geom::Hatch::rotated` is a kernel no-op and
+    /// the fill only follows if the boundary does.
     fn apply_rotate(&mut self, pivot: Vec2, angle: f64) {
         if angle.abs() < EPS { return; }
         self.snapshot_doc();
-        let n = self.selection.len();
-        for &i in &self.selection {
+        let targets = self.transform_targets_with_hatch_boundaries();
+        let n = targets.len();
+        for &i in &targets {
             if let Some(d) = self.doc.dobjects.get_mut(i) {
                 d.geom = d.geom.rotated(pivot, angle);
             }
@@ -19876,11 +19885,13 @@ impl CadApp {
     }
 
     /// Scale the current selection in place by `factor` around `pivot`.
+    /// A selected hatch also scales its boundary dobjects (see `apply_rotate`).
     fn apply_scale(&mut self, pivot: Vec2, factor: f64) {
         if (factor - 1.0).abs() < EPS || factor.abs() < EPS { return; }
         self.snapshot_doc();
-        let n = self.selection.len();
-        for &i in &self.selection {
+        let targets = self.transform_targets_with_hatch_boundaries();
+        let n = targets.len();
+        for &i in &targets {
             if let Some(d) = self.doc.dobjects.get_mut(i) {
                 d.geom = d.geom.scaled(pivot, factor);
             }
@@ -19920,21 +19931,29 @@ impl CadApp {
     /// Mirror the current selection in place across the axis A→B.
     /// Mirror the selection across the axis (a, b). `keep_original = true`
     /// appends mirrored COPIES (originals stay — fresh handles, like copy);
-    /// `false` flips the originals in place.
+    /// `false` flips the originals in place — and, like the other in-place
+    /// transforms, carries a selected hatch's boundary with it. The
+    /// `keep_original` COPY branch deliberately does not (a hatch copied alone
+    /// still references the original boundary).
     fn apply_mirror(&mut self, a: Vec2, b: Vec2, keep_original: bool) {
         if a.dist(b) < EPS { return; }
         self.snapshot_doc();
-        let n = self.selection.len();
+        // Counts differ per branch: copies come from the selection alone,
+        // the in-place flip touches the hatch-widened set.
+        let n;
         if keep_original {
             let sources: Vec<DObject> = self.selection.iter()
                 .filter_map(|&i| self.doc.dobjects.get(i).cloned())
                 .collect();
             let copies = duplicate_dobjects(&sources, |g| g.mirrored(a, b));
+            n = copies.len();
             for c in copies { self.doc.push(c); }
             self.selection_prev = self.selection.clone();
             self.selection.clear();
         } else {
-            for &i in &self.selection {
+            let targets = self.transform_targets_with_hatch_boundaries();
+            n = targets.len();
+            for &i in &targets {
                 if let Some(d) = self.doc.dobjects.get_mut(i) {
                     d.geom = d.geom.mirrored(a, b);
                 }
@@ -25078,6 +25097,121 @@ mod hatch_move_tests {
                 "boundary moved by exactly the move vector (once, not doubled)"),
             _ => panic!(),
         }
+    }
+}
+
+// A hatch has NO geometry of its own — `Geom::Hatch::{rotated,scaled,mirrored}`
+// are kernel no-ops, so the fill only follows if the BOUNDARY transforms. These
+// cover the in-place transforms beyond `apply_move` (see hatch_move_tests).
+#[cfg(test)]
+mod hatch_transform_tests {
+    use super::*;
+
+    // A 4×3 closed rect + a Solid hatch referencing it. Returns (boundary, hatch).
+    // Vertex 1 sits at (4,0): rotating 90° CCW about the origin sends it to
+    // (0,4), and a DOUBLE rotation to (-4,0) — the dedup test turns on that.
+    fn doc_with_hatch(app: &mut CadApp) -> (usize, usize) {
+        let rect = DObject::new(Geom::Polyline(Polyline {
+            vertices: vec![
+                PolyVertex { pos: Vec2::new(0.0, 0.0), bulge: 0.0 },
+                PolyVertex { pos: Vec2::new(4.0, 0.0), bulge: 0.0 },
+                PolyVertex { pos: Vec2::new(4.0, 3.0), bulge: 0.0 },
+                PolyVertex { pos: Vec2::new(0.0, 3.0), bulge: 0.0 },
+            ],
+            closed: true, widths: Vec::new(),
+        }));
+        let bhandle = rect.handle;
+        let bidx = app.doc.push(rect);
+        let hatch = DObject::new(Geom::Hatch(cad_kernel::Hatch {
+            boundary_handles: vec![bhandle],
+            pattern: cad_kernel::HatchPattern::Solid,
+        }));
+        let hidx = app.doc.push(hatch);
+        (bidx, hidx)
+    }
+
+    fn vertex(app: &CadApp, idx: usize, v: usize) -> Vec2 {
+        match &app.doc.dobjects[idx].geom {
+            Geom::Polyline(p) => p.vertices[v].pos,
+            other => panic!("expected the boundary Polyline, got {other:?}"),
+        }
+    }
+
+    // (a) Selecting ONLY the hatch and rotating must rotate its boundary, so the
+    // fill follows. Both stay SEPARATE dobjects — nothing is merged.
+    #[test]
+    fn rotating_a_hatch_also_rotates_its_boundary() {
+        let mut app = CadApp::default();
+        let (bidx, hidx) = doc_with_hatch(&mut app);
+        app.selection = vec![hidx];
+        app.apply_rotate(Vec2::ZERO, std::f64::consts::FRAC_PI_2);
+        assert!((vertex(&app, bidx, 1) - Vec2::new(0.0, 4.0)).len() < 1e-9,
+            "boundary must rotate with the hatch: (4,0) -90°CCW-> (0,4)");
+        assert!(matches!(app.doc.dobjects[hidx].geom, Geom::Hatch(_)),
+            "the hatch stays a separate Hatch dobject (not merged)");
+    }
+
+    // (b) THE DEDUP TEST. Hatch AND its boundary both selected: the boundary must
+    // rotate exactly ONCE. Twice would land it at (-4,0) — the `seen` guard in
+    // transform_targets_with_hatch_boundaries is what prevents that.
+    #[test]
+    fn hatch_and_boundary_both_selected_rotates_boundary_once() {
+        let mut app = CadApp::default();
+        let (bidx, hidx) = doc_with_hatch(&mut app);
+        app.selection = vec![bidx, hidx];
+        app.apply_rotate(Vec2::ZERO, std::f64::consts::FRAC_PI_2);
+        let got = vertex(&app, bidx, 1);
+        assert!((got - Vec2::new(0.0, 4.0)).len() < 1e-9,
+            "boundary rotated exactly ONCE; got {got:?} — (-4,0) would mean twice");
+    }
+
+    // Scale + mirror ride the same widened set.
+    #[test]
+    fn scaling_a_hatch_also_scales_its_boundary() {
+        let mut app = CadApp::default();
+        let (bidx, hidx) = doc_with_hatch(&mut app);
+        app.selection = vec![hidx];
+        app.apply_scale(Vec2::ZERO, 2.0);
+        assert!((vertex(&app, bidx, 1) - Vec2::new(8.0, 0.0)).len() < 1e-9,
+            "boundary must scale with the hatch: (4,0) -2x-> (8,0)");
+    }
+
+    #[test]
+    fn mirroring_a_hatch_in_place_also_mirrors_its_boundary() {
+        let mut app = CadApp::default();
+        let (bidx, hidx) = doc_with_hatch(&mut app);
+        app.selection = vec![hidx];
+        // Mirror across the Y axis: (4,0) -> (-4,0).
+        app.apply_mirror(Vec2::ZERO, Vec2::new(0.0, 1.0), false);
+        assert!((vertex(&app, bidx, 1) - Vec2::new(-4.0, 0.0)).len() < 1e-9,
+            "boundary must mirror with the hatch across the Y axis");
+    }
+
+    // (c) The COPY semantic is DELIBERATE and must not regress: a hatch copied
+    // alone still references the ORIGINAL boundary, so the boundary is NOT
+    // duplicated (duplicate_dobjects only remaps handles inside the copied set).
+    #[test]
+    fn rotate_copy_of_a_hatch_does_not_duplicate_the_boundary() {
+        let mut app = CadApp::default();
+        let (bidx, hidx) = doc_with_hatch(&mut app);
+        let bhandle = app.doc.dobjects[bidx].handle;
+        let before = app.doc.dobjects.len();
+        app.selection = vec![hidx];
+        app.rotate_copy = true;
+        app.apply_rotate_or_copy(Vec2::ZERO, std::f64::consts::FRAC_PI_2);
+        assert_eq!(app.doc.dobjects.len(), before + 1,
+            "exactly ONE new dobject (the hatch copy) — the boundary is not copied");
+        // The copy is a Hatch still pointing at the ORIGINAL boundary handle:
+        // duplicate_dobjects only remaps handles INSIDE the duplicated set, and
+        // the boundary isn't in it. This is the deliberate semantic.
+        match &app.doc.dobjects[before].geom {
+            Geom::Hatch(h) => assert_eq!(h.boundary_handles, vec![bhandle],
+                "the copied hatch still references the ORIGINAL boundary"),
+            other => panic!("the copy should be a Hatch, got {other:?}"),
+        }
+        // ...and the original boundary did not move: copy leaves originals alone.
+        assert!((vertex(&app, bidx, 1) - Vec2::new(4.0, 0.0)).len() < 1e-9,
+            "rotate-COPY must not transform the original boundary in place");
     }
 }
 
