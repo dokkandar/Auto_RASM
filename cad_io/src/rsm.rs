@@ -617,6 +617,14 @@ pub fn read_rsm(bytes: &[u8]) -> Result<Document, String> {
     };
     // v4 — embedded raster underlays. Older files have no section.
     let raster_images = if ver >= 4 { read_raster_images(&mut r)? } else { Vec::new() };
+    // RSM PRESERVES handles, but `HANDLE_COUNTER` restarts at 1 every session —
+    // so without this, the next dobject drawn after opening a file is handed a
+    // handle a loaded dobject already owns. `Hatch.boundary_handles` resolves BY
+    // HANDLE, so a collision can bind a hatch to the WRONG geometry. Raise the
+    // counter past everything we just loaded. (3D_Factory §5.1.)
+    if let Some(max) = dobjects.iter().map(|d| d.handle).max() {
+        cad_kernel::reserve_handles_above(max);
+    }
     Ok(Document {
         dobjects, layers, linetypes, pens, truecolors,
         text_styles, dim_styles, wall_styles, blocks, raster_images,
@@ -969,6 +977,49 @@ mod tests {
     fn round_trip(doc: &Document) -> Document {
         let bytes = write_rsm(doc);
         read_rsm(&bytes).expect("rsm round-trip")
+    }
+
+    /// RSM preserves handles on load, but `HANDLE_COUNTER` restarts at 1 every
+    /// session — so before `reserve_handles_above`, the next dobject drawn after
+    /// opening a file was handed a handle a loaded dobject already owned.
+    /// It matters beyond duplicate IDs because `Hatch.boundary_handles` resolves
+    /// its boundary BY HANDLE: a collision binds a hatch to the wrong geometry.
+    ///
+    /// Ported from 3D_Factory's `#[ignore]`d probe
+    /// (`known_bug_next_handle_collides_with_a_loaded_handle`, §5.1) — they
+    /// reported it as a known bug; here it is FIXED, so it runs in CI.
+    ///
+    /// NOTE: `HANDLE_COUNTER` is a process-global and tests share it, so the
+    /// probe handle is deliberately HIGHER than any other test's reserve. Were
+    /// it low, a sibling test that raised the counter first would make this pass
+    /// VACUOUSLY — green while proving nothing. This way only `read_rsm`'s own
+    /// `reserve_handles_above` can satisfy the assert, in any run order.
+    #[test]
+    fn next_handle_does_not_collide_with_a_loaded_handle() {
+        const LOADED: cad_kernel::Handle = 9_000_000_000;
+        let mut doc = Document::default();
+        let i = doc.push(DObject::new(Geom::Line(Line {
+            a: Vec2::ZERO, b: Vec2::new(1.0, 1.0) })));
+        doc.dobjects[i].handle = LOADED; // a file saved in an earlier, long session
+        let back = round_trip(&doc);
+        assert_eq!(back.dobjects[0].handle, LOADED, "handle preserved on load");
+
+        let fresh = cad_kernel::next_handle();
+        assert!(fresh > LOADED,
+            "next_handle() = {fresh} must not collide with the loaded handle {LOADED}");
+    }
+
+    /// `reserve_handles_above` is monotonic — a LOWER value must not lower the
+    /// counter. Loading a small file after a big one must not re-open the
+    /// collision window.
+    #[test]
+    fn reserve_handles_above_never_lowers_the_counter() {
+        cad_kernel::reserve_handles_above(5_000_000);
+        let a = cad_kernel::next_handle();
+        cad_kernel::reserve_handles_above(10);          // must be a no-op
+        let b = cad_kernel::next_handle();
+        assert!(b > a && b > 5_000_000,
+            "counter went backwards: a={a} b={b}");
     }
 
     #[test]
