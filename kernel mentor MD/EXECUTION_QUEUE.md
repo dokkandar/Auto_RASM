@@ -87,7 +87,7 @@ Resolved ones move to a struck line with the outcome.
 | ✅ **B22** | Async hatch-worker cancel correctness | A1/A2/A3 — shared `cancel_hatch_worker()` (drops receiver, I-3) on Esc + supersede + spawn-replace; A2 correctly placed BEFORE the `active` guard (agent caught mentor's wrong placement); A3 catch_unwind→Failure→cheap-path. Mentor-verified. | local `6b6b165` |
 | ⏳ B22b | Async lifecycle hygiene | A4 JoinHandle, A5 Ordering, A6 shared-cancel orphan, A8/A9 recorder unbounded/desync — deferred from B22 (hygiene, not data-integrity) | to write |
 | ⏳ B23 | GPU crash fallback | WP1.7 (GP4 no-CPU-fallback panic) | to write |
-| ⏳ B24 | Perf: dirty-tracking foundation | WP3.1 (GP1 selection thrash, GP9 stale-hatch, Perf #1/#2) — **gate for all caching** | to write |
+| ✅ **B24** | Perf: dirty-tracking foundation | WP3.1 GP1+GP9 — **Option B**: hatch_cache invalidation moved into `ensure_index` rebuild path (tied to `index_dirty`=geometry, not `gpu_dirty`=selection). 2 edits, no 56-site sweep. Mentor-verified both failure modes. Foundation for B25. Perf #1/#2 → B25. | local `0e8a809` |
 | ⏳ B25 | Perf: instance caching | WP3.2 (Perf #1 no-cache, #10 per-layer) | to write |
 | ⏳ B26 | Perf: hot-path O(N) | WP3.3 (Perf #3 corner-fills, #6 pick scan, #8 bbox recheck) | to write |
 | ⏳ B27 | Perf: snap cache | WP3.4 (Perf #4 snap cache; 🔎 #5 already fixed — verify & close) | to write |

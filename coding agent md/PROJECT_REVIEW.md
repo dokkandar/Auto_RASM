@@ -1,6 +1,43 @@
 # PROJECT REVIEW — RUST-AutoRASM (for an incoming AI agent)
 
-> **2026-07-17 — CHAMFER + EXTEND fixes PUSHED to origin.** Three commits on
+> **2026-07-17 — HATCH PERF + MOVE (B24) PUSHED to origin.** Three commits on
+> `windows-ui-session-2026-06-20`; `cargo test -p cad_app` 70; `--release` 0
+> errors. KERNEL_EDITS `#039`, `#040`.
+> - **B24 — hatch-cache invalidation split** (`0e8a809`, KERNEL_EDITS #039). The
+>   hatch-fill cache was cleared by `take(gpu_dirty)`, but `gpu_dirty` is set by
+>   BOTH selection AND geometry — so clicking/box-selecting a dense-hatch drawing
+>   re-generated every hatch and stuttered (GP1), the exact freeze the cache
+>   exists to prevent. **Option B** (of the two the prompt offered): clear the
+>   cache inside `ensure_index` on the index rebuild (`index_dirty`) and remove
+>   the `gpu_dirty` clear. Rationale: `index_dirty` is a **load-bearing**
+>   geometry signal (the index MUST rebuild on any geometry mutation), so it's
+>   already set at every geometry site — verified incl. `apply_hatch`'s in-place
+>   pattern edit (:7220) and new-hatch (:7236). Option A (a new `hatch_geom_dirty`
+>   flag) has identical coverage but needed a ~56-site sweep with a real
+>   miss→stale-hatch risk; B is 2 edits. `gpu_dirty` kept for its render role
+>   (now set-but-unread; reset in the GL callbacks). **This is the FOUNDATION of
+>   the perf cluster.** Out (→ B25): instance-buffer caching, `request_repaint`
+>   gating.
+> - **Hatch move now works** (`eb4e36c`, KERNEL_EDITS #040). Selecting a hatch and
+>   moving it did NOTHING — a `Hatch` references its boundary by handle and has no
+>   geometry, so `Geom::Hatch::translated` is a documented no-op (geom.rs:1100).
+>   The kernel comment (geom.rs:625-630) named the fix as a TODO: do it at the app
+>   level. `apply_move` now also translates the boundary dobjects of any selected
+>   hatch (helper `move_targets_with_hatch_boundaries`, de-duped). Hatch and
+>   boundary stay **2 SEPARATE dobjects** (owner constraint — nothing merged).
+>   **Still no-ops:** rotate / scale / mirror on a hatch need the same treatment.
+> - **Open issue logged** (`622b50b`, `coding agent md/OPEN_ISSUES.md`): **hatch is
+>   effectively UNPICKABLE** — it overlaps its boundary so every click returns the
+>   boundary; the hatch can't be selected (hence can't be alt-removed). Owner chose
+>   behavior **A** (edge → boundary, fill interior → hatch) — which is ALREADY the
+>   coded rule in `nearest_entity_under`, so the work is finding why the hatch
+>   never wins. Two candidate blockers + a 10-second deciding test are documented
+>   there. Related: `Geom::Hatch::bbox()` is degenerate `(0,0)` → hatches are
+>   invisible to the spatial index and all hatch picking goes through an O(N)
+>   re-resolve fallback (perf-cluster relevant). B24 and `eb4e36c` verified NOT the
+>   cause.
+
+> **2026-07-17 — CHAMFER (B18) + EXTEND (B19a) fixes PUSHED to origin.** Three commits on
 > `windows-ui-session-2026-06-20`, all owner-verified in-app; `cargo test
 > -p cad_kernel` 203, `-p cad_app` 66; `--release` 0 errors.
 > - **Chamfer degenerate + first-pick** (`5cac57a`, KERNEL_EDITS #038): `ChamferOut.
