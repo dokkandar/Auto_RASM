@@ -4,9 +4,90 @@ A living list of bugs that are NOT fully fixed and jobs not finished. Updated as
 work progresses. Ask any time and I'll give you the current list.
 
 Branch: `windows-ui-session-2026-06-20`
-Last updated: 2026-07-17 (hatch selection/pickability logged)
+Last updated: 2026-07-17 (hatch architecture rework — APPROVED, PARKED by owner)
+
+## ⏸️ PARKED — Hatch owns its boundary (architecture rework) — APPROVED, NOT STARTED
+
+**Owner decision 2026-07-17: on hold.** Mentor-approved, scoped, and ready to
+build — parked by the owner, not blocked. **Nothing has been written.** Resume by
+reading the two docs below; no re-analysis needed.
+
+**Owner's ruling (verbatim):** *"boundary and hatch are unified select together
+and move together . in regards of the boundary should be autocad style, hatch
+will have hidden boundary of itself and original boundary will remain as
+independent dobject"* → AutoCAD **non-associative** hatch: the hatch owns baked
+boundary geometry; the original boundary stays an independent dobject.
+
+**Root cause (four owner-reported symptoms, ONE cause):** `Geom::Hatch` has **no
+geometry of its own** — it is a live handle reference (`boundary_handles`)
+resolved at render time. Hence: moving the boundary drags the fill (it IS the
+boundary, unhighlighted); erasing the boundary silently blanks the fill
+(`geom.rs:331` "silently skipped"); copy/mirror leave the fill behind
+(`duplicate_dobjects` only remaps handles inside the duplicated set); and no
+ghost preview ever shows a hatch (`draw_dobject` has no `Hatch` arm — there is no
+geometry to draw). The behaviours are mutually inconsistent because the model is.
+
+**Supersedes `eb4e36c` + `d084fce`** (the app-level transform-widening). Both are
+**local and unpushed** — nothing leaked. They treated the symptom; the owner
+rejected the bonded semantic they produce. **Step 1 on resume is to revert them**
+and delete `transform_targets_with_hatch_boundaries` (dead under the new model).
+
+**Docs (read these, they carry the full analysis):**
+- `kernel mentor MD/HATCH_ARCHITECTURE_FINDINGS_FOR_MENTOR.md` — diagnosis +
+  evidence (coding agent, `27b2fa1`).
+- `kernel mentor MD/HATCH_ARCHITECTURE_RULING_MENTOR.md` — **authoritative
+  ruling. APPROVED.** Q1 non-associative confirmed (and baked geometry is the
+  prerequisite for *both* associative and non-associative — not a fork, no rework
+  if the owner later wants associativity); Q2 blast radius; Q3 retain
+  `boundary_handles` as **provenance-ONLY behind a hard invariant**; Q4 revert
+  first, then land kernel+io+app as ONE compile-coherent commit.
+
+**Why it's cheaper than it looks:** the bake function already exists —
+`cad_kernel::resolve_hatch_loops(hatch, &Document)` ([hatch_resolve.rs:31]) is
+tested and already shared by the D2 exporter and the renderer. The change is
+largely *"call the existing resolver once at creation and store the result,
+instead of every frame."* Only ~6 real constructor sites. The DXF **reader has no
+HATCH arm** (write-only) → zero read migration; the **writer gets simpler**. RSM
+is versioned (`VERSION = 7`, reader accepts `<= VERSION`, and v7 itself added a
+count-prefixed field — precedent): bump to **v8**; **v≤7 files re-bake on load**
+via the existing resolver, so migration is automatic and lossless.
+
+**Two additions not yet in the ruling doc (fold in on resume):**
+1. **Edge-vs-fill pick tie-break.** The ruling says real hit-testing closes the
+   pickability issue below — necessary but *not sufficient*. A baked hatch's bbox
+   **coincides with its boundary's**. Clicking *inside* the fill resolves cleanly
+   (point-in-polygon → distance 0 beats the boundary's > 0), but clicking *on the
+   edge* leaves both at ~0 — an order-dependent tie, i.e. the original "boundary
+   shadows the hatch" complaint in miniature. Need one explicit rule: within pick
+   tolerance of an edge → **edge wins**; strictly inside → **fill wins**.
+2. **Housekeeping fence** (absent from the ruling): RSM **v≤7 → v8 load-bake
+   round-trip test is REQUIRED**; `cargo test -p cad_kernel -p cad_io -p cad_app`
+   + `--release` 0 errors; **KERNEL_EDITS.md** entry (kernel type + pick path);
+   **commit locally only, do NOT push**; dokkandar fetch-only.
+
+**Known consequence to re-confirm with the owner before shipping:** after this,
+moving or editing the original boundary **no longer moves the fill**, and
+deleting the boundary **no longer erases it**. That is AutoCAD-correct and
+intended — but it is the opposite of today's behaviour.
+
+**Unblocks (separate commits, do NOT bundle):** DXF HATCH *reader* (the
+representation mismatch that deferred it disappears), hatch-cache simplification
+(fill stops depending on other dobjects), hatch-as-cutter (B19b — a baked hatch
+can finally be intersected).
+
+**Also parked with it:** owner runtime verification of `eb4e36c`/`d084fce` — moot
+if they're reverted as step 1.
+
+---
 
 ## 🐞 OPEN — Hatch is effectively UNPICKABLE (owner-reported, 2026-07-17)
+
+> **⚠️ 2026-07-17: to be CLOSED BY the parked architecture rework above** — do not
+> patch this separately. A baked hatch gets a real `bbox()` and a real
+> `distance_to_point()` (point-in-polygon; today it returns `INFINITY`,
+> `geom.rs:349`), which fixes cause (2) below outright and makes cause (1)
+> tractable via the edge-vs-fill tie-break. Kept open, with its analysis intact,
+> until that ships.
 
 **Symptoms (owner):** "click on hatch doesn't select" (but clicking the boundary
 selects it fine); "showing 2 selections but alt+click doesn't remove the hatch";
