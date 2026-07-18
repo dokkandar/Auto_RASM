@@ -121,10 +121,14 @@ fidelity is unchanged.
 ## Q4 — Sequencing: **CONFIRMED. Revert first, on its own commit.**
 
 1. **Commit 1 — revert the widening.** `d084fce` + the `eb4e36c` helper
-   (`transform_targets_with_hatch_boundaries` and its four call sites). Free —
-   both are local and unpushed, nothing leaked. This stops the tree carrying a
-   semantic the owner rejected and isolates "remove the wrong thing" from "add the
-   right thing" (much easier to review).
+   (`transform_targets_with_hatch_boundaries` and its four call sites). Isolates
+   "remove the wrong thing" from "add the right thing" (much easier to review).
+   **[UPDATED 2026-07-18: both commits were pushed to origin in the B16 backlog flush
+   — the original "local, unpushed, free to drop" premise no longer holds.** Commit 1
+   is now a **forward `git revert eb4e36c d084fce`** on public history, NOT a
+   rebase/reset/force-push — B16 and the factory port sit on top of these commits.
+   Nothing to un-leak; the widening is interim behaviour superseded forward. The
+   revert commit may push normally.]**
 2. **Commit 2 — the architecture change.** Note it **cannot be sliced across
    commits**: the type change breaks compilation until every consumer is updated,
    so kernel + cad_io + cad_app land together in one compile-coherent commit.

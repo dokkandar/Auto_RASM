@@ -1,0 +1,203 @@
+<style>
+  :root{
+    --paper:#e7eaef; --surface:#f6f8fa; --raise:#ffffff;
+    --ink:#191e26; --ink-soft:#586372; --ink-faint:#8a94a2;
+    --line:#d1d7df; --line-soft:#e2e6ec;
+    --accent:#2d5f8a;
+    --now:#b23b3b; --now-bg:#f8ebeb;
+    --proj:#2f8f66; --proj-bg:#e6f2ec;
+    --warn:#b57518; --warn-bg:#f6ecd8;
+    --measured:#2d5f8a; --unmeasured:#8a94a2;
+    --shadow:0 1px 2px rgba(25,30,38,.05),0 6px 22px rgba(25,30,38,.06);
+    --mono:"Cascadia Code","Cascadia Mono",Consolas,"SF Mono",ui-monospace,monospace;
+    --sans:"Segoe UI",system-ui,-apple-system,Roboto,sans-serif;
+  }
+  @media (prefers-color-scheme:dark){
+    :root{
+      --paper:#0f1218; --surface:#171b22; --raise:#20262f;
+      --ink:#e7eaef; --ink-soft:#9aa4b2; --ink-faint:#6b7482;
+      --line:#282e38; --line-soft:#20252e;
+      --accent:#6ea8d8;
+      --now:#d97676; --now-bg:#291717;
+      --proj:#4fb388; --proj-bg:#152720;
+      --warn:#d6a24a; --warn-bg:#2a2314;
+      --measured:#6ea8d8; --unmeasured:#6b7482;
+      --shadow:0 1px 2px rgba(0,0,0,.3),0 8px 26px rgba(0,0,0,.3);
+    }
+  }
+  :root[data-theme="light"]{
+    --paper:#e7eaef; --surface:#f6f8fa; --raise:#ffffff;
+    --ink:#191e26; --ink-soft:#586372; --ink-faint:#8a94a2;
+    --line:#d1d7df; --line-soft:#e2e6ec; --accent:#2d5f8a;
+    --now:#b23b3b; --now-bg:#f8ebeb; --proj:#2f8f66; --proj-bg:#e6f2ec;
+    --warn:#b57518; --warn-bg:#f6ecd8; --measured:#2d5f8a; --unmeasured:#8a94a2;
+    --shadow:0 1px 2px rgba(25,30,38,.05),0 6px 22px rgba(25,30,38,.06);
+  }
+  :root[data-theme="dark"]{
+    --paper:#0f1218; --surface:#171b22; --raise:#20262f;
+    --ink:#e7eaef; --ink-soft:#9aa4b2; --ink-faint:#6b7482;
+    --line:#282e38; --line-soft:#20252e; --accent:#6ea8d8;
+    --now:#d97676; --now-bg:#291717; --proj:#4fb388; --proj-bg:#152720;
+    --warn:#d6a24a; --warn-bg:#2a2314; --measured:#6ea8d8; --unmeasured:#6b7482;
+    --shadow:0 1px 2px rgba(0,0,0,.3),0 8px 26px rgba(0,0,0,.3);
+  }
+
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--paper);color:var(--ink);font-family:var(--sans);
+    line-height:1.5;-webkit-font-smoothing:antialiased;font-size:15px}
+  .wrap{max-width:1000px;margin:0 auto;padding:clamp(28px,5vw,60px) clamp(18px,4vw,40px) 80px}
+  .eyebrow{font-family:var(--mono);font-size:12px;letter-spacing:.14em;text-transform:uppercase;
+    color:var(--accent);font-weight:600;display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+  .eyebrow .dot{width:5px;height:5px;border-radius:50%;background:var(--accent);opacity:.55}
+  h1{font-size:clamp(26px,4.2vw,39px);line-height:1.09;letter-spacing:-.02em;margin:.5em 0 .3em;
+    text-wrap:balance;font-weight:680}
+  .lede{color:var(--ink-soft);font-size:clamp(15px,1.7vw,17px);max-width:64ch;margin:0}
+  .lede b{color:var(--ink);font-weight:640}
+
+  section{margin-top:46px}
+  .h2{display:flex;align-items:baseline;gap:12px;flex-wrap:wrap;margin:0 0 4px}
+  .h2 h2{font-size:20px;letter-spacing:-.015em;margin:0;font-weight:680}
+  .h2 .meta{font-family:var(--mono);font-size:12px;color:var(--ink-faint)}
+  .sub{color:var(--ink-soft);font-size:14px;margin:0 0 20px;max-width:66ch}
+  .sub b{color:var(--ink)}
+
+  /* anatomy bar */
+  .anat{background:var(--surface);border:1px solid var(--line);border-radius:14px;padding:22px 24px;box-shadow:var(--shadow)}
+  .anat .total{font-family:var(--mono);font-size:13px;color:var(--ink-soft);margin-bottom:12px;display:flex;justify-content:space-between;flex-wrap:wrap;gap:8px}
+  .anat .total b{color:var(--ink);font-size:15px}
+  .segbar{display:flex;height:46px;border-radius:9px;overflow:hidden;border:1px solid var(--line)}
+  .seg{display:flex;align-items:center;justify-content:center;font-family:var(--mono);font-size:11.5px;font-weight:600;
+    color:#fff;text-align:center;padding:0 4px;min-width:0}
+  .seg.input{background:var(--accent);flex:0 0 8%}
+  .seg.snap{background:var(--now);flex:0 0 7%}
+  .seg.unmeasured{background:repeating-linear-gradient(45deg,var(--unmeasured),var(--unmeasured) 7px,transparent 7px,transparent 14px),var(--unmeasured);
+    color:var(--ink);flex:1}
+  @media(max-width:560px){.seg{font-size:0}.seg::after{content:attr(data-s);font-size:10px}}
+  .seglegend{display:flex;gap:18px;flex-wrap:wrap;margin-top:14px;font-size:12.5px;color:var(--ink-soft)}
+  .seglegend span{display:inline-flex;align-items:center;gap:7px}
+  .seglegend i{width:12px;height:12px;border-radius:3px;display:inline-block}
+  .seglegend i.u{background:repeating-linear-gradient(45deg,var(--unmeasured),var(--unmeasured) 4px,transparent 4px,transparent 8px),var(--unmeasured)}
+
+  /* cost table */
+  .costs{display:flex;flex-direction:column;gap:12px}
+  .cost{background:var(--surface);border:1px solid var(--line);border-radius:13px;padding:16px 19px;box-shadow:var(--shadow)}
+  .cost-top{display:flex;align-items:baseline;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:12px}
+  .cost-top h3{margin:0;font-size:16px;font-weight:640;letter-spacing:-.01em}
+  .badge{font-family:var(--mono);font-size:10px;letter-spacing:.06em;text-transform:uppercase;font-weight:700;padding:3px 9px;border-radius:20px}
+  .badge.m{color:var(--measured);background:var(--now-bg)}
+  .badge.e{color:var(--warn);background:var(--warn-bg)}
+  .ba{display:grid;grid-template-columns:1fr 30px 1fr;gap:0;align-items:stretch;margin-bottom:13px}
+  .cell{border-radius:9px;padding:11px 14px;border:1px solid transparent}
+  .cell.now{background:var(--now-bg)}
+  .cell.proj{background:var(--proj-bg)}
+  .cell .lab{font-family:var(--mono);font-size:9.5px;letter-spacing:.09em;text-transform:uppercase;font-weight:700;margin-bottom:5px}
+  .cell.now .lab{color:var(--now)} .cell.proj .lab{color:var(--proj)}
+  .cell .v{font-family:var(--mono);font-size:19px;font-weight:600;font-variant-numeric:tabular-nums;line-height:1.1}
+  .cell .d{font-size:12px;color:var(--ink-soft);margin-top:3px}
+  .arr{display:flex;align-items:center;justify-content:center;color:var(--ink-faint);font-size:16px}
+  @media(max-width:560px){.ba{grid-template-columns:1fr}.arr{transform:rotate(90deg);height:18px}}
+  .fixby{font-size:13px;color:var(--ink-soft);display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+  .fixby b{color:var(--ink)}
+  .pill{font-family:var(--mono);font-size:11px;font-weight:600;padding:2px 8px;border-radius:6px;border:1px solid var(--line);background:var(--paper);color:var(--ink-soft)}
+  .pill.parked{color:var(--warn);border-color:var(--warn)}
+  .pill.done{color:var(--proj);border-color:var(--proj)}
+
+  .call{background:linear-gradient(180deg,var(--warn-bg),transparent);border:1px solid var(--warn);
+    border-left-width:4px;border-radius:12px;padding:20px 22px;margin-top:24px}
+  .call h3{margin:0 0 8px;font-size:16px;font-weight:660;color:var(--ink)}
+  .call p{margin:0 0 10px;font-size:14px;color:var(--ink-soft)}
+  .call p:last-child{margin-bottom:0}
+  .call b{color:var(--ink)}
+
+  .foot{margin-top:44px;padding-top:20px;border-top:1px solid var(--line);font-size:12.5px;color:var(--ink-faint);max-width:70ch;line-height:1.65}
+  .foot b{color:var(--ink-soft)}
+</style>
+
+<div class="wrap">
+  <div class="eyebrow">RUST-AutoRASM · perf projection<span class="dot"></span>from the 1.5M session dump</div>
+  <h1>How much faster &mdash; and the honest catch in the numbers.</h1>
+  <p class="lede">Your recorder itemizes <b>one</b> cost per edit: the 300&nbsp;MB document clone. But that clone is only <b>~7%</b> of the ~1.3&nbsp;s stall. The other <b>~85%</b> is real, and <b>unmeasured</b>. Here&rsquo;s what the backlog can and can&rsquo;t touch &mdash; grounded only in what the dump actually proves.</p>
+
+  <section>
+    <div class="h2"><h2>Anatomy of one edit</h2><span class="meta">at 1.5M dobjects · measured from the dump</span></div>
+    <p class="sub">Committing a move or copy (events #13&rarr;#16 and #34&rarr;#37) took <b>~1.3&nbsp;s</b> end-to-end. The recorder only put a stopwatch on the clone.</p>
+    <div class="anat">
+      <div class="total"><span>one edit commit</span><b>~1,300 ms</b></div>
+      <div class="segbar">
+        <div class="seg input" data-s="input">~100ms</div>
+        <div class="seg snap" data-s="clone">clone 90ms</div>
+        <div class="seg unmeasured" data-s="unmeasured">unmeasured post-edit work · ~1,100 ms</div>
+      </div>
+      <div class="seglegend">
+        <span><i style="background:var(--accent)"></i>input / apply &mdash; ~100 ms</span>
+        <span><i style="background:var(--now)"></i>snapshot_doc clone &mdash; <b style="color:var(--ink)">90 ms, measured</b></span>
+        <span><i class="u"></i>everything after the clone &mdash; ~1,100 ms, <b style="color:var(--ink)">not timed</b></span>
+      </div>
+    </div>
+  </section>
+
+  <section>
+    <div class="h2"><h2>The three costs, and what fixes each</h2><span class="meta">measured vs. estimated, marked honestly</span></div>
+    <p class="sub">Two of these are provable from the dump. The third &mdash; the biggest &mdash; is inferred and needs a stopwatch before any promise.</p>
+
+    <div class="costs">
+
+      <div class="cost">
+        <div class="cost-top"><h3>1 · Undo snapshot &mdash; the whole doc is cloned every edit</h3><span class="badge m">measured</span></div>
+        <div class="ba">
+          <div class="cell now"><div class="lab">now</div><div class="v">300 MB · 90 ms</div><div class="d">deep-clones all 1.5M dobjects per edit</div></div>
+          <div class="arr">&rarr;</div>
+          <div class="cell proj"><div class="lab">with delta-undo</div><div class="v">~10 MB · ~3 ms</div><div class="d">stores only the changed dobjects</div></div>
+        </div>
+        <div class="fixby"><b>Fixed by:</b> <span class="pill parked">U1 &mdash; undo &rarr; delta</span> <span>parked behind H0, not yet scoped. <b>Not in the perf cluster.</b></span></div>
+      </div>
+
+      <div class="cost">
+        <div class="cost-top"><h3>2 · Undo memory &mdash; every level keeps another 300 MB</h3><span class="badge m">measured</span></div>
+        <div class="ba">
+          <div class="cell now"><div class="lab">now</div><div class="v">~1.5 GB</div><div class="d">depth 5 &times; 300 MB in the undo stack</div></div>
+          <div class="arr">&rarr;</div>
+          <div class="cell proj"><div class="lab">with delta-undo</div><div class="v">tens of MB</div><div class="d">memory scales with edits, not doc size</div></div>
+        </div>
+        <div class="fixby"><b>Fixed by:</b> <span class="pill parked">U1 &mdash; undo &rarr; delta</span> <span>same change; this is the safety win, not just speed (1.5&nbsp;GB risks OOM).</span></div>
+      </div>
+
+      <div class="cost">
+        <div class="cost-top"><h3>3 · The ~1,100 ms after the clone &mdash; the real wall-clock hog</h3><span class="badge e">estimated · needs measurement</span></div>
+        <div class="ba">
+          <div class="cell now"><div class="lab">now</div><div class="v">~1,100 ms</div><div class="d">likely index rebuild + GPU rebuild over 1.5M</div></div>
+          <div class="arr">&rarr;</div>
+          <div class="cell proj"><div class="lab">if incremental</div><div class="v">~150&ndash;350 ms</div><div class="d">rebuild only what the edit touched</div></div>
+        </div>
+        <div class="fixby"><b>Likely fixed by:</b> <span class="pill parked">FP2 &mdash; incremental index</span> <span class="pill">B25 &mdash; instance cache</span> <span>&mdash; both <b>outside</b> the written backlog. Estimate is unproven until timed.</span></div>
+      </div>
+
+    </div>
+  </section>
+
+  <section>
+    <div class="h2"><h2>The ceiling &mdash; and its confidence</h2><span class="meta">one edit at 1.5M dobjects</span></div>
+    <div class="anat">
+      <div class="total"><span>per-edit commit &mdash; realistic target</span><b>~1,300 ms &rarr; ~200&ndash;400 ms</b></div>
+      <div class="segbar" style="margin-bottom:14px">
+        <div class="seg" style="background:var(--proj);flex:0 0 30%;color:#fff" data-s="~250ms">achievable ~200&ndash;400 ms</div>
+        <div class="seg" style="background:var(--proj-bg);flex:1;color:var(--proj)" data-s="saved">~900&ndash;1,100 ms recovered</div>
+      </div>
+      <div class="seglegend">
+        <span><b style="color:var(--proj)">High confidence:</b>&nbsp;the 300&nbsp;MB / 90&nbsp;ms clone &amp; the 1.5&nbsp;GB &mdash; U1 removes these outright (~30&times; on the clone).</span>
+      </div>
+      <div class="seglegend" style="margin-top:8px">
+        <span><b style="color:var(--warn)">Lower confidence:</b>&nbsp;the ~1,100&nbsp;ms &mdash; a ~3&ndash;7&times; cut is plausible <em>if</em> it&rsquo;s rebuild work, but that&rsquo;s a guess until timed.</span>
+      </div>
+    </div>
+  </section>
+
+  <div class="call">
+    <h3>My recommendation, in order</h3>
+    <p><b>1. Measure the ~1,100 ms first.</b> It&rsquo;s 85% of the stall and the recorder doesn&rsquo;t time it. Adding stopwatches to the post-edit path (index rebuild, GPU rebuild, apply-to-N) is a tiny change and the highest-value next step &mdash; you can&rsquo;t optimize what you haven&rsquo;t measured.</p>
+    <p><b>2. The perf cluster you were about to work (B25&ndash;B29) is not this dump&rsquo;s fix.</b> The two levers that move these numbers &mdash; <b>U1</b> (delta undo) and <b>FP2</b> (incremental index) &mdash; are both parked/declined, not in the written queue. B24 &amp; B26 (already shipped) trimmed the select/pan path, which is why selection here used the index cleanly rather than scanning 1.5M.</p>
+    <p><b>3. Scope matters.</b> 1.5M dobjects is an extreme stress case. At normal scale (thousands), the full clone is already sub-millisecond &mdash; none of this bites. This work only pays off if 1M+ drawings are a real target for you.</p>
+  </div>
+
+  <p class="foot"><b>Method:</b> every &ldquo;now&rdquo; number is read directly from the dump &mdash; <b>snapshot_doc</b> at 86,843&nbsp;µs and 96,917&nbsp;µs, 300,001,792 bytes, undo depth 4&ndash;5, and the ~1.3&nbsp;s gap between CLICK and the following GESTURE (events #13&rarr;#16, #34&rarr;#37). &ldquo;With delta&rdquo; clone/memory figures are data-structure arithmetic (edit-size vs. doc-size) &mdash; high confidence in direction, approximate in exact ms. The ~1,100&nbsp;ms breakdown is inferred, not measured; treat its projection as a hypothesis to test, not a promise. Recorder overhead (building the candidate strings) inflates the observed session but not the independently-timed clone.</p>
+</div>

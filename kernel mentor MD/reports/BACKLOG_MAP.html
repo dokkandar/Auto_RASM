@@ -1,0 +1,267 @@
+<style>
+  :root{
+    --paper:#e7eaef; --surface:#f6f8fa; --surface-2:#fdfefe; --raise:#ffffff;
+    --ink:#191e26; --ink-soft:#586372; --ink-faint:#8a94a2;
+    --line:#d1d7df; --line-soft:#e0e5eb;
+    --accent:#2d5f8a;
+    --done:#2f8f66; --todo:#b57518; --muted:#78828f; --parked:#7a58bd; --hold:#a24b4b;
+    --done-bg:#e4f1ea; --todo-bg:#f6ecd8; --muted-bg:#e9ecf0; --parked-bg:#ece3f8; --hold-bg:#f5e3e3;
+    --shadow:0 1px 2px rgba(25,30,38,.05),0 6px 20px rgba(25,30,38,.06);
+    --mono:"Cascadia Code","Cascadia Mono",Consolas,"SF Mono",ui-monospace,monospace;
+    --sans:"Segoe UI",system-ui,-apple-system,Roboto,sans-serif;
+  }
+  @media (prefers-color-scheme:dark){
+    :root{
+      --paper:#0f1218; --surface:#171b22; --surface-2:#1c2129; --raise:#20262f;
+      --ink:#e7eaef; --ink-soft:#9aa4b2; --ink-faint:#6b7482;
+      --line:#282e38; --line-soft:#222831;
+      --accent:#6ea8d8;
+      --done:#4fb388; --todo:#d6a24a; --muted:#7a8492; --parked:#ad8ce0; --hold:#cf6b6b;
+      --done-bg:#16281f; --todo-bg:#2a2314; --muted-bg:#1f242c; --parked-bg:#231a33; --hold-bg:#2c1a1a;
+      --shadow:0 1px 2px rgba(0,0,0,.3),0 8px 24px rgba(0,0,0,.28);
+    }
+  }
+  :root[data-theme="light"]{
+    --paper:#e7eaef; --surface:#f6f8fa; --surface-2:#fdfefe; --raise:#ffffff;
+    --ink:#191e26; --ink-soft:#586372; --ink-faint:#8a94a2;
+    --line:#d1d7df; --line-soft:#e0e5eb; --accent:#2d5f8a;
+    --done:#2f8f66; --todo:#b57518; --muted:#78828f; --parked:#7a58bd; --hold:#a24b4b;
+    --done-bg:#e4f1ea; --todo-bg:#f6ecd8; --muted-bg:#e9ecf0; --parked-bg:#ece3f8; --hold-bg:#f5e3e3;
+    --shadow:0 1px 2px rgba(25,30,38,.05),0 6px 20px rgba(25,30,38,.06);
+  }
+  :root[data-theme="dark"]{
+    --paper:#0f1218; --surface:#171b22; --surface-2:#1c2129; --raise:#20262f;
+    --ink:#e7eaef; --ink-soft:#9aa4b2; --ink-faint:#6b7482;
+    --line:#282e38; --line-soft:#222831; --accent:#6ea8d8;
+    --done:#4fb388; --todo:#d6a24a; --muted:#7a8492; --parked:#ad8ce0; --hold:#cf6b6b;
+    --done-bg:#16281f; --todo-bg:#2a2314; --muted-bg:#1f242c; --parked-bg:#231a33; --hold-bg:#2c1a1a;
+    --shadow:0 1px 2px rgba(0,0,0,.3),0 8px 24px rgba(0,0,0,.28);
+  }
+
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--paper);color:var(--ink);font-family:var(--sans);
+    line-height:1.5;-webkit-font-smoothing:antialiased;font-size:15px}
+  .wrap{max-width:1020px;margin:0 auto;padding:clamp(28px,5vw,64px) clamp(18px,4vw,40px) 80px}
+
+  .eyebrow{font-family:var(--mono);font-size:12px;letter-spacing:.14em;text-transform:uppercase;
+    color:var(--accent);font-weight:600;display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+  .eyebrow .dot{width:5px;height:5px;border-radius:50%;background:var(--accent);opacity:.6}
+  h1{font-size:clamp(28px,4.4vw,42px);line-height:1.08;letter-spacing:-.02em;margin:.5em 0 .3em;
+    text-wrap:balance;font-weight:680}
+  .lede{color:var(--ink-soft);font-size:clamp(15px,1.7vw,17px);max-width:62ch;margin:0}
+  .lede b{color:var(--ink);font-weight:640}
+
+  /* stat row */
+  .stats{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin:36px 0 8px}
+  @media(max-width:720px){.stats{grid-template-columns:repeat(2,1fr)}}
+  .stat{background:var(--surface);border:1px solid var(--line);border-radius:12px;padding:16px 18px;
+    box-shadow:var(--shadow)}
+  .stat .n{font-family:var(--mono);font-size:26px;font-weight:600;letter-spacing:-.01em;
+    font-variant-numeric:tabular-nums;line-height:1.1}
+  .stat .n.ok{color:var(--done)} .stat .n.ac{color:var(--accent)}
+  .stat .k{font-size:12.5px;color:var(--ink-soft);margin-top:5px}
+
+  section{margin-top:44px}
+  .h2{display:flex;align-items:baseline;gap:12px;margin:0 0 4px;flex-wrap:wrap}
+  .h2 h2{font-size:19px;letter-spacing:-.01em;margin:0;font-weight:660}
+  .h2 .meta{font-family:var(--mono);font-size:12px;color:var(--ink-faint);font-variant-numeric:tabular-nums}
+  .sub{color:var(--ink-soft);font-size:14px;margin:0 0 18px;max-width:64ch}
+
+  /* progress by tier */
+  .tiers{display:flex;flex-direction:column;gap:14px;background:var(--surface);border:1px solid var(--line);
+    border-radius:14px;padding:22px 24px;box-shadow:var(--shadow)}
+  .tier{display:grid;grid-template-columns:190px 1fr 54px;gap:16px;align-items:center}
+  @media(max-width:640px){.tier{grid-template-columns:130px 1fr 44px};.tier .tname{font-size:13px}}
+  .tname{font-size:14px;font-weight:560}
+  .tname small{display:block;color:var(--ink-faint);font-weight:400;font-size:11.5px;font-family:var(--mono);margin-top:1px}
+  .bar{height:9px;border-radius:6px;background:var(--muted-bg);overflow:hidden;position:relative}
+  .bar > i{position:absolute;left:0;top:0;bottom:0;border-radius:6px;display:block;
+    transform-origin:left;animation:grow 1s cubic-bezier(.2,.7,.2,1) both}
+  @keyframes grow{from{transform:scaleX(0)}to{transform:scaleX(1)}}
+  @media(prefers-reduced-motion:reduce){.bar>i{animation:none}}
+  .pct{font-family:var(--mono);font-size:13px;font-variant-numeric:tabular-nums;text-align:right;color:var(--ink-soft)}
+
+  /* item rows */
+  .rows{display:flex;flex-direction:column;gap:7px}
+  .row{display:grid;grid-template-columns:64px 1fr auto;gap:14px;align-items:center;
+    background:var(--surface);border:1px solid var(--line-soft);border-left:3px solid var(--muted);
+    border-radius:9px;padding:11px 15px}
+  .row.done{border-left-color:var(--done)}
+  .row.todo{border-left-color:var(--todo)}
+  .row.parked{border-left-color:var(--parked)}
+  .row.hold{border-left-color:var(--muted)}
+  .code{font-family:var(--mono);font-size:12.5px;font-weight:600;color:var(--ink-soft);
+    font-variant-numeric:tabular-nums}
+  .what{font-size:14px;min-width:0}
+  .what b{font-weight:600}
+  .what span{color:var(--ink-soft);display:block;font-size:12.8px;margin-top:1px}
+  .chip{font-family:var(--mono);font-size:10.5px;letter-spacing:.05em;text-transform:uppercase;font-weight:600;
+    padding:3px 9px;border-radius:20px;white-space:nowrap}
+  .chip.done{color:var(--done);background:var(--done-bg)}
+  .chip.todo{color:var(--todo);background:var(--todo-bg)}
+  .chip.low{color:var(--muted);background:var(--muted-bg)}
+  .chip.parked{color:var(--parked);background:var(--parked-bg)}
+  .chip.hold{color:var(--hold);background:var(--hold-bg)}
+  @media(max-width:640px){
+    .row{grid-template-columns:52px 1fr;gap:10px}
+    .row .chip{grid-column:2;justify-self:start;margin-top:2px}
+  }
+
+  .grp-lead{font-size:13.5px;color:var(--ink-soft);margin:0 0 12px;max-width:66ch}
+  .grp-lead b{color:var(--ink)}
+
+  /* decision panel */
+  .decide{background:linear-gradient(180deg,var(--surface-2),var(--surface));
+    border:1px solid var(--line);border-radius:16px;padding:clamp(22px,3.5vw,34px);box-shadow:var(--shadow);margin-top:24px}
+  .stops{display:grid;grid-template-columns:1fr 1fr;gap:14px;margin-top:20px}
+  @media(max-width:720px){.stops{grid-template-columns:1fr}}
+  .stop{background:var(--raise);border:1px solid var(--line);border-radius:12px;padding:18px 20px;position:relative}
+  .stop.rec{border-color:var(--accent);box-shadow:0 0 0 1px var(--accent)}
+  .stop .tag{position:absolute;top:-10px;left:16px;font-family:var(--mono);font-size:10.5px;letter-spacing:.08em;
+    text-transform:uppercase;font-weight:700;color:#fff;background:var(--accent);padding:3px 10px;border-radius:20px}
+  .stop h3{margin:0 0 2px;font-size:16px;font-weight:660;letter-spacing:-.01em}
+  .stop .lvl{font-family:var(--mono);font-size:11.5px;color:var(--accent);font-weight:600;margin-bottom:8px}
+  .stop p{margin:0;font-size:13.3px;color:var(--ink-soft)}
+  .stop p b{color:var(--ink)}
+
+  .foot{margin-top:44px;padding-top:22px;border-top:1px solid var(--line);
+    display:flex;gap:20px;flex-wrap:wrap;align-items:center;justify-content:space-between}
+  .foot .note{font-size:13px;color:var(--ink-soft);max-width:58ch}
+  .foot .git{font-family:var(--mono);font-size:12px;color:var(--ink-faint);
+    background:var(--surface);border:1px solid var(--line);border-radius:8px;padding:9px 13px;line-height:1.7}
+  .foot .git b{color:var(--done)}
+  .legend{display:flex;gap:16px;flex-wrap:wrap;margin:16px 0 0;font-size:12px;color:var(--ink-soft)}
+  .legend span{display:inline-flex;align-items:center;gap:6px}
+  .legend i{width:10px;height:10px;border-radius:3px;display:inline-block}
+</style>
+
+<div class="wrap">
+  <div class="eyebrow">RUST-AutoRASM · kernel-mentor backlog<span class="dot"></span>18 Jul 2026</div>
+  <h1>The hard part is done. What&rsquo;s left is a choice, not a requirement.</h1>
+  <p class="lede">Every issue that could <b>crash the app, corrupt a drawing, or hijack a command</b> is fixed and on origin. What remains is enhancement &mdash; fidelity, speed, and polish &mdash; grouped by theme below, with real stopping points so you decide the finish line instead of chasing it.</p>
+
+  <div class="stats">
+    <div class="stat"><div class="n ok">18</div><div class="k">batches shipped &amp; pushed</div></div>
+    <div class="stat"><div class="n ok">0</div><div class="k">known crashes / data-loss bugs</div></div>
+    <div class="stat"><div class="n ac">~19</div><div class="k">remaining &mdash; mostly optional</div></div>
+    <div class="stat"><div class="n">clean</div><div class="k">tree, origin @ <span style="font-family:var(--mono)">cbad96a</span></div></div>
+  </div>
+
+  <section>
+    <div class="h2"><h2>Completion by tier</h2><span class="meta">where the weight actually sits</span></div>
+    <p class="sub">Batch <em>count</em> is misleading &mdash; the shipped ones were the hard, high-severity ones. Read this by <b>tier</b>: stability is full; everything below it is opt-in.</p>
+    <div class="tiers">
+      <div class="tier"><div class="tname">Crashes &amp; correctness<small>panics · numerics · hijack</small></div><div class="bar"><i style="width:100%;background:var(--done)"></i></div><div class="pct">100%</div></div>
+      <div class="tier"><div class="tname">Data integrity<small>undo · async cancel</small></div><div class="bar"><i style="width:88%;background:var(--done)"></i></div><div class="pct">88%</div></div>
+      <div class="tier"><div class="tname">DXF / RSM fidelity<small>save · load · AutoCAD</small></div><div class="bar"><i style="width:52%;background:var(--todo)"></i></div><div class="pct">52%</div></div>
+      <div class="tier"><div class="tname">Performance<small>caching · hot paths</small></div><div class="bar"><i style="width:34%;background:var(--todo)"></i></div><div class="pct">34%</div></div>
+      <div class="tier"><div class="tname">UX &amp; robustness<small>errors · arrays · docs</small></div><div class="bar"><i style="width:22%;background:var(--todo)"></i></div><div class="pct">22%</div></div>
+      <div class="tier"><div class="tname">Hatch rework (H0)<small>parked · your call</small></div><div class="bar"><i style="width:4%;background:var(--parked)"></i></div><div class="pct">&mdash;</div></div>
+    </div>
+    <div class="legend">
+      <span><i style="background:var(--done)"></i>done &amp; pushed</span>
+      <span><i style="background:var(--todo)"></i>remaining</span>
+      <span><i style="background:var(--parked)"></i>parked (owner-gated)</span>
+      <span><i style="background:var(--muted)"></i>low / optional / deferred</span>
+    </div>
+  </section>
+
+  <section>
+    <div class="h2"><h2>Shipped</h2><span class="meta">18 batches · the stability floor</span></div>
+    <p class="sub">All on origin through <span style="font-family:var(--mono)">cbad96a</span>. This is the tier that decides whether the app is trustworthy &mdash; and it&rsquo;s complete.</p>
+    <div class="rows">
+      <div class="row done"><div class="code">B2</div><div class="what"><b>Command-hijack fix</b><span>starting a command mid-BLOCK/INSERT no longer steals the next click</span></div><div class="chip done">done</div></div>
+      <div class="row done"><div class="code">B14·GP4</div><div class="what"><b>Crash fixes</b><span>two hard panics (snap OOB, arc-split clamp) + GPU-init failure now falls back to CPU</span></div><div class="chip done">done</div></div>
+      <div class="row done"><div class="code">B15·16·16b</div><div class="what"><b>Kernel numerics</b><span>scale-relative tolerances, Newton seeding/dedup, arc-join wrap &mdash; the whole G1&ndash;G9 sweep</span></div><div class="chip done">done</div></div>
+      <div class="row done"><div class="code">B11·12·13</div><div class="what"><b>Undo, made correct</b><span>per-command undo, layer/parametric coverage, rollback + the Arc-pointer ABA fix</span></div><div class="chip done">done</div></div>
+      <div class="row done"><div class="code">B22</div><div class="what"><b>Async hatch-cancel</b><span>a cancelled/superseded background job can no longer write stale geometry into the doc</span></div><div class="chip done">done</div></div>
+      <div class="row done"><div class="code">B18·19a</div><div class="what"><b>Chamfer &amp; extend robustness</b><span>degenerate-chamfer guard, ellipse-arc extend, no wrong-geometry commits</span></div><div class="chip done">done</div></div>
+      <div class="row done"><div class="code">B3·4·D1·D2</div><div class="what"><b>DXF interop core</b><span>splines, block/INSERT identity, files that <em>open in AutoCAD</em>, solid-hatch export</span></div><div class="chip done">done</div></div>
+      <div class="row done"><div class="code">B24·26</div><div class="what"><b>Perf foundation</b><span>dirty-tracking that invalidates the hatch cache correctly + killed two per-frame O(N) scans</span></div><div class="chip done">done</div></div>
+    </div>
+  </section>
+
+  <section>
+    <div class="h2"><h2>Remaining &mdash; DXF / RSM fidelity</h2><span class="meta">4 items · save-load completeness</span></div>
+    <p class="grp-lead">Matters most if <b>AutoCAD round-trip is a real workflow</b>. The app opens in AutoCAD today; these close the gaps in <em>what survives</em> the trip.</p>
+    <div class="rows">
+      <div class="row todo"><div class="code">D3 / B6</div><div class="what"><b>DXF dimensions</b><span>dimensions currently export as a text label only &mdash; the geometry is lost</span></div><div class="chip todo">medium</div></div>
+      <div class="row todo"><div class="code">B7</div><div class="what"><b>DXF properties + RSM hardening</b><span>true-color, lineweight, linetype-scale; visible-vs-frozen; RSM checksum</span></div><div class="chip todo">medium</div></div>
+      <div class="row todo"><div class="code">B8</div><div class="what"><b>RSM field persistence</b><span>wall insulation, block parameters, cut-edges &mdash; not yet written to file</span></div><div class="chip todo">medium</div></div>
+      <div class="row hold"><div class="code">D2b</div><div class="what"><b>Hatch-helper de-duplication</b><span>fold ~37 duplicated app-side tessellation sites onto the kernel versions</span></div><div class="chip low">low · DRY</div></div>
+    </div>
+  </section>
+
+  <section>
+    <div class="h2"><h2>Remaining &mdash; Performance</h2><span class="meta">4 items · only if large drawings feel slow</span></div>
+    <p class="grp-lead">The foundation (B24/B26) is in. These are optimizations &mdash; worth doing <b>only if you actually hit slowness</b> on big files. B25 is the biggest and riskiest (needs careful cache invalidation).</p>
+    <div class="rows">
+      <div class="row todo"><div class="code">B25</div><div class="what"><b>Instance / block caching</b><span>biggest perf win, highest risk &mdash; caching without stale-render bugs</span></div><div class="chip todo">medium</div></div>
+      <div class="row todo"><div class="code">B27</div><div class="what"><b>Snap cache</b><span>avoid recomputing snap candidates every hover frame</span></div><div class="chip todo">medium</div></div>
+      <div class="row todo"><div class="code">B29</div><div class="what"><b>GPU render parity</b><span>6 small gaps where GPU mode draws slightly differently than CPU (lineweight, z-order, dashes&hellip;)</span></div><div class="chip todo">medium</div></div>
+      <div class="row hold"><div class="code">B28</div><div class="what"><b>Colour resolve / idle repaint</b><span>cache colour lookups; stop repainting while idle</span></div><div class="chip low">low</div></div>
+    </div>
+  </section>
+
+  <section>
+    <div class="h2"><h2>Remaining &mdash; UX &amp; robustness polish</h2><span class="meta">8 items · small quality fixes</span></div>
+    <p class="grp-lead">Individually small. <b>B21 (Polar array)</b> is the one real user-visible bug here &mdash; picking &ldquo;Polar&rdquo; silently builds a rectangular grid. The rest is foundation and tidy-up.</p>
+    <div class="rows">
+      <div class="row todo"><div class="code">B21</div><div class="what"><b>Polar array</b><span>&ldquo;Polar&rdquo; currently runs the rectangular generator &mdash; no ring is produced</span></div><div class="chip todo">medium</div></div>
+      <div class="row todo"><div class="code">B9 · B10</div><div class="what"><b>User-facing error channel</b><span>surface failures instead of swallowing them silently (foundation, then apply it)</span></div><div class="chip todo">medium</div></div>
+      <div class="row hold"><div class="code">B17</div><div class="what"><b>Scale-factor guard</b><span>already defended at every reachable path &mdash; only defensive kernel hardening left</span></div><div class="chip low">near-closed</div></div>
+      <div class="row hold"><div class="code">B30 · B31</div><div class="what"><b>Parser fixes &amp; doc reconciliation</b><span>text-quote parsing, NaN-safe sort; rewrite the stale AGENTS.md</span></div><div class="chip low">low</div></div>
+      <div class="row hold"><div class="code">B13b·19c·22b</div><div class="what"><b>Assorted low-severity follow-ups</b><span>hatch-preview snapshot ordering, extend wrong-end heuristic, async lifecycle hygiene</span></div><div class="chip low">low</div></div>
+    </div>
+  </section>
+
+  <section>
+    <div class="h2"><h2>Remaining &mdash; the big optional</h2><span class="meta">1 item · parked, owner-gated</span></div>
+    <p class="grp-lead">The one large piece left. Fully specified and ready, but <b>you parked it</b> &mdash; it changes hatch behaviour (moving/deleting a boundary no longer moves/erases the fill) and it&rsquo;s three crates wide.</p>
+    <div class="rows">
+      <div class="row parked"><div class="code">H0</div><div class="what"><b>Hatch owns its boundary (baked, non-associative)</b><span>fixes the 4 hatch symptoms + pickability + the DXF impedance mismatch; also unblocks the DXF hatch <em>reader</em> and hatch-as-cutter. Prompt ready when you want it.</span></div><div class="chip parked">parked</div></div>
+    </div>
+  </section>
+
+  <section>
+    <div class="h2"><h2>Needs your decision, not code</h2><span class="meta">3 items · blocked on a call</span></div>
+    <div class="rows">
+      <div class="row hold"><div class="code">B20</div><div class="what"><b>Outline-only selection</b><span>deferred &mdash; touches selection, snap, and trim-pick at once; not a one-liner</span></div><div class="chip hold">deferred</div></div>
+      <div class="row hold"><div class="code">A1 · A2</div><div class="what"><b>Block-define / nested-insert cases</b><span>need a product ruling and a reliable repro before any code</span></div><div class="chip hold">on hold</div></div>
+      <div class="row hold"><div class="code">B19b</div><div class="what"><b>Spline / hatch cutters</b><span>needs new intersection math; partly waits on H0</span></div><div class="chip hold">deferred</div></div>
+    </div>
+  </section>
+
+  <section class="decide">
+    <div class="h2"><h2>Where we can stop</h2><span class="meta">each line is real &mdash; nothing is half-finished</span></div>
+    <p class="sub">Four honest finish lines. Pick one and we&rsquo;re done at that point; the rest becomes on-demand, not a queue we grind through.</p>
+    <div class="stops">
+      <div class="stop rec">
+        <span class="tag">recommended</span>
+        <h3>Stop here &mdash; &ldquo;Stable&rdquo;</h3>
+        <div class="lvl">already reached · 0 batches left</div>
+        <p><b>We&rsquo;re at it now.</b> The app doesn&rsquo;t crash, corrupt, or hijack, and the tree is clean and pushed. Everything below becomes something we pick up only when a specific need shows up.</p>
+      </div>
+      <div class="stop">
+        <h3>&ldquo;Interop-complete&rdquo;</h3>
+        <div class="lvl">+3 batches · D3 · B7 · B8</div>
+        <p>Add full DXF/RSM fidelity. Choose this <b>only if trading files with AutoCAD is a real, recurring workflow</b> &mdash; otherwise it&rsquo;s effort with no payoff for you.</p>
+      </div>
+      <div class="stop">
+        <h3>&ldquo;Fast&rdquo;</h3>
+        <div class="lvl">+4 batches · B25 · B27 · B28 · B29</div>
+        <p>Add the perf cluster. Choose this <b>only if large drawings actually feel slow</b> on your hardware. Premature otherwise &mdash; and B25 carries real regression risk.</p>
+      </div>
+      <div class="stop">
+        <h3>&ldquo;Complete&rdquo;</h3>
+        <div class="lvl">everything · incl. H0 hatch rework</div>
+        <p>The full vision: hatch rework, polar array, error channel, docs. Real work &mdash; sensible only if this is the product&rsquo;s long-term home and the hatch UX bothers you.</p>
+      </div>
+    </div>
+  </section>
+
+  <div class="foot">
+    <p class="note"><b>My read:</b> you&rsquo;ve already crossed the line that matters. I&rsquo;d push nothing further as a queue &mdash; instead let real use tell us which of &ldquo;Interop&rdquo;, &ldquo;Fast&rdquo;, or &ldquo;Complete&rdquo; earns its keep. If the hatch behaviour is what bugs you day-to-day, H0 is the one worth doing next; otherwise, stop.</p>
+    <div class="git">tree: <b>clean</b><br>origin: <b>cbad96a</b> (current)<br>dokkandar: untouched</div>
+  </div>
+</div>

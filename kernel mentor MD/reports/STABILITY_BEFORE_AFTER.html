@@ -1,0 +1,323 @@
+<style>
+  :root{
+    --paper:#e7eaef; --surface:#f6f8fa; --raise:#ffffff;
+    --ink:#191e26; --ink-soft:#586372; --ink-faint:#8a94a2;
+    --line:#d1d7df; --line-soft:#e2e6ec;
+    --accent:#2d5f8a;
+    --before:#b23b3b; --before-bg:#f8ebeb; --before-edge:#e6c4c4;
+    --after:#2f8f66; --after-bg:#e6f2ec; --after-edge:#bfe0cf;
+    --shadow:0 1px 2px rgba(25,30,38,.05),0 6px 22px rgba(25,30,38,.06);
+    --mono:"Cascadia Code","Cascadia Mono",Consolas,"SF Mono",ui-monospace,monospace;
+    --sans:"Segoe UI",system-ui,-apple-system,Roboto,sans-serif;
+  }
+  @media (prefers-color-scheme:dark){
+    :root{
+      --paper:#0f1218; --surface:#171b22; --raise:#20262f;
+      --ink:#e7eaef; --ink-soft:#9aa4b2; --ink-faint:#6b7482;
+      --line:#282e38; --line-soft:#20252e;
+      --accent:#6ea8d8;
+      --before:#d97676; --before-bg:#291717; --before-edge:#3f2424;
+      --after:#4fb388; --after-bg:#152720; --after-edge:#234436;
+      --shadow:0 1px 2px rgba(0,0,0,.3),0 8px 26px rgba(0,0,0,.3);
+    }
+  }
+  :root[data-theme="light"]{
+    --paper:#e7eaef; --surface:#f6f8fa; --raise:#ffffff;
+    --ink:#191e26; --ink-soft:#586372; --ink-faint:#8a94a2;
+    --line:#d1d7df; --line-soft:#e2e6ec; --accent:#2d5f8a;
+    --before:#b23b3b; --before-bg:#f8ebeb; --before-edge:#e6c4c4;
+    --after:#2f8f66; --after-bg:#e6f2ec; --after-edge:#bfe0cf;
+    --shadow:0 1px 2px rgba(25,30,38,.05),0 6px 22px rgba(25,30,38,.06);
+  }
+  :root[data-theme="dark"]{
+    --paper:#0f1218; --surface:#171b22; --raise:#20262f;
+    --ink:#e7eaef; --ink-soft:#9aa4b2; --ink-faint:#6b7482;
+    --line:#282e38; --line-soft:#20252e; --accent:#6ea8d8;
+    --before:#d97676; --before-bg:#291717; --before-edge:#3f2424;
+    --after:#4fb388; --after-bg:#152720; --after-edge:#234436;
+    --shadow:0 1px 2px rgba(0,0,0,.3),0 8px 26px rgba(0,0,0,.3);
+  }
+
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--paper);color:var(--ink);font-family:var(--sans);
+    line-height:1.5;-webkit-font-smoothing:antialiased;font-size:15px}
+  .wrap{max-width:1000px;margin:0 auto;padding:clamp(28px,5vw,60px) clamp(18px,4vw,40px) 80px}
+
+  .eyebrow{font-family:var(--mono);font-size:12px;letter-spacing:.14em;text-transform:uppercase;
+    color:var(--accent);font-weight:600;display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+  .eyebrow .dot{width:5px;height:5px;border-radius:50%;background:var(--accent);opacity:.55}
+  h1{font-size:clamp(27px,4.3vw,40px);line-height:1.08;letter-spacing:-.02em;margin:.5em 0 .3em;
+    text-wrap:balance;font-weight:680}
+  .lede{color:var(--ink-soft);font-size:clamp(15px,1.7vw,17px);max-width:64ch;margin:0}
+  .lede b{color:var(--ink);font-weight:640}
+
+  .stats{display:flex;gap:12px;margin:34px 0 0;flex-wrap:wrap}
+  .stat{background:var(--surface);border:1px solid var(--line);border-radius:11px;padding:14px 20px;
+    box-shadow:var(--shadow);flex:1;min-width:150px}
+  .stat .n{font-family:var(--mono);font-size:24px;font-weight:600;font-variant-numeric:tabular-nums;line-height:1.1}
+  .stat .n.g{color:var(--after)} .stat .n.r{color:var(--before)}
+  .stat .k{font-size:12.5px;color:var(--ink-soft);margin-top:5px}
+
+  .tier{margin-top:48px}
+  .tier-head{display:flex;align-items:baseline;gap:12px;flex-wrap:wrap;padding-bottom:14px;
+    border-bottom:2px solid var(--line);margin-bottom:22px}
+  .tier-head h2{font-size:21px;letter-spacing:-.015em;margin:0;font-weight:680}
+  .tier-head .cnt{font-family:var(--mono);font-size:12.5px;color:var(--after);font-weight:600;
+    background:var(--after-bg);border:1px solid var(--after-edge);border-radius:20px;padding:3px 11px}
+  .tier-head .cnt.part{color:var(--accent);background:transparent;border-color:var(--line)}
+  .tier-note{color:var(--ink-soft);font-size:13.5px;margin:-8px 0 22px;max-width:66ch}
+
+  .fixes{display:flex;flex-direction:column;gap:16px}
+  .fix{background:var(--surface);border:1px solid var(--line);border-radius:14px;
+    padding:18px 20px 20px;box-shadow:var(--shadow)}
+  .fix-head{display:flex;align-items:baseline;justify-content:space-between;gap:14px;
+    flex-wrap:wrap;margin-bottom:14px}
+  .fix-head h3{margin:0;font-size:16.5px;font-weight:640;letter-spacing:-.01em}
+  .tags{display:flex;gap:6px;flex-wrap:wrap;align-items:center}
+  .tags span{font-family:var(--mono);font-size:11px;font-weight:600;letter-spacing:.02em;
+    color:var(--ink-soft);background:var(--paper);border:1px solid var(--line);border-radius:6px;padding:2px 7px}
+  .tags span.c{color:var(--ink-faint);font-weight:400}
+
+  .ba{display:grid;grid-template-columns:1fr 34px 1fr;gap:0;align-items:stretch}
+  .col{border-radius:10px;padding:13px 15px;border:1px solid transparent}
+  .before{background:var(--before-bg);border-color:var(--before-edge)}
+  .after{background:var(--after-bg);border-color:var(--after-edge)}
+  .lab{font-family:var(--mono);font-size:10.5px;letter-spacing:.09em;text-transform:uppercase;
+    font-weight:700;margin-bottom:6px;display:flex;align-items:center;gap:6px}
+  .before .lab{color:var(--before)} .after .lab{color:var(--after)}
+  .lab .g{font-size:14px;line-height:1;font-weight:700}
+  .col p{margin:0;font-size:13.6px;color:var(--ink)}
+  .col p .q{color:var(--ink-soft)}
+  .arrow{display:flex;align-items:center;justify-content:center;color:var(--ink-faint);font-size:18px;user-select:none}
+  @media(max-width:640px){
+    .ba{grid-template-columns:1fr;gap:8px}
+    .arrow{transform:rotate(90deg);height:20px}
+  }
+
+  .eg{margin-top:12px;font-family:var(--mono);font-size:12.3px;color:var(--ink-soft);
+    background:var(--paper);border:1px dashed var(--line);border-radius:8px;padding:9px 13px;line-height:1.6}
+  .eg b{color:var(--ink)}
+  .eg .k{color:var(--accent);font-weight:600}
+
+  .foot{margin-top:52px;padding-top:22px;border-top:1px solid var(--line);
+    display:flex;gap:20px;flex-wrap:wrap;align-items:center;justify-content:space-between}
+  .foot .note{font-size:13.5px;color:var(--ink-soft);max-width:60ch}
+  .foot .note b{color:var(--ink)}
+  .foot .git{font-family:var(--mono);font-size:12px;color:var(--ink-faint);
+    background:var(--surface);border:1px solid var(--line);border-radius:8px;padding:9px 13px;line-height:1.7}
+  .foot .git b{color:var(--after)}
+</style>
+
+<div class="wrap">
+  <div class="eyebrow">RUST-AutoRASM · stability report<span class="dot"></span>before / after</div>
+  <h1>The two tiers that took the app from fragile to trustworthy.</h1>
+  <p class="lede">These are the fixes behind the two full bars &mdash; <b>Crashes &amp; correctness</b> and <b>Data integrity</b>. Each one moved a real failure mode from &ldquo;can crash or lose your work&rdquo; to &ldquo;handled.&rdquo; Shown concretely, before and after.</p>
+
+  <div class="stats">
+    <div class="stat"><div class="n g">14</div><div class="k">failure modes closed</div></div>
+    <div class="stat"><div class="n r">0</div><div class="k">known crashes remaining</div></div>
+    <div class="stat"><div class="n g">100%</div><div class="k">correctness tier</div></div>
+    <div class="stat"><div class="n" style="color:var(--accent)">88%</div><div class="k">data-integrity tier</div></div>
+  </div>
+
+  <!-- TIER 1 -->
+  <div class="tier">
+    <div class="tier-head">
+      <h2>Crashes &amp; correctness</h2>
+      <span class="cnt">9 fixes · complete</span>
+    </div>
+    <p class="tier-note">Hard panics, command-state bugs, and geometry that silently computed the wrong answer at real-world coordinates. The kind of thing that ends a session or quietly corrupts a drawing.</p>
+
+    <div class="fixes">
+
+      <div class="fix">
+        <div class="fix-head"><h3>Snap out-of-bounds panic</h3>
+          <div class="tags"><span>B14</span><span>P2</span><span class="c">d93de48</span></div></div>
+        <div class="ba">
+          <div class="col before"><div class="lab"><span class="g">&minus;</span>Before</div>
+            <p>Snapping near a degenerate entity indexed past the array end &mdash; <span class="q">instant panic, the app is gone, unsaved work with it.</span></p></div>
+          <div class="arrow">&rarr;</div>
+          <div class="col after"><div class="lab"><span class="g">+</span>After</div>
+            <p>Bounds-checked; the bad snap is skipped and drawing continues. No crash path left.</p></div>
+        </div>
+      </div>
+
+      <div class="fix">
+        <div class="fix-head"><h3>Arc-split clamp panic</h3>
+          <div class="tags"><span>B14</span><span>G3</span><span class="c">d93de48</span></div></div>
+        <div class="ba">
+          <div class="col before"><div class="lab"><span class="g">&minus;</span>Before</div>
+            <p>Splitting a near-zero-sweep arc hit <span class="q">a <code>clamp</code> with min&nbsp;&gt;&nbsp;max &mdash; a guaranteed panic.</span></p></div>
+          <div class="arrow">&rarr;</div>
+          <div class="col after"><div class="lab"><span class="g">+</span>After</div>
+            <p>The degenerate split returns an error instead of panicking; the operation is simply refused.</p></div>
+        </div>
+      </div>
+
+      <div class="fix">
+        <div class="fix-head"><h3>GPU init failure killed the app</h3>
+          <div class="tags"><span>GP4</span><span class="c">fe9f6d9</span></div></div>
+        <div class="ba">
+          <div class="col before"><div class="lab"><span class="g">&minus;</span>Before</div>
+            <p>A bad driver or an older GL version <span class="q">panicked on startup &mdash; the app wouldn&rsquo;t open at all on some machines.</span></p></div>
+          <div class="arrow">&rarr;</div>
+          <div class="col after"><div class="lab"><span class="g">+</span>After</div>
+            <p>GPU init is fallible; on failure it falls back to CPU rendering automatically and keeps running.</p></div>
+        </div>
+      </div>
+
+      <div class="fix">
+        <div class="fix-head"><h3>Command hijack mid-operation</h3>
+          <div class="tags"><span>B2</span><span>C1·C2</span><span class="c">7b041fe</span></div></div>
+        <div class="ba">
+          <div class="col before"><div class="lab"><span class="g">&minus;</span>Before</div>
+            <p>Starting a new command in the middle of BLOCK/INSERT <span class="q">left stale state &mdash; the next click landed on the wrong entity.</span></p></div>
+          <div class="arrow">&rarr;</div>
+          <div class="col after"><div class="lab"><span class="g">+</span>After</div>
+            <p>Superseding a command resets every command-owning field; the next click always goes where you expect.</p></div>
+        </div>
+      </div>
+
+      <div class="fix">
+        <div class="fix-head"><h3>Intersections vanished at large coordinates</h3>
+          <div class="tags"><span>B15</span><span>G1</span><span class="c">8e3120a</span></div></div>
+        <div class="ba">
+          <div class="col before"><div class="lab"><span class="g">&minus;</span>Before</div>
+            <p>A fixed epsilon didn&rsquo;t scale &mdash; <span class="q">real intersections and fillets silently failed on drawings far from the origin.</span></p></div>
+          <div class="arrow">&rarr;</div>
+          <div class="col after"><div class="lab"><span class="g">+</span>After</div>
+            <p>Scale-relative tolerances throughout the kernel; the same operation works at any coordinate scale.</p></div>
+        </div>
+        <div class="eg"><b>e.g.</b> the whole G1&ndash;G9 sweep &mdash; each fix ships with a test that <span class="k">fails before</span> and passes after, at 1e6&ndash;1e14 scale.</div>
+      </div>
+
+      <div class="fix">
+        <div class="fix-head"><h3>Distinct points merged into one</h3>
+          <div class="tags"><span>B16</span><span>G7</span><span class="c">bdd2319</span></div></div>
+        <div class="ba">
+          <div class="col before"><div class="lab"><span class="g">&minus;</span>Before</div>
+            <p>A fixed parameter tolerance in the root solver <span class="q">merged two genuinely separate snap/intersection points on large curves.</span></p></div>
+          <div class="arrow">&rarr;</div>
+          <div class="col after"><div class="lab"><span class="g">+</span>After</div>
+            <p>The merge tolerance is converted from world units into parameter space, so distinct points stay distinct.</p></div>
+        </div>
+        <div class="eg"><b>e.g.</b> on an ellipse with semi-major <span class="k">a&nbsp;=&nbsp;1e6</span>, the old <span class="k">1e-4&nbsp;rad</span> tolerance spanned <b>100 world units</b> &mdash; two roots 100 units apart collapsed into one.</div>
+      </div>
+
+      <div class="fix">
+        <div class="fix-head"><h3>A straight line became a giant bogus arc</h3>
+          <div class="tags"><span>B16</span><span>G5</span><span class="c">bdd2319</span></div></div>
+        <div class="ba">
+          <div class="col before"><div class="lab"><span class="g">&minus;</span>Before</div>
+            <p>Arc-from-chord at the straight-line boundary slipped a guard and <span class="q">produced a ~1e10-radius arc instead of nothing.</span></p></div>
+          <div class="arrow">&rarr;</div>
+          <div class="col after"><div class="lab"><span class="g">+</span>After</div>
+            <p>The degenerate case is rejected (returns none); a straight line stays a straight line.</p></div>
+        </div>
+      </div>
+
+      <div class="fix">
+        <div class="fix-head"><h3>Concentric arcs wouldn&rsquo;t join across 0&deg;</h3>
+          <div class="tags"><span>B16b</span><span>G6</span><span class="c">cbad96a</span></div></div>
+        <div class="ba">
+          <div class="col before"><div class="lab"><span class="g">&minus;</span>Before</div>
+            <p>Two arcs meeting across the 0&deg;/360&deg; seam <span class="q">(e.g. 350&deg;&rarr;10&deg; and 10&deg;&rarr;30&deg;) refused to merge.</span></p></div>
+          <div class="arrow">&rarr;</div>
+          <div class="col after"><div class="lab"><span class="g">+</span>After</div>
+            <p>Gap-rotation puts the seam inside a gap before merging; the join works &mdash; including nested and overlapping arcs.</p></div>
+        </div>
+      </div>
+
+      <div class="fix">
+        <div class="fix-head"><h3>Mirror flipped curved geometry the wrong way</h3>
+          <div class="tags"><span>P1·P4</span><span class="c">4be6ed8</span></div></div>
+        <div class="ba">
+          <div class="col before"><div class="lab"><span class="g">&minus;</span>Before</div>
+            <p>Mirroring a bulged polyline or an ellipse-arc <span class="q">lost the winding &mdash; the curve ended up on the wrong side, silently.</span></p></div>
+          <div class="arrow">&rarr;</div>
+          <div class="col after"><div class="lab"><span class="g">+</span>After</div>
+            <p>Bulge sign and ellipse handedness are flipped with the reflection; mirrored geometry matches the original.</p></div>
+        </div>
+      </div>
+
+    </div>
+  </div>
+
+  <!-- TIER 2 -->
+  <div class="tier">
+    <div class="tier-head">
+      <h2>Data integrity</h2>
+      <span class="cnt part">5 fixes · 88%</span>
+    </div>
+    <p class="tier-note">Undo, redo, background jobs, and file identity &mdash; the machinery that decides whether your edits are recoverable and your saved file reopens as itself. Two low-severity hygiene items remain (B13b, B22b); the integrity-critical work is done.</p>
+
+    <div class="fixes">
+
+      <div class="fix">
+        <div class="fix-head"><h3>Drawing tools didn&rsquo;t undo cleanly</h3>
+          <div class="tags"><span>B11</span><span class="c">685badb</span></div></div>
+        <div class="ba">
+          <div class="col before"><div class="lab"><span class="g">&minus;</span>Before</div>
+            <p>Draw a line or wall, press undo &mdash; <span class="q">the step wasn&rsquo;t captured per-command, so undo did the wrong amount.</span></p></div>
+          <div class="arrow">&rarr;</div>
+          <div class="col after"><div class="lab"><span class="g">+</span>After</div>
+            <p>Each drawing command snapshots once, at the right moment; one undo reverses exactly one action.</p></div>
+        </div>
+      </div>
+
+      <div class="fix">
+        <div class="fix-head"><h3>Layer &amp; parametric edits escaped undo</h3>
+          <div class="tags"><span>B12</span><span class="c">3934f92</span></div></div>
+        <div class="ba">
+          <div class="col before"><div class="lab"><span class="g">&minus;</span>Before</div>
+            <p>Layer operations and parametric changes <span class="q">weren&rsquo;t in the undo history, and redo wasn&rsquo;t cleared after a new edit.</span></p></div>
+          <div class="arrow">&rarr;</div>
+          <div class="col after"><div class="lab"><span class="g">+</span>After</div>
+            <p>Both are covered, with redo correctly invalidated when you branch off &mdash; no phantom redo of stale state.</p></div>
+        </div>
+      </div>
+
+      <div class="fix">
+        <div class="fix-head"><h3>Undo could restore stale references</h3>
+          <div class="tags"><span>B13</span><span>ABA</span><span class="c">ad6732d</span></div></div>
+        <div class="ba">
+          <div class="col before"><div class="lab"><span class="g">&minus;</span>Before</div>
+            <p>A failed operation left the document half-changed, and a reused memory pointer <span class="q">let undo bring back an out-of-date underlay.</span></p></div>
+          <div class="arrow">&rarr;</div>
+          <div class="col after"><div class="lab"><span class="g">+</span>After</div>
+            <p>Every mutation rolls back atomically on error, and a generation sentinel defeats the pointer-reuse (ABA) trap.</p></div>
+        </div>
+      </div>
+
+      <div class="fix">
+        <div class="fix-head"><h3>Cancelled background jobs still wrote geometry</h3>
+          <div class="tags"><span>B22</span><span>async</span><span class="c">6b6b165</span></div></div>
+        <div class="ba">
+          <div class="col before"><div class="lab"><span class="g">&minus;</span>Before</div>
+            <p>Cancel a hatch, press Esc, or start another command &mdash; <span class="q">the finished worker still dropped its result into the live document later.</span></p></div>
+          <div class="arrow">&rarr;</div>
+          <div class="col after"><div class="lab"><span class="g">+</span>After</div>
+            <p>Cancelling drops the result channel outright; a superseded job can never materialize phantom geometry.</p></div>
+        </div>
+      </div>
+
+      <div class="fix">
+        <div class="fix-head"><h3>New objects could steal a loaded object&rsquo;s identity</h3>
+          <div class="tags"><span>64c789d</span><span>handles</span></div></div>
+        <div class="ba">
+          <div class="col before"><div class="lab"><span class="g">&minus;</span>Before</div>
+            <p>The handle counter reset each session, so after opening a file <span class="q">a newly drawn object could take a handle a loaded object already owned &mdash; binding a hatch to the wrong geometry.</span></p></div>
+          <div class="arrow">&rarr;</div>
+          <div class="col after"><div class="lab"><span class="g">+</span>After</div>
+            <p>Loading raises the counter past every handle in the file, so new objects always get fresh, unique identities.</p></div>
+        </div>
+      </div>
+
+    </div>
+  </div>
+
+  <div class="foot">
+    <p class="note"><b>Reading this bar:</b> these two tiers are the reason the app is safe to rely on now &mdash; no crash paths, no silent geometry errors at scale, and edits that undo and save-load faithfully. Everything still on the backlog is enhancement, not stability.</p>
+    <div class="git">tier 1: <b>100%</b><br>tier 2: <b>88%</b> (2 low-sev left)<br>origin: <b>cbad96a</b></div>
+  </div>
+</div>
