@@ -1367,8 +1367,14 @@ impl Ellipse {
     /// Closest parameter t to a world point `p`, found by Newton iteration on
     /// `f(t) = (P(t) - p) · P'(t) = 0`. Closed-form solving requires a
     /// quartic; this is fast, robust, and accurate enough for snap / hit-test.
-    /// The initial guess is the angle of `p - center` in the ellipse's local
-    /// frame, which is usually 1–2 iterations from the true root.
+    ///
+    /// G9: this function `f` has up to FOUR stationary points, so Newton from a
+    /// single seed can converge to a LOCAL nearest, not the global one — and this
+    /// maps trim/intersection hits onto parameters, so a wrong root cuts a trim at
+    /// the wrong place, silently. So we seed from four candidates a quarter-turn
+    /// apart (the atan2 guess ± the other quadrants) and keep whichever converged
+    /// point is genuinely closest to `p`. Cheap (≤ 4×5 Newton steps) and it
+    /// removes the whole wrong-local-root class.
     pub fn nearest_param(&self, p: Vec2) -> f64 {
         let a = self.semi_major();
         if a < EPS { return 0.0; }
@@ -1378,19 +1384,31 @@ impl Ellipse {
         let d = p - self.center;
         let lx = d.dot(self.u_hat());
         let ly = d.dot(self.v_hat());
-        let mut t = (ly * a).atan2(lx * b);
-        // 5 Newton iterations is more than enough for 1e-9 convergence in
-        // double precision for any reasonable ratio.
-        for _ in 0..5 {
-            let pt = self.point_at(t);
-            let dp = self.tangent_at(t);
-            let d2 = -self.u_hat() * (a * t.cos()) - self.v_hat() * (b * t.sin());
-            let f  = (pt - p).dot(dp);
-            let fd = (pt - p).dot(d2) + dp.dot(dp);
-            if fd.abs() < EPS { break; }
-            t -= f / fd;
+        let t0 = (ly * a).atan2(lx * b);
+        let quarter = std::f64::consts::FRAC_PI_2;
+        let mut best_t = t0;
+        let mut best_d2 = f64::INFINITY;
+        for k in 0..4 {
+            let mut t = t0 + k as f64 * quarter;
+            // 5 Newton iterations is more than enough for 1e-9 convergence in
+            // double precision for any reasonable ratio.
+            for _ in 0..5 {
+                let pt = self.point_at(t);
+                let dp = self.tangent_at(t);
+                let d2 = -self.u_hat() * (a * t.cos()) - self.v_hat() * (b * t.sin());
+                let f  = (pt - p).dot(dp);
+                let fd = (pt - p).dot(d2) + dp.dot(dp);
+                if fd.abs() < EPS { break; }
+                t -= f / fd;
+            }
+            // Keep the globally-closest converged foot, not the first that converges.
+            let dist2 = (self.point_at(t) - p).len_sq();
+            if dist2 < best_d2 {
+                best_d2 = dist2;
+                best_t = t;
+            }
         }
-        t.rem_euclid(std::f64::consts::TAU)
+        best_t.rem_euclid(std::f64::consts::TAU)
     }
 
     pub fn distance_to_point(&self, p: Vec2) -> f64 {
@@ -3208,5 +3226,35 @@ mod fillet_chamfer_join_tests {
         assert!((c2 - center).len() < 1e-6, "centre {:?}", c2);
         assert!((r2 - 5.0).abs() < 1e-6, "radius {}", r2);
         assert!((sw - sweep).abs() < 1e-6, "sweep {}", sw);
+    }
+}
+
+#[cfg(test)]
+mod nearest_param_tests {
+    use super::*;
+    use crate::math::Vec2;
+
+    // G9: single-seed Newton converges to a LOCAL foot. On an elongated ellipse
+    // (a=10, b=1), a query just off-centre has its atan2 seed pointing at the FAR
+    // major vertex (t≈0, dist≈10) where Newton stalls (step≈0), while the global
+    // nearest is a MINOR vertex (t≈π/2, dist≈1). Multi-seed must return the minor
+    // vertex. (Fails-before verified: the single-seed version returns t≈0 here.)
+    #[test]
+    fn nearest_param_returns_global_not_local_foot() {
+        let c = Vec2::new(1.0e6, 1.0e6);
+        let el = Ellipse { center: c, major: Vec2::new(10.0, 0.0), ratio: 0.1 }; // a=10, b=1
+        let q = Vec2::new(c.x + 0.1, c.y + 0.001);
+        let t = el.nearest_param(q);
+        let foot = el.point_at(t);
+        let major = Vec2::new(c.x + 10.0, c.y);       // the local (wrong) foot, dist ≈ 10
+        // The true global foot sits near the minor (+y) end at dist ≈ 1 — NOT
+        // exactly the vertex (the normal foot is offset ~0.1 along the curve),
+        // so assert by region + distance, not vertex proximity.
+        assert!(foot.dist(q) < 2.0,
+            "foot {foot:?} is far from the query (dist {}) — a local root", foot.dist(q));
+        assert!(foot.y > c.y + 0.5,
+            "foot {foot:?} is not on the near minor (+y) side");
+        assert!(foot.dist(major) > 5.0,
+            "returned the FAR major vertex {major:?} — single-seed local root");
     }
 }

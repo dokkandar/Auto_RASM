@@ -14,6 +14,86 @@
 
 ---
 
+## Entry 044 — kernel numerics scale-relative tolerances, B16 (finishes B15)
+
+- **Date:** 2026-07-17. **Area:** `cad_kernel` — `math.rs` (`newton_roots_periodic`),
+  `snap.rs` (`per_to_ellipse`, `tan_to_ellipse`), `intersect.rs`
+  (`intersect_circle_ellipse`, `intersect_ellipse_ellipse`, `intersect_line_line`),
+  `construct.rs` (`arc_chord_length`, `arc_three_points`), `geom.rs`
+  (`Ellipse::nearest_param`). Pure geometry — no command/tool-state. Same family
+  as B15 (`8e3120a`); this closes the two `TODO(B16)`s and three siblings.
+- **FIX 1 (snap residuals → char²).** `per_to_ellipse` / `tan_to_ellipse` passed a
+  fixed `1e-6` residual to `newton_roots_periodic`. Both residuals are a product
+  of two length vectors (PER: `(E−from)·E'` a dot; TAN: `(from−E)×E'` a cross) →
+  **length²**, so the accept threshold is now `1e-6·char²` matching G1. **`char =
+  a.max(from.dist(el.center))`**: the residual product bounds `|E'|` (~a) *and*
+  `|E(t)−from|` (grows with the anchor distance — `from` is a user click, possibly
+  far), so a `semi_major`-only char under-scales for a distant anchor. Both
+  `TODO(B16)` comments deleted; a note records the length² scaling so it isn't
+  "simplified" back to a constant.
+- **FIX 2 (G7 — `newton_roots_periodic`).** (a) **Dedup:** new `dedup_tol`
+  parameter — an absolute param tolerance is a scale-DEPENDENT world tolerance
+  (world sep ≈ `|E'|·Δt ≈ a·Δt`), so the old fixed `1e-4` rad merged roots
+  `1e-4·a` apart — 100 world units at `a=1e6`. Each caller now passes
+  `scaled_tol(a)/a` (world→param via the derivative magnitude), INDEPENDENT of
+  `residual_tol`. (b) **Seeds:** raised 8→16 and phase-shifted by half a step
+  (`(i+0.5)/n·τ`) so seeds don't sit on the exact symmetric grid where stationary
+  points hide. Doc-comment extended in B15's voice.
+- **FIX 3 (G5 — `arc_chord_length`).** `if f(lo) < 0.0` → `<= 0.0`: at `ratio==1`
+  (chord==arc_length, a straight line) `f(lo)==0` slipped through and
+  `radius=arc_length/θ` exploded to ~1e10. Plus a `θ < 1e-6` floor for the
+  one-ULP-away near-miss (`ratio = 1−1e-15`, `f(lo)≈1e-15`) that would otherwise
+  land θ≈1e-7.
+- **FIX 4 (G8 — relative parallel/collinear).** `intersect_line_line`
+  (`denom = |d1||d2|sinθ`) and `arc_three_points` (`d ≈ 2·area`, length²) now gate
+  on `scaled_tol(len·len)` instead of absolute EPS — a genuinely
+  degenerate input at large NON-axis-aligned coordinates carries rounding noise
+  `~coord²·ε` that EXCEEDS EPS, so the old test MISSED the degeneracy (line_line
+  divided by a noise denom; arc_three_points built a bogus finite circle through
+  three collinear points). `d` itself is unchanged in arc_three_points (still the
+  circumcenter denominator) — only the threshold scales.
+- **FIX 5 (G9 — `Ellipse::nearest_param`).** The foot-of-perpendicular `f` has up
+  to 4 stationary points; single-seed Newton could return a LOCAL nearest (a trim
+  then cuts at the wrong place, silently). Now seeds 4 candidates a quarter-turn
+  apart and keeps the globally closest converged foot.
+- **`intersect_ellipse_ellipse` (:409) is UNCHANGED in residual** — it keeps the
+  FIXED `1e-6` because its residual is the DIMENSIONLESS ellipse-implicit (B15's
+  sharpest call). It DID get a real param-space `dedup_tol` (a different quantity
+  from the residual — conflating them is the trap).
+- **Tests + fails-before discipline.** Every fix has a test at large scale that
+  FAILS with the fix reverted (verified by reverting each core and re-running):
+  FIX1 `per/tan_..._on_large_ellipse_at_scale` (a=1e6 @ 1e10 → fixed-1e-6 returns
+  empty); FIX3 straight-line + near-miss → None not 1e10 arc; FIX4b collinear @
+  1e12 non-symmetric line → None not bogus arc; FIX5 wrong-local-root → global
+  foot. FIX2 dedup tests exercise the new param directly (`dedup_tol_controls_
+  root_merging`, `many_seeds_dedup_to_the_distinct_roots`). Suite: **216 kernel /
+  workspace all green, debug + `--release`.**
+- **⚠️ THREE HONEST FINDINGS FOR THE MENTOR** (see report):
+  1. **FIX 1 only binds for LARGE ellipses.** Measured: for a small ellipse the
+     Newton residual stays < 1e-6 at ANY coordinate scale (up to 1e14), so
+     char²-scaling is a no-op there; it only rejects real feet when the ellipse
+     itself is large (a=1e6), where the residual derivative is big. The fix is
+     still correct (right classification) but its practical reach is narrower than
+     B15's circle∩ellipse (squared-distance residual, much larger derivative).
+  2. **`char = a.max(dist)` vs `a` alone never differed observably** in any tested
+     config — it's theoretically-motivated belt-and-braces, kept but not
+     demonstrably necessary.
+  3. **FIX 4a (`intersect_line_line`) has NO fails-before test.** I could not
+     construct a representable input where the old absolute test is observably
+     wrong: near-parallel long lines keep a large denom (real angle) or are
+     rejected by the t/s∈[0,1] range check; exactly-parallel axis-aligned inputs
+     give denom==0 under both. Kept as a correct-direction robustness change with
+     regression guards only. **Also flags a possible behaviour change:** the new
+     threshold treats sub-µrad crossings (θ<1e-6) as parallel, which the old code
+     would still "intersect" at a far point — needs a ruling.
+- **Scope fence honoured:** G6 (concentric arc-join, B16b), B20, and all
+  `cad_app`/`cad_io` left untouched.
+- **Status:** implemented, local, committed — **not pushed**. Owner runtime verify
+  pending (PER/TAN snaps land at normal scale; large-coordinate ellipse snap now
+  works; trim against an ellipse cuts at the picked point).
+
+---
+
 ## Entry 043 — sel_mask: O(1) selection lookup in the draw loop (3D_Factory bf50412)
 
 - **Date:** 2026-07-17. **Area:** `cad_app/src/app.rs` — `CadApp.sel_mask` (new

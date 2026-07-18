@@ -165,7 +165,11 @@ pub fn intersect_line_line(a: Line, b: Line) -> Vec<Vec2> {
     let d1 = a.b - a.a;
     let d2 = b.b - b.a;
     let denom = d1.cross(d2);
-    if approx_zero(denom) {
+    // G8: denom = |d1|·|d2|·sinθ scales with the operands' lengths, so a fixed
+    // EPS declares two LONG lines meeting at a shallow angle "parallel" and their
+    // intersection silently vanishes. Scale the threshold by the length product
+    // (scaled_tol convention) → the test is effectively on sinθ, scale-free.
+    if denom.abs() <= scaled_tol(d1.len() * d2.len()) {
         return vec![];                        // parallel or collinear
     }
     let diff = b.a - a.a;
@@ -379,7 +383,10 @@ pub fn intersect_circle_ellipse(circle: Circle, el: Ellipse) -> Vec<Vec2> {
     // is the pair's larger characteristic size.
     let char = circle.radius.max(el.semi_major());
     let residual_tol = 1e-6 * (char * char).max(1.0);
-    crate::math::newton_roots_periodic(f, fd, 8, residual_tol)
+    // G7 dedup: param-space, from the parametrized curve's derivative magnitude
+    // (≈ el.semi_major()). Independent of residual_tol. semi_major ≥ EPS (guarded).
+    let dedup_tol = scaled_tol(el.semi_major()) / el.semi_major();
+    crate::math::newton_roots_periodic(f, fd, 16, residual_tol, dedup_tol)
         .into_iter().map(|t| el.point_at(t)).collect()
 }
 
@@ -405,8 +412,13 @@ pub fn intersect_ellipse_ellipse(a: Ellipse, b: Ellipse) -> Vec<Vec2> {
     // its residual noise stays ~1e-16 regardless of size. Scaling this by char²
     // (≈1e10 at survey scale) would set the accept threshold to ~1e4 on an O(1)
     // residual and admit false roots everywhere. This preserves the prior
-    // (correct) behavior. [Flagged for mentor review — see task's STOP-and-ask.]
-    crate::math::newton_roots_periodic(f, fd, 8, 1e-6)
+    // (correct) behavior (B15's sharpest call).
+    // G7: the DEDUP tolerance is a DIFFERENT quantity from the residual and must
+    // still be scale-aware — the parameter t rides ellipse `a`, whose derivative
+    // magnitude ≈ a.semi_major(), so convert a small world tol to param there.
+    // Conflating this with the fixed 1e-6 residual is the easy mistake.
+    let dedup_tol = scaled_tol(a.semi_major()) / a.semi_major();
+    crate::math::newton_roots_periodic(f, fd, 16, 1e-6, dedup_tol)
         .into_iter().map(|t| a.point_at(t)).collect()
 }
 
@@ -681,5 +693,54 @@ mod tests {
             assert!((ellipse_implicit(&a, *p) - 1.0).abs() < 1e-6);
             assert!((ellipse_implicit(&b, *p) - 1.0).abs() < 1e-6);
         }
+    }
+
+    // ---- FIX 4a (G8): line∩line parallel test is relative -------------------
+
+    // NOTE: FIX 4a raises the parallel test from an absolute EPS to a
+    // length-scaled threshold (denom = |d1||d2|sinθ). It is a correct-direction
+    // robustness change matching B15's convention, but I could NOT construct a
+    // representable input where the OLD absolute test produces an observably wrong
+    // result: near-parallel long lines either keep a large denom (a real angle) or
+    // are rejected by the t/s∈[0,1] range check, and exactly-parallel axis-aligned
+    // inputs give denom == 0 under both. These are therefore REGRESSION guards
+    // (normal behaviour preserved), not fails-before discriminators. Flagged for
+    // the mentor — see the report.
+
+    #[test]
+    fn line_line_normal_intersection_at_large_coordinates() {
+        // A genuine crossing at 1e7 must still be found (unchanged behaviour).
+        let big = 1.0e7;
+        let a = Line { a: Vec2::new(big - 1000.0, big), b: Vec2::new(big + 1000.0, big) };
+        let b = Line { a: Vec2::new(big, big - 1000.0), b: Vec2::new(big, big + 1000.0) };
+        let pts = intersect_line_line(a, b);
+        assert_eq!(pts.len(), 1, "crossing lines at 1e7 must intersect");
+        assert!((pts[0] - Vec2::new(big, big)).len() < 1e-3, "wrong point {:?}", pts[0]);
+    }
+
+    #[test]
+    fn line_line_truly_parallel_still_empty() {
+        // Relative threshold must still reject genuinely parallel lines.
+        let a = Line { a: Vec2::new(-1.0e7, 0.0), b: Vec2::new(1.0e7, 0.0) };
+        let b = Line { a: Vec2::new(-1.0e7, 5.0), b: Vec2::new(1.0e7, 5.0) };
+        assert!(intersect_line_line(a, b).is_empty(), "parallel lines must not intersect");
+    }
+
+    // ---- FIX 2 (G7): circle∩ellipse finds all 4 roots at large scale --------
+
+    #[test]
+    fn circle_ellipse_four_roots_survive_at_large_scale() {
+        // A circle crossing an ellipse at 4 points, at 1e6 scale. The dedup is now
+        // scale-aware (param-space), so distinct roots are not merged, and the
+        // char²-residual accepts them. Count must match unit scale.
+        fn hits(s: f64) -> usize {
+            let el = Ellipse { center: Vec2::ZERO, major: Vec2::new(60.0 * s, 0.0), ratio: 0.5 };
+            let c  = Circle { center: Vec2::ZERO, radius: 40.0 * s };
+            intersect_circle_ellipse(c, el).len()
+        }
+        let base = hits(1.0);
+        assert!(base >= 4, "sanity: circle∩ellipse should hit 4 at 1× (got {base})");
+        assert_eq!(hits(1e6), base,
+            "hit count must be scale-invariant (1e6×: {} vs {base})", hits(1e6));
     }
 }

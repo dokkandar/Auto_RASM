@@ -83,7 +83,23 @@ pub fn norm_angle(a: f64) -> f64 {
 /// dimensionless residual by char² would over-loosen it and admit false roots.
 /// The parameter-space convergence test (1e-12 on the Newton step) is separate
 /// and stays absolute (t is an angle in radians, always O(1)).
-pub fn newton_roots_periodic<F, FD>(f: F, fd: FD, n_seeds: usize, residual_tol: f64) -> Vec<f64>
+///
+/// `dedup_tol` is the PARAMETER-SPACE distance below which two roots are merged
+/// as one. G7: an absolute param tolerance is a scale-DEPENDENT world tolerance,
+/// because world separation ≈ `|f-curve derivative| · Δt`. On an ellipse that is
+/// `≈ semi_major · Δt`, so a fixed `1e-4` rad merges roots `1e-4 · a` apart in
+/// world units — 100 units at `a = 1e6`, silently collapsing two distinct roots.
+/// So the caller converts a small WORLD tolerance to param space by dividing by
+/// the curve's characteristic derivative magnitude (`≈ a`): `scaled_tol(a) / a`.
+/// It is INDEPENDENT of `residual_tol` (different quantity, different units) —
+/// even when the residual is a fixed dimensionless `1e-6`, `dedup_tol` must still
+/// be a real param-space value. Do NOT collapse it to float precision (`1e-12`):
+/// two seeds legitimately converging on ONE root land ~1e-9 apart, and a
+/// precision-level dedup would emit both — a duplicate-root bug traded for a
+/// merge bug. It must track world scale, not shrink.
+pub fn newton_roots_periodic<F, FD>(
+    f: F, fd: FD, n_seeds: usize, residual_tol: f64, dedup_tol: f64,
+) -> Vec<f64>
 where
     F:  Fn(f64) -> f64,
     FD: Fn(f64) -> f64,
@@ -91,7 +107,12 @@ where
     let mut roots: Vec<f64> = Vec::new();
     let tau = std::f64::consts::TAU;
     for i in 0..n_seeds {
-        let mut t = (i as f64 / n_seeds as f64) * tau;
+        // G7 seeds: phase-shifted by HALF a step so seeds do NOT sit on the exact
+        // `i/n · τ` grid. Symmetric geometry places stationary points (`f=f'=0`,
+        // where Newton stalls at `fd≈0 → break`) exactly on that grid — precisely
+        // where a tangent/double root hides — so a seed landing on one is the
+        // worst case. Off-grid seeds approach such roots from the side instead.
+        let mut t = ((i as f64 + 0.5) / n_seeds as f64) * tau;
         let mut converged = false;
         for _ in 0..30 {
             let val = f(t);
@@ -111,12 +132,45 @@ where
         // step test above (1e-12) stays absolute.
         if !converged || f(t).abs() > residual_tol { continue; }
         let t = t.rem_euclid(tau);
+        // Dedup in param space with the caller's scale-aware tolerance (see the
+        // `dedup_tol` doc above), handling wrap-around at τ.
         if !roots.iter().any(|&r| {
             let d = (t - r).abs();
-            d < 1e-4 || (tau - d) < 1e-4
+            d < dedup_tol || (tau - d) < dedup_tol
         }) {
             roots.push(t);
         }
     }
     roots
+}
+
+#[cfg(test)]
+mod newton_dedup_tests {
+    use super::*;
+
+    // G7: `dedup_tol` is threaded through and CONTROLS param-space merging — the
+    // pre-fix hardcoded `1e-4` could not be scale-tuned by the caller at all. Two
+    // roots π apart survive a small dedup and merge under a large one.
+    #[test]
+    fn dedup_tol_controls_root_merging() {
+        // f = sin t: simple roots at 0 and π, both reliably found from 16 seeds.
+        let f  = |t: f64| t.sin();
+        let fd = |t: f64| t.cos();
+        let two = newton_roots_periodic(f, fd, 16, 1e-6, 0.1);
+        assert_eq!(two.len(), 2, "roots π apart must survive a 0.1 dedup: {two:?}");
+        let one = newton_roots_periodic(f, fd, 16, 1e-6, 4.0);
+        assert_eq!(one.len(), 1, "roots π apart must merge under a 4.0 dedup: {one:?}");
+    }
+
+    // The duplicate-root guard the task warns about: many seeds converge onto the
+    // same handful of roots, and dedup must collapse them to EXACTLY the distinct
+    // set — not emit a copy per seed. A float-precision dedup would break this
+    // (seeds land ~1e-9 apart on one root); the scale-aware tol must still merge.
+    #[test]
+    fn many_seeds_dedup_to_the_distinct_roots() {
+        let f  = |t: f64| t.sin();
+        let fd = |t: f64| t.cos();
+        let roots = newton_roots_periodic(f, fd, 64, 1e-6, 1e-6);
+        assert_eq!(roots.len(), 2, "64 seeds, 2 real roots → exactly 2, got {roots:?}");
+    }
 }

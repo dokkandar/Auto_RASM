@@ -21,7 +21,7 @@
 use crate::dobject::DObject;
 use crate::geom::{Arc, Circle, Ellipse, EllipseArc, Geom, Line};
 use crate::intersect::intersect;
-use crate::math::{newton_roots_periodic, Vec2, EPS};
+use crate::math::{newton_roots_periodic, scaled_tol, Vec2, EPS};
 use crate::spatial::UniformGrid;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -912,11 +912,19 @@ fn per_to_ellipse(from: Vec2, el: &Ellipse) -> Vec<(Vec2, Option<Vec2>)> {
         let d2 = u * (-a * t.cos()) + v * (-b * t.sin());
         (pt - from).dot(d2) + dp.dot(dp)
     };
-    // Preserve the historical fixed residual (this is a length² residual, so it
-    // has the same scale bug as circle∩ellipse — TODO(B16): pass a char²-scaled
-    // tolerance). Kept at 1e-6 here to avoid changing snap behavior outside this
-    // WP's reviewed scope / test spec.
-    newton_roots_periodic(f, fd, 8, 1e-6).into_iter()
+    // FIX 1 (B16, G1 family): the residual f = (E(t) − from) · E'(t) is a DOT of
+    // two length vectors → length², so it scales with coordinate² and a fixed 1e-6
+    // rejects real feet at large scale. `char` must bound BOTH factors of the
+    // product: |E'| scales with the ellipse (≈ a), but |E(t) − from| scales with
+    // how far the ANCHOR sits from the curve — and `from` is a user click, which
+    // can be arbitrarily distant. So char = a.max(from.dist(center)): a
+    // semi_major-ONLY char under-scales for a distant anchor on a small ellipse
+    // and rejects real feet — the G1 failure reached from the other side. The
+    // residual stays length²-scaled — do NOT "simplify" it back to a constant.
+    let char = a.max(from.dist(el.center));
+    let residual_tol = 1e-6 * (char * char).max(1.0);
+    let dedup_tol = scaled_tol(a) / a;   // G7: param-space dedup, a = |E'| char (guarded > EPS)
+    newton_roots_periodic(f, fd, 16, residual_tol, dedup_tol).into_iter()
         .map(|t| (el.point_at(t), None))
         .collect()
 }
@@ -966,9 +974,15 @@ fn tan_to_ellipse(from: Vec2, el: &Ellipse) -> Vec<(Vec2, Option<Vec2>)> {
         let d2 = u * (-a * t.cos()) + v * (-b * t.sin());
         cross(from - pt, d2)
     };
-    // Length² residual — same scale caveat as `per_to_ellipse`. TODO(B16):
-    // char²-scale. Kept at the historical 1e-6 for now (out of this WP's scope).
-    newton_roots_periodic(f, fd, 8, 1e-6).into_iter()
+    // FIX 1 (B16, G1 family): the residual f = (from − E(t)) × E'(t) is a CROSS of
+    // two length vectors → length², the same scaling as `per_to_ellipse`. `char`
+    // must bound both |from − E(t)| (grows with the anchor distance — `from` is a
+    // possibly-distant user click) and |E'| (≈ a), so char = a.max(from.dist(
+    // center)). Length²-scaled — do NOT revert it to a constant.
+    let char = a.max(from.dist(el.center));
+    let residual_tol = 1e-6 * (char * char).max(1.0);
+    let dedup_tol = scaled_tol(a) / a;   // G7: param-space dedup, a = |E'| char (guarded > EPS)
+    newton_roots_periodic(f, fd, 16, residual_tol, dedup_tol).into_iter()
         .map(|t| (el.point_at(t), None))
         .collect()
 }
@@ -1098,6 +1112,56 @@ mod tests {
             // 2D cross product zero means parallel.
             assert!((chord.x * tangent.y - chord.y * tangent.x).abs() < 1e-4,
                 "tangent point {:?} not collinear with tangent line", p);
+        }
+    }
+
+    // ---- FIX 1 (B16): snap residuals are length²-scaled ---------------------
+    // MEASURED: the residual only binds when the ELLIPSE is large (a big residual
+    // derivative). For a small ellipse the Newton residual stays < 1e-6 at any
+    // scale, so those cases are vacuous. Discriminator below uses a=1e6 at 1e10:
+    // fixed-1e-6 → 0 feet, char² → 2. (`a.max(dist)` vs `a` alone never differed
+    // observably in testing — it's belt-and-braces; see the report.)
+
+    // Scale-free perpendicularity: cos(angle between (foot−from) and tangent) ≈ 0.
+    fn is_perp_foot(from: Vec2, foot: Vec2, el: &Ellipse) -> bool {
+        let t = el.nearest_param(foot);
+        let tan = el.tangent_at(t);
+        let chord = foot - from;
+        (chord.dot(tan) / (chord.len() * tan.len())).abs() < 1e-6
+    }
+
+    #[test]
+    fn per_feet_found_on_large_ellipse_at_scale() {
+        // a=1e6 ellipse at 1e10 coords. The residual at the true feet exceeds
+        // 1e-6, so fixed-1e-6 returns EMPTY; the char²-scaled threshold finds both
+        // feet. (Fails-before verified: revert residual_tol → 1e-6 → empty.)
+        let el = Ellipse { center: Vec2::new(1.0e10, 1.0e10),
+                           major: Vec2::new(1.0e6, 0.0), ratio: 0.6 };
+        let from = Vec2::new(1.0e10 + 3.0e6, 1.0e10 + 1.7e6);
+        let pts = per_to_ellipse(from, &el);
+        assert!(!pts.is_empty(),
+            "perpendicular feet rejected on a large ellipse at scale (residual > 1e-6)");
+        for (foot, _) in &pts {
+            assert!(is_perp_foot(from, *foot, &el),
+                "foot {foot:?} is not a true perpendicular foot");
+        }
+    }
+
+    #[test]
+    fn tan_points_found_on_large_ellipse_at_scale() {
+        // Same regime for the tangent cross residual.
+        let el = Ellipse { center: Vec2::new(1.0e10, 1.0e10),
+                           major: Vec2::new(1.0e6, 0.0), ratio: 0.6 };
+        let from = Vec2::new(1.0e10 + 5.0e6, 1.0e10 + 3.0e6);   // outside → tangents
+        let pts = tan_to_ellipse(from, &el);
+        assert!(!pts.is_empty(),
+            "tangent points rejected on a large ellipse at scale (residual > 1e-6)");
+        for (tp, _) in &pts {
+            let t = el.nearest_param(*tp);
+            let tan = el.tangent_at(t);
+            let chord = from - *tp;
+            let s = (chord.x * tan.y - chord.y * tan.x) / (chord.len() * tan.len());
+            assert!(s.abs() < 1e-6, "tangent point {tp:?} not parallel (sin={s})");
         }
     }
 
