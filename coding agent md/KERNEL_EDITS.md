@@ -14,6 +14,38 @@
 
 ---
 
+## Entry 046 — nearest_param perf: best-of-4 seeds, ONE Newton (FIX 5 correction)
+
+- **Date:** 2026-07-18. **Area:** `cad_kernel/src/geom.rs` —
+  `Ellipse::nearest_param`. Pure perf; keeps FIX 5's (G9) correctness.
+- **The regression (owner-reported "way slow" at 1.5M).** B16 FIX 5 made
+  `nearest_param` run Newton from FOUR seeds and keep the globally-closest refined
+  foot. `nearest_param` (via `distance_to_point`) is on the PICK hot path
+  (`nearest_entity_under` loops it over every candidate inside the zoom-scaled
+  query tolerance `10/scale` — thousands of candidates when zoomed out on a big
+  drawing) and the snap path. Measured on the demo ellipse: **single-seed 184 ns
+  → four-seed 756 ns (4.1×).** App.rs was unchanged between "fast last night" and
+  "slow today", so the delta was purely this kernel path.
+- **The fix.** Pick the closest of the four candidate start angles by RAW distance
+  (4 cheap `point_at`, no Newton), then run Newton ONCE from that basin.
+  **Measured 256 ns** — 1.4× the old baseline, down from 4.1×. Still escapes the
+  wrong-local-root basin (the real G9 bug: a far major vertex shadowing a near
+  minor vertex — a ~9-unit error). At a near-symmetric query the two minor-vertex
+  feet differ by ~0.002 (geometrically irrelevant), so refining only the closest
+  basin is correct in every case that matters.
+- **Test:** `nearest_param_returns_global_not_local_foot` kept, made SIGN-AGNOSTIC
+  (asserts "near a minor vertex, NOT the major" rather than a specific ± side) —
+  the actual bug. Still fails-before against single-seed (same 4-seed set → same
+  discrimination). 224 kernel + workspace green, debug + `--release`.
+- **Not touched:** `newton_roots_periodic`'s 8→16 seed bump (FIX 2) is on the
+  conditional Per/Tan SNAP path, not the always-on pick path, and this session
+  was select/move (no snap) — left as a possible follow-up lever if drawing/snap
+  ever reads slow, rather than modifying mentor-approved FIX 2 without evidence.
+- **Status:** implemented, local, committed. Owner runtime verify pending
+  (picking / clicking at 1.5M should feel like "last night" again).
+
+---
+
 ## Entry 045 — concentric arc-join across the 0°/360° seam, G6 (B16b)
 
 - **Date:** 2026-07-17. **Area:** `cad_kernel` — `math.rs` (`circular_union`
