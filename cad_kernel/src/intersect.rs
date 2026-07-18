@@ -167,10 +167,16 @@ pub fn intersect_line_line(a: Line, b: Line) -> Vec<Vec2> {
     let denom = d1.cross(d2);
     // G8: denom = |d1|·|d2|·sinθ scales with the operands' lengths. A RELATIVE
     // threshold tests |sinθ| directly — scale-free for both tiny and huge lines.
-    // (Bare `PARALLEL_SIN_EPS·len·len`, NOT `scaled_tol`: the latter's .max(1.0)
-    // floor makes it absolute for sub-unit products and wrongly calls short
-    // segments parallel — B16 FIX 4 regression, mentor-corrected.)
-    if denom.abs() <= PARALLEL_SIN_EPS * d1.len() * d2.len() {
+    // (Relative, NOT `scaled_tol`: the latter's .max(1.0) floor makes it absolute
+    // for sub-unit products and wrongly calls short segments parallel — B16 FIX 4
+    // regression, mentor-corrected.)
+    //
+    // SQUARED form — `|denom| ≤ k·|d1|·|d2|` ⟺ `denom² ≤ k²·|d1|²·|d2|²` (both
+    // sides ≥ 0), which avoids TWO sqrts on this HOT path: the window-select
+    // narrow phase runs this per polyline-segment × window-edge over the whole
+    // candidate set. `len_sq()` is a bare dot, no sqrt.
+    const PARALLEL_SIN_EPS_SQ: f64 = PARALLEL_SIN_EPS * PARALLEL_SIN_EPS;
+    if denom * denom <= PARALLEL_SIN_EPS_SQ * d1.len_sq() * d2.len_sq() {
         return vec![];                        // parallel or collinear
     }
     let diff = b.a - a.a;
@@ -755,3 +761,4 @@ mod tests {
             "hit count must be scale-invariant (1e6×: {} vs {base})", hits(1e6));
     }
 }
+

@@ -94,7 +94,10 @@ pub fn arc_three_points(p1: Vec2, p2: Vec2, p3: Vec2) -> Option<Arc> {
     // UNCHANGED — it stays the circumcenter denominator below.
     let e1 = p2 - p1;
     let e2 = p3 - p1;
-    if d.abs() <= PARALLEL_SIN_EPS * e1.len() * e2.len() { return None; }
+    // Squared form (avoids two sqrts; identical since both sides ≥ 0).
+    if d * d <= (PARALLEL_SIN_EPS * PARALLEL_SIN_EPS) * e1.len_sq() * e2.len_sq() {
+        return None;
+    }
 
     let p1_sq = p1.x * p1.x + p1.y * p1.y;
     let p2_sq = p2.x * p2.x + p2.y * p2.y;
