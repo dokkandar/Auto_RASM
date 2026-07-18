@@ -106,11 +106,19 @@ pub(crate) fn circular_union(intervals: &[(f64, f64)]) -> (Vec<(f64, f64)>, bool
     let n = a.len();
     let mut origin = 0.0_f64;
     let mut found = false;
+    // `cover_end` = the far edge of everything covered so far, a RUNNING MAX — NOT
+    // the current interval's own end. With overlapping/NESTED inputs (join's user
+    // arcs) a later interval can end BEFORE an earlier one, so per-interval `end_i`
+    // reports a FALSE gap inside a covered region; the rotation then strands a
+    // nested piece as a spurious interval (B16b bug, mentor-caught). For DISJOINT
+    // inputs (trim's) `cover_end == end_i` at every step, so this is identical to
+    // before — trim's suite is the guard.
+    let mut cover_end = a[0].0 + a[0].1;
     for i in 0..n {
-        let end_i = a[i].0 + a[i].1;
+        cover_end = cover_end.max(a[i].0 + a[i].1);
         let next_start = if i + 1 < n { a[i + 1].0 } else { a[0].0 + tau };
-        if next_start - end_i > eps {
-            origin = (end_i + (next_start - end_i) * 0.5).rem_euclid(tau);
+        if next_start - cover_end > eps {
+            origin = (cover_end + (next_start - cover_end) * 0.5).rem_euclid(tau);
             found = true;
             break;
         }

@@ -40,12 +40,19 @@
   full`), correct for overlapping AND disjoint. **Verified trim unaffected:**
   full workspace 217 kernel / all suites green — for disjoint inputs `sum ≥ τ ⟺
   no gap`, identical answer.
-- **Second disjoint-only assumption? Checked — NONE.** I traced nested/overlapping
-  inputs through the gap-finding (which uses per-interval end, not a running max):
-  it can pick a "false" gap inside a covered region, but the merge step uses raw
-  (un-wrapped) `last_end` sums, so the resulting wrap is absorbed and the union is
-  still correct. A nested case (0°→300° ⊃ 90°→120°) merges to the outer 300° span
-  — test `nested_overlap_merges_to_the_outer_span` confirms. So no STOP needed.
+- **Second disjoint-only assumption — YES, there was one (mentor-caught,
+  `c17cd26`→this).** My initial claim of "none" was WRONG: I only traced a SINGLE
+  nested inner, where the merge happens to absorb the false-gap wrap. With TWO
+  inners straddling the false-gap origin (outer 0°→300° + 10°→15° + 20°→25°), the
+  per-interval gap-finder picks a false gap BETWEEN the inners, the rotation
+  strands one inner on the wrong side, and it survives as a spurious 2nd interval
+  → `arcs_form_a_chain` returns FALSE for a true single [0,300] cover → JOIN
+  refuses. **Fix:** the gap-finder now tracks a RUNNING `cover_end =
+  cover_end.max(a[i].0 + a[i].1)` and tests `next_start - cover_end`, so it finds
+  the REAL gap (330°). For DISJOINT inputs `cover_end == end_i` at every step ⇒
+  identical to before ⇒ **trim's suite is the guard, and stayed green.** Covered
+  by `nested_triple_with_two_inners_is_a_single_cover` (fails-before against the
+  per-interval finder).
 - **`arcs_form_a_chain`** maps to a bool as: `full || merged.len() == 1` — a
   single merged interval OR the full circle is a chain; ≥2 intervals ⇒ a real gap
   ⇒ not a chain. Strict SUPERSET of the old behaviour (every non-wrapping chain it

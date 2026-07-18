@@ -479,9 +479,8 @@ mod concentric_arc_join_tests {
         assert!((deg(m.sweep_angle) - 60.0).abs() < 1e-4, "sweep {}", deg(m.sweep_angle));
     }
 
-    // NESTED overlap (B entirely inside A): confirms circular_union has no
-    // "second disjoint-only assumption" — a nested input still merges correctly
-    // to A's span, not a false gap/circle. (Backs the report's analysis.)
+    // NESTED overlap (B entirely inside A): a nested input still merges to A's
+    // span, not a false gap/circle.
     #[test]
     fn nested_overlap_merges_to_the_outer_span() {
         let arcs = [arc(0.0, 300.0), arc(90.0, 30.0)];
@@ -489,5 +488,22 @@ mod concentric_arc_join_tests {
         let m = merge_concentric_arcs(&arcs).unwrap();
         assert!((deg(m.sweep_angle) - 300.0).abs() < 1e-4,
             "nested union is the outer 300° span, got {}", deg(m.sweep_angle));
+    }
+
+    // ⚠️ NESTED TRIPLE (mentor-caught B16b bug): outer 0°→300° with TWO small
+    // inners at 10°→15° and 20°→25°. The shipped per-interval gap-finder found a
+    // FALSE gap between the two inners (inside the outer) and stranded one inner
+    // as a spurious 2nd interval → chain FALSE. The running-`cover_end` finder
+    // sees the real gap at 330° → one [0,300] cover → chain true. (Fails-before
+    // against the per-interval finder.)
+    #[test]
+    fn nested_triple_with_two_inners_is_a_single_cover() {
+        let arcs = [arc(0.0, 300.0), arc(10.0, 5.0), arc(20.0, 5.0)];
+        assert!(arcs_form_a_chain(&arcs),
+            "outer + two nested inners is a single 300° cover, not a gap");
+        let m = merge_concentric_arcs(&arcs).unwrap();
+        assert!((deg(m.start_angle) - 0.0).abs() < 1e-4, "start {}", deg(m.start_angle));
+        assert!((deg(m.sweep_angle) - 300.0).abs() < 1e-4,
+            "merged span is the outer 300°, got {}", deg(m.sweep_angle));
     }
 }
