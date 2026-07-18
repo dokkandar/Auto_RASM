@@ -66,8 +66,8 @@
 - **Scope fence honoured:** `JOIN_EPS`/`scaled_tol`/B16 residuals untouched; the
   `sort_by(...partial_cmp...unwrap())` NaN-panic left as-is (C3/B30); elliptical-
   arc joins out.
-- **Status:** implemented, local, committed — **not pushed**. Owner runtime verify
-  pending (JOIN two concentric arcs meeting across the top → one merged arc).
+- **Status:** implemented, local, committed — **not pushed**. Owner verified
+  (2026-07-17): JOIN on two concentric arcs merges them into one arc.
 
 ---
 
