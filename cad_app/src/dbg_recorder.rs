@@ -139,6 +139,20 @@ pub enum DbgEvent {
     /// Tool changed. Tools mean "what's the user drafting / picking".
     ToolChange { from: String, to: String, cause: String },
 
+    /// A viewport ZOOM step (mouse-wheel or press-drag). Records the scale
+    /// before/after and how many dobjects are IN THE VIEWPORT at that zoom — so a
+    /// dump shows whether zoom is progressing and, via the event timestamps, how
+    /// long each zoom-triggered frame took. At 1.5M dobjects zoom "feels inactive"
+    /// because every wheel tick re-renders the whole viewport; consecutive
+    /// ZoomChange events then sit seconds apart with a huge `viewport_dobjects`.
+    ZoomChange {
+        source:           &'static str,   // "wheel" | "drag"
+        scale_before:     f32,
+        scale_after:      f32,
+        viewport_dobjects: usize,         // candidates in view (previous frame)
+        total_dobjects:   usize,
+    },
+
     /// Generic state machine transition. `state_name` is the field name
     /// (`"trim_state"`, `"fillet_state"`, etc.). `before`/`after` are
     /// Debug-printed.
@@ -657,6 +671,15 @@ pub fn format_event_oneline(e: &DbgEvent) -> String {
             } else {
                 format!("✓ SEL {:?} → {:?}  ({})", basket_before, basket_after, cause)
             }
+        }
+        DbgEvent::ZoomChange { source, scale_before, scale_after, viewport_dobjects, total_dobjects } => {
+            let pct = if *scale_before != 0.0 {
+                (scale_after / scale_before - 1.0) * 100.0
+            } else { 0.0 };
+            let dir = if scale_after > scale_before { "IN" }
+                      else if scale_after < scale_before { "OUT" } else { "—" };
+            format!("🔎 ZOOM {source} {dir} {scale_before:.4}→{scale_after:.4} ({pct:+.1}%)  \
+                     viewport={viewport_dobjects}/{total_dobjects} dobj")
         }
         DbgEvent::ToolChange { from, to, cause } =>
             format!("🔧 TOOL {} → {}  ({})", from, to, cause),

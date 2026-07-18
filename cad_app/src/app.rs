@@ -1549,6 +1549,9 @@ pub struct CadApp {
     /// Nothing between those two points may mutate `selection` (verified), or
     /// the mask goes stale for a frame and highlights the wrong dobjects.
     sel_mask: Vec<bool>,
+    /// Dobjects in the viewport last frame (candidate count). Stashed so the
+    /// wheel-zoom recorder can report the load at each zoom without re-querying.
+    last_viewport_count: usize,
     gpu_dirty:    bool,
     /// Cached per-hatch WORLD-space render geometry, keyed by dobject handle.
     /// Hatch generation (pattern scanline-clip, solid ear-clip) is EXPENSIVE;
@@ -3161,6 +3164,7 @@ impl Default for CadApp {
             debug_open:   false,
             gpu_renderer: StdArc::new(Mutex::new(GpuShapeRenderer::default())),
             sel_mask:     Vec::new(),
+            last_viewport_count: 0,
             gpu_dirty:    true,
             layer_panel_open:   true,
             layer_rename:       None,
@@ -29353,6 +29357,7 @@ impl eframe::App for CadApp {
             let scroll = if canvas_locked { 0.0 } else { ui.input(|i| i.raw_scroll_delta.y) };
             if scroll != 0.0 {
                 if let Some(cursor) = resp.hover_pos() {
+                    let scale_before = self.scale;
                     let before = self.s2w(cursor, rect);
                     let factor = (scroll * 0.0015).exp();
                     self.scale = (self.scale * factor).clamp(0.01, 5000.0);
@@ -29360,6 +29365,17 @@ impl eframe::App for CadApp {
                     let dx = (after.x - before.x) as f32;
                     let dy = (after.y - before.y) as f32;
                     self.world_offset += egui::vec2(dx, dy);
+                    // Record the zoom step so a dump shows zoom activity + the
+                    // dobject load at each level (and, via event timestamps, how
+                    // laggy each zoom-triggered frame is). Wheel ticks that hit the
+                    // clamp (scale unchanged) still log — that IS "zoom inactive".
+                    crate::dbg_event!(self, crate::dbg_recorder::DbgEvent::ZoomChange {
+                        source: "wheel",
+                        scale_before,
+                        scale_after: self.scale,
+                        viewport_dobjects: self.last_viewport_count,
+                        total_dobjects: self.doc.dobjects.len(),
+                    });
                 }
             }
 
@@ -31049,6 +31065,7 @@ impl eframe::App for CadApp {
                     (0..self.doc.dobjects.len()).collect()
                 };
             let in_viewport = candidates.len();
+            self.last_viewport_count = in_viewport;   // for the zoom recorder
 
             // ---- SELECTION MASK (3D_Factory bf50412) ---------------------
             // Built ONCE per frame so the draw loop's "is this selected?" test
