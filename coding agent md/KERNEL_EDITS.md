@@ -14,6 +14,63 @@
 
 ---
 
+## Entry 045 — concentric arc-join across the 0°/360° seam, G6 (B16b)
+
+- **Date:** 2026-07-17. **Area:** `cad_kernel` — `math.rs` (`circular_union`
+  promoted + made overlap-safe), `join.rs` (`arcs_form_a_chain`,
+  `merge_concentric_arcs` rewritten; new `arc_intervals` helper), `trim.rs`
+  (`circular_union` moved out; 2 call sites re-pathed). Algorithmic (wrap/seam),
+  NOT numerical — no scale-tolerance work.
+- **The bug (G6).** Both join helpers normalised each arc's start into `[0, τ)`,
+  sorted by start, and swept low→high — treating 0° as a hard wall. A chain that
+  wraps the seam (arc 350°→10° + arc 10°→30° = a contiguous 350°→30°) sorted as
+  `[B(10,30), A(350,370)]` looked like a 320° gap → "not a chain", no merge.
+- **The fix — SHARE the existing technique, don't reinvent.** `trim.rs` already
+  had `circular_union` (gap-rotation: find a point in a gap, rotate origin there
+  so nothing wraps, merge, rotate back). Both helpers now route through it.
+- **Homed in `math.rs`** as `pub(crate) fn circular_union` (mentor rec — a general
+  angular-interval utility; `join` depending on `trim` internals is worse than
+  both depending on a shared util). `trim.rs`'s two call sites now use
+  `crate::math::circular_union`; the module doc-comment updated.
+- **⚠️ THE TRAP — handled.** Dropped `circular_union`'s `total >= τ` early-return.
+  That shortcut ("sweeps sum to a full turn ⇒ full circle") is valid only for
+  DISJOINT inputs (trim's split pieces); join's user arcs can OVERLAP, and there
+  the shortcut FALSELY reports a full circle (e.g. 0°→200° + 100°→300° sum 400°
+  but cover 300°). Fullness now comes SOLELY from the gap path (`if !found ⇒
+  full`), correct for overlapping AND disjoint. **Verified trim unaffected:**
+  full workspace 217 kernel / all suites green — for disjoint inputs `sum ≥ τ ⟺
+  no gap`, identical answer.
+- **Second disjoint-only assumption? Checked — NONE.** I traced nested/overlapping
+  inputs through the gap-finding (which uses per-interval end, not a running max):
+  it can pick a "false" gap inside a covered region, but the merge step uses raw
+  (un-wrapped) `last_end` sums, so the resulting wrap is absorbed and the union is
+  still correct. A nested case (0°→300° ⊃ 90°→120°) merges to the outer 300° span
+  — test `nested_overlap_merges_to_the_outer_span` confirms. So no STOP needed.
+- **`arcs_form_a_chain`** maps to a bool as: `full || merged.len() == 1` — a
+  single merged interval OR the full circle is a chain; ≥2 intervals ⇒ a real gap
+  ⇒ not a chain. Strict SUPERSET of the old behaviour (every non-wrapping chain it
+  accepted still collapses to one interval — regression test
+  `adjacent_non_wrapping_arcs_still_chain`).
+- **`merge_concentric_arcs`** on `full` → `Arc` with `sweep = τ`; on a single
+  `(s, len)` → `Arc { arcs[0].center, arcs[0].radius, s, len }`; on ≥2 intervals →
+  `None` (don't fabricate a span — merge is only called after the chain check).
+- **eps unchanged:** `JOIN_EPS` and `circular_union`'s internal eps are both
+  `1e-6`, so the touching threshold didn't shift. `JOIN_EPS`'s value untouched
+  (scope fence — no numerical work).
+- **Tests (`join::concentric_arc_join_tests`, 6), fails-before verified twice:**
+  wrap chain 350°+10° → chain, merge 350°/40° (FAILS on old low→high logic); two
+  half-arcs → full τ; **overlap 0°→200°+100°→300° → 300°, NOT full** (FAILS if the
+  `total ≥ τ` shortcut is reintroduced — the trap guard); real gap → not a chain,
+  no merge; non-wrap 0°+30° → 60° (regression); nested overlap → outer 300°.
+  Suite: 217 kernel + workspace green, debug + `--release`.
+- **Scope fence honoured:** `JOIN_EPS`/`scaled_tol`/B16 residuals untouched; the
+  `sort_by(...partial_cmp...unwrap())` NaN-panic left as-is (C3/B30); elliptical-
+  arc joins out.
+- **Status:** implemented, local, committed — **not pushed**. Owner runtime verify
+  pending (JOIN two concentric arcs meeting across the top → one merged arc).
+
+---
+
 ## Entry 044 — kernel numerics scale-relative tolerances, B16 (finishes B15)
 
 - **Date:** 2026-07-17. **Area:** `cad_kernel` — `math.rs` (`newton_roots_periodic`),

@@ -78,6 +78,63 @@ pub fn norm_angle(a: f64) -> f64 {
     if r >= tau - 1e-12 { 0.0 } else { r }
 }
 
+/// Union of param intervals `(start, LENGTH)` on a CLOSED curve (period TAU).
+/// Merges overlapping/touching intervals and preserves gaps. Returns the merged
+/// `(start, len)` list and a `full` flag (whole curve covered). Correct
+/// regardless of WRAP: it finds a point inside a GAP, rotates the origin there so
+/// nothing wraps, merges in the rotated domain, then rotates back — so a chain
+/// or overlap crossing the 0/τ seam is handled like any other (G6).
+///
+/// Shared by trim (splitting a curve into disjoint pieces) and join (merging
+/// user arcs, which may OVERLAP). Fullness is decided SOLELY by "is there a gap
+/// anywhere?" — never by a sum-of-lengths shortcut. Two arcs summing past TAU
+/// while covering < TAU (e.g. 0°→200° + 100°→300° = 300°) are NOT a full circle.
+///
+/// ⚠️ Do NOT reintroduce a `total >= TAU` early-return: it is valid only for
+/// DISJOINT inputs (trim's) and falsely reports "full" for overlapping inputs
+/// (join's). The gap path below is correct for both — with disjoint inputs
+/// `sum ≥ τ ⟺ no gap`, so it returns the identical answer trim relied on.
+pub(crate) fn circular_union(intervals: &[(f64, f64)]) -> (Vec<(f64, f64)>, bool) {
+    let tau = std::f64::consts::TAU;
+    let eps = 1e-6;
+    if intervals.is_empty() { return (Vec::new(), false); }
+    // Normalise starts into [0, TAU); find a point inside a GAP to use as origin
+    // so nothing wraps in the rotated domain.
+    let mut a: Vec<(f64, f64)> = intervals.iter()
+        .map(|&(s, l)| (s.rem_euclid(tau), l)).collect();
+    a.sort_by(|p, q| p.0.partial_cmp(&q.0).unwrap());
+    let n = a.len();
+    let mut origin = 0.0_f64;
+    let mut found = false;
+    for i in 0..n {
+        let end_i = a[i].0 + a[i].1;
+        let next_start = if i + 1 < n { a[i + 1].0 } else { a[0].0 + tau };
+        if next_start - end_i > eps {
+            origin = (end_i + (next_start - end_i) * 0.5).rem_euclid(tau);
+            found = true;
+            break;
+        }
+    }
+    if !found { return (Vec::new(), true); }   // no gap anywhere ⇒ full curve
+    let mut rel: Vec<(f64, f64)> = a.iter()
+        .map(|&(s, l)| ((s - origin).rem_euclid(tau), l)).collect();
+    rel.sort_by(|p, q| p.0.partial_cmp(&q.0).unwrap());
+    let mut merged: Vec<(f64, f64)> = Vec::new();
+    for (s, l) in rel {
+        if let Some(last) = merged.last_mut() {
+            let last_end = last.0 + last.1;
+            if s <= last_end + eps {
+                last.1 = (last_end.max(s + l)) - last.0;
+                continue;
+            }
+        }
+        merged.push((s, l));
+    }
+    let abs: Vec<(f64, f64)> = merged.into_iter()
+        .map(|(rs, l)| ((origin + rs).rem_euclid(tau), l)).collect();
+    (abs, false)
+}
+
 /// Find all roots of a 2π-periodic function `f` in `[0, 2π)` via Newton
 /// iteration from `n_seeds` equally-spaced starting points. Returns roots
 /// deduplicated within `1e-4` of each other (handles wrap-around at TAU).
