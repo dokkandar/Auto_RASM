@@ -56,6 +56,18 @@ pub fn scaled_tol(magnitude: f64) -> f64 {
     1e-6 * magnitude.max(1.0)
 }
 
+/// Dimensionless sine tolerance for parallel / collinear tests. Two directions
+/// are parallel (three points collinear) when
+/// `|sinθ| = |cross| / (|a|·|b|)` falls below this — compared as
+/// `cross.abs() <= PARALLEL_SIN_EPS * |a| * |b|`, a RELATIVE test with NO absolute
+/// floor. It is scale-free for both tiny and huge operands.
+///
+/// ⚠️ Do NOT use `scaled_tol` here: its `.max(1.0)` floor makes the threshold
+/// absolute (`1e-6`) for sub-unit length products, which wrongly declares SHORT
+/// segments / SMALL triangles at clean angles "degenerate" (B16 FIX 4 regression,
+/// mentor-corrected). `1e-9` matches the historical absolute `EPS` at unit scale.
+pub const PARALLEL_SIN_EPS: f64 = 1e-9;
+
 /// Wrap angle to [0, 2π). Snaps results within ~1e-12 of 2π back to 0
 /// — without this, an angle of `-1e-17` (a typical rounding wobble) wraps
 /// to TAU and then displays as 360°, which is mathematically the same as 0°

@@ -165,11 +165,12 @@ pub fn intersect_line_line(a: Line, b: Line) -> Vec<Vec2> {
     let d1 = a.b - a.a;
     let d2 = b.b - b.a;
     let denom = d1.cross(d2);
-    // G8: denom = |d1|·|d2|·sinθ scales with the operands' lengths, so a fixed
-    // EPS declares two LONG lines meeting at a shallow angle "parallel" and their
-    // intersection silently vanishes. Scale the threshold by the length product
-    // (scaled_tol convention) → the test is effectively on sinθ, scale-free.
-    if denom.abs() <= scaled_tol(d1.len() * d2.len()) {
+    // G8: denom = |d1|·|d2|·sinθ scales with the operands' lengths. A RELATIVE
+    // threshold tests |sinθ| directly — scale-free for both tiny and huge lines.
+    // (Bare `PARALLEL_SIN_EPS·len·len`, NOT `scaled_tol`: the latter's .max(1.0)
+    // floor makes it absolute for sub-unit products and wrongly calls short
+    // segments parallel — B16 FIX 4 regression, mentor-corrected.)
+    if denom.abs() <= PARALLEL_SIN_EPS * d1.len() * d2.len() {
         return vec![];                        // parallel or collinear
     }
     let diff = b.a - a.a;
@@ -697,25 +698,35 @@ mod tests {
 
     // ---- FIX 4a (G8): line∩line parallel test is relative -------------------
 
-    // NOTE: FIX 4a raises the parallel test from an absolute EPS to a
-    // length-scaled threshold (denom = |d1||d2|sinθ). It is a correct-direction
-    // robustness change matching B15's convention, but I could NOT construct a
-    // representable input where the OLD absolute test produces an observably wrong
-    // result: near-parallel long lines either keep a large denom (a real angle) or
-    // are rejected by the t/s∈[0,1] range check, and exactly-parallel axis-aligned
-    // inputs give denom == 0 under both. These are therefore REGRESSION guards
-    // (normal behaviour preserved), not fails-before discriminators. Flagged for
-    // the mentor — see the report.
+    // ---- FIX 4a (G8): RELATIVE parallel test (mentor-corrected) --------------
+    // denom = |d1|·|d2|·sinθ. The test is on |sinθ| = |denom|/(|d1||d2|), scale-
+    // free. The pre-B15 absolute EPS wrongly calls SHORT crossing segments
+    // parallel; the bdd2319 `scaled_tol` form did too (its .max(1.0) floor).
 
     #[test]
-    fn line_line_normal_intersection_at_large_coordinates() {
-        // A genuine crossing at 1e7 must still be found (unchanged behaviour).
-        let big = 1.0e7;
-        let a = Line { a: Vec2::new(big - 1000.0, big), b: Vec2::new(big + 1000.0, big) };
-        let b = Line { a: Vec2::new(big, big - 1000.0), b: Vec2::new(big, big + 1000.0) };
+    fn line_line_short_perpendicular_segments_intersect() {
+        // REAL G8: two perpendicular segments, L=1e-5, crossing at the origin.
+        // denom = 4e-10. Original EPS (1e-9) AND bdd2319 scaled_tol (floored 1e-6)
+        // both call this parallel → empty. The relative 1e-9·|d1||d2| = 4e-19
+        // threshold finds the intersection. (Fails-before vs BOTH.)
+        let l = 1.0e-5;
+        let a = Line { a: Vec2::new(-l, 0.0), b: Vec2::new(l, 0.0) };
+        let b = Line { a: Vec2::new(0.0, -l), b: Vec2::new(0.0, l) };
         let pts = intersect_line_line(a, b);
-        assert_eq!(pts.len(), 1, "crossing lines at 1e7 must intersect");
-        assert!((pts[0] - Vec2::new(big, big)).len() < 1e-3, "wrong point {:?}", pts[0]);
+        assert_eq!(pts.len(), 1, "short ⟂ segments must intersect, got {}", pts.len());
+        assert!(pts[0].len() < 1e-9, "intersection should be ~origin, got {:?}", pts[0]);
+    }
+
+    #[test]
+    fn line_line_perpendicular_pins_the_bdd2319_regression() {
+        // REGRESSION GUARD: L=1e-4 perpendicular, denom = 4e-8. The ORIGINAL EPS
+        // handled this (4e-8 > 1e-9), but bdd2319's floored scaled_tol (1e-6)
+        // called it parallel → empty. Pins that specific regression.
+        let l = 1.0e-4;
+        let a = Line { a: Vec2::new(-l, 0.0), b: Vec2::new(l, 0.0) };
+        let b = Line { a: Vec2::new(0.0, -l), b: Vec2::new(0.0, l) };
+        assert_eq!(intersect_line_line(a, b).len(), 1,
+            "L=1e-4 ⟂ segments must intersect (bdd2319 regression)");
     }
 
     #[test]

@@ -45,13 +45,18 @@
   one-ULP-away near-miss (`ratio = 1−1e-15`, `f(lo)≈1e-15`) that would otherwise
   land θ≈1e-7.
 - **FIX 4 (G8 — relative parallel/collinear).** `intersect_line_line`
-  (`denom = |d1||d2|sinθ`) and `arc_three_points` (`d ≈ 2·area`, length²) now gate
-  on `scaled_tol(len·len)` instead of absolute EPS — a genuinely
-  degenerate input at large NON-axis-aligned coordinates carries rounding noise
-  `~coord²·ε` that EXCEEDS EPS, so the old test MISSED the degeneracy (line_line
-  divided by a noise denom; arc_three_points built a bogus finite circle through
-  three collinear points). `d` itself is unchanged in arc_three_points (still the
-  circumcenter denominator) — only the threshold scales.
+  (`denom = |d1||d2|sinθ`) and `arc_three_points` (`d ≈ 2·area`, length²) gate the
+  parallel/collinear test on a RELATIVE threshold — the raw absolute EPS MISSED
+  degeneracies at large non-axis-aligned coords (noise `~coord²·ε` exceeds EPS),
+  and it FALSELY flagged short segments / small triangles at clean angles.
+  **CORRECTION (mentor ruling, 2026-07-17):** the first cut used
+  `scaled_tol(len·len)`, but `scaled_tol`'s `.max(1.0)` floor makes the threshold
+  ABSOLUTE (`1e-6`) for sub-unit length products — a *regression* that called
+  short segments / small triangles degenerate. Now a bare relative
+  `PARALLEL_SIN_EPS · |a| · |b|` (new `math.rs` const, `1e-9` — a dimensionless
+  sine tolerance, no floor), which tests `|sinθ|` directly and is scale-free for
+  tiny AND huge operands. `d` in `arc_three_points` is unchanged (still the
+  circumcenter denominator) — only the threshold changed.
 - **FIX 5 (G9 — `Ellipse::nearest_param`).** The foot-of-perpendicular `f` has up
   to 4 stationary points; single-seed Newton could return a LOCAL nearest (a trim
   then cuts at the wrong place, silently). Now seeds 4 candidates a quarter-turn
@@ -63,11 +68,13 @@
 - **Tests + fails-before discipline.** Every fix has a test at large scale that
   FAILS with the fix reverted (verified by reverting each core and re-running):
   FIX1 `per/tan_..._on_large_ellipse_at_scale` (a=1e6 @ 1e10 → fixed-1e-6 returns
-  empty); FIX3 straight-line + near-miss → None not 1e10 arc; FIX4b collinear @
-  1e12 non-symmetric line → None not bogus arc; FIX5 wrong-local-root → global
-  foot. FIX2 dedup tests exercise the new param directly (`dedup_tol_controls_
-  root_merging`, `many_seeds_dedup_to_the_distinct_roots`). Suite: **216 kernel /
-  workspace all green, debug + `--release`.**
+  empty); FIX3 straight-line + near-miss → None not 1e10 arc; FIX5 wrong-local-root
+  → global foot. FIX2 dedup tests exercise the new param directly. **FIX4
+  (corrected)** has tests against BOTH revert targets, verified: short ⟂ segments
+  L=1e-5 intersect (fails vs original EPS AND vs bdd2319 scaled_tol); L=1e-4 ⟂ +
+  small right-angle legs 1e-4 build/intersect (fail specifically vs bdd2319 —
+  pin the `.max(1.0)` regression); collinear spanning ~1e12 → None (fails vs the
+  original EPS). Suite: **217 kernel / workspace all green, debug + `--release`.**
 - **⚠️ THREE HONEST FINDINGS FOR THE MENTOR** (see report):
   1. **FIX 1 only binds for LARGE ellipses.** Measured: for a small ellipse the
      Newton residual stays < 1e-6 at ANY coordinate scale (up to 1e14), so
@@ -78,14 +85,14 @@
   2. **`char = a.max(dist)` vs `a` alone never differed observably** in any tested
      config — it's theoretically-motivated belt-and-braces, kept but not
      demonstrably necessary.
-  3. **FIX 4a (`intersect_line_line`) has NO fails-before test.** I could not
-     construct a representable input where the old absolute test is observably
-     wrong: near-parallel long lines keep a large denom (real angle) or are
-     rejected by the t/s∈[0,1] range check; exactly-parallel axis-aligned inputs
-     give denom==0 under both. Kept as a correct-direction robustness change with
-     regression guards only. **Also flags a possible behaviour change:** the new
-     threshold treats sub-µrad crossings (θ<1e-6) as parallel, which the old code
-     would still "intersect" at a far point — needs a ruling.
+  3. **[RESOLVED by the mentor's FIX 4 correction.]** The original "no
+     fails-before test for FIX 4a" was a *symptom* of the `scaled_tol` mis-choice:
+     with the bare `PARALLEL_SIN_EPS` form the discriminator is trivial — SHORT
+     perpendicular segments (L=1e-5) that the old EPS calls parallel now
+     intersect. Clean fails-before tests exist for both sites and BOTH revert
+     targets (see below). The earlier "sub-µrad crossing" worry is moot: the
+     relative form only calls truly-parallel (`|sinθ| < 1e-9`) inputs parallel, so
+     a genuine crossing at any representable angle is kept.
 - **Scope fence honoured:** G6 (concentric arc-join, B16b), B20, and all
   `cad_app`/`cad_io` left untouched.
 - **Status:** implemented, local, committed — **not pushed**. Owner verified the

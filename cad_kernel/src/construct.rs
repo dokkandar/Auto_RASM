@@ -11,7 +11,7 @@
 // degenerate (collinear / chord longer than 2·radius / chord longer than arc length).
 
 use crate::geom::{Arc, Ellipse, Line};
-use crate::math::{norm_angle, scaled_tol, Vec2, EPS};
+use crate::math::{norm_angle, PARALLEL_SIN_EPS, Vec2, EPS};
 use std::f64::consts::{PI, TAU};
 
 // ---- Wall: two parallel lines from a centerline + thickness -----------------
@@ -86,15 +86,15 @@ pub fn arc_three_points(p1: Vec2, p2: Vec2, p3: Vec2) -> Option<Arc> {
     let d = 2.0 * (p1.x * (p2.y - p3.y)
                  + p2.x * (p3.y - p1.y)
                  + p3.x * (p1.y - p2.y));
-    // G8: `d` scales with length² (it's ~area), so a fixed EPS declares three
-    // well-separated but only slightly-non-collinear points "collinear" at large
-    // coordinates → the arc silently fails to construct. Scale the collinearity
-    // threshold by the edge-length product (scaled_tol convention) so the test is
-    // effectively on sin(angle), not absolute area. `d` itself is UNCHANGED — it
-    // is reused as the circumcenter denominator below, where its magnitude matters.
+    // G8: `d` ≈ 2·area = |e1|·|e2|·sin(angle)·2. A RELATIVE collinearity test on
+    // sin(angle) — `PARALLEL_SIN_EPS · |e1| · |e2|` — is scale-free for tiny and
+    // huge triangles alike. (Bare, NOT `scaled_tol`: its .max(1.0) floor makes the
+    // threshold absolute for sub-unit edge products and wrongly calls SMALL
+    // triangles collinear — B16 FIX 4 regression, mentor-corrected.) `d` itself is
+    // UNCHANGED — it stays the circumcenter denominator below.
     let e1 = p2 - p1;
     let e2 = p3 - p1;
-    if d.abs() <= scaled_tol(e1.len() * e2.len()) { return None; }
+    if d.abs() <= PARALLEL_SIN_EPS * e1.len() * e2.len() { return None; }
 
     let p1_sq = p1.x * p1.x + p1.y * p1.y;
     let p2_sq = p2.x * p2.x + p2.y * p2.y;
@@ -446,37 +446,38 @@ mod tests {
     // ---- FIX 4b (G8): arc_three_points relative collinearity ----------------
 
     #[test]
-    fn arc_three_points_collinear_at_scale_is_none_not_bogus_arc() {
-        // THE discriminator. Three points EXACTLY collinear by construction
-        // (p1 + k·dir on a NON-symmetric slope) at 1e12 coords. `d` (≈ 2·area)
-        // should be 0 but rounding leaves |d| ≈ 0.25 — far above the fixed EPS
-        // (1e-9), so pre-fix the points looked non-collinear and built a bogus
-        // finite "circle" through a straight line. The edge-length-scaled
-        // threshold (≈ 7 here) recognises the degeneracy → None. (Fails-before
-        // verified: restoring `d.abs() < EPS` returns Some here.)
-        // A symmetric (y = x) line is NOT a valid test — there `d` cancels to
-        // EXACTLY 0 and even the pre-fix code returns None (vacuous).
-        let base = 1.0e12;
-        let (dx, dy) = (1.0, 0.7237);
-        let p1 = Vec2::new(base + 0.3, base + 0.7);
-        let p2 = Vec2::new(p1.x + 1234.5 * dx, p1.y + 1234.5 * dy);
-        let p3 = Vec2::new(p1.x + 3701.9 * dx, p1.y + 3701.9 * dy);
-        assert!(arc_three_points(p1, p2, p3).is_none(),
-            "collinear points at 1e12 must be None, not a bogus arc");
+    fn arc_three_points_small_right_angle_builds_not_none() {
+        // REGRESSION GUARD (mentor): a genuine right angle with LEGS 1e-4. d = 2e-8.
+        // bdd2319's floored scaled_tol (1e-6) called this collinear → None; the
+        // relative 1e-9·|e1||e2| = 1e-17 threshold builds the arc. (Fails-before
+        // specifically vs bdd2319.)
+        let l = 1.0e-4;
+        let p1 = Vec2::new(0.0, 0.0);
+        let p2 = Vec2::new(l, 0.0);
+        let p3 = Vec2::new(0.0, l);
+        let arc = arc_three_points(p1, p2, p3)
+            .expect("a small right-angle triple must build an arc, not None");
+        // Right angle → hypotenuse is the diameter; centre at the midpoint of p2p3.
+        let mid = (p2 + p3) * 0.5;
+        assert!((arc.center - mid).len() < 1e-9, "circumcentre off: {:?}", arc.center);
     }
 
     #[test]
-    fn arc_three_points_genuine_arc_still_builds_at_scale() {
-        // Regression guard: a clearly-non-collinear triple at large coordinates
-        // (a real ~3e-3 rad bend) must STILL build — the raised threshold must not
-        // over-reject genuine arcs.
-        let p1 = Vec2::new(1.0e7, 1.0e7);
-        let p2 = Vec2::new(1.0e7 + 1000.0, 1.0e7 + 30.0);   // 30 units off → real arc
-        let p3 = Vec2::new(1.0e7 + 2000.0, 1.0e7);
-        let arc = arc_three_points(p1, p2, p3)
-            .expect("a genuine arc at 1e7 must still build");
-        let r1 = (arc.center - p1).len();
-        let r3 = (arc.center - p3).len();
-        assert!((r1 - r3).abs() < 1e-3, "circumcenter not equidistant: {r1} {r3}");
+    fn arc_three_points_collinear_at_scale_is_none_not_bogus_arc() {
+        // Collinear points SPANNING large coordinates (small base + large
+        // asymmetric multiples of an irrational dir). |d| ≈ 6.7e7 — far above the
+        // absolute EPS (1e-9), so the PRE-B15 code built a bogus finite "circle"
+        // through a straight line. The relative threshold (≈ 6e14 here, from the
+        // ~1e12 edge lengths) recognises collinearity → None. (Fails-before vs the
+        // original `d.abs() < EPS`.) Points must SPAN the scale — three CLOSE
+        // points at a far base are genuinely non-collinear once rounded, and
+        // correctly build an arc, so they are not a valid collinearity test.
+        let (bx, by) = (1.3e6, -4.1e6);
+        let (dx, dy) = (1.0, 0.31731);
+        let p1 = Vec2::new(bx, by);
+        let p2 = Vec2::new(bx + 4.83e11 * dx, by + 4.83e11 * dy);
+        let p3 = Vec2::new(bx + 1.17e12 * dx, by + 1.17e12 * dy);
+        assert!(arc_three_points(p1, p2, p3).is_none(),
+            "collinear points spanning 1e12 must be None, not a bogus arc");
     }
 }
