@@ -37,6 +37,19 @@ pub struct UniformGrid {
 }
 
 impl UniformGrid {
+    /// World-space extent this grid covers: `(min, max)`. The grid is built to
+    /// the data's bounding box, so this is (a slight over-estimate of) the whole
+    /// drawing's bbox — available with NO per-dobject scan. `None` for an empty
+    /// grid. Used for adaptive zoom-to-extents.
+    pub fn world_bounds(&self) -> Option<(Vec2, Vec2)> {
+        if self.cols == 0 || self.rows == 0 { return None; }
+        Some((
+            self.origin,
+            Vec2::new(self.origin.x + self.cols as f64 * self.cell_size,
+                      self.origin.y + self.rows as f64 * self.cell_size),
+        ))
+    }
+
     pub fn empty() -> Self {
         Self {
             cell_size: 1.0,

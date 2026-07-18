@@ -17667,7 +17667,7 @@ impl CadApp {
         let sy = if h > 1e-9 { rect.height() as f64 / h } else { f64::INFINITY };
         let mut s = sx.min(sy);
         if !s.is_finite() { s = self.scale as f64; }   // degenerate (point) bbox
-        self.scale = ((s * frac as f64) as f32).clamp(0.01, 5000.0);
+        self.scale = ((s * frac as f64) as f32).clamp(1e-6, 5000.0);
         self.world_offset = egui::vec2(-center.x as f32, -center.y as f32);
     }
 
@@ -17781,7 +17781,7 @@ impl CadApp {
             return;
         }
         self.view_push_history();
-        self.scale = ((self.scale as f64 * factor) as f32).clamp(0.01, 5000.0);
+        self.scale = ((self.scale as f64 * factor) as f32).clamp(1e-6, 5000.0);
         self.history.push(format!("  ✔ zoom: scale {}×", factor));
     }
 
@@ -17804,10 +17804,10 @@ impl CadApp {
         self.view_push_history();
         self.world_offset = egui::vec2(-c.x as f32, -c.y as f32);
         if let Some(f) = factor.filter(|f| *f > 1e-9) {
-            self.scale = ((self.scale as f64 * f) as f32).clamp(0.01, 5000.0);
+            self.scale = ((self.scale as f64 * f) as f32).clamp(1e-6, 5000.0);
         } else if let Some(h) = height.filter(|h| *h > 1e-9) {
             let rect = self.view_rect_or();
-            self.scale = ((rect.height() as f64 / h) as f32).clamp(0.01, 5000.0);
+            self.scale = ((rect.height() as f64 / h) as f32).clamp(1e-6, 5000.0);
         }
         self.history.push(format!("  ✔ zoom: center ({:.3},{:.3})", c.x, c.y));
     }
@@ -20272,6 +20272,26 @@ impl CadApp {
 
     /// Rebuild the spatial index if it's missing or stale. Returns the build
     /// duration in milliseconds.
+    /// Adaptive minimum scale for interactive zoom-OUT. Lets the wheel keep
+    /// zooming out until the WHOLE drawing bbox fits the viewport (with a ~10%
+    /// border), then stop — instead of the fixed 0.01 floor that pinned zoom-out
+    /// on a large drawing while most of it was still off-screen (recorded as
+    /// `🔎 ZOOM wheel — 0.0100→0.0100 (+0.0%)`). It takes whichever floor is LOWER
+    /// (further out), so small drawings keep the old 0.01 and can still zoom out
+    /// into empty space — only large drawings gain the extra range down to fit.
+    /// Reads the grid's cached world bounds — NO per-dobject scan.
+    fn interactive_min_scale(&self, rect: egui::Rect) -> f32 {
+        let fit = self.index.as_ref()
+            .and_then(|g| g.world_bounds())
+            .map(|(mn, mx)| {
+                let w = (mx.x - mn.x).max(1e-9);
+                let h = (mx.y - mn.y).max(1e-9);
+                ((rect.width() as f64 / w).min(rect.height() as f64 / h) * 0.9) as f32
+            })
+            .unwrap_or(0.01);
+        fit.min(0.01).max(1e-6)
+    }
+
     fn ensure_index(&mut self) -> f64 {
         if !self.index_dirty && self.index.is_some() {
             return 0.0;
@@ -29360,7 +29380,8 @@ impl eframe::App for CadApp {
                     let scale_before = self.scale;
                     let before = self.s2w(cursor, rect);
                     let factor = (scroll * 0.0015).exp();
-                    self.scale = (self.scale * factor).clamp(0.01, 5000.0);
+                    let min_s = self.interactive_min_scale(rect);   // adaptive: fit-to-drawing
+                    self.scale = (self.scale * factor).clamp(min_s, 5000.0);
                     let after = self.s2w(cursor, rect);
                     let dx = (after.x - before.x) as f32;
                     let dy = (after.y - before.y) as f32;
@@ -29387,7 +29408,8 @@ impl eframe::App for CadApp {
                 let dy = resp.drag_delta().y;
                 if dy.abs() > 0.0 {
                     let factor = (-dy as f64 * 0.005).exp();
-                    self.scale = ((self.scale as f64 * factor) as f32).clamp(0.01, 5000.0);
+                    let min_s = self.interactive_min_scale(rect);   // adaptive: fit-to-drawing
+                    self.scale = ((self.scale as f64 * factor) as f32).clamp(min_s, 5000.0);
                 }
             }
 
