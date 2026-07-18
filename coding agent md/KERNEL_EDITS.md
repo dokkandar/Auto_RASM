@@ -88,9 +88,12 @@
      would still "intersect" at a far point — needs a ruling.
 - **Scope fence honoured:** G6 (concentric arc-join, B16b), B20, and all
   `cad_app`/`cad_io` left untouched.
-- **Status:** implemented, local, committed — **not pushed**. Owner runtime verify
-  pending (PER/TAN snaps land at normal scale; large-coordinate ellipse snap now
-  works; trim against an ellipse cuts at the picked point).
+- **Status:** implemented, local, committed — **not pushed**. Owner verified the
+  REGRESSION path (2026-07-17): PER/TAN snap on a normal ellipse lands correctly,
+  and trim/extend against an ellipse cuts at the picked point — i.e. the everyday
+  case (the real risk, since FIX 1/FIX 5 touch it) is undisturbed. Still
+  unverified by owner (optional, hard to trigger): large-coordinate / large-ellipse
+  snap where the fix actually changes behaviour. FIX 4a ruling still pending.
 
 ---
 
