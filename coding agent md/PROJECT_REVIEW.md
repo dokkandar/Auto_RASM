@@ -1,5 +1,37 @@
 # PROJECT REVIEW — RUST-AutoRASM (for an incoming AI agent)
 
+> **2026-07-20 (b) — SELECTION METHODS (Fence/Window/Cross) + SELECT UX PUSHED
+> to origin.** Commit `a6ef090` on `windows-ui-session-2026-06-20`; `--release`
+> 0 errors. KERNEL_EDITS `#051`. Builds on the same day's `#047`–`#050` (below).
+> - **Three selection methods, live for EVERY command that opens a select step**
+>   (`select` + copy/move/rotate/scale/mirror/stretch/align/erase/…), as clickable
+>   pill chips: **Window** (only dobjects fully inside the box), **Cross(sing)**
+>   (anything the box touches), **Fence** (anything a 2-point line crosses).
+>   Window/Cross already existed as typed commands (`armed_window_inside` forces
+>   the mode); Fence is new — `Command::SelectFence`, token `fence` **only** (no
+>   `f` alias: `f` = Fillet; chips send the full word and are gated to a live
+>   session, so no collision). Fence test: kernel `intersect()` for stroked geoms
+>   (line/arc/circle/ellipse/ellipsearc/polyline), `seg_crosses_bbox` on the
+>   resolved bbox for point/text/dim/spline/hatch/block/wall; spatial-index cull;
+>   two clicks **or** one drag; amber dashed rubber-band preview. Pill row is now
+>   `[ Window / Cross / Fence / All / Before / None / Remove / AddMode ]`.
+> - **Select step shows IN the pill** (`select_method_step`): the armed method's
+>   live step (`window/crossing: click FIRST|OPPOSITE corner`, `fence: click
+>   FIRST|SECOND point`) replaces the generic "select dobjects" — was only in the
+>   history above. **Enter-repeat fixed**: the nine select sub-commands no longer
+>   overwrite `last_command`, so idle Enter repeats the REAL command (e.g. move),
+>   not the last method chip. Supersede exemption (#049) extended to
+>   Window/Cross/Fence/Last so a chip mid-select doesn't cancel the op.
+> - **Prompt de-clutter**: dropped "Enter to continue" / "[Esc=cancel]" from the
+>   select-step prompts of copy/move/rotate/scale/mirror/stretch/align.
+> - **Selection highlight redesigned** (render, CPU path): a selected dobject now
+>   renders as a **pulsing grey** copy of its own shape — the old white dashed
+>   overlay is gone (owner: hard to read). Blink kept but slowed **1.4 → 0.5 Hz**
+>   at **~30 fps** (`request_repaint_after` 80→33 ms) for a smooth breath. The
+>   fillet/chamfer/offset first-pick markers keep the dashed cue. **GPU-mode
+>   selection is still solid amber** — the B25 instance cache can't blink without
+>   rebuilding every frame (that's the round-2 "selection overlay" item).
+>
 > **2026-07-20 — P-TEST PERF ROUND-1 + COMMAND-LINE SELECT SUB-COMMANDS PUSHED
 > to origin.** Pushed `3fd1917..e307bd4` on `windows-ui-session-2026-06-20`
 > (HSI-Lighting/RUST-AutoRASM); `--release` 0 errors. KERNEL_EDITS `#047`–`#050`.
