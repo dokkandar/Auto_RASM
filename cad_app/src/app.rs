@@ -5906,23 +5906,20 @@ impl CadApp {
                 self.trim_dbg_session_start("TRIM");
                 self.trim_state = TrimState::SelectingCutters;
                 self.begin_selection(SelectMode::ForCuttingEdges);
-                self.set_prompt(
-                    "trim: pick CUTTING edges (Enter = all)  [w/c/a/b/l/n  Esc=cancel]");
+                self.set_prompt(self.select_prompt(SelectMode::ForCuttingEdges, ""));
             }
             Ok(Command::Extend) => {
                 self.pre_op_selection = std::mem::take(&mut self.selection);
                 self.trim_dbg_session_start("EXTEND");
                 self.extend_state = ExtendState::SelectingBoundaries;
                 self.begin_selection(SelectMode::ForBoundaryEdges);
-                self.set_prompt(
-                    "extend: pick BOUNDARY edges (Enter = all)  [w/c/a/b/l/n  Esc=cancel]");
+                self.set_prompt(self.select_prompt(SelectMode::ForBoundaryEdges, ""));
             }
             Ok(Command::Move) => {
                 if self.selection.is_empty() {
                     self.begin_selection(SelectMode::ForSelect);
                     self.queued_op = QueuedOp::Move;
-                    self.set_prompt(
-                        "move: select dobjects, Enter to continue  [Esc=cancel]");
+                    self.set_prompt(self.select_prompt(SelectMode::ForSelect, "Enter to continue"));
                 } else {
                     self.move_state = MoveState::WaitingForBase;
                     self.set_prompt(format!(
@@ -6072,6 +6069,27 @@ impl CadApp {
 
     // ---- selection helpers (list / select commands) -------------------
 
+    /// Canonical command-line prompt for a selection session. The bracket list
+    /// is the ONLY place selection sub-command keywords are spelled for the pill
+    /// — every keyword MUST be a token `run_command` accepts, because clicking a
+    /// chip injects the lowercased label verbatim (see `render_prompt_inline`,
+    /// which splits `[...]` on `/` and lowercases the clicked chip). Long-form
+    /// chips read as words; the short typed aliases (w/c/a/b/l/n) still work.
+    fn select_prompt(&self, mode: SelectMode, tail: &str) -> String {
+        const OPTS: &str = "[ All / Before / None / Remove / AddMode ]";
+        let lead = match mode {
+            SelectMode::ForSelect | SelectMode::ForList => "select: pick dobjects",
+            SelectMode::ForCuttingEdges  => "trim: pick CUTTING edges (Enter = all)",
+            SelectMode::ForBoundaryEdges => "extend: pick BOUNDARY edges (Enter = all)",
+            SelectMode::Off => return String::new(),
+        };
+        if tail.is_empty() {
+            format!("{}  {}   Enter=done  Esc=cancel", lead, OPTS)
+        } else {
+            format!("{}  {}   {}  Esc=cancel", lead, OPTS, tail)
+        }
+    }
+
     fn begin_selection(&mut self, mode: SelectMode) {
         // A fresh selection session — abandon any in-progress draw / pick /
         // move. The session starts empty; the user can grow it with clicks,
@@ -6084,6 +6102,9 @@ impl CadApp {
         self.pending.clear();
         self.picking_source = false;
         self.move_state   = MoveState::Off;
+        // Surface the selection sub-command choices in the pill (single source
+        // of truth). Callers needing a verb tail re-set it right after.
+        self.set_prompt(self.select_prompt(mode, ""));
     }
 
     fn cancel_selection(&mut self) {

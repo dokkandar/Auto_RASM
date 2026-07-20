@@ -14,6 +14,34 @@
 
 ---
 
+## Entry 048 — surface SELECT sub-command choices as clickable pill chips
+
+- **Date:** 2026-07-20. **Area:** `cad_app/src/app.rs` — command-bar prompt
+  wiring for selection sessions. **No kernel, no selection-logic change** (per
+  `WP_SELECT_PROMPT_CHOICES_PROMPT.md`). Regression: a previously-working pill
+  choice list had disappeared.
+- **The bug.** The pill (`render_prompt_inline`) renders clickable chips ONLY
+  from `self.current_prompt`'s `[...]`. `Command::Select`/`Command::List` called
+  `begin_selection` + `history.push` but **never `set_prompt`**, so their
+  sub-command choices (all/before/none/remove/addmode) never reached the pill.
+  MOVE set only `[Esc=cancel]`; TRIM/EXTEND advertised cryptic short keys
+  `[w/c/a/b/l/n]`.
+- **The fix.** Added ONE canonical builder `select_prompt(mode, tail)` →
+  `"… [ All / Before / None / Remove / AddMode ]  …Esc=cancel"`. `begin_selection`
+  now sets it as the default (covers Select/List/Copy/Rotate/Scale/Mirror/Erase/
+  Align/Join — all route through `begin_selection`). TRIM/EXTEND/MOVE re-set it
+  with their mode (+ MOVE's "Enter to continue" tail). Verified the click
+  contract: `render_prompt_inline` splits `[...]` on `/` and **lowercases** the
+  clicked chip (app.rs:25174), and all five words are real parser tokens
+  (`all/before/none/remove/addmode` → `SelectAll/Previous/None/RemoveMode/AddMode`,
+  cad_kernel `parser.rs:345-349`) — so every chip round-trips. Short typed
+  aliases (w/c/a/b/l/n) untouched. History intro lines left as-is (harmless).
+- **Verify:** by eye in the app — `select`/`move`/`trim`/`extend` pills show the
+  bracket chips; clicking each behaves as typing the word; no "unknown command".
+  Local commit only; owner runtime-verifies. **Not pushed.**
+
+---
+
 ## Entry 047 — `add_window_selection` dedup: O(N²) `Vec::contains` → O(1) `HashSet`
 
 - **Date:** 2026-07-20. **Area:** `cad_app/src/app.rs` — `add_window_selection`
