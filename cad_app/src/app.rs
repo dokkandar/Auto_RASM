@@ -3706,6 +3706,15 @@ impl CadApp {
         // this clears its basket + queued op. The early return above means a
         // bare pickfirst selection (no session) never gets here.
         if self.select_mode != SelectMode::Off { self.cancel_selection(); }
+
+        // The superseded command may still OWN the command-line prompt (e.g.
+        // `stretch` set "stretch: crossing window …"). If the new command uses
+        // `history.push` instead of `set_prompt` (Copy/Mirror did), the stale
+        // text kept painting the OLD command's name in the pill. We're past the
+        // active-guard, so a genuinely running command is being abandoned —
+        // clear its prompt; the new command re-sets its own right after. Safe:
+        // reached only when something WAS active (idle early-returns above).
+        self.clear_prompt();
     }
 
     /// Timing wrapper — measures how long a command takes to EXECUTE and stamps
@@ -5455,8 +5464,10 @@ impl CadApp {
                 if self.selection.is_empty() {
                     self.begin_selection(SelectMode::ForSelect);
                     self.queued_op = QueuedOp::Copy;
-                    self.history.push(
-                        "  copy — Select dobjects to copy, Enter to continue (Esc cancels)".into());
+                    // set_prompt (not history.push) so the pill reads COPY and
+                    // gets the select sub-command row — matches Move/Rotate/Scale.
+                    self.set_prompt(
+                        "copy: select dobjects, Enter to continue  [Esc=cancel]");
                 } else {
                     self.copy_state = CopyState::WaitingForBase;
                     self.history.push(format!(
@@ -5496,8 +5507,10 @@ impl CadApp {
                 if self.selection.is_empty() {
                     self.begin_selection(SelectMode::ForSelect);
                     self.queued_op = QueuedOp::Mirror;
-                    self.history.push(
-                        "  mirror — Select dobjects, Enter to continue (Esc cancels)".into());
+                    // set_prompt (not history.push) so the pill reads MIRROR and
+                    // gets the select sub-command row — matches Move/Rotate/Scale.
+                    self.set_prompt(
+                        "mirror: select dobjects, Enter to continue  [Esc=cancel]");
                 } else {
                     self.mirror_state = MirrorState::WaitingForA;
                     self.history.push(format!(
@@ -12776,7 +12789,13 @@ impl CadApp {
     /// lives in `execute` (`command_method`), not here.
     fn dispatch_base(&mut self, cmd: &str) {
         match cmd {
-            "pointer" => { self.tool = Tool::None; }   // selection mode
+            // The Select/pointer glyph starts a real SELECT session (not just
+            // tool=None idle), so it reflects in the command bar with the
+            // sub-command row [ All / Before / None / Remove / AddMode ] — same
+            // as typing `select`. supersede in `execute` already dropped any
+            // draw tool before we get here. The finalised basket persists as a
+            // pickfirst selection for the next command.
+            "pointer" => self.run_command("select"),
             "array"   => self.array_open = true,
             other     => self.run_command(other),
         }

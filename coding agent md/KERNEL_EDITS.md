@@ -14,6 +14,48 @@
 
 ---
 
+## Entry 050 — stale command pill on supersede + Select/pointer glyph reflects in command bar
+
+- **Date:** 2026-07-20. **Area:** `cad_app/src/app.rs` — `supersede_active_command`
+  (prompt ownership), `Command::Copy`/`Command::Mirror` handlers, and
+  `dispatch_base` (the `pointer` rail glyph). Owner-reported, from a live dump.
+- **Bug 1 (stale pill).** Run `stretch` (sets `current_prompt = "stretch:
+  crossing window …"`), then start `mirror` from a glyph. Mirror ran correctly
+  (`queued_op Stretch → Mirror`), **but the pill kept showing STRETCH**.
+  - **Root cause.** `supersede_active_command` reset every command-mode field
+    but **never cleared `current_prompt`**. Copy/Mirror announced their select
+    step with `history.push` (not `set_prompt`), so nothing overwrote the old
+    prompt — the pill derives its chip NAME from the prompt's leading token, so
+    it kept painting the superseded command.
+  - **Fix.** (a) `supersede_active_command` now calls `self.clear_prompt()` at
+    the end — reached only **past** the `if !active { return; }` guard, i.e.
+    only when a genuinely running command is being abandoned (idle/bare
+    pickfirst early-returns and is untouched). (b) Copy and Mirror now use
+    `set_prompt("copy|mirror: select dobjects, Enter to continue [Esc=cancel]")`
+    instead of `history.push`, matching Move/Rotate/Scale — so the pill reads
+    COPY/MIRROR and carries the #049 select sub-command row.
+- **Bug 2 (Select/pointer glyph invisible).** The rail's Select glyph (label
+  "Select", action key `pointer`) ran `dispatch_base("pointer")` → `self.tool =
+  Tool::None` — plain idle. It began **no** select session, so it showed
+  nothing in the command bar and offered no sub-command row.
+  - **Fix.** `"pointer" => self.run_command("select")` — starts the same select
+    session as typing `select` (supersede in `execute` already dropped any draw
+    tool first). Now the glyph reflects in the pill with `[ All / Before / None
+    / Remove / AddMode ]`; the finalised basket persists as a pickfirst
+    selection for the next command. Note: like typed `select`, this starts a
+    FRESH basket (`begin_selection` clears `selection`).
+- **Preserved.** Idle Enter-repeat (prompt cleared → not "running" at idle),
+  Shift/Alt click add/remove, and the #049 select-sub-command exemption are all
+  untouched.
+- **Risk:** low. Prompt-clear only fires when superseding an active command;
+  the supersede unit tests (`mod supersede_tests`) assert command-mode fields,
+  not `current_prompt`, and the bare-pickfirst test early-returns before the
+  clear. `cargo build --release` green. Owner to verify: stretch→mirror shows
+  MIRROR; Select glyph shows the choices row; idle Enter still repeats.
+- **Status:** implemented, local — awaiting owner in-app verification. Not pushed.
+
+---
+
 ## Entry 049 — SELECT sub-command choices on the command line (all/before/none/remove/addmode)
 
 - **Date:** 2026-07-20. **Area:** `cad_app/src/app.rs` — pill display
