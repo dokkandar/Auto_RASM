@@ -1,5 +1,34 @@
 # PROJECT REVIEW — RUST-AutoRASM (for an incoming AI agent)
 
+> **2026-07-20 — P-TEST PERF ROUND-1 + COMMAND-LINE SELECT SUB-COMMANDS PUSHED
+> to origin.** Pushed `3fd1917..e307bd4` on `windows-ui-session-2026-06-20`
+> (HSI-Lighting/RUST-AutoRASM); `--release` 0 errors. KERNEL_EDITS `#047`–`#050`.
+> Two clusters:
+> - **Perf round-1 (1.5M dobjects).** New in-app **P-Test** benchmark
+>   (`Tools ▸ Run P-Test`, 6-dobject cell → 500×500 array = 1.5M, GPU, scripted
+>   zoom/extents/move; owner runs it, agent reads `%TEMP%\rust_cad_session.log`).
+>   Findings + fixes: `add_window_selection` was **O(N²)** → HashSet dedup
+>   (465k select **18.6 s → ~72 ms**, #047); **B25 Step-1 GPU instance-buffer
+>   cache** reuses VBOs on static frames (build 98→35 ms, gpu 56→31 ms, extents
+>   **23.6→39.8 fps**); **hover-snap decoupled** from the cache (drawn as
+>   overlay) so mouse-move during a move-preview no longer rebuilds 1.3M
+>   instances. The "2,800 ms/frame" scare was a `DYNAMIC_DRAW` buffer-reuse
+>   STALL, not GPU work (proven with a `gl.finish()` gate). Full record:
+>   `kernel mentor MD/RENDER_PERF_ROUND1_SUMMARY.md`. Next: B25 Step-2 re-anchor
+>   (pan/zoom cache), selection-highlight overlay, LOD.
+> - **Command-line select sub-commands + pill fixes.** Session Recorder now logs
+>   the command-line PROMPT and the command SOURCE (typed vs rail/pill chip)
+>   (#048). Restored the **[ All / Before / None / Remove / AddMode ]** clickable
+>   row during ANY command's *select dobjects* step — for `select` AND
+>   copy/move/rotate/mirror/scale/align/erase — as DISPLAY-ONLY over
+>   `current_prompt`, with a supersede exemption so a sub-command mutates the
+>   live selection instead of cancelling the session (#049). Fixed a **stale
+>   pill** (superseding a command left its prompt painting the old name —
+>   `supersede_active_command` now `clear_prompt()`s; Copy/Mirror use
+>   `set_prompt`) and made the **Select/pointer rail glyph** start a real select
+>   session so it reflects in the command bar (#050). Preserved throughout: idle
+>   Enter = repeat-last-command, Shift-click = add, Alt-click = remove.
+>
 > **2026-07-17 — HATCH PERF + MOVE (B24) PUSHED to origin.** Three commits on
 > `windows-ui-session-2026-06-20`; `cargo test -p cad_app` 70; `--release` 0
 > errors. KERNEL_EDITS `#039`, `#040`.
