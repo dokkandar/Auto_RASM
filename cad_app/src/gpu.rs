@@ -107,6 +107,10 @@ pub struct GpuShapeRenderer {
     /// P0 render profiling — GL-thread upload+draw µs of the last `render()`
     /// call (dominated by the per-frame `buffer_data` uploads that B25 caches).
     pub last_frame_us: u64,
+    /// P0.1 — when true, `render()` calls `gl.finish()` so `last_frame_us`
+    /// includes GPU draw EXECUTION (not just the CPU-side submit). A full
+    /// pipeline stall — enabled ONLY while the P-Test runs.
+    pub profile_finish: bool,
 }
 
 // Safety: see module note — glow handles are integer ids; only *use* happens on
@@ -117,7 +121,7 @@ unsafe impl Sync for GpuShapeRenderer {}
 impl Default for GpuShapeRenderer {
     fn default() -> Self {
         Self { circle: None, arc: None, ellipse: None, line: None, fill: None,
-               quad_vbo: None, init_error: None, last_frame_us: 0 }
+               quad_vbo: None, init_error: None, last_frame_us: 0, profile_finish: false }
     }
 }
 
@@ -574,6 +578,9 @@ impl GpuShapeRenderer {
         Self::draw(gl, &self.ellipse, bytes(ellipses), ellipses.len(), view);
         Self::draw(gl, &self.line,    bytes(lines),    lines.len(),    view);
         unsafe { gl.use_program(None); }
+        // P0.1: with profiling on, block for GPU completion so last_frame_us
+        // captures actual draw EXECUTION, not just the CPU-side submit.
+        if self.profile_finish { unsafe { gl.finish(); } }
         // P0: upload+draw µs (the buffer_data DYNAMIC_DRAW cost B25 targets).
         self.last_frame_us = _p0.elapsed().as_micros() as u64;
     }

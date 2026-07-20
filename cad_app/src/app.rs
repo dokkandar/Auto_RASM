@@ -1569,6 +1569,8 @@ pub struct CadApp {
     frame_gpu_us:    u64,     // GL-thread upload+draw of the last frame (from the renderer)
     p_test_build_us: u64,
     p_test_gpu_us:   u64,
+    p_test_drag_sum:    f32,   // fps while DRAGGING the 465k selection (un-cacheable frames)
+    p_test_drag_frames: u32,
     gpu_dirty:    bool,
     /// Cached per-hatch WORLD-space render geometry, keyed by dobject handle.
     /// Hatch generation (pattern scanline-clip, solid ear-clip) is EXPENSIVE;
@@ -3195,6 +3197,8 @@ impl Default for CadApp {
             frame_gpu_us:    0,
             p_test_build_us: 0,
             p_test_gpu_us:   0,
+            p_test_drag_sum:    0.0,
+            p_test_drag_frames: 0,
             gpu_dirty:    true,
             layer_panel_open:   true,
             layer_rename:       None,
@@ -21516,6 +21520,8 @@ impl CadApp {
         let t = std::time::Instant::now();
         self.set_render_mode(RenderMode::Gpu);        // P-Test runs in GPU
         self.ptest_log("build", "set_render_mode(Gpu)", t.elapsed().as_secs_f64() * 1e3);
+        // P0.1: block on GPU completion so frame_gpu_us includes draw execution.
+        if let Ok(mut r) = self.gpu_renderer.try_lock() { r.profile_finish = true; }
         self.scale = 6.0;                             // start on the origin cell
         self.world_offset = egui::Vec2::ZERO;
         self.p_test_phase   = PTestPhase::ZoomOut;
@@ -21529,6 +21535,8 @@ impl CadApp {
         self.p_test_pan_frames = 0;
         self.p_test_build_us   = 0;
         self.p_test_gpu_us     = 0;
+        self.p_test_drag_sum    = 0.0;
+        self.p_test_drag_frames = 0;
         self.history.push(
             "  ▶ P-Test: built 1,500,000 dobjects · GPU · scripted zoom sweep…".into());
     }
@@ -21603,7 +21611,8 @@ impl CadApp {
                 }
             }
             PTestPhase::MovePan => {
-                const DWELL_FRAMES: u32 = 15;
+                const STATIC_FRAMES: u32 = 10;   // static frame w/ 465k selected (cacheable)
+                const DRAG_FRAMES:   u32 = 15;   // view moves each frame (un-cacheable drag)
                 if self.p_test_step == 0 {
                     // Replay the owner's real move-at-zoom at the OWNER's own
                     // recorded coordinates: frame the same zoom-window, then run
@@ -21627,10 +21636,23 @@ impl CadApp {
                 }
                 // Dwell with the big selection highlighted — the render cost of
                 // editing a huge selection at working zoom (owner saw ~5 fps).
-                if f > 0.0 { self.p_test_pan_sum += f; self.p_test_pan_frames += 1;
-                    self.p_test_build_us += self.frame_build_us; self.p_test_gpu_us += self.frame_gpu_us; }
+                if self.p_test_step < STATIC_FRAMES {
+                    // Static hold — view + geometry fixed (a B25-cacheable frame).
+                    if f > 0.0 { self.p_test_pan_sum += f; self.p_test_pan_frames += 1;
+                        self.p_test_build_us += self.frame_build_us; self.p_test_gpu_us += self.frame_gpu_us; }
+                } else {
+                    // DRAG sim — pan the view a bounded step so the 465k selection
+                    // re-renders every frame (mimics the WaitingForDest move-preview
+                    // the owner recorded: an UN-cacheable frame, so B25's skip-build
+                    // can't help — only Phase-2 selection cull will).
+                    self.world_offset += egui::vec2(4000.0, -2500.0);
+                    let before = self.scale;
+                    self.emit_ptest_zoom(before);   // marker: dragging 465k
+                    if f > 0.0 { self.p_test_drag_sum += f; self.p_test_drag_frames += 1;
+                        self.p_test_build_us += self.frame_build_us; self.p_test_gpu_us += self.frame_gpu_us; }
+                }
                 self.p_test_step += 1;
-                if self.p_test_step >= DWELL_FRAMES {
+                if self.p_test_step >= STATIC_FRAMES + DRAG_FRAMES {
                     self.finish_p_test();       // real move (base→dest) + undo clone
                 }
             }
@@ -21682,8 +21704,12 @@ impl CadApp {
         let pan_avg = if self.p_test_pan_frames > 0 {
             self.p_test_pan_sum / self.p_test_pan_frames as f32
         } else { 0.0 };
+        let drag_avg = if self.p_test_drag_frames > 0 {
+            self.p_test_drag_sum / self.p_test_drag_frames as f32
+        } else { 0.0 };
         // P0: the per-frame render split (dwell frames) — build vs GPU upload/draw.
-        let dwell = (self.p_test_ext_frames + self.p_test_pan_frames).max(1) as f64;
+        let dwell = (self.p_test_ext_frames + self.p_test_pan_frames
+            + self.p_test_drag_frames).max(1) as f64;
         let build_ms = self.p_test_build_us as f64 / dwell / 1000.0;
         let gpu_ms   = self.p_test_gpu_us   as f64 / dwell / 1000.0;
         let split = format!(
@@ -21691,12 +21717,19 @@ impl CadApp {
             build_ms, gpu_ms);
         crate::dbg_event!(self, crate::dbg_recorder::DbgEvent::Note { message: split.clone() });
         self.history.push(format!("  {}", split));
+        // Turn off the GPU-finish profiling stall.
+        if let Ok(mut r) = self.gpu_renderer.try_lock() { r.profile_finish = false; }
+        // Emit the summary as a recorder Note (BEFORE stop) so it lands in the
+        // log — not just the on-screen history.
+        let summary = format!(
+            "■ P-Test done @ 1.5M GPU — extents {:.1} fps · hold-{}k {:.1} fps · DRAG-{}k {:.1} fps · min {:.1}/avg {:.1} ({}f) · 2 moves + 2 undo-clones.",
+            ext_avg, moved / 1000, pan_avg, moved / 1000, drag_avg,
+            self.p_test_fps_min, avg, self.p_test_frames);
+        crate::dbg_event!(self, crate::dbg_recorder::DbgEvent::Note { message: summary.clone() });
+        self.history.push(format!("  {}", summary));
         self.p_test_phase = PTestPhase::Idle;
         self.p_test_step  = 0;
         self.dbg.stop("P-Test complete");
-        self.history.push(format!(
-            "  ■ P-Test done @ 1.5M · GPU — extents(all in view) {:.1} fps · move@zoom ({} sel, owner coords) {:.1} fps · overall min {:.1}/avg {:.1} over {} frames · 2 moves (owner coords + prev-sel @50000,0) + 2 undo-clones recorded.",
-            ext_avg, moved, pan_avg, self.p_test_fps_min, avg, self.p_test_frames));
     }
 }
 
