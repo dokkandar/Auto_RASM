@@ -14,6 +14,60 @@
 
 ---
 
+## Entry 049 — SELECT sub-command choices on the command line (all/before/none/remove/addmode)
+
+- **Date:** 2026-07-20. **Area:** `cad_app/src/app.rs` — pill display
+  (`render_prompt_inline` chip builder) + `run_command`'s pre-dispatch
+  supersede. Owner-verified in a live dump. UI display + one anti-hijack
+  exemption; no change to what any command does.
+- **Why.** A long-standing behaviour regressed away: while a command's *select
+  dobjects* step is active, the command line used to offer the selection
+  sub-commands **[ All / Before / None / Remove / AddMode ]** as clickable
+  chips. Owner asked to bring them back — for `select` **and** the operation
+  commands (copy / move / rotate / mirror / erase / …) — **without** breaking
+  (a) idle Enter = repeat-last-command, and (b) Shift+click = add /
+  Alt+click = remove to the running selection.
+- **The trap (why the first attempt, commit `20a05c2`, was reverted).** Writing
+  the choices into `current_prompt` made `running` true at idle, which killed
+  the "no command running → Enter repeats last command" gate. So this is
+  **DISPLAY ONLY** — `current_prompt` is never mutated.
+- **Changes.**
+  1. `select_choices_bracket()` → the single source of the clickable row
+     `"[ All / Before / None / Remove / AddMode ]"`. Each word is a real parser
+     token, so `render_prompt_inline` lowercases a clicked chip and routes it
+     through `run_command` (chips already tagged `[Menu("pill chip")]` by #048).
+  2. Pill builder: `select` (owns no prompt) shows the bracket via the
+     `select_mode != Off` branch. The operation commands **own** `current_prompt`
+     (`"move: select dobjects, Enter to continue"`), so their chip is built in
+     the `else if running` branch — there the bracket is **appended to the
+     rendered `rest`** while `select_mode != Off` (guarded against double-append).
+     Once selection ends (`select_mode → Off`, e.g. move waits for base point)
+     the bracket disappears on its own.
+  3. **Supersede exemption (the functional fix).** `run_command`'s pre-dispatch
+     `supersede_active_command()` treats an active selection as a command to
+     cancel (`active` includes `select_mode != Off`). So clicking/typing a
+     select sub-command *while selecting* was cancelling the very selection
+     session (and any queued op like Move) → the session ended. Fix: skip the
+     supersede when `select_mode != Off` **and** the parsed command is one of
+     `SelectAll | SelectPrevious | SelectNone | SelectRemoveMode | SelectAddMode`.
+     Now the sub-command mutates the live selection and the session (and
+     `queued_op`) survive.
+- **Preserved (owner's two constraints, both re-verified in the dump).**
+  Idle Enter still repeats the last command (`current_prompt` untouched at idle);
+  Shift+click still adds (`click_select(shift=true)` → +1) and Alt+click still
+  removes (`alt=true` → −1). Enter during a select step still commits/ends the
+  step exactly as before.
+- **Verify (owner dump, 2026-07-20):** `select` → clicked `all` (SelectAll,
+  `select_mode` stayed `ForSelect`), `remove`+click (−1), shift-click (+1),
+  alt-click (−1), `none`, `addmode`+click, then Enter ended cleanly; a `move`
+  run showed the row during its select step and `before` (SelectPrevious) ran
+  from a chip. Owner: "ALL WORKS GOOD."
+- **Risk:** low. Display path can't affect state; the exemption only *narrows*
+  when supersede fires (and only for the five select tokens while already
+  selecting). Local commit only; not pushed.
+
+---
+
 ## Entry 048 — Session Recorder: capture command-line prompt + command source
 
 - **Date:** 2026-07-20. **Area:** `cad_app/src/app.rs` + `cad_app/src/dbg_recorder.rs`

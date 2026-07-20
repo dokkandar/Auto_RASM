@@ -5209,7 +5209,16 @@ impl CadApp {
         // are mid-pick, not new commands — excluded, matching the pline/spline
         // commit guard just above. ZOOM is transparent too and never reaches
         // here (its state intercepts earlier). See KERNEL_EDITS.md #002.
-        if matches!(&parsed, Ok(c) if !matches!(c, Command::SnapOverride(_))) {
+        // A select SUB-command (all/before/none/remove/addmode) issued DURING an
+        // active selection session is NOT a new top-level command — it operates
+        // ON the session (add all, re-add previous, clear, flip add/remove mode).
+        // So it must NOT supersede, which would cancel the very session it acts
+        // on (leaving the handler to see select_mode == Off and error). When no
+        // session is active it stays superseded (and the handler no-ops).
+        let is_select_subcmd = self.select_mode != SelectMode::Off && matches!(&parsed, Ok(
+            Command::SelectAll | Command::SelectPrevious | Command::SelectNone
+            | Command::SelectRemoveMode | Command::SelectAddMode));
+        if matches!(&parsed, Ok(c) if !matches!(c, Command::SnapOverride(_))) && !is_select_subcmd {
             self.supersede_active_command();
             // A new non-Hatch command DISARMS the hatch input methods (so its
             // clicks/Enter go to the new command) but LEAVES the panel open with
@@ -6090,6 +6099,30 @@ impl CadApp {
     }
 
     // ---- selection helpers (list / select commands) -------------------
+
+    /// DISPLAY-ONLY sub-command chips for an active selection session, shown in
+    /// the command-line pill. This string is NEVER written to `current_prompt`
+    /// — doing so would couple it to the `running`/Enter-repeat-last-command
+    /// gate (the bug that broke idle-Enter last time). The chips route through
+    /// `run_command`; all five words are real parser tokens
+    /// (all / before / none / remove / addmode), so each round-trips.
+    /// The clickable sub-command bracket shown during ANY select step. Each word
+    /// is a real parser token (all / before / none / remove / addmode) that
+    /// `render_prompt_inline` lowercases and routes through `run_command`. Kept
+    /// as one place so `select` (no prompt) and the operation commands
+    /// (move/copy/rotate/mirror/…, which own `current_prompt`) show the same row.
+    fn select_choices_bracket() -> &'static str {
+        "[ All / Before / None / Remove / AddMode ]"
+    }
+
+    fn select_choices_prompt(&self, mode: SelectMode) -> String {
+        let lead = match mode {
+            SelectMode::ForCuttingEdges  => "trim: pick cutting edges (Enter = all)",
+            SelectMode::ForBoundaryEdges => "extend: pick boundary edges (Enter = all)",
+            _ => "select: pick dobjects",
+        };
+        format!("{}  {}", lead, Self::select_choices_bracket())
+    }
 
     fn begin_selection(&mut self, mode: SelectMode) {
         // A fresh selection session — abandon any in-progress draw / pick /
@@ -13225,8 +13258,20 @@ impl CadApp {
                 .split(|c: char| c == ':' || c.is_whitespace())
                 .find(|s| !s.is_empty()).unwrap_or("");
             if token.is_empty() { None }
-            else { Some((command_icon(token), token.to_ascii_uppercase(),
-                strip_leading_token(&self.current_prompt), false)) }
+            else {
+                let mut rest = strip_leading_token(&self.current_prompt);
+                // An operation command (move/copy/rotate/mirror/erase/…) that owns
+                // the prompt is STILL in its select step while select_mode != Off —
+                // append the same clickable sub-command row `select` gets below.
+                // DISPLAY ONLY: the prompt text isn't mutated, so Enter/repeat and
+                // the anti-hijack supersede exemption are untouched.
+                if self.select_mode != SelectMode::Off
+                    && !rest.contains(Self::select_choices_bracket()) {
+                    rest.push_str("   ");
+                    rest.push_str(Self::select_choices_bracket());
+                }
+                Some((command_icon(token), token.to_ascii_uppercase(), rest, false))
+            }
         } else { None };
 
         let mut clicked_kw: Option<String> = None;
@@ -13243,6 +13288,14 @@ impl CadApp {
             painter.galley(egui::pos2(x, cy - gs.y * 0.5), g, tc::TEXT_PRIMARY);
             x += gs.x;
             x = render_prompt_inline(ui, &painter, &mono, rest, x, cy, text_right,
+                &mut clicked_kw, active_method.as_deref());
+        } else if self.select_mode != SelectMode::Off {
+            // Active selection with no explicit prompt set (select/list/copy/
+            // rotate/scale/mirror/erase/align/join) — show the sub-command
+            // choices as clickable chips. DISPLAY ONLY: `current_prompt` is NOT
+            // written, so the Enter/repeat-last-command gate is untouched.
+            let disp = self.select_choices_prompt(self.select_mode);
+            x = render_prompt_inline(ui, &painter, &mono, &disp, x, cy, text_right,
                 &mut clicked_kw, active_method.as_deref());
         } else {
             let g = ui.fonts(|f| f.layout_no_wrap(">".to_owned(), mono.clone(), tc::TEXT_MUTED));
