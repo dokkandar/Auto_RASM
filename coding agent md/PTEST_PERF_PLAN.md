@@ -24,7 +24,27 @@ is ~98% **pure render throughput**. The plan is a RENDER plan.
 
 ---
 
-## Phase 0 — MEASURE the render frame (prerequisite; do first)
+## Phase 0 — MEASURE the render frame  ✅ DONE (build `72ffabe`)
+
+**Measured (dwell avg/frame @1.5M GPU):** instance-build **122.8 ms** + gpu
+upload/draw-submit **23.7 ms**. select held at **73 ms** (fix stuck).
+**Verdict:**
+- CPU side: **build ≫ upload** → **B25-core** (skip build on stable frames +
+  cache buffer) removes **~146 ms/frame** of CPU waste. Do it (mentor-cleared).
+- **Caveat / 2nd finding:** dwell frames actually ran **~1–2.8 s each**; the
+  timers see only ~146 ms. The rest is **GPU draw *execution*** of ~2.3M
+  instances (`draw_arrays` is async → CPU timer blind to it). That points at
+  **LOD (Phase 3) as co-critical** for the heavy dwell frames — B25 alone won't
+  fix the GPU draw volume.
+- *Optional P0.1:* a `gl.finish()`-gated timer (P-Test-only flag) would pin the
+  exact GPU-execution ms; the inference above is strong enough to proceed.
+
+**Sequence from here:** B25-core (CPU rebuild+upload) → LOD (GPU draw volume) →
+Phase 2 highlight-cull → Phase 5 bbox.
+
+---
+
+### (original Phase 0 spec)
 
 We fixed select by profiling it. Do the same for the frame before touching the
 render path — don't guess which of cull / build / upload / draw / highlight is
