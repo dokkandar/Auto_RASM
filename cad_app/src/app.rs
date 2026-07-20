@@ -1000,6 +1000,9 @@ pub struct CadApp {
     /// above the command input. Replaces the long placeholder hint with
     /// a context-aware line — empty when idle. See `set_prompt`.
     current_prompt: String,
+    /// Session-recorder: source to tag the NEXT `run_command` with (set by an
+    /// icon/rail/menu/chip dispatch; consumed → Typed by run_command_inner).
+    next_cmd_source: Option<crate::dbg_recorder::CmdSource>,
     /// Most recent command line the user actually ran (non-empty,
     /// non-whitespace). Pressing Enter on an EMPTY cmd at the top-level
     /// prompt re-runs this — AutoCAD's "repeat last command".
@@ -3025,6 +3028,7 @@ impl Default for CadApp {
             cmd:                String::new(),
             history:            Vec::new(),
             current_prompt:     String::new(),
+            next_cmd_source:    None,
             last_command:       None,
             empty_enter_count_in_select: 0,
             grip_drag: None,
@@ -3565,10 +3569,20 @@ impl CadApp {
     /// string clears it. Replaces history-pushed prompts so the user sees
     /// only the CURRENT instruction, not a growing pile.
     fn set_prompt<S: Into<String>>(&mut self, s: S) {
-        self.current_prompt = s.into();
+        let s = s.into();
+        // Recorder: log what the command line now DISPLAYS — but only on an
+        // actual change, so a tool re-setting the same prompt per frame can't
+        // flood the dump.
+        if s != self.current_prompt {
+            crate::dbg_event!(self, crate::dbg_recorder::DbgEvent::PromptChange { text: s.clone() });
+        }
+        self.current_prompt = s;
         self.empty_enter_count_in_select = 0;
     }
     fn clear_prompt(&mut self) {
+        if !self.current_prompt.is_empty() {
+            crate::dbg_event!(self, crate::dbg_recorder::DbgEvent::PromptChange { text: String::new() });
+        }
         self.current_prompt.clear();
         self.empty_enter_count_in_select = 0;
     }
@@ -3730,13 +3744,18 @@ impl CadApp {
         // the intercepts run. The parsed result is recorded only after
         // parsing succeeds; pre-parser intercepts (text body, fillet
         // radius, etc.) emit their own events from within their arms.
+        // Tag the source (typed vs icon/rail/menu press). Consume the hint set
+        // by a non-typed dispatch; default Typed. Taken unconditionally so it
+        // never leaks to the next command even when the recorder is off.
+        let cmd_src = self.next_cmd_source.take()
+            .unwrap_or(crate::dbg_recorder::CmdSource::Typed);
         crate::dbg_event!(self, crate::dbg_recorder::DbgEvent::CmdRun {
             raw:           raw.to_string(),
             parsed_debug:  match cad_kernel::parser::parse(trimmed) {
                 Ok(c)  => format!("{:?}", c),
                 Err(e) => format!("ParseErr({})", e),
             },
-            source:        crate::dbg_recorder::CmdSource::Typed,
+            source:        cmd_src,
             elapsed_us:    None, // stamped by the `run_command` wrapper once it returns
         });
 
@@ -13283,6 +13302,8 @@ impl CadApp {
         // as typing it would (the parser already accepts these keywords). Run after
         // the input borrow is released.
         if let Some(kw) = clicked_kw {
+            // A pill sub-command CHIP was clicked (not typed).
+            self.next_cmd_source = Some(crate::dbg_recorder::CmdSource::Menu("pill chip"));
             self.run_command(&kw);
             self.refocus_cmd = true;
         }
@@ -24228,7 +24249,9 @@ impl CadApp {
             // `execute` does for rails/palette) — else `run_command`'s own supersede
             // runs AFTER the active tool's sub-command interceptor and the click is
             // swallowed as that tool's sub-command.
-            FlyAct::Run(cmd) => { self.supersede_active_command(); self.run_command(&cmd); }
+            FlyAct::Run(cmd) => { self.supersede_active_command();
+                self.next_cmd_source = Some(crate::dbg_recorder::CmdSource::Menu("rail/icon"));
+                self.run_command(&cmd); }
             FlyAct::Method(cmd, key) => self.dispatch_method(&cmd, &key),
             FlyAct::Insert(n) => {
                 self.supersede_active_command();

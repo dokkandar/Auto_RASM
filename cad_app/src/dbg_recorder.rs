@@ -50,6 +50,11 @@ pub enum DbgEvent {
     /// reader can mark "this is where the bug fired".
     Note { message: String },
 
+    /// The command-line prompt (pill) text changed — captures WHAT THE COMMAND
+    /// LINE DISPLAYS at each step: the prompt, its sub-command choices, and the
+    /// value-entry asks. Empty text = prompt cleared (back to idle "command:").
+    PromptChange { text: String },
+
     /// One full `Document` snapshot. Heavy. Tagged with the reason
     /// (auto-cadence / manual / pre-undo / post-snapshot_doc).
     DocSnapshot {
@@ -608,6 +613,9 @@ pub fn format_event_oneline(e: &DbgEvent) -> String {
             format!("◆ SESSION STOP — {} ({} events)", reason, event_count),
         DbgEvent::Note { message } =>
             format!("📝 NOTE: {}", message),
+        DbgEvent::PromptChange { text } =>
+            if text.is_empty() { "⌨ PROMPT ▸ (cleared → idle)".to_string() }
+            else { format!("⌨ PROMPT ▸ {}", text) },
         DbgEvent::DocSnapshot { reason, dobject_count, undo_depth, redo_depth, index_in_dump, .. } =>
             format!("📷 SNAP[{}] {} dobj, undo={}, redo={}  ({})",
                 index_in_dump, dobject_count, undo_depth, redo_depth, reason),

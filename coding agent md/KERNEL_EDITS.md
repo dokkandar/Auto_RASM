@@ -14,6 +14,34 @@
 
 ---
 
+## Entry 048 — Session Recorder: capture command-line prompt + command source
+
+- **Date:** 2026-07-20. **Area:** `cad_app/src/app.rs` + `cad_app/src/dbg_recorder.rs`
+  — recorder/tool-state. Owner-verified in a live dump. Additive; no behaviour change.
+- **Why.** The dump showed WHICH command ran but not what the command line
+  *displayed* (prompts, sub-command choices) nor whether a command was typed vs
+  pressed from an icon/rail/chip. Owner: "keep everything going in the command line."
+- **Changes.**
+  1. New `DbgEvent::PromptChange { text }` + formatter `⌨ PROMPT ▸ <text>`
+     (`(cleared → idle)` on empty). Emitted from `set_prompt`/`clear_prompt`
+     **only when the text actually changes** (a tool re-setting the same prompt
+     per frame can't flood the dump).
+  2. `run_command_inner` no longer hardcodes `CmdSource::Typed` — it consumes a
+     new `next_cmd_source: Option<CmdSource>` (taken unconditionally so it can't
+     leak to the next command), defaulting to `Typed`. Set it at the non-typed
+     dispatch points: `FlyAct::Run` → `Menu("rail/icon")`, pill chip click →
+     `Menu("pill chip")`. So `CmdRun` prints `[Typed]` / `[Menu("rail/icon")]` /
+     `[Menu("pill chip")]`.
+- **Verify (owner dump):** `⌨ PROMPT ▸ move …: click BASE point`, `⌨ PROMPT ▸
+  pline: click next [Arc / Close / …]`, `(cleared → idle)`; and a clicked
+  `Close` chip logged `[Menu("pill chip")]`. Works.
+- **Known (pre-existing, NOT this change):** `CmdRun` shows the PARSER result even
+  when a tool INTERCEPT handles the word (e.g. pline `close` → "unknown command"
+  though it closed). Separate fix if wanted: log the intercept outcome.
+- Local commit only; not pushed.
+
+---
+
 ## Entry 047 — `add_window_selection` dedup: O(N²) `Vec::contains` → O(1) `HashSet`
 
 - **Date:** 2026-07-20. **Area:** `cad_app/src/app.rs` — `add_window_selection`
