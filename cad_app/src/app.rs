@@ -8005,6 +8005,11 @@ impl CadApp {
         let cand_count = cands.len();
         let mut verdicts: Vec<String> = Vec::new();
 
+        // Mirror the current basket for O(1) dedup (see the loop below). The
+        // previous Vec::contains / iter().position() dedup was O(N²) and cost
+        // 18.6 s selecting 465k dobjects at 1.5M (P-Test #1 hotspot).
+        let mut in_basket: std::collections::HashSet<usize> =
+            self.selection.iter().copied().collect();
         let mut changed = 0usize;
         for i in &cands {
             let i = *i;
@@ -8052,15 +8057,19 @@ impl CadApp {
                     if inside { "HIT" } else { "miss" }));
             }
             if !inside { continue; }
+            // O(1) membership via `in_basket` (was O(N²) Vec::contains). Adds
+            // push in candidate order (identical basket contents + order);
+            // removes update the set and the Vec is rebuilt once, below.
             if want_remove {
-                if let Some(pos) = self.selection.iter().position(|&x| x == i) {
-                    self.selection.remove(pos);
-                    changed += 1;
-                }
-            } else if !self.selection.contains(&i) {
+                if in_basket.remove(&i) { changed += 1; }
+            } else if in_basket.insert(i) {
                 self.selection.push(i);
                 changed += 1;
             }
+        }
+        if want_remove && changed > 0 {
+            // Rebuild the basket once, order-preserving — O(N), not O(N²) removes.
+            self.selection.retain(|x| in_basket.contains(x));
         }
         self.history.push(format!(
             "    {} {} dobject(s) via {} window (current: {})",

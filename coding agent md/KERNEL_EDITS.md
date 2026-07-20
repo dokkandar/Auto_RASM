@@ -14,6 +14,30 @@
 
 ---
 
+## Entry 047 — `add_window_selection` dedup: O(N²) `Vec::contains` → O(1) `HashSet`
+
+- **Date:** 2026-07-20. **Area:** `cad_app/src/app.rs` — `add_window_selection`
+  (select session). Pure perf; selection contents + order unchanged.
+- **The hotspot (P-Test-measured).** The built-in P-Test's per-step timing
+  pinned a window-select of **465,360 dobjects at 18,644 ms** — 140× a move, the
+  #1 cost in the whole 1.5M workflow. Root cause: per-hit dedup
+  `if !self.selection.contains(&i) { push }` = a linear scan of the growing
+  basket for every hit → `∑ N ≈ N²/2 ≈ 1.1e11` compares. The `want_remove` arm
+  had the same shape (`iter().position()` + `Vec::remove`). Candidate gather
+  (`query_bbox`, one call) was never the cost.
+- **The fix.** Mirror the basket in a `HashSet<usize>` for O(1) membership; adds
+  still `push` in candidate order (identical Vec); removes update the set and the
+  Vec is rebuilt once via `retain` (O(N), order-preserving). O(N²) → O(N).
+  `insert()`==`!contains`, `remove()`==`position().is_some()` → byte-identical
+  selection; no crossing/inside/visibility/`changed`-count change.
+- **Verify:** rerun the P-Test — `⏱ P-Test[select]` drops from 18.6 s to tens of
+  ms; basket count still 465,360. Findings + semantics argument for the mentor in
+  `kernel mentor MD/SELECTION_ONSQ_FINDINGS_MENTOR.md` (awaiting ruling).
+- **Follow-up:** audit other hot `Vec::contains` in pick/selection paths for the
+  same pattern.
+
+---
+
 ## Entry 046 — nearest_param perf: best-of-4 seeds, ONE Newton (FIX 5 correction)
 
 - **Date:** 2026-07-18. **Area:** `cad_kernel/src/geom.rs` —
