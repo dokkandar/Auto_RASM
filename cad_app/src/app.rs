@@ -1552,6 +1552,18 @@ pub struct CadApp {
     /// Dobjects in the viewport last frame (candidate count). Stashed so the
     /// wheel-zoom recorder can report the load at each zoom without re-querying.
     last_viewport_count: usize,
+
+    // P-Test benchmark macro (Tools ▸ Run P-Test) — scripted 1.5M array +
+    // GPU + zoom sweep, one step per frame, Session Recorder auto-armed.
+    p_test_phase:   PTestPhase,
+    p_test_step:    u32,
+    p_test_fps_min: f32,
+    p_test_fps_sum: f32,
+    p_test_frames:  u32,
+    p_test_ext_sum:    f32,   // fps summed only during the zoom-extents dwell
+    p_test_ext_frames: u32,
+    p_test_pan_sum:    f32,   // fps during the move+pan-at-zoom phase (big selection lit)
+    p_test_pan_frames: u32,
     gpu_dirty:    bool,
     /// Cached per-hatch WORLD-space render geometry, keyed by dobject handle.
     /// Hatch generation (pattern scanline-clip, solid ear-clip) is EXPENSIVE;
@@ -3165,6 +3177,15 @@ impl Default for CadApp {
             gpu_renderer: StdArc::new(Mutex::new(GpuShapeRenderer::default())),
             sel_mask:     Vec::new(),
             last_viewport_count: 0,
+            p_test_phase:   PTestPhase::Idle,
+            p_test_step:    0,
+            p_test_fps_min: f32::INFINITY,
+            p_test_fps_sum: 0.0,
+            p_test_frames:  0,
+            p_test_ext_sum:    0.0,
+            p_test_ext_frames: 0,
+            p_test_pan_sum:    0.0,
+            p_test_pan_frames: 0,
             gpu_dirty:    true,
             layer_panel_open:   true,
             layer_rename:       None,
@@ -3292,38 +3313,8 @@ impl Default for CadApp {
         s.doc.layers.active = walls;
 
         // Demo dobjects so the canvas is never empty on first launch.
-        s.doc.push(Line {
-            a: Vec2::new(-40.0, -20.0), b: Vec2::new(40.0, 20.0),
-        }.into());
-        s.doc.push(Circle {
-            center: Vec2::new(0.0, 0.0), radius: 30.0,
-        }.into());
-        s.doc.push(Arc {
-            center: Vec2::new(0.0, 0.0), radius: 45.0,
-            start_angle: 0.0, sweep_angle: std::f64::consts::PI,
-        }.into());
-        // Demo ellipse — tilted so its rotated QUA points are visible
-        s.doc.push(Ellipse {
-            center: Vec2::new(-60.0, -30.0),
-            major:  Vec2::new(25.0, 12.0),    // semi-major ≈ 27.7, rotation ≈ 25.6°
-            ratio:  0.55,                     // semi-minor ≈ 15.2
-        }.into());
-        // Demo point + polyline (Slice E preview).
-        s.doc.push(Point {
-            location: Vec2::new(60.0, -40.0), style: 0, size: 0.0,
-        }.into());
-        s.doc.push(Polyline {
-            vertices: vec![
-                PolyVertex { pos: Vec2::new(50.0,  40.0), bulge: 0.0 },
-                PolyVertex { pos: Vec2::new(70.0,  60.0), bulge: 0.0 },
-                PolyVertex { pos: Vec2::new(90.0,  40.0), bulge: 0.0 },
-                PolyVertex { pos: Vec2::new(80.0,  20.0), bulge: 0.0 },
-                PolyVertex { pos: Vec2::new(55.0,  25.0), bulge: 0.0 },
-            ],
-            closed: true,
-            widths: Vec::new(),
-        }.into());
-        s.recompute();
+        // (Shared with the P-Test macro so a re-run starts identical.)
+        s.seed_demo_scene();
         s.history.push("RUST_CAD math workbench — three demo dobjects loaded.".into());
         s.history.push("Pick a tool from the top toolbar, or type 'help'.".into());
         s
@@ -3354,6 +3345,11 @@ toolbar:
 /// Outcome of a command-internal "U" press. Drives whether `run_command`
 /// returns (handled), reports "nothing left", or falls back to global undo.
 enum CmdUndo { Handled, NothingLeft, NoCommand }
+
+/// P-Test benchmark macro phase. The scripted zoom sweep advances one step
+/// per frame (see `tick_p_test`) so the recorder logs clean per-frame timings.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PTestPhase { Idle, ZoomOut, Extents, ZoomIn, MovePan }
 
 impl CadApp {
     // ---- commands & math -----------------------------------------------
@@ -21445,6 +21441,206 @@ impl CadApp {
         ));
         self.ensure_index();
     }
+
+    // ===================================================================
+    //  P-TEST — built-in performance benchmark (Tools ▸ Run P-Test)
+    //  One trigger builds the canonical 1.5M scene and runs a scripted zoom
+    //  sweep, one step per frame, with the Session Recorder armed so every
+    //  run produces a comparable dump. Deterministic + repeatable — replaces
+    //  benchmarking by hand or via flaky desktop automation.
+    // ===================================================================
+
+    /// Reset the document to the 6-dobject demo cell (line, circle, arc,
+    /// ellipse, point, closed polyline). Used at startup AND by the P-Test
+    /// so a re-run always starts from the identical scene.
+    fn seed_demo_scene(&mut self) {
+        self.doc.dobjects.clear();
+        self.doc.push(Line { a: Vec2::new(-40.0, -20.0), b: Vec2::new(40.0, 20.0) }.into());
+        self.doc.push(Circle { center: Vec2::new(0.0, 0.0), radius: 30.0 }.into());
+        self.doc.push(Arc {
+            center: Vec2::new(0.0, 0.0), radius: 45.0,
+            start_angle: 0.0, sweep_angle: std::f64::consts::PI,
+        }.into());
+        self.doc.push(Ellipse {
+            center: Vec2::new(-60.0, -30.0), major: Vec2::new(25.0, 12.0), ratio: 0.55,
+        }.into());
+        self.doc.push(Point { location: Vec2::new(60.0, -40.0), style: 0, size: 0.0 }.into());
+        self.doc.push(Polyline {
+            vertices: vec![
+                PolyVertex { pos: Vec2::new(50.0, 40.0), bulge: 0.0 },
+                PolyVertex { pos: Vec2::new(70.0, 60.0), bulge: 0.0 },
+                PolyVertex { pos: Vec2::new(90.0, 40.0), bulge: 0.0 },
+                PolyVertex { pos: Vec2::new(80.0, 20.0), bulge: 0.0 },
+                PolyVertex { pos: Vec2::new(55.0, 25.0), bulge: 0.0 },
+            ],
+            closed: true,
+            widths: Vec::new(),
+        }.into());
+        self.recompute();
+    }
+
+    /// Build the canonical P-Test scene and start the scripted sweep:
+    /// 6-cell demo → 500×500 array (1,500,000 dobjects) → GPU → recorder ON.
+    fn start_p_test(&mut self) {
+        self.seed_demo_scene();
+        let base = self.doc.dobjects.len();           // the 6 source cells
+        self.selection = (0..base).collect();
+        self.array_cols = 500; self.array_rows = 500;
+        self.array_dx = 500.0; self.array_dy = 500.0;
+        self.dbg.counts_only = true;                  // keep the 1.5M dump usable
+        self.dbg.start("P-Test — 1.5M array benchmark");
+        self.generate_array();                        // ~1.5M; auto-flips to APX
+        self.selection.clear();
+        self.set_render_mode(RenderMode::Gpu);        // P-Test runs in GPU
+        self.scale = 6.0;                             // start on the origin cell
+        self.world_offset = egui::Vec2::ZERO;
+        self.p_test_phase   = PTestPhase::ZoomOut;
+        self.p_test_step    = 0;
+        self.p_test_fps_min = f32::INFINITY;
+        self.p_test_fps_sum = 0.0;
+        self.p_test_frames  = 0;
+        self.p_test_ext_sum    = 0.0;
+        self.p_test_ext_frames = 0;
+        self.p_test_pan_sum    = 0.0;
+        self.p_test_pan_frames = 0;
+        self.history.push(
+            "  ▶ P-Test: built 1,500,000 dobjects · GPU · scripted zoom sweep…".into());
+    }
+
+    /// Log one scripted zoom step to the recorder (same event the wheel emits,
+    /// tagged "p-test"), so the dump carries clean per-frame timings.
+    fn emit_ptest_zoom(&mut self, scale_before: f32) {
+        crate::dbg_event!(self, crate::dbg_recorder::DbgEvent::ZoomChange {
+            source: "p-test",
+            scale_before,
+            scale_after: self.scale,
+            viewport_dobjects: self.last_viewport_count,
+            total_dobjects: self.doc.dobjects.len(),
+        });
+    }
+
+    /// Advance the P-Test one frame. No-op unless a run is active. Zooms out
+    /// for OUT_FRAMES, then back in for IN_FRAMES, then finishes. Requests a
+    /// repaint each frame so the sweep runs back-to-back (not idle-throttled).
+    fn tick_p_test(&mut self, ctx: &egui::Context) {
+        if self.p_test_phase == PTestPhase::Idle { return; }
+        const OUT_FRAMES: u32 = 36;   // visual zoom-out
+        const EXT_FRAMES: u32 = 24;   // dwell fitted to ALL 1.5M — the worst case
+        const IN_FRAMES:  u32 = 18;   // visual zoom back in
+        let f = self.fps_smooth;
+        if f > 0.0 {
+            self.p_test_fps_min = self.p_test_fps_min.min(f);
+            self.p_test_fps_sum += f;
+            self.p_test_frames += 1;
+        }
+        match self.p_test_phase {
+            PTestPhase::ZoomOut => {
+                let before = self.scale;
+                self.scale = (self.scale * 0.86).clamp(1e-6, 5000.0);
+                self.emit_ptest_zoom(before);
+                self.p_test_step += 1;
+                if self.p_test_step >= OUT_FRAMES {
+                    // Fit the ENTIRE 1.5M grid — the pathological view (every
+                    // dobject on screen) where the frame rate collapses.
+                    self.zoom_extents();
+                    self.p_test_phase = PTestPhase::Extents;
+                    self.p_test_step = 0;
+                }
+            }
+            PTestPhase::Extents => {
+                let before = self.scale;
+                self.emit_ptest_zoom(before);          // steady view = all 1.5M
+                if f > 0.0 { self.p_test_ext_sum += f; self.p_test_ext_frames += 1; }
+                self.p_test_step += 1;
+                if self.p_test_step >= EXT_FRAMES {
+                    self.p_test_phase = PTestPhase::ZoomIn;
+                    self.p_test_step = 0;
+                }
+            }
+            PTestPhase::ZoomIn => {
+                let before = self.scale;
+                self.scale = (self.scale * 1.14).clamp(1e-6, 5000.0);
+                self.emit_ptest_zoom(before);
+                self.p_test_step += 1;
+                if self.p_test_step >= IN_FRAMES {
+                    self.p_test_phase = PTestPhase::MovePan;
+                    self.p_test_step = 0;
+                }
+            }
+            PTestPhase::MovePan => {
+                const DWELL_FRAMES: u32 = 15;
+                if self.p_test_step == 0 {
+                    // Replay the owner's real move-at-zoom at the OWNER's own
+                    // recorded coordinates: frame the same zoom-window, then run
+                    // the REAL window selection (captures the true multi-second
+                    // select cost AND records the click coords). Move = finish.
+                    let p1 = Vec2::new(139562.05, -29659.71);
+                    let p2 = Vec2::new(-26932.55, 138266.08);
+                    let mn = Vec2::new(p1.x.min(p2.x), p1.y.min(p2.y));
+                    let mx = Vec2::new(p1.x.max(p2.x), p1.y.max(p2.y));
+                    self.zoom_fit_bbox(mn, mx, 0.9);          // open "this zoom window"
+                    crate::dbg_event!(self, crate::dbg_recorder::DbgEvent::Note {
+                        message: format!("P-Test: window-select p1=({:.1},{:.1}) p2=({:.1},{:.1})",
+                            p1.x, p1.y, p2.x, p2.y) });
+                    self.add_window_selection(p1, p2, false, false, true);  // REAL select
+                    crate::dbg_event!(self, crate::dbg_recorder::DbgEvent::Note {
+                        message: "P-Test: move BASE @ (138060.0,136460.0)".into() });
+                }
+                // Dwell with the big selection highlighted — the render cost of
+                // editing a huge selection at working zoom (owner saw ~5 fps).
+                if f > 0.0 { self.p_test_pan_sum += f; self.p_test_pan_frames += 1; }
+                self.p_test_step += 1;
+                if self.p_test_step >= DWELL_FRAMES {
+                    self.finish_p_test();       // real move (base→dest) + undo clone
+                }
+            }
+            PTestPhase::Idle => {}
+        }
+        ctx.request_repaint();
+    }
+
+    /// Finish the P-Test: do one large-selection MOVE (so the dump captures
+    /// the ~300 MB / ~70 ms `snapshot_doc` undo-clone at 1.5M), stop the
+    /// recorder, and report min/avg fps.
+    fn finish_p_test(&mut self) {
+        // Replay the owner's move: BASE (138060,136460) → DEST (-8327,-56852)
+        // on whatever the window-select left in the basket. apply_move clones
+        // the whole Document → captures the ~300 MB / ~70 ms undo hit, and it
+        // records the base/dest points (Note events) so the run is repeatable.
+        let moved = self.selection.len();
+        let base = Vec2::new(138060.0, 136460.0);
+        let dest = Vec2::new(-8327.14, -56852.23);
+        crate::dbg_event!(self, crate::dbg_recorder::DbgEvent::Note {
+            message: format!("P-Test: move DEST @ ({:.1},{:.1}) delta=({:.1},{:.1})",
+                dest.x, dest.y, dest.x - base.x, dest.y - base.y) });
+        self.apply_move(dest - base);   // move 1 → also saves selection_prev
+        // Move 2 (owner request): re-grab the PREVIOUS selection (the 465k just
+        // moved) and move it a RELATIVE @50000,0 — a second full move + undo
+        // clone at the last stage. Base point is irrelevant for a relative move.
+        self.selection = self.selection_prev.clone();
+        let m2 = self.selection.len();
+        crate::dbg_event!(self, crate::dbg_recorder::DbgEvent::Note {
+            message: format!("P-Test: move2 previous-selection ({} dobj) by @50000,0", m2) });
+        self.apply_move(Vec2::new(50000.0, 0.0));
+        self.selection.clear();
+        // Keep dobjects in view — never end on an empty canvas.
+        self.zoom_extents();
+        let avg = if self.p_test_frames > 0 {
+            self.p_test_fps_sum / self.p_test_frames as f32
+        } else { 0.0 };
+        let ext_avg = if self.p_test_ext_frames > 0 {
+            self.p_test_ext_sum / self.p_test_ext_frames as f32
+        } else { 0.0 };
+        let pan_avg = if self.p_test_pan_frames > 0 {
+            self.p_test_pan_sum / self.p_test_pan_frames as f32
+        } else { 0.0 };
+        self.p_test_phase = PTestPhase::Idle;
+        self.p_test_step  = 0;
+        self.dbg.stop("P-Test complete");
+        self.history.push(format!(
+            "  ■ P-Test done @ 1.5M · GPU — extents(all in view) {:.1} fps · move@zoom ({} sel, owner coords) {:.1} fps · overall min {:.1}/avg {:.1} over {} frames · 2 moves (owner coords + prev-sel @50000,0) + 2 undo-clones recorded.",
+            ext_avg, moved, pan_avg, self.p_test_fps_min, avg, self.p_test_frames));
+    }
 }
 
 /// Duplicate a set of dobjects with fresh handles, applying `xform` to
@@ -27390,6 +27586,9 @@ impl eframe::App for CadApp {
             self.history.push(format!("  SNAP {}", if self.env.GrdSnp { "on" } else { "off" }));
         }
 
+        // Advance the P-Test benchmark macro one frame (no-op unless running).
+        self.tick_p_test(ctx);
+
         // Ctrl+Z — Undo. Consumed so the command-line TextEdit doesn't also undo
         // its own typed text; Ctrl+Z always undoes the DRAWING (AutoCAD-style).
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Z)) {
@@ -28448,6 +28647,7 @@ impl eframe::App for CadApp {
                         ("Dimension rail", RowT::Plain),
                         ("Snap window", RowT::Plain), ("Toggle Grips", RowT::Plain),
                         ("Session Recorder", RowT::Plain),
+                        ("Run P-Test (1.5M)", RowT::Plain),
                         ("Inquiry", RowT::Plain),
                         ("Distance", RowT::Plain), ("List", RowT::Plain),
                         ("Debug tools", RowT::Arrow),
@@ -28523,6 +28723,12 @@ impl eframe::App for CadApp {
                         crate::dbg_event!(self, crate::dbg_recorder::DbgEvent::MenuClick {
                             path: format!("Tools → Session Recorder ({})",
                                 if self.dbg_window_open { "open" } else { "close" }) });
+                    }
+                    // P-Test — built-in performance benchmark (scripted 1.5M
+                    // array → GPU → zoom sweep; Session Recorder auto-armed).
+                    if paint_menu_row(ui, w, arrow_x, MenuIcon::None, "Run P-Test (1.5M)", nc, RowT::Plain).0 {
+                        if self.p_test_phase == PTestPhase::Idle { self.start_p_test(); }
+                        ui.close_menu();
                     }
                     menu_divider(ui, w);
                     menu_heading_row(ui, w, "Inquiry");
