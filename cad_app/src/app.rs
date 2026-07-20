@@ -1564,6 +1564,11 @@ pub struct CadApp {
     p_test_ext_frames: u32,
     p_test_pan_sum:    f32,   // fps during the move+pan-at-zoom phase (big selection lit)
     p_test_pan_frames: u32,
+    // P0 render-frame profiling: last frame's split + P-Test dwell accumulators (µs).
+    frame_build_us:  u64,     // UI-thread instance-build loop of the last GPU frame
+    frame_gpu_us:    u64,     // GL-thread upload+draw of the last frame (from the renderer)
+    p_test_build_us: u64,
+    p_test_gpu_us:   u64,
     gpu_dirty:    bool,
     /// Cached per-hatch WORLD-space render geometry, keyed by dobject handle.
     /// Hatch generation (pattern scanline-clip, solid ear-clip) is EXPENSIVE;
@@ -3186,6 +3191,10 @@ impl Default for CadApp {
             p_test_ext_frames: 0,
             p_test_pan_sum:    0.0,
             p_test_pan_frames: 0,
+            frame_build_us:  0,
+            frame_gpu_us:    0,
+            p_test_build_us: 0,
+            p_test_gpu_us:   0,
             gpu_dirty:    true,
             layer_panel_open:   true,
             layer_rename:       None,
@@ -21518,6 +21527,8 @@ impl CadApp {
         self.p_test_ext_frames = 0;
         self.p_test_pan_sum    = 0.0;
         self.p_test_pan_frames = 0;
+        self.p_test_build_us   = 0;
+        self.p_test_gpu_us     = 0;
         self.history.push(
             "  ▶ P-Test: built 1,500,000 dobjects · GPU · scripted zoom sweep…".into());
     }
@@ -21573,7 +21584,8 @@ impl CadApp {
             PTestPhase::Extents => {
                 let before = self.scale;
                 self.emit_ptest_zoom(before);          // steady view = all 1.5M
-                if f > 0.0 { self.p_test_ext_sum += f; self.p_test_ext_frames += 1; }
+                if f > 0.0 { self.p_test_ext_sum += f; self.p_test_ext_frames += 1;
+                    self.p_test_build_us += self.frame_build_us; self.p_test_gpu_us += self.frame_gpu_us; }
                 self.p_test_step += 1;
                 if self.p_test_step >= EXT_FRAMES {
                     self.p_test_phase = PTestPhase::ZoomIn;
@@ -21615,7 +21627,8 @@ impl CadApp {
                 }
                 // Dwell with the big selection highlighted — the render cost of
                 // editing a huge selection at working zoom (owner saw ~5 fps).
-                if f > 0.0 { self.p_test_pan_sum += f; self.p_test_pan_frames += 1; }
+                if f > 0.0 { self.p_test_pan_sum += f; self.p_test_pan_frames += 1;
+                    self.p_test_build_us += self.frame_build_us; self.p_test_gpu_us += self.frame_gpu_us; }
                 self.p_test_step += 1;
                 if self.p_test_step >= DWELL_FRAMES {
                     self.finish_p_test();       // real move (base→dest) + undo clone
@@ -21669,6 +21682,15 @@ impl CadApp {
         let pan_avg = if self.p_test_pan_frames > 0 {
             self.p_test_pan_sum / self.p_test_pan_frames as f32
         } else { 0.0 };
+        // P0: the per-frame render split (dwell frames) — build vs GPU upload/draw.
+        let dwell = (self.p_test_ext_frames + self.p_test_pan_frames).max(1) as f64;
+        let build_ms = self.p_test_build_us as f64 / dwell / 1000.0;
+        let gpu_ms   = self.p_test_gpu_us   as f64 / dwell / 1000.0;
+        let split = format!(
+            "⏱ P-Test[render] dwell avg/frame — instance-build {:.1} ms + gpu upload/draw {:.1} ms",
+            build_ms, gpu_ms);
+        crate::dbg_event!(self, crate::dbg_recorder::DbgEvent::Note { message: split.clone() });
+        self.history.push(format!("  {}", split));
         self.p_test_phase = PTestPhase::Idle;
         self.p_test_step  = 0;
         self.dbg.stop("P-Test complete");
@@ -31766,6 +31788,7 @@ impl eframe::App for CadApp {
                     // f64 add first, so f32 stays precise far from the origin.
                     // Color resolution matches the CPU branch (selection=yellow,
                     // snap source=cyan, else the dobject's resolved style color).
+                    let _p0_build_t = std::time::Instant::now();   // P0: instance-build timer
                     let mut circles:  Vec<CircleInstance>  = Vec::new();
                     let mut arcs:     Vec<ArcInstance>     = Vec::new();
                     let mut ellipses: Vec<EllipseInstance> = Vec::new();
@@ -32023,6 +32046,12 @@ impl eframe::App for CadApp {
                             }
                         }
                         drawn += 1;
+                    }
+                    // P0: record the instance-build time + the PREVIOUS frame's
+                    // GL-thread upload+draw µs (the callback runs after update()).
+                    self.frame_build_us = _p0_build_t.elapsed().as_micros() as u64;
+                    if let Some(us) = self.gpu_renderer.try_lock().ok().map(|r| r.last_frame_us) {
+                        self.frame_gpu_us = us;
                     }
                     gpu_circles_count = circles.len() + arcs.len() + ellipses.len();
                     gpu_line_count = lines.len();

@@ -104,6 +104,9 @@ pub struct GpuShapeRenderer {
     /// `#version 330 core`. Then `ensure_init` no-ops (no per-frame retry spam)
     /// and the main thread reverts to CPU. `None` = not yet failed. (GP4/WP1.7.)
     init_error: Option<String>,
+    /// P0 render profiling — GL-thread upload+draw µs of the last `render()`
+    /// call (dominated by the per-frame `buffer_data` uploads that B25 caches).
+    pub last_frame_us: u64,
 }
 
 // Safety: see module note — glow handles are integer ids; only *use* happens on
@@ -114,7 +117,7 @@ unsafe impl Sync for GpuShapeRenderer {}
 impl Default for GpuShapeRenderer {
     fn default() -> Self {
         Self { circle: None, arc: None, ellipse: None, line: None, fill: None,
-               quad_vbo: None, init_error: None }
+               quad_vbo: None, init_error: None, last_frame_us: 0 }
     }
 }
 
@@ -559,6 +562,7 @@ impl GpuShapeRenderer {
         lines: &[LineInstance],
         view: &[f32; 16],
     ) {
+        let _p0 = std::time::Instant::now();
         unsafe {
             gl.enable(glow::BLEND);
             gl.blend_func(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA);
@@ -570,6 +574,8 @@ impl GpuShapeRenderer {
         Self::draw(gl, &self.ellipse, bytes(ellipses), ellipses.len(), view);
         Self::draw(gl, &self.line,    bytes(lines),    lines.len(),    view);
         unsafe { gl.use_program(None); }
+        // P0: upload+draw µs (the buffer_data DYNAMIC_DRAW cost B25 targets).
+        self.last_frame_us = _p0.elapsed().as_micros() as u64;
     }
 
     /// Draw the triangle-soup fill buffer (non-instanced). `vert_count` is
