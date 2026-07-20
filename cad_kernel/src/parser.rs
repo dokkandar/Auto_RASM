@@ -58,6 +58,9 @@ pub enum Command {
     /// selection basket. Distinct from `SelectPrevious` (which re-adds
     /// the whole last-finalised selection).
     SelectLast,
+    /// Arm fence-selection: the next two clicks define a line segment; any
+    /// dobject the line crosses joins the basket. Selection mode only.
+    SelectFence,
     /// Translate the current selection by the vector (end - base). The app
     /// captures the two clicks interactively.
     Move,
@@ -227,6 +230,7 @@ impl Command {
             Command::SelectWindow       => "SelectWindow",
             Command::SelectCrossing     => "SelectCrossing",
             Command::SelectLast         => "SelectLast",
+            Command::SelectFence        => "SelectFence",
             Command::Move               => "Move",
             Command::Copy               => "Copy",
             Command::Rotate             => "Rotate",
@@ -348,7 +352,11 @@ pub fn parse(line: &str) -> Result<Command, String> {
         "rem"  | "remove"  => Ok(Command::SelectRemoveMode),
         "addmode" | "amode" => Ok(Command::SelectAddMode),
         "window" | "win" => Ok(Command::SelectWindow),
-        "crossing"       => Ok(Command::SelectCrossing),
+        "crossing" | "cross" => Ok(Command::SelectCrossing),
+        // Fence: select-session sub-command only (gated in the app). NOTE: no
+        // `f` alias — `f` is Fillet (a main command); the "Fence" chip sends the
+        // full word `fence`, so the two never collide.
+        "fence"          => Ok(Command::SelectFence),
         "last"           => Ok(Command::SelectLast),
         "move" | "m"      => Ok(Command::Move),
         "copy" | "c" | "cp" | "co" => Ok(Command::Copy),

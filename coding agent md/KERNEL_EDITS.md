@@ -14,6 +14,57 @@
 
 ---
 
+## Entry 051 — Fence/Window/Cross selection methods + select-step pill + Enter-repeat fix
+
+- **Date:** 2026-07-20. **Area:** `cad_kernel/src/parser.rs` (tokens/enum) +
+  `cad_app/src/app.rs` (select handlers, click/drag pipeline, pill display,
+  `run_command` last-command). Owner-verified live ("all looks good").
+- **Selection methods as sub-commands** (work for EVERY command that opens a
+  select step — select + copy/move/rotate/scale/mirror/stretch/align/…):
+  - **Window** and **Cross(sing)** already existed as typed commands
+    (`armed_window_inside = Some(true/false)` forces the mode over drag
+    direction); now surfaced as pill chips. Added `cross` as an alias of
+    `crossing` (the chip label lowercases to `cross`).
+  - **Fence — NEW.** `Command::SelectFence`, token `fence` only (NO `f` alias —
+    `f` is Fillet, a main command; the chip sends the full word, gated to a live
+    session so it never collides). Two clicks (or one drag) define a line;
+    `add_fence_selection` adds every dobject the segment crosses. Exact crossing
+    via kernel `intersect()` for line/arc/circle/ellipse/ellipsearc/polyline
+    (avoids the long-diagonal bbox false-positive); `seg_crosses_bbox` on the
+    resolved bbox for point/text/dim/spline/hatch/block/wall. Spatial-index cull
+    by the segment bbox. New state `fence_armed` + `fence_first`; reset in
+    `begin_selection`/`cancel_selection`/Esc. Amber dashed **rubber-band**
+    preview from the first point to the cursor.
+  - The pill row is now `[ Window / Cross / Fence / All / Before / None / Remove
+    / AddMode ]`.
+  - **Supersede exemption extended** (KERNEL_EDITS #049) to include
+    `SelectWindow | SelectCrossing | SelectFence | SelectLast`, so clicking a
+    method chip during a `move`/`copy`/… select step mutates the live selection
+    instead of cancelling the op + queued state.
+- **Select-step now shows IN the pill** (`select_method_step`): while a method
+  is armed the pill shows the live step — `window/crossing: click FIRST |
+  OPPOSITE corner`, `fence: click FIRST | SECOND point` — in place of the
+  generic "select dobjects" (was only in the history above). Display-only.
+- **Enter-repeat fix (owner-reported).** `run_command` set `last_command` on
+  ANY successful parse, so a method/sub-command chip clicked mid-select became
+  the Enter-repeat target (idle Enter ran `SelectWindow`/… instead of the real
+  command). Now the nine select sub-commands (`all/before/none/remove/addmode/
+  window/cross/fence/last`) are EXCLUDED from `last_command`; the comment there
+  always intended this ("never a sub-command") — the guard was just missing.
+- **Prompt de-clutter.** Removed the trailing "Enter to continue" / "[Esc=cancel]"
+  (and stretch's "Enter when done") from the select-step prompts of copy / move
+  / rotate / scale / mirror / stretch / align — the pill now reads e.g.
+  `move: select dobjects` (+ the sub-command row).
+- **NOT in this entry (render-only, no command-line state):** selection
+  highlight changed from a white dashed overlay to a pulsing **grey** dobject
+  (kept the blink), and the pulse slowed 1.4 Hz→0.5 Hz at ~30 fps. See
+  PROJECT_REVIEW.
+- **Risk:** low. Methods reuse the proven window add/remove + O(1) dedup path;
+  fence is additive; the `last_command` guard only narrows what gets recorded.
+  `cargo build --release` green. Local commit; not pushed at write time.
+
+---
+
 ## Entry 050 — stale command pill on supersede + Select/pointer glyph reflects in command bar
 
 - **Date:** 2026-07-20. **Area:** `cad_app/src/app.rs` — `supersede_active_command`

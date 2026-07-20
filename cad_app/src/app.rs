@@ -820,6 +820,22 @@ fn seg_seg_param(a: Vec2, b: Vec2, p: Vec2, q: Vec2) -> Option<f64> {
     } else { None }
 }
 
+/// Does segment p→q cross (or start/end inside) the axis-aligned box
+/// [min,max]? Used as the fence-selection test for geoms the kernel
+/// `intersect` can't handle exactly (point / text / dim / spline / block).
+fn seg_crosses_bbox(p: Vec2, q: Vec2, min: Vec2, max: Vec2) -> bool {
+    let inside = |v: Vec2| v.x >= min.x && v.x <= max.x && v.y >= min.y && v.y <= max.y;
+    if inside(p) || inside(q) { return true; }
+    let c = [
+        Vec2::new(min.x, min.y), Vec2::new(max.x, min.y),
+        Vec2::new(max.x, max.y), Vec2::new(min.x, max.y),
+    ];
+    for k in 0..4 {
+        if seg_seg_param(p, q, c[k], c[(k + 1) % 4]).is_some() { return true; }
+    }
+    false
+}
+
 /// Clip segment a→b against convex polygon `poly`, returning the parts that
 /// lie OUTSIDE the polygon (the inside part = the opening is removed).
 fn clip_line_outside(a: Vec2, b: Vec2, poly: &[Vec2]) -> Vec<(Vec2, Vec2)> {
@@ -1499,6 +1515,12 @@ pub struct CadApp {
     /// clicks. None = direction-based default (L→R inside, R→L crossing).
     /// Some(true) = forced inside-window, Some(false) = forced crossing.
     armed_window_inside: Option<bool>,
+    /// Fence-selection (select sub-command `fence`): armed → the next two
+    /// canvas clicks define a line segment; any dobject the line crosses is
+    /// added (or removed, in remove-mode). `fence_first` holds the first
+    /// clicked point while waiting for the second.
+    fence_armed:        bool,
+    fence_first:        Option<Vec2>,
     /// When true, canvas clicks REMOVE the under-cursor dobject from the
     /// selection instead of adding. Toggled by typing `remove` / `add`
     /// during the session.
@@ -3160,6 +3182,8 @@ impl Default for CadApp {
             selection:          Vec::new(),
             window_first:       None,
             armed_window_inside: None,
+            fence_armed:        false,
+            fence_first:        None,
             select_remove_mode: false,
             selection_prev:     Vec::new(),
             move_state:         MoveState::Off,
@@ -5190,7 +5214,18 @@ impl CadApp {
         // re-ran `1` and printed "unknown command '1'" forever. The
         // user's rule (2026-06-06): Enter-on-empty must repeat the
         // last VALID command, never a sub-command and never a typo.
-        if !trimmed.is_empty() && parsed.is_ok() {
+        // A select SUB-command (all/before/none/remove/addmode/window/cross/
+        // fence/last) is NOT a repeatable top-level command — it operates on the
+        // running selection. Excluding it here is what makes idle Enter repeat
+        // the REAL command (e.g. `move`), not the last method chip clicked
+        // during that command's select step. (The comment above always intended
+        // this — the guard was just never written.)
+        let is_sel_sub = matches!(&parsed, Ok(
+            Command::SelectAll | Command::SelectPrevious | Command::SelectNone
+            | Command::SelectRemoveMode | Command::SelectAddMode
+            | Command::SelectWindow | Command::SelectCrossing
+            | Command::SelectFence | Command::SelectLast));
+        if !trimmed.is_empty() && parsed.is_ok() && !is_sel_sub {
             self.last_command = Some(trimmed.to_string());
         }
         // Echo the canonical command name into the history "log book"
@@ -5226,7 +5261,9 @@ impl CadApp {
         // session is active it stays superseded (and the handler no-ops).
         let is_select_subcmd = self.select_mode != SelectMode::Off && matches!(&parsed, Ok(
             Command::SelectAll | Command::SelectPrevious | Command::SelectNone
-            | Command::SelectRemoveMode | Command::SelectAddMode));
+            | Command::SelectRemoveMode | Command::SelectAddMode
+            | Command::SelectWindow | Command::SelectCrossing
+            | Command::SelectFence | Command::SelectLast));
         if matches!(&parsed, Ok(c) if !matches!(c, Command::SnapOverride(_))) && !is_select_subcmd {
             self.supersede_active_command();
             // A new non-Hatch command DISARMS the hatch input methods (so its
@@ -5436,6 +5473,20 @@ impl CadApp {
                         "    crossing armed — click FIRST corner, then OPPOSITE. Any dobject TOUCHING the box is added.".into());
                 }
             }
+            Ok(Command::SelectFence) => {
+                if self.select_mode == SelectMode::Off {
+                    self.history.push("  ! `fence` only works during a select session (run `select` or a modify command first)".into());
+                } else {
+                    // Arm the two-click fence line. Clear any half-started
+                    // window so the corner state can't bleed in.
+                    self.window_first = None;
+                    self.armed_window_inside = None;
+                    self.fence_armed = true;
+                    self.fence_first = None;
+                    self.history.push(
+                        "    fence armed — click FIRST point, then SECOND. Any dobject the line crosses is added (Alt / remove-mode subtracts).".into());
+                }
+            }
             Ok(Command::SelectLast) => {
                 if self.select_mode == SelectMode::Off {
                     self.history.push("  ! `last` / `l` only works during a select session".into());
@@ -5467,7 +5518,7 @@ impl CadApp {
                     // set_prompt (not history.push) so the pill reads COPY and
                     // gets the select sub-command row — matches Move/Rotate/Scale.
                     self.set_prompt(
-                        "copy: select dobjects, Enter to continue  [Esc=cancel]");
+                        "copy: select dobjects");
                 } else {
                     self.copy_state = CopyState::WaitingForBase;
                     self.history.push(format!(
@@ -5481,7 +5532,7 @@ impl CadApp {
                     self.begin_selection(SelectMode::ForSelect);
                     self.queued_op = QueuedOp::Rotate;
                     self.set_prompt(
-                        "rotate: select dobjects, Enter to continue  [Esc=cancel]");
+                        "rotate: select dobjects");
                 } else {
                     self.rotate_state = RotateState::WaitingForPivot;
                     self.set_prompt(format!(
@@ -5495,7 +5546,7 @@ impl CadApp {
                     self.begin_selection(SelectMode::ForSelect);
                     self.queued_op = QueuedOp::Scale;
                     self.set_prompt(
-                        "scale: select dobjects, Enter to continue  [Esc=cancel]");
+                        "scale: select dobjects");
                 } else {
                     self.scale_state = ScaleState::WaitingForPivot;
                     self.set_prompt(format!(
@@ -5510,7 +5561,7 @@ impl CadApp {
                     // set_prompt (not history.push) so the pill reads MIRROR and
                     // gets the select sub-command row — matches Move/Rotate/Scale.
                     self.set_prompt(
-                        "mirror: select dobjects, Enter to continue  [Esc=cancel]");
+                        "mirror: select dobjects");
                 } else {
                     self.mirror_state = MirrorState::WaitingForA;
                     self.history.push(format!(
@@ -5911,7 +5962,7 @@ impl CadApp {
                     self.begin_selection(SelectMode::ForSelect);
                     self.queued_op = QueuedOp::Align;
                     self.set_prompt(
-                        "align: select dobjects, Enter to continue  [Esc=cancel]");
+                        "align: select dobjects");
                 } else {
                     self.align_state = AlignState::WaitingForSrc1;
                     self.set_prompt(format!(
@@ -5932,8 +5983,7 @@ impl CadApp {
                     self.begin_selection(SelectMode::ForSelect);
                     self.queued_op = QueuedOp::Stretch;
                     self.set_prompt(
-                        "stretch: crossing window to select (Shift-click excludes), \
-                         Enter when done  [Esc=cancel]");
+                        "stretch: crossing window to select (Shift-click excludes)");
                 } else {
                     // Select-first (pickfirst): no crossing box → the whole
                     // selection's bbox is the test region (whole-object move).
@@ -5963,7 +6013,7 @@ impl CadApp {
                     self.begin_selection(SelectMode::ForSelect);
                     self.queued_op = QueuedOp::Move;
                     self.set_prompt(
-                        "move: select dobjects, Enter to continue  [Esc=cancel]");
+                        "move: select dobjects");
                 } else {
                     self.move_state = MoveState::WaitingForBase;
                     self.set_prompt(format!(
@@ -6125,7 +6175,7 @@ impl CadApp {
     /// as one place so `select` (no prompt) and the operation commands
     /// (move/copy/rotate/mirror/…, which own `current_prompt`) show the same row.
     fn select_choices_bracket() -> &'static str {
-        "[ All / Before / None / Remove / AddMode ]"
+        "[ Window / Cross / Fence / All / Before / None / Remove / AddMode ]"
     }
 
     fn select_choices_prompt(&self, mode: SelectMode) -> String {
@@ -6137,6 +6187,33 @@ impl CadApp {
         format!("{}  {}", lead, Self::select_choices_bracket())
     }
 
+    /// When a selection METHOD is armed (window / crossing / fence), the live
+    /// step to show IN the pill instead of the generic "select dobjects" — so
+    /// "click FIRST corner / OPPOSITE corner / SECOND point" reads in the
+    /// command line, not just the history above it. None = no method armed.
+    fn select_method_step(&self) -> Option<String> {
+        if self.fence_armed {
+            return Some(if self.fence_first.is_some() {
+                "fence: click SECOND point".into()
+            } else {
+                "fence: click FIRST point".into()
+            });
+        }
+        match self.armed_window_inside {
+            Some(true) => Some(if self.window_first.is_some() {
+                "window: click OPPOSITE corner (fully-inside)".into()
+            } else {
+                "window: click FIRST corner (fully-inside)".into()
+            }),
+            Some(false) => Some(if self.window_first.is_some() {
+                "crossing: click OPPOSITE corner (touching)".into()
+            } else {
+                "crossing: click FIRST corner (touching)".into()
+            }),
+            None => None,
+        }
+    }
+
     fn begin_selection(&mut self, mode: SelectMode) {
         // A fresh selection session — abandon any in-progress draw / pick /
         // move. The session starts empty; the user can grow it with clicks,
@@ -6144,6 +6221,8 @@ impl CadApp {
         self.select_mode  = mode;
         self.selection.clear();
         self.window_first = None;
+        self.fence_armed  = false;
+        self.fence_first  = None;
         self.select_remove_mode = false;
         self.tool         = Tool::None;
         self.pending.clear();
@@ -6156,6 +6235,8 @@ impl CadApp {
         self.selection.clear();
         self.window_first       = None;
         self.armed_window_inside = None;
+        self.fence_armed        = false;
+        self.fence_first        = None;
         self.select_remove_mode = false;
         let had_queued = self.queued_op != QueuedOp::None;
         self.queued_op          = QueuedOp::None;
@@ -8203,6 +8284,78 @@ impl CadApp {
                     else { "spatial index" },
                     verdict_dump),
             });
+    }
+
+    /// FENCE selection: add every dobject the line segment p→q crosses to the
+    /// basket (Alt or remove-mode subtracts instead). The segment's bbox culls
+    /// candidates via the spatial index; `fence_hits` does the exact per-dobject
+    /// test. Mirrors `add_window_selection`'s add/remove + O(1) dedup discipline.
+    fn add_fence_selection(&mut self, p: Vec2, q: Vec2, shift: bool, alt: bool) {
+        let basket_before = self.selection.clone();
+        let want_remove = alt || (self.select_remove_mode && !shift);
+        let fmin = Vec2::new(p.x.min(q.x), p.y.min(q.y));
+        let fmax = Vec2::new(p.x.max(q.x), p.y.max(q.y));
+        // A line crossing an object ⟹ their bboxes overlap, so the segment-bbox
+        // query is a safe (superset) cull; `fence_hits` filters precisely.
+        let cands: Vec<usize> = match (self.index.as_ref(), self.index_dirty) {
+            (Some(g), false) => g.query_bbox(fmin, fmax)
+                .into_iter().map(|u| u as usize).collect(),
+            _ => (0..self.doc.dobjects.len()).collect(),
+        };
+        let fence = Geom::Line(Line { a: p, b: q });
+        let mut in_basket: std::collections::HashSet<usize> =
+            self.selection.iter().copied().collect();
+        let mut changed = 0usize;
+        for &i in &cands {
+            // Match render/window: an individually-hidden dobject isn't pickable.
+            if !self.doc.dobjects[i].style.visible { continue; }
+            if !self.fence_hits(i, p, q, &fence) { continue; }
+            if want_remove {
+                if in_basket.remove(&i) { changed += 1; }
+            } else if in_basket.insert(i) {
+                self.selection.push(i);
+                changed += 1;
+            }
+        }
+        if want_remove && changed > 0 {
+            self.selection.retain(|x| in_basket.contains(x));
+        }
+        self.history.push(format!(
+            "    {} {} dobject(s) via fence (current: {})",
+            if want_remove { "−" } else { "+" }, changed, self.selection.len()));
+        crate::dbg_event!(self,
+            crate::dbg_recorder::DbgEvent::SelectChange {
+                basket_before,
+                basket_after: self.selection.clone(),
+                n_before: 0, n_after: 0,
+                cause: format!(
+                    "add_fence_selection  p=({:.3},{:.3}) q=({:.3},{:.3})  \
+                     shift={} remove_mode={}  candidates={}",
+                    p.x, p.y, q.x, q.y, shift, self.select_remove_mode, cands.len()),
+            });
+    }
+
+    /// Does the fence segment p→q cross dobject `i`? For geoms the kernel
+    /// `intersect` handles exactly (line/arc/circle/ellipse/polyline) we require
+    /// a real stroke crossing (avoids the long-diagonal false positive a bbox
+    /// test gives). Everything else (point/text/dim/spline/hatch/block/wall) has
+    /// no exact support → cross the resolved bbox instead.
+    fn fence_hits(&self, i: usize, p: Vec2, q: Vec2, fence: &Geom) -> bool {
+        let g = &self.doc.dobjects[i].geom;
+        match g {
+            Geom::Line(_) | Geom::Arc(_) | Geom::Circle(_)
+            | Geom::Ellipse(_) | Geom::EllipseArc(_) | Geom::Polyline(_) => {
+                !intersect(g, fence).is_empty()
+            }
+            _ => {
+                let (emin, emax) = match g {
+                    Geom::BlockRef(br) => self.resolved_blockref_bbox(br),
+                    Geom::Hatch(h)     => self.resolved_hatch_bbox(h),
+                    _ => self.doc.dobjects[i].bbox(),
+                };
+                seg_crosses_bbox(p, q, emin, emax)
+            }
+        }
     }
 
     // ===================================================================
@@ -13284,10 +13437,15 @@ impl CadApp {
                 // append the same clickable sub-command row `select` gets below.
                 // DISPLAY ONLY: the prompt text isn't mutated, so Enter/repeat and
                 // the anti-hijack supersede exemption are untouched.
-                if self.select_mode != SelectMode::Off
-                    && !rest.contains(Self::select_choices_bracket()) {
-                    rest.push_str("   ");
-                    rest.push_str(Self::select_choices_bracket());
+                if self.select_mode != SelectMode::Off {
+                    // While a method (window/crossing/fence) is armed, show ITS
+                    // live step IN the pill instead of the generic "select
+                    // dobjects" — the step used to only appear in history above.
+                    if let Some(step) = self.select_method_step() { rest = step; }
+                    if !rest.contains(Self::select_choices_bracket()) {
+                        rest.push_str("   ");
+                        rest.push_str(Self::select_choices_bracket());
+                    }
                 }
                 Some((command_icon(token), token.to_ascii_uppercase(), rest, false))
             }
@@ -13313,7 +13471,11 @@ impl CadApp {
             // rotate/scale/mirror/erase/align/join) — show the sub-command
             // choices as clickable chips. DISPLAY ONLY: `current_prompt` is NOT
             // written, so the Enter/repeat-last-command gate is untouched.
-            let disp = self.select_choices_prompt(self.select_mode);
+            // A method armed (window/crossing/fence) shows its live step first.
+            let disp = match self.select_method_step() {
+                Some(step) => format!("{}  {}", step, Self::select_choices_bracket()),
+                None => self.select_choices_prompt(self.select_mode),
+            };
             x = render_prompt_inline(ui, &painter, &mono, &disp, x, cy, text_right,
                 &mut clicked_kw, active_method.as_deref());
         } else {
@@ -27864,6 +28026,10 @@ impl eframe::App for CadApp {
             self.block_dialog_pick_base = false;
             // Drop any captured stretch crossing box (e.g. Esc mid-select).
             self.stretch_window_box = None;
+            // Disarm a half-placed fence (also cleared by cancel_selection below
+            // when a session is active; belt-and-braces for the rubber-band).
+            self.fence_armed = false;
+            self.fence_first = None;
             // Dismiss the block-diff parametric-point highlight + cancel a
             // compare pick / the Set-parameters dialog in progress.
             self.blockdiff_overlay = None;
@@ -30349,8 +30515,27 @@ impl eframe::App for CadApp {
             // For ad-hoc Shift+drag (no select_mode), open a transient
             // ForSelect session, apply the window, then finalise
             // immediately so the basket persists.
+            // FENCE via drag: when fence is armed a press→release drag IS the
+            // fence line (in addition to the two-click path below). Runs before
+            // — and suppresses — the window-drag handler.
+            let mut fence_drag_consumed_click = false;
+            if drag_stopped && self.fence_armed && press_release_dist > 1.0
+                && !grip_drag_consumed_click {
+                if let (Some((_p, press_world_stashed)), Some(r)) =
+                    (press_pos_this_frame, resp.interact_pointer_pos()) {
+                    let shift = ctx.input(|i| i.modifiers.shift);
+                    let alt   = ctx.input(|i| i.modifiers.alt);
+                    self.add_fence_selection(
+                        press_world_stashed, self.s2w(r, rect), shift, alt);
+                    self.fence_armed = false;
+                    self.fence_first = None;
+                    self.refocus_cmd = true;
+                    fence_drag_consumed_click = true;
+                }
+            }
             let mut window_drag_consumed_click = false;
-            if drag_stopped && drag_intent_is_window && !grip_drag_consumed_click {
+            if drag_stopped && drag_intent_is_window && !grip_drag_consumed_click
+                && !fence_drag_consumed_click && !self.fence_armed {
                 // Read press from our stashed snapshot — egui's
                 // press_origin() is cleared by the time drag_stopped()
                 // fires, which is exactly now.
@@ -30406,6 +30591,7 @@ impl eframe::App for CadApp {
             let click_fired = (click_now || drag_was_a_click)
                 && !grip_drag_consumed_click
                 && !window_drag_consumed_click
+                && !fence_drag_consumed_click
                 && !release_swallow;
             if (click_now || drag_stopped) && self.trim_debug_open {
                 // Only log when the user has the diagnostic window open, to
@@ -31148,6 +31334,22 @@ impl eframe::App for CadApp {
                             MirrorState::Off => unreachable!(),
                         }
                         self.refocus_cmd = true;
+                    } else if self.select_mode != SelectMode::Off && self.fence_armed {
+                        // FENCE: two clicks define a crossing line. The first
+                        // click parks in `fence_first`; the second runs the
+                        // fence test and disarms. Takes priority over the
+                        // window/nearest-entity logic below.
+                        let shift = ctx.input(|i| i.modifiers.shift);
+                        let alt   = ctx.input(|i| i.modifiers.alt);
+                        if let Some(first) = self.fence_first.take() {
+                            self.add_fence_selection(first, world, shift, alt);
+                            self.fence_armed = false;
+                        } else {
+                            self.fence_first = Some(world);
+                            self.history.push(
+                                "    fence: click SECOND point (the line's other end)".into());
+                        }
+                        self.refocus_cmd = true;
                     } else if self.select_mode != SelectMode::Off {
                         let shift = ctx.input(|i| i.modifiers.shift);
                         let alt   = ctx.input(|i| i.modifiers.alt);
@@ -31601,11 +31803,14 @@ impl eframe::App for CadApp {
                 || dist_picked
                 || text_typing;
             if pulse_animation_active {
-                ctx.request_repaint_after(std::time::Duration::from_millis(80));
+                // ~30 fps repaint so the pulse ramps smoothly, not in visible
+                // steps (was 80 ms ≈ 12 fps → choppy).
+                ctx.request_repaint_after(std::time::Duration::from_millis(33));
             }
             let pulse_t = ctx.input(|i| i.time);
-            // sin: -1..1  →  pulse: 0.15..0.85
-            let pulse = 0.5 + 0.35 * (pulse_t * std::f64::consts::TAU * 1.4).sin();
+            // sin: -1..1  →  pulse: 0.15..0.85. 0.5 Hz = one slow breath every
+            // ~2 s (was 1.4 Hz → too fast/flickery per owner).
+            let pulse = 0.5 + 0.35 * (pulse_t * std::f64::consts::TAU * 0.5).sin();
             let pulse_alpha = (pulse.clamp(0.15, 0.85) * 255.0) as u8;
 
             let mut drawn   = 0usize;
@@ -31857,7 +32062,22 @@ impl eframe::App for CadApp {
                         // nothing, and without this it showed NO selection highlight even
                         // though it WAS selected (Del still removed it). Non-hatch basket
                         // members keep the pulsing dashed overlay.
-                        if (in_selection || is_fillet_first || is_chamfer_first || is_offset_src)
+                        // Owner (2026-07-20): a SELECTED dobject renders as a
+                        // pulsing GREY of its own shape — no dashed overlay on
+                        // top (the old "white dotted overlay" was hard to read).
+                        // pulse_alpha drives the blink, so the object dims in/out
+                        // between grey and near-invisible while selected.
+                        if in_selection && !matches!(e.geom, Geom::Hatch(_)) {
+                            let grey = egui::Color32::from_rgba_unmultiplied(
+                                150, 150, 150, pulse_alpha);
+                            draw_dobject(&painter, rect, self, &e.geom, grey);
+                            drawn += 1;
+                            continue;
+                        }
+                        // Fillet / chamfer / offset FIRST-pick marker keeps the
+                        // pulsing dashed overlay (a different, transient cue —
+                        // "picked, waiting for the second object").
+                        if (is_fillet_first || is_chamfer_first || is_offset_src)
                             && !matches!(e.geom, Geom::Hatch(_))
                         {
                             let (r, g, b) = resolve_color(
@@ -31865,9 +32085,6 @@ impl eframe::App for CadApp {
                                 &self.doc.truecolors);
                             draw_dobject(&painter, rect, self, &e.geom,
                                 egui::Color32::from_rgb(r, g, b));
-                            // Pulsing dashed overlay — gray-cyan reads
-                            // distinctly against both light and dark
-                            // dobject colors.
                             let base = egui::Color32::from_rgb(180, 210, 230);
                             let pulse_col = egui::Color32::from_rgba_unmultiplied(
                                 base.r(), base.g(), base.b(), pulse_alpha);
@@ -33883,6 +34100,18 @@ impl eframe::App for CadApp {
                             egui::Stroke::new(1.2, edge));
                     } else {
                         painter.rect_stroke(r, 0.0, egui::Stroke::new(1.2, edge));
+                    }
+                }
+
+                // FENCE rubber-band: from the first clicked point to the cursor
+                // (amber dashed line). Only while fence is armed and the first
+                // point is placed.
+                if self.fence_armed {
+                    if let (Some(first), Some(cur)) = (self.fence_first, resp.hover_pos()) {
+                        let p1 = self.w2s(first, rect);
+                        let time = ctx.input(|i| i.time) as f32;
+                        draw_dashed_line(&painter, p1, cur, 7.0, 4.0, time * 40.0,
+                            egui::Stroke::new(1.4, egui::Color32::from_rgb(255, 200, 90)));
                     }
                 }
             }
