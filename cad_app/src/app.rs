@@ -21482,16 +21482,22 @@ impl CadApp {
     /// Build the canonical P-Test scene and start the scripted sweep:
     /// 6-cell demo → 500×500 array (1,500,000 dobjects) → GPU → recorder ON.
     fn start_p_test(&mut self) {
+        self.dbg.counts_only = true;                  // keep the 1.5M dump usable
+        self.dbg.start("P-Test — 1.5M array benchmark");
+        let t = std::time::Instant::now();
         self.seed_demo_scene();
+        self.ptest_log("build", "seed_demo_scene", t.elapsed().as_secs_f64() * 1e3);
         let base = self.doc.dobjects.len();           // the 6 source cells
         self.selection = (0..base).collect();
         self.array_cols = 500; self.array_rows = 500;
         self.array_dx = 500.0; self.array_dy = 500.0;
-        self.dbg.counts_only = true;                  // keep the 1.5M dump usable
-        self.dbg.start("P-Test — 1.5M array benchmark");
+        let t = std::time::Instant::now();
         self.generate_array();                        // ~1.5M; auto-flips to APX
+        self.ptest_log("build", "generate_array+ensure_index", t.elapsed().as_secs_f64() * 1e3);
         self.selection.clear();
+        let t = std::time::Instant::now();
         self.set_render_mode(RenderMode::Gpu);        // P-Test runs in GPU
+        self.ptest_log("build", "set_render_mode(Gpu)", t.elapsed().as_secs_f64() * 1e3);
         self.scale = 6.0;                             // start on the origin cell
         self.world_offset = egui::Vec2::ZERO;
         self.p_test_phase   = PTestPhase::ZoomOut;
@@ -21517,6 +21523,14 @@ impl CadApp {
             viewport_dobjects: self.last_viewport_count,
             total_dobjects: self.doc.dobjects.len(),
         });
+    }
+
+    /// Emit a P-Test per-step timing marker to BOTH the recorder dump and the
+    /// on-screen history, so each run shows where the time went, part by part.
+    fn ptest_log(&mut self, phase: &str, part: &str, ms: f64) {
+        let msg = format!("⏱ P-Test[{}] {} = {:.1} ms", phase, part, ms);
+        crate::dbg_event!(self, crate::dbg_recorder::DbgEvent::Note { message: msg.clone() });
+        self.history.push(format!("  {}", msg));
     }
 
     /// Advance the P-Test one frame. No-op unless a run is active. Zooms out
@@ -21582,7 +21596,11 @@ impl CadApp {
                     crate::dbg_event!(self, crate::dbg_recorder::DbgEvent::Note {
                         message: format!("P-Test: window-select p1=({:.1},{:.1}) p2=({:.1},{:.1})",
                             p1.x, p1.y, p2.x, p2.y) });
+                    let t = std::time::Instant::now();
                     self.add_window_selection(p1, p2, false, false, true);  // REAL select
+                    let sel = self.selection.len();
+                    self.ptest_log("select", &format!("add_window_selection ({} sel)", sel),
+                        t.elapsed().as_secs_f64() * 1e3);
                     crate::dbg_event!(self, crate::dbg_recorder::DbgEvent::Note {
                         message: "P-Test: move BASE @ (138060.0,136460.0)".into() });
                 }
@@ -21613,7 +21631,10 @@ impl CadApp {
         crate::dbg_event!(self, crate::dbg_recorder::DbgEvent::Note {
             message: format!("P-Test: move DEST @ ({:.1},{:.1}) delta=({:.1},{:.1})",
                 dest.x, dest.y, dest.x - base.x, dest.y - base.y) });
+        let t = std::time::Instant::now();
         self.apply_move(dest - base);   // move 1 → also saves selection_prev
+        self.ptest_log("move1", &format!("apply_move ({} dobj, incl snapshot_doc)", moved),
+            t.elapsed().as_secs_f64() * 1e3);
         // Move 2 (owner request): re-grab the PREVIOUS selection (the 465k just
         // moved) and move it a RELATIVE @50000,0 — a second full move + undo
         // clone at the last stage. Base point is irrelevant for a relative move.
@@ -21621,10 +21642,15 @@ impl CadApp {
         let m2 = self.selection.len();
         crate::dbg_event!(self, crate::dbg_recorder::DbgEvent::Note {
             message: format!("P-Test: move2 previous-selection ({} dobj) by @50000,0", m2) });
+        let t = std::time::Instant::now();
         self.apply_move(Vec2::new(50000.0, 0.0));
+        self.ptest_log("move2", &format!("apply_move ({} dobj, incl snapshot_doc)", m2),
+            t.elapsed().as_secs_f64() * 1e3);
         self.selection.clear();
         // Keep dobjects in view — never end on an empty canvas.
+        let t = std::time::Instant::now();
         self.zoom_extents();
+        self.ptest_log("extents", "doc_extents+zoom_fit (O(N) scan)", t.elapsed().as_secs_f64() * 1e3);
         let avg = if self.p_test_frames > 0 {
             self.p_test_fps_sum / self.p_test_frames as f32
         } else { 0.0 };
