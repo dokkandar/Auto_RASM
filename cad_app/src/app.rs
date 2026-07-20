@@ -1571,6 +1571,12 @@ pub struct CadApp {
     p_test_gpu_us:   u64,
     p_test_drag_sum:    f32,   // fps while DRAGGING the 465k selection (un-cacheable frames)
     p_test_drag_frames: u32,
+    // B25 instance-buffer cache: skip the CPU rebuild + GPU upload when nothing
+    // affecting the instances changed. `gpu_geom_epoch` bumps on every geometry
+    // edit (in `ensure_index`); the cache signature also folds in selection/view.
+    gpu_geom_epoch:  u64,
+    gpu_cache_sig:   u64,
+    gpu_cache_valid: bool,
     gpu_dirty:    bool,
     /// Cached per-hatch WORLD-space render geometry, keyed by dobject handle.
     /// Hatch generation (pattern scanline-clip, solid ear-clip) is EXPENSIVE;
@@ -3199,6 +3205,9 @@ impl Default for CadApp {
             p_test_gpu_us:   0,
             p_test_drag_sum:    0.0,
             p_test_drag_frames: 0,
+            gpu_geom_epoch:  0,
+            gpu_cache_sig:   0,
+            gpu_cache_valid: false,
             gpu_dirty:    true,
             layer_panel_open:   true,
             layer_rename:       None,
@@ -20320,6 +20329,8 @@ impl CadApp {
         let (cells_total, idx_entries, cell_size) = g.stats();
         self.index = Some(g);
         self.index_dirty = false;
+        // B25: geometry changed → invalidate the GPU instance-buffer cache.
+        self.gpu_geom_epoch = self.gpu_geom_epoch.wrapping_add(1);
         // B24: the hatch-fill cache is a function of boundary-dobject GEOMETRY,
         // which is exactly what dirties the spatial index. Invalidate it here —
         // in lockstep with the index rebuild — so it clears on geometry change
@@ -31821,6 +31832,49 @@ impl eframe::App for CadApp {
                     // f64 add first, so f32 stays precise far from the origin.
                     // Color resolution matches the CPU branch (selection=yellow,
                     // snap source=cyan, else the dobject's resolved style color).
+                    // B25: skip the whole rebuild+upload when nothing that
+                    // affects the instances changed (geometry epoch, selection,
+                    // snap, view). The instance VBOs persist on the GPU, so a
+                    // cached frame just redraws them with a fresh view matrix.
+                    let cache_sig = {
+                        use std::hash::{Hash, Hasher};
+                        let mut h = std::collections::hash_map::DefaultHasher::new();
+                        self.gpu_geom_epoch.hash(&mut h);
+                        self.selection.len().hash(&mut h);
+                        self.selected.hash(&mut h);
+                        snap_source.hash(&mut h);
+                        self.world_offset.x.to_bits().hash(&mut h);
+                        self.world_offset.y.to_bits().hash(&mut h);
+                        self.scale.to_bits().hash(&mut h);
+                        h.finish()
+                    };
+                    if self.gpu_cache_valid && cache_sig == self.gpu_cache_sig {
+                        // REUSE — redraw the persisted VBOs; no CPU build, no upload.
+                        self.frame_build_us = 0;
+                        let (gus, lc) = self.gpu_renderer.try_lock().ok()
+                            .map(|r| (r.last_frame_us, r.last_counts))
+                            .unwrap_or((self.frame_gpu_us, [0usize; 5]));
+                        self.frame_gpu_us = gus;
+                        gpu_circles_count = lc[1] + lc[2] + lc[3];
+                        gpu_line_count = lc[4];
+                        gpu_fill_count = lc[0] / 3;
+                        let view = view_matrix(rect.width(), rect.height(), self.scale, 0.0, 0.0);
+                        let renderer = self.gpu_renderer.clone();
+                        let cb = egui::PaintCallback {
+                            rect,
+                            callback: StdArc::new(egui_glow::CallbackFn::new(
+                                move |_info, gl_painter| {
+                                    let gl = gl_painter.gl();
+                                    let mut r = renderer.lock().unwrap_or_else(|e| e.into_inner());
+                                    r.ensure_init(gl);
+                                    r.render_cached(gl, &view);
+                                },
+                            )),
+                        };
+                        painter.add(egui::Shape::Callback(cb));
+                    } else {
+                    self.gpu_cache_sig = cache_sig;
+                    self.gpu_cache_valid = true;
                     let _p0_build_t = std::time::Instant::now();   // P0: instance-build timer
                     let mut circles:  Vec<CircleInstance>  = Vec::new();
                     let mut arcs:     Vec<ArcInstance>     = Vec::new();
@@ -32115,6 +32169,7 @@ impl eframe::App for CadApp {
                         };
                         painter.add(egui::Shape::Callback(cb));
                     }
+                    }  // close B25 rebuild `else`
                     self.gpu_dirty = false;
                 }
                 RenderMode::Apx => {}   // handled by the APX branch above (keeps the match exhaustive)

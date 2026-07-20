@@ -111,6 +111,10 @@ pub struct GpuShapeRenderer {
     /// includes GPU draw EXECUTION (not just the CPU-side submit). A full
     /// pipeline stall — enabled ONLY while the P-Test runs.
     pub profile_finish: bool,
+    /// B25: vertex/instance counts of the last uploaded buffers, so a cached
+    /// frame can redraw the persisted VBOs without re-uploading. Order:
+    /// [fill_verts, circles, arcs, ellipses, lines].
+    pub last_counts: [usize; 5],
 }
 
 // Safety: see module note — glow handles are integer ids; only *use* happens on
@@ -121,7 +125,8 @@ unsafe impl Sync for GpuShapeRenderer {}
 impl Default for GpuShapeRenderer {
     fn default() -> Self {
         Self { circle: None, arc: None, ellipse: None, line: None, fill: None,
-               quad_vbo: None, init_error: None, last_frame_us: 0, profile_finish: false }
+               quad_vbo: None, init_error: None, last_frame_us: 0, profile_finish: false,
+               last_counts: [0; 5] }
     }
 }
 
@@ -572,16 +577,37 @@ impl GpuShapeRenderer {
             gl.blend_func(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA);
         }
         // Fills first so strokes (faces, outlines) land ON TOP of areas.
-        Self::draw_fill(gl, &self.fill, bytes(fills), fills.len(), view);
-        Self::draw(gl, &self.circle,  bytes(circles),  circles.len(),  view);
-        Self::draw(gl, &self.arc,     bytes(arcs),     arcs.len(),     view);
-        Self::draw(gl, &self.ellipse, bytes(ellipses), ellipses.len(), view);
-        Self::draw(gl, &self.line,    bytes(lines),    lines.len(),    view);
+        Self::draw_fill(gl, &self.fill, Some(bytes(fills)), fills.len(), view);
+        Self::draw(gl, &self.circle,  Some(bytes(circles)),  circles.len(),  view);
+        Self::draw(gl, &self.arc,     Some(bytes(arcs)),     arcs.len(),     view);
+        Self::draw(gl, &self.ellipse, Some(bytes(ellipses)), ellipses.len(), view);
+        Self::draw(gl, &self.line,    Some(bytes(lines)),    lines.len(),    view);
         unsafe { gl.use_program(None); }
+        // B25: remember counts so render_cached can redraw the VBOs without upload.
+        self.last_counts = [fills.len(), circles.len(), arcs.len(), ellipses.len(), lines.len()];
         // P0.1: with profiling on, block for GPU completion so last_frame_us
         // captures actual draw EXECUTION, not just the CPU-side submit.
         if self.profile_finish { unsafe { gl.finish(); } }
         // P0: upload+draw µs (the buffer_data DYNAMIC_DRAW cost B25 targets).
+        self.last_frame_us = _p0.elapsed().as_micros() as u64;
+    }
+
+    /// B25: redraw the ALREADY-UPLOADED instance buffers with a fresh `view`
+    /// matrix — no `buffer_data`, no CPU rebuild. Used when nothing affecting
+    /// the instances changed since the last `render()` (idle / static frames).
+    pub fn render_cached(&mut self, gl: &glow::Context, view: &[f32; 16]) {
+        let _p0 = std::time::Instant::now();
+        unsafe {
+            gl.enable(glow::BLEND);
+            gl.blend_func(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA);
+        }
+        Self::draw_fill(gl, &self.fill, None, self.last_counts[0], view);
+        Self::draw(gl, &self.circle,  None, self.last_counts[1], view);
+        Self::draw(gl, &self.arc,     None, self.last_counts[2], view);
+        Self::draw(gl, &self.ellipse, None, self.last_counts[3], view);
+        Self::draw(gl, &self.line,    None, self.last_counts[4], view);
+        unsafe { gl.use_program(None); }
+        if self.profile_finish { unsafe { gl.finish(); } }
         self.last_frame_us = _p0.elapsed().as_micros() as u64;
     }
 
@@ -590,7 +616,7 @@ impl GpuShapeRenderer {
     fn draw_fill(
         gl: &glow::Context,
         pipe: &Option<GpuPipeline>,
-        data: &[u8],
+        data: Option<&[u8]>,
         vert_count: usize,
         view: &[f32; 16],
     ) {
@@ -598,7 +624,7 @@ impl GpuShapeRenderer {
         let p = match pipe { Some(p) => p, None => return };
         unsafe {
             gl.bind_buffer(glow::ARRAY_BUFFER, Some(p.instance_vbo));
-            gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, data, glow::DYNAMIC_DRAW);
+            if let Some(d) = data { gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, d, glow::DYNAMIC_DRAW); }
             gl.use_program(Some(p.program));
             if let Some(loc) = &p.u_view {
                 gl.uniform_matrix_4_f32_slice(Some(loc), false, view);
@@ -612,7 +638,7 @@ impl GpuShapeRenderer {
     fn draw(
         gl: &glow::Context,
         pipe: &Option<GpuPipeline>,
-        data: &[u8],
+        data: Option<&[u8]>,
         count: usize,
         view: &[f32; 16],
     ) {
@@ -620,7 +646,7 @@ impl GpuShapeRenderer {
         let p = match pipe { Some(p) => p, None => return };
         unsafe {
             gl.bind_buffer(glow::ARRAY_BUFFER, Some(p.instance_vbo));
-            gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, data, glow::DYNAMIC_DRAW);
+            if let Some(d) = data { gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, d, glow::DYNAMIC_DRAW); }
             gl.use_program(Some(p.program));
             if let Some(loc) = &p.u_view {
                 gl.uniform_matrix_4_f32_slice(Some(loc), false, view);
