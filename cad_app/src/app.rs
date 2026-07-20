@@ -31842,7 +31842,8 @@ impl eframe::App for CadApp {
                         self.gpu_geom_epoch.hash(&mut h);
                         self.selection.len().hash(&mut h);
                         self.selected.hash(&mut h);
-                        snap_source.hash(&mut h);
+                        // NB: snap_source deliberately NOT hashed — the hover
+                        // highlight is an overlay, so it must not bust the cache.
                         self.world_offset.x.to_bits().hash(&mut h);
                         self.world_offset.y.to_bits().hash(&mut h);
                         self.scale.to_bits().hash(&mut h);
@@ -31887,7 +31888,7 @@ impl eframe::App for CadApp {
                     // (§3 "show lineweights") — computed inside the loop from
                     // `lineweight_px`. (0.25mm default → ~0.8 world half = the old
                     // hairline, so existing drawings are unchanged.)
-                    let snap_col = egui::Color32::from_rgb(120, 240, 255);
+                    let _snap_col = egui::Color32::from_rgb(120, 240, 255);  // snap now drawn as overlay
                     let sel_col  = egui::Color32::from_rgb(255, 200, 80);
                     for i in candidate_iter {
                         let e = &self.doc.dobjects[i];
@@ -31905,10 +31906,10 @@ impl eframe::App for CadApp {
                             continue;
                         }
                         let in_selection = self.sel_mask.get(i).copied().unwrap_or(false);
+                        // B25: hover-snap is NOT baked here — it's an overlay after
+                        // the cached render, so a mouse-move can't invalidate the buffer.
                         let color = if self.selected == Some(i) || in_selection {
                             sel_col
-                        } else if snap_source == Some(i) {
-                            snap_col
                         } else {
                             let (r, g, b) = resolve_color(
                                 e.style.color, e.style.layer,
@@ -32170,6 +32171,16 @@ impl eframe::App for CadApp {
                         painter.add(egui::Shape::Callback(cb));
                     }
                     }  // close B25 rebuild `else`
+                    // B25: hover-snap highlight as a lightweight overlay (one dobject
+                    // via the CPU painter) — kept OUT of the cached instances so a
+                    // mouse-move doesn't invalidate the 1.3M-instance buffer.
+                    if let Some(sg) = snap_source
+                        .and_then(|si| self.doc.dobjects.get(si))
+                        .map(|d| d.geom.clone())
+                    {
+                        draw_dobject(&painter, rect, self, &sg,
+                            egui::Color32::from_rgb(120, 240, 255));
+                    }
                     self.gpu_dirty = false;
                 }
                 RenderMode::Apx => {}   // handled by the APX branch above (keeps the match exhaustive)
