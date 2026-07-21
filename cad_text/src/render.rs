@@ -221,51 +221,21 @@ impl TextRenderer {
         (glyphs, pen_x)
     }
 
-    /// Tessellate one glyph's outline into fill triangles + smooth outline
-    /// contours, in font units, glyph-local. Both come from ONE lyon path: the
-    /// fill via the NonZero tessellator, the outline by flattening the SAME path
-    /// with a fine tolerance (so curves match the fill and don't look faceted).
+    /// Tessellate one glyph into fill triangles + smooth outline contours, in
+    /// font units, glyph-local. BOTH derive from the SAME flattened contours:
+    /// the beziers are flattened once (fine tolerance), consecutive duplicate
+    /// points are dropped, and the fill is a NonZero tessellation of those
+    /// LINE-ONLY contours — far more robust than tessellating raw beziers (some
+    /// fonts' curve/self-intersecting glyphs made lyon drop the fill, leaving
+    /// only a broken-looking outline), and guaranteed consistent with the stroke.
     fn tessellate_glyph(face: &ttf_parser::Face, gid: u16, upm: f64) -> GlyphGeom {
         let mut collector = OutlineCollector::new();
         face.outline_glyph(ttf_parser::GlyphId(gid), &mut collector);
         let path = collector.finish();
 
-        // Fill: lyon NonZero (the TrueType winding rule).
-        let mut fills: Vec<[Vec2; 3]> = Vec::new();
-        let mut buffers: VertexBuffers<[f32; 2], u32> = VertexBuffers::new();
-        let mut tess = FillTessellator::new();
-        let opts = FillOptions::default().with_fill_rule(FillRule::NonZero);
-        let ok = tess
-            .tessellate_path(
-                &path,
-                &opts,
-                &mut BuffersBuilder::new(&mut buffers, |v: FillVertex| {
-                    let p = v.position();
-                    [p.x, p.y]
-                }),
-            )
-            .is_ok();
-        if ok {
-            let idx = &buffers.indices;
-            let vtx = &buffers.vertices;
-            let mut i = 0;
-            while i + 3 <= idx.len() {
-                let a = vtx[idx[i] as usize];
-                let b = vtx[idx[i + 1] as usize];
-                let c = vtx[idx[i + 2] as usize];
-                fills.push([
-                    Vec2::new(a[0] as f64, a[1] as f64),
-                    Vec2::new(b[0] as f64, b[1] as f64),
-                    Vec2::new(c[0] as f64, c[1] as f64),
-                ]);
-                i += 3;
-            }
-        }
-
-        // Outline: flatten the SAME path with a fine tolerance (~0.05% em), so
-        // curves are smooth and consistent with the fill. Each subpath becomes
-        // one closed contour (the caller closes it for the stroke).
+        // 1) Flatten → deduped closed contours.
         let tol = (upm / 2000.0).max(0.3) as f32;
+        let eps = (upm / 5000.0).max(0.1);
         let mut outlines: Vec<Vec<Vec2>> = Vec::new();
         let mut cur: Vec<Vec2> = Vec::new();
         for evt in path.iter().flattened(tol) {
@@ -274,17 +244,65 @@ impl TextRenderer {
                     cur = vec![Vec2::new(at.x as f64, at.y as f64)];
                 }
                 PathEvent::Line { to, .. } => {
-                    cur.push(Vec2::new(to.x as f64, to.y as f64));
+                    let p = Vec2::new(to.x as f64, to.y as f64);
+                    if cur.last().map_or(true, |q| (q.x - p.x).abs() > eps
+                        || (q.y - p.y).abs() > eps) {
+                        cur.push(p);
+                    }
                 }
                 PathEvent::End { .. } => {
-                    if cur.len() >= 2 {
+                    // Drop a trailing point coincident with the start (the
+                    // closing edge is implicit).
+                    if cur.len() >= 2 && cur[0].dist(cur[cur.len() - 1]) < eps {
+                        cur.pop();
+                    }
+                    if cur.len() >= 3 {
                         outlines.push(std::mem::take(&mut cur));
                     } else {
                         cur.clear();
                     }
                 }
-                // Curves are gone after flattening.
                 _ => {}
+            }
+        }
+
+        // 2) Fill: NonZero tessellation of the flattened contours as a line-only
+        //    lyon path.
+        let mut fills: Vec<[Vec2; 3]> = Vec::new();
+        if !outlines.is_empty() {
+            let mut fb = LPath::builder();
+            for c in &outlines {
+                fb.begin(lpoint(c[0].x as f32, c[0].y as f32));
+                for p in &c[1..] {
+                    fb.line_to(lpoint(p.x as f32, p.y as f32));
+                }
+                fb.end(true);
+            }
+            let fill_path = fb.build();
+            let mut buffers: VertexBuffers<[f32; 2], u32> = VertexBuffers::new();
+            let mut tess = FillTessellator::new();
+            let opts = FillOptions::default().with_fill_rule(FillRule::NonZero);
+            if tess.tessellate_path(
+                &fill_path, &opts,
+                &mut BuffersBuilder::new(&mut buffers, |v: FillVertex| {
+                    let p = v.position();
+                    [p.x, p.y]
+                }),
+            ).is_ok() {
+                let idx = &buffers.indices;
+                let vtx = &buffers.vertices;
+                let mut i = 0;
+                while i + 3 <= idx.len() {
+                    let a = vtx[idx[i] as usize];
+                    let b = vtx[idx[i + 1] as usize];
+                    let c = vtx[idx[i + 2] as usize];
+                    fills.push([
+                        Vec2::new(a[0] as f64, a[1] as f64),
+                        Vec2::new(b[0] as f64, b[1] as f64),
+                        Vec2::new(c[0] as f64, c[1] as f64),
+                    ]);
+                    i += 3;
+                }
             }
         }
 

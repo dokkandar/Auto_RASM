@@ -28514,7 +28514,10 @@ impl eframe::App for CadApp {
         // would cancel the draft on the very first space character.
         let in_text_body = matches!(self.text_draft,
             TextDraftState::WaitingForString(_))
-            || self.text_waiting_height;
+            || self.text_waiting_height
+            // Whenever the Text dialog is open, Space is ALWAYS a literal space
+            // in the write box — never the repeat/cancel trigger.
+            || self.text_input_dialog_open;
         // Item 4 — Space on a truly empty cmd line acts like Enter for the
         // repeat-last + 2-stage cancel logic below. We let the TextEdit
         // also see the space (harmless: cmd stays "trim-empty"), then
