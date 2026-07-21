@@ -1,5 +1,28 @@
 # PROJECT REVIEW — RUST-AutoRASM (for an incoming AI agent)
 
+> **2026-07-21 (c) — TEXT "finish the rest" batch PUSHED (`0e1fa6b..1469217`).**
+> `--release` 0 errors; 38 cad_io tests green. Items the owner asked to finish:
+> - **Italic = toggle** (standard ~12° oblique) + the old oblique box repurposed
+>   as a **rotation-angle** field (`text_dialog_angle_deg` → each Text's `angle`).
+> - **DXF round-trip of specs** (`2a127d0`): standard **51** (oblique) + **41**
+>   (width); bold/outline/width/font via **XDATA** under a registered `AutoRASM`
+>   APPID. Then **AutoCAD compat** (`95c775f`): TEXT needs a SECOND
+>   `100 AcDbText` subclass marker + code 73 before XDATA (fixed the "Class
+>   separator for class AcDbText expected" error). Then **font export**
+>   (`1eeb288`): DXF font lives on the STYLE — write one STYLE record per unique
+>   text font (TrueType typeface via `ACAD` XDATA 1000/1071) + **code 7** on each
+>   TEXT (`effective_text_font`). So AutoCAD renders the real family.
+> - **Preview swatch** renders in the real font (`draw_ttf_swatch`, fit-to-box).
+> - **New-Style dialog** font combo got first-letter type-ahead.
+> - **Cmdline fix (KERNEL_EDITS #052, `1469217`):** typing a filename like
+>   `text` in Save As ran the TEXT command — the pill stole focus + submitted.
+>   Now the command line neither submits nor steals focus while `file_dialog`
+>   is open.
+> - **PENDING OWNER VERIFICATION (resume here):** (1) does AutoCAD now render the
+>   text in the correct **font/Arial**? (2) Save-As filename no longer triggers a
+>   command? Known-issue still parked: a few fonts (SuperFrench) stray-render on
+>   certain glyphs. Swatch is covered by the open dropdown (minor).
+>
 > **2026-07-21 (b) — TEXT: PER-ENTITY SPECS + FONT PICKER + CURVE/RENDER FIXES
 > PUSHED to origin.** Commits `0cbb11f..3c7ac21` (13) on
 > `windows-ui-session-2026-06-20`; `--release` 0 errors; owner-verified in daily
