@@ -140,30 +140,29 @@ impl TextRenderer {
             let ox = g.x + h_off;
             let oy = g.y + v_off;
 
-            match req.fill_mode {
-                FillMode::Fill => {
-                    for tri in &geom.fills {
-                        let a = to_world(ox + tri[0].x, oy + tri[0].y);
-                        let b = to_world(ox + tri[1].x, oy + tri[1].y);
-                        let c = to_world(ox + tri[2].x, oy + tri[2].y);
-                        for p in [a, b, c] {
-                            min = Vec2::new(min.x.min(p.x), min.y.min(p.y));
-                            max = Vec2::new(max.x.max(p.x), max.y.max(p.y));
-                        }
-                        out.fills.push([a, b, c]);
+            // Fill mode emits triangles AND the perimeter (the app strokes the
+            // perimeter with a thin anti-aliased line to smooth the hard fill
+            // edge). Outline mode emits the perimeter only.
+            if matches!(req.fill_mode, FillMode::Fill) {
+                for tri in &geom.fills {
+                    let a = to_world(ox + tri[0].x, oy + tri[0].y);
+                    let b = to_world(ox + tri[1].x, oy + tri[1].y);
+                    let c = to_world(ox + tri[2].x, oy + tri[2].y);
+                    for p in [a, b, c] {
+                        min = Vec2::new(min.x.min(p.x), min.y.min(p.y));
+                        max = Vec2::new(max.x.max(p.x), max.y.max(p.y));
                     }
+                    out.fills.push([a, b, c]);
                 }
-                FillMode::Outline => {
-                    for seg in &geom.outlines {
-                        let a = to_world(ox + seg[0].x, oy + seg[0].y);
-                        let b = to_world(ox + seg[1].x, oy + seg[1].y);
-                        for p in [a, b] {
-                            min = Vec2::new(min.x.min(p.x), min.y.min(p.y));
-                            max = Vec2::new(max.x.max(p.x), max.y.max(p.y));
-                        }
-                        out.outlines.push([a, b]);
-                    }
+            }
+            for seg in &geom.outlines {
+                let a = to_world(ox + seg[0].x, oy + seg[0].y);
+                let b = to_world(ox + seg[1].x, oy + seg[1].y);
+                for p in [a, b] {
+                    min = Vec2::new(min.x.min(p.x), min.y.min(p.y));
+                    max = Vec2::new(max.x.max(p.x), max.y.max(p.y));
                 }
+                out.outlines.push([a, b]);
             }
         }
 

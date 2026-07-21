@@ -35615,6 +35615,19 @@ fn draw_dobject_thick(
                         mesh.indices.extend_from_slice(&[base, base + 1, base + 2]);
                     }
                     painter.add(egui::Shape::mesh(mesh));
+                    // Anti-alias: the raw triangle Mesh has hard edges, so stroke
+                    // the glyph perimeter with a thin feathered line (egui AAs
+                    // lines) in the SAME color — smooths the edge without adding
+                    // a visible border.
+                    if !glyphs.outlines.is_empty() {
+                        let stroke = egui::Stroke::new(1.0, color);
+                        for seg in &glyphs.outlines {
+                            painter.line_segment(
+                                [app.w2s(seg[0], rect), app.w2s(seg[1], rect)],
+                                stroke,
+                            );
+                        }
+                    }
                     return;
                 }
             }
