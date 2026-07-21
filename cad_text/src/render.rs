@@ -233,9 +233,12 @@ impl TextRenderer {
         face.outline_glyph(ttf_parser::GlyphId(gid), &mut collector);
         let path = collector.finish();
 
-        // 1) Flatten → deduped closed contours.
-        let tol = (upm / 2000.0).max(0.3) as f32;
-        let eps = (upm / 5000.0).max(0.1);
+        // 1) Flatten → deduped closed contours. Fine tolerance (~0.015% em) so
+        // curves stay smooth even on large / zoomed text; `eps` only removes
+        // genuinely coincident points (degenerate edges break the tessellator),
+        // never real curve detail.
+        let tol = (upm / 6000.0).max(0.15) as f32;
+        let eps = 0.05_f64;
         let mut outlines: Vec<Vec<Vec2>> = Vec::new();
         let mut cur: Vec<Vec2> = Vec::new();
         for evt in path.iter().flattened(tol) {
