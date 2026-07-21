@@ -782,6 +782,23 @@ fn begin_record(s: &mut String, h: &mut HandleGen, kind: &str, owner: &str,
     rh
 }
 
+/// The real (TrueType) font a text should render with in DXF: the entity's own
+/// `font_name`, else its style's font. `None` for the egui built-ins
+/// ("standard"/"monospace"/empty) → those fall back to the STANDARD style.
+fn effective_text_font(t: &cad_kernel::Text, doc: &Document) -> Option<String> {
+    let f = if !t.font_name.is_empty() {
+        t.font_name.clone()
+    } else {
+        doc.text_styles.get(t.style).map(|s| s.font_name.clone()).unwrap_or_default()
+    };
+    let fl = f.to_lowercase();
+    if f.is_empty() || fl == "standard" || fl == "monospace" {
+        None
+    } else {
+        Some(f)
+    }
+}
+
 fn write_tables(s: &mut String, doc: &Document, h: &mut HandleGen, obj: &ObjectHandles) -> BlockRecords {
     pair(s, 0, "SECTION");
     pair(s, 2, "TABLES");
@@ -868,13 +885,36 @@ fn write_tables(s: &mut String, doc: &Document, h: &mut HandleGen, obj: &ObjectH
     }
     pair(s, 0, "ENDTAB");
 
-    // ---- STYLE (STANDARD text style) ----
-    let st_tbl = begin_table(s, h, "STYLE", 1);
+    // ---- STYLE table: STANDARD + one record per unique TEXT font, so AutoCAD
+    //      renders the chosen TrueType family (font in DXF comes from the TEXT's
+    //      style, code 7 → STYLE → typeface). ----
+    let mut fonts: Vec<String> = Vec::new();
+    for d in &doc.dobjects {
+        if let Geom::Text(t) = &d.geom {
+            if let Some(f) = effective_text_font(t, doc) {
+                if !fonts.iter().any(|x| x.eq_ignore_ascii_case(&f)) {
+                    fonts.push(f);
+                }
+            }
+        }
+    }
+    let st_tbl = begin_table(s, h, "STYLE", (1 + fonts.len()) as i32);
     begin_record(s, h, "STYLE", &st_tbl, "AcDbTextStyleTableRecord", 5);
     pair(s, 2, "STANDARD"); pair_i(s, 70, 0);
     pair_f(s, 40, 0.0); pair_f(s, 41, 1.0); pair_f(s, 50, 0.0);
     pair_i(s, 71, 0); pair_f(s, 42, 2.5);
     pair(s, 3, "txt"); pair(s, 4, "");
+    for f in &fonts {
+        begin_record(s, h, "STYLE", &st_tbl, "AcDbTextStyleTableRecord", 5);
+        pair(s, 2, f); pair_i(s, 70, 0);
+        pair_f(s, 40, 0.0); pair_f(s, 41, 1.0); pair_f(s, 50, 0.0);
+        pair_i(s, 71, 0); pair_f(s, 42, 2.5);
+        // TrueType: empty SHX file (3/4) + the typeface via the ACAD XDATA.
+        pair(s, 3, ""); pair(s, 4, "");
+        pair(s, 1001, "ACAD");
+        pair(s, 1000, f);
+        pair_i(s, 1071, 34);
+    }
     pair(s, 0, "ENDTAB");
 
     // ---- VIEW / UCS (empty, but the tables must be present) ----
@@ -1201,6 +1241,11 @@ fn write_entity(s: &mut String, d: &DObject, doc: &Document, h: &mut HandleGen, 
             }
             if (t.width_factor - 1.0).abs() > 1e-9 {
                 pair_f(s, 41, t.width_factor);
+            }
+            // Style reference → the font. A real TTF font points at its own
+            // STYLE record (written in the STYLE table); built-ins use STANDARD.
+            if let Some(font) = effective_text_font(t, doc) {
+                pair(s, 7, &font);
             }
             let halign_code = match t.h_align {
                 cad_kernel::TextHAlign::Left   => 0,
