@@ -10858,8 +10858,7 @@ impl CadApp {
         let font_popup_id = egui::Id::new("text_font_popup");
         let mut pf_filter = self.font_picker_filter.clone();
         let mut pf_highlight = self.font_picker_highlight;
-        let mut pf_commit = false;   // Enter / click a row → keep highlighted
-        let mut pf_cancel = false;   // Esc → restore the original font
+        let mut pf_commit = false;   // click a row → keep highlighted, close
         let mut pf_live: Option<String> = None;   // highlighted font (apply live)
         let mut pf_open_init = false;   // popup just opened this frame
         ui.horizontal_top(|ui| {
@@ -10903,8 +10902,9 @@ impl CadApp {
                             .desired_width(f32::INFINITY)
                             .hint_text("type to filter fonts…"));
                         if pf_open_init { te.request_focus(); }
-                        // Nav keys are CONSUMED so they can't leak to the text
-                        // tool / dialog (that's what cleared the text before).
+                        // Only the ARROW keys are consumed (nav). Enter/Esc are
+                        // deliberately left alone so they can't clear the text
+                        // being placed; the popup commits on click / click-away.
                         let mut arrowed = false;
                         ui.input_mut(|i| {
                             if i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown) {
@@ -10912,12 +10912,6 @@ impl CadApp {
                             }
                             if i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp) {
                                 pf_highlight = pf_highlight.saturating_sub(1); arrowed = true;
-                            }
-                            if i.consume_key(egui::Modifiers::NONE, egui::Key::Enter) {
-                                pf_commit = true;
-                            }
-                            if i.consume_key(egui::Modifiers::NONE, egui::Key::Escape) {
-                                pf_cancel = true;
                             }
                         });
                         // Build the filtered choice list (built-ins always shown).
@@ -11011,10 +11005,6 @@ impl CadApp {
         if pf_commit {
             ui.memory_mut(|m| m.close_popup());
             self.font_picker_orig = None;
-        }
-        if pf_cancel {
-            ui.memory_mut(|m| m.close_popup());
-            set_font = self.font_picker_orig.take(); // restore the original
         }
         if let Some(f) = set_font {
             if let Some(s) = self.doc.text_styles.styles.get_mut(sid as usize) { s.font_name = f; }
@@ -28195,7 +28185,12 @@ impl eframe::App for CadApp {
         }
 
         // global Esc: cancel any in-progress draw or pick / intersect / select mode
-        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape))
+            // While the font picker popup is open, Esc just closes THAT (egui
+            // built-in) — it must NOT cascade into cancelling the text draft /
+            // clearing the buffer (that wiped the text you were placing).
+            && !ctx.memory(|m| m.is_popup_open(egui::Id::new("text_font_popup")))
+        {
             // PLINE/SPLINE: Esc EXITS the command in a SINGLE press (owner rule:
             // "inside a command, Esc = exit the command"). Whatever is already
             // drawn (>=2 pline / >=3 spline vertices) is committed as an open
