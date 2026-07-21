@@ -1828,6 +1828,12 @@ pub struct CadApp {
     text_dialog_oblique_deg: f64,
     /// Horizontal alignment for placed text (Parameter → align toggles).
     text_dialog_halign: cad_kernel::TextHAlign,
+    /// Font-picker (properties panel) keyboard state: type-to-filter text,
+    /// the arrow-highlighted row, and the font to restore on Esc. Live: the
+    /// highlighted font is applied to the style each frame so the ghost updates.
+    font_picker_filter: String,
+    font_picker_highlight: usize,
+    font_picker_orig: Option<String>,
     /// Session Recorder — captures every user action / state transition
     /// / doc mutation when armed. OFF by default; user pushes Start in
     /// the Recorder window before a debug session. See
@@ -3313,6 +3319,9 @@ impl Default for CadApp {
             text_dialog_dock_state:
                 crate::dock::DockState::Floating(egui::pos2(720.0, 96.0)),
             text_dialog_oblique_deg: 0.0,
+            font_picker_filter: String::new(),
+            font_picker_highlight: 0,
+            font_picker_orig: None,
             text_dialog_halign: cad_kernel::TextHAlign::Left,
             dbg: crate::dbg_recorder::DbgRecorder::default(),
             dbg_window_open: false,
@@ -10844,6 +10853,15 @@ impl CadApp {
         // Real installed fonts (from the cad_text engine) offered alongside the
         // two egui built-ins. Fetched once, before the UI closures capture `ui`.
         let sys_fonts = self.font_manager.borrow().names();
+        // Font-picker keyboard state pulled into locals (nested egui closures
+        // can't also borrow `self`). Written back after the layout closure.
+        let font_popup_id = egui::Id::new("text_font_popup");
+        let mut pf_filter = self.font_picker_filter.clone();
+        let mut pf_highlight = self.font_picker_highlight;
+        let mut pf_commit = false;   // Enter / click a row → keep highlighted
+        let mut pf_cancel = false;   // Esc → restore the original font
+        let mut pf_live: Option<String> = None;   // highlighted font (apply live)
+        let mut pf_open_init = false;   // popup just opened this frame
         ui.horizontal_top(|ui| {
             ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
             // Left column — 3 equal boxes.
@@ -10861,30 +10879,73 @@ impl CadApp {
                         }
                     });
                 ui.add_space(8.0);
-                // Font dropdown (renderer supports these two today).
+                // Font dropdown — keyboard-navigable (↑/↓ + type-to-filter) with
+                // LIVE preview: the highlighted font is applied each frame so the
+                // canvas ghost updates as you move through the list.
                 let fr = pp_dropdown_box(ui, lw, &cur.font_name, true);
-                let fid = egui::Id::new("text_font_popup");
-                if fr.clicked() { ui.memory_mut(|m| m.toggle_popup(fid)); }
+                let fid = font_popup_id;
+                if fr.clicked() {
+                    ui.memory_mut(|m| m.toggle_popup(fid));
+                    // Just opened → arm the picker at the current font.
+                    if ui.memory(|m| m.is_popup_open(fid)) {
+                        pf_filter.clear();
+                        pf_open_init = true;
+                    }
+                }
                 egui::popup_below_widget(ui, fid, &fr,
-                    egui::PopupCloseBehavior::CloseOnClick, |ui| {
-                        ui.set_min_width(lw.max(120.0));
-                        // egui built-ins (CPU fallback fonts) first, then every
-                        // installed system font from the TTF engine.
-                        for f in ["standard", "monospace"] {
-                            if ui.selectable_label(cur.font_name == f, f).clicked() {
-                                set_font = Some(f.to_string());
+                    egui::PopupCloseBehavior::CloseOnClickOutside, |ui| {
+                        ui.set_min_width(lw.max(160.0));
+                        // Keyboard: type filters, ↑/↓ move, Enter keeps, Esc cancels.
+                        ui.input(|i| {
+                            for e in &i.events {
+                                match e {
+                                    egui::Event::Text(t) => pf_filter.push_str(t),
+                                    egui::Event::Key { key, pressed: true, .. } => match key {
+                                        egui::Key::Backspace => { pf_filter.pop(); }
+                                        egui::Key::ArrowDown => pf_highlight += 1,
+                                        egui::Key::ArrowUp   =>
+                                            pf_highlight = pf_highlight.saturating_sub(1),
+                                        egui::Key::Enter     => pf_commit = true,
+                                        egui::Key::Escape    => pf_cancel = true,
+                                        _ => {}
+                                    },
+                                    _ => {}
+                                }
+                            }
+                        });
+                        // Build the filtered choice list (built-ins always shown).
+                        let fl = pf_filter.to_lowercase();
+                        let mut choices: Vec<String> =
+                            vec!["standard".into(), "monospace".into()];
+                        for f in &sys_fonts {
+                            if fl.is_empty() || f.to_lowercase().contains(&fl) {
+                                choices.push(f.clone());
                             }
                         }
-                        if !sys_fonts.is_empty() {
-                            ui.separator();
-                            egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
-                                for f in &sys_fonts {
-                                    if ui.selectable_label(&cur.font_name == f, f).clicked() {
-                                        set_font = Some(f.clone());
-                                    }
-                                }
-                            });
+                        if pf_highlight >= choices.len() {
+                            pf_highlight = choices.len().saturating_sub(1);
                         }
+                        // Filter line.
+                        ui.horizontal(|ui| {
+                            ui.label("🔎");
+                            ui.label(if pf_filter.is_empty() {
+                                egui::RichText::new("type to filter…").weak()
+                            } else {
+                                egui::RichText::new(&pf_filter).strong()
+                            });
+                        });
+                        ui.separator();
+                        egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
+                            for (i, f) in choices.iter().enumerate() {
+                                let resp = ui.selectable_label(i == pf_highlight, f);
+                                if resp.clicked() { pf_highlight = i; pf_commit = true; }
+                                if i == pf_highlight {
+                                    resp.scroll_to_me(Some(egui::Align::Center));
+                                }
+                            }
+                        });
+                        // The highlighted font is what we preview live this frame.
+                        pf_live = choices.get(pf_highlight).cloned();
                     });
                 ui.add_space(8.0);
                 // Variant — STUB (Bold/Italic land with the font loader).
@@ -10927,6 +10988,31 @@ impl CadApp {
         if let Some(i) = pick_style {
             self.text_input_dialog_style_id = i;
             self.seed_text_dialog_from_style(i);
+        }
+        // ── Font-picker keyboard state: persist + live/commit/cancel ──────────
+        if pf_open_init {
+            // Arm at the current font: remember it (to restore on Esc) and put
+            // the highlight on it.
+            self.font_picker_orig = Some(cur.font_name.clone());
+            let mut list: Vec<String> = vec!["standard".into(), "monospace".into()];
+            list.extend(sys_fonts.iter().cloned());
+            pf_highlight = list.iter().position(|f| f == &cur.font_name).unwrap_or(0);
+        }
+        self.font_picker_filter = pf_filter;
+        self.font_picker_highlight = pf_highlight;
+        let popup_open = ui.memory(|m| m.is_popup_open(font_popup_id));
+        if popup_open {
+            // LIVE preview: apply the highlighted font each frame so the canvas
+            // ghost updates as the arrow keys move through the list.
+            if let Some(f) = pf_live { set_font = Some(f); }
+        }
+        if pf_commit {
+            ui.memory_mut(|m| m.close_popup());
+            self.font_picker_orig = None;
+        }
+        if pf_cancel {
+            ui.memory_mut(|m| m.close_popup());
+            set_font = self.font_picker_orig.take(); // restore the original
         }
         if let Some(f) = set_font {
             if let Some(s) = self.doc.text_styles.styles.get_mut(sid as usize) { s.font_name = f; }
