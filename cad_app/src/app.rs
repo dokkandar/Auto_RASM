@@ -1826,6 +1826,9 @@ pub struct CadApp {
     /// Oblique (italic shear) in DEGREES — mirrors the selected style's
     /// `TextStyle.oblique` (radians); edits write back to that style.
     text_dialog_oblique_deg: f64,
+    /// Rotation angle (degrees) for NEWLY placed text — captured into each
+    /// Text's `angle`. Replaces the old oblique box (italic is now a toggle).
+    text_dialog_angle_deg: f64,
     /// Horizontal alignment for placed text (Parameter → align toggles).
     text_dialog_halign: cad_kernel::TextHAlign,
     /// Font-picker (properties panel) keyboard state: the arrow/type-ahead
@@ -3318,6 +3321,7 @@ impl Default for CadApp {
             text_dialog_dock_state:
                 crate::dock::DockState::Floating(egui::pos2(720.0, 96.0)),
             text_dialog_oblique_deg: 0.0,
+            text_dialog_angle_deg: 0.0,
             font_picker_highlight: 0,
             font_picker_orig: None,
             text_dialog_halign: cad_kernel::TextHAlign::Left,
@@ -11104,7 +11108,7 @@ impl CadApp {
             });
         });
         ui.add_space(8.0);
-        // Row 3 — Oblique (functional, edits the style) | Tracking (stub).
+        // Row 3 — Rotation angle (per-placement, → Text.angle) | Tracking (stub).
         ui.horizontal_top(|ui| {
             ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
             ui.vertical(|ui| {
@@ -11113,13 +11117,8 @@ impl CadApp {
                     ui.spacing_mut().item_spacing = egui::vec2(6.0, 0.0);
                     let (ir, _) = ui.allocate_exact_size(egui::vec2(icon_w, PP_ROW_H), egui::Sense::hover());
                     text_oblique_glyph(&ui.painter_at(ir), ir, tc::TEXT_MUTED);
-                    let r = hatch_num_box(ui, box_w, &mut self.text_dialog_oblique_deg, 0.5, -85.0..=85.0, "°");
-                    if r.changed() {
-                        let deg = self.text_dialog_oblique_deg;
-                        if let Some(s) = self.doc.text_styles.styles.get_mut(sid as usize) {
-                            s.oblique = deg.to_radians();
-                        }
-                    }
+                    hatch_num_box(ui, box_w, &mut self.text_dialog_angle_deg, 1.0, -360.0..=360.0, "°")
+                        .on_hover_text("Rotation angle for placed text");
                 });
             });
             ui.add_space(gap);
@@ -11135,18 +11134,26 @@ impl CadApp {
             });
         });
         ui.add_space(8.0);
-        // Row 4 — Bold | Outline mode + pen width (functional, edit the style).
-        let (cur_bold, cur_outline, mut cur_owidth) = self.doc.text_styles.get(sid)
-            .map(|s| (s.bold, s.outline_only, s.outline_width)).unwrap_or((false, false, 0.0));
+        // Row 4 — Bold + Italic | Outline mode + pen width (edit the style).
+        let (cur_bold, cur_italic, cur_outline, mut cur_owidth) = self.doc.text_styles.get(sid)
+            .map(|s| (s.bold, s.oblique.abs() > 1e-6, s.outline_only, s.outline_width))
+            .unwrap_or((false, false, false, 0.0));
+        // Standard synthetic-italic shear when the Italic toggle is on (~12°).
+        const ITALIC_RAD: f64 = 0.209_439_5;
         ui.horizontal_top(|ui| {
             ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
             ui.vertical(|ui| {
                 ui.set_width(col_w);
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing = egui::vec2(6.0, 0.0);
-                    if ui.selectable_label(cur_bold, "  Bold  ").clicked() {
+                    if ui.selectable_label(cur_bold, " Bold ").clicked() {
                         if let Some(s) = self.doc.text_styles.styles.get_mut(sid as usize) {
                             s.bold = !cur_bold;
+                        }
+                    }
+                    if ui.selectable_label(cur_italic, " Italic ").clicked() {
+                        if let Some(s) = self.doc.text_styles.styles.get_mut(sid as usize) {
+                            s.oblique = if cur_italic { 0.0 } else { ITALIC_RAD };
                         }
                     }
                 });
@@ -11286,7 +11293,7 @@ impl CadApp {
             Geom::Text(cad_kernel::Text {
                 position: pos,
                 height,
-                angle:   0.0,
+                angle:   self.text_dialog_angle_deg.to_radians(),
                 text:    string.into(),
                 h_align: halign,
                 v_align: cad_kernel::TextVAlign::Baseline,
@@ -20634,7 +20641,7 @@ impl CadApp {
             Geom::Text(cad_kernel::Text {
                 position: pos,
                 height,
-                angle:   0.0,
+                angle:   self.text_dialog_angle_deg.to_radians(),
                 text:    string.into(),
                 h_align: cad_kernel::TextHAlign::Left,
                 v_align: cad_kernel::TextVAlign::Baseline,
@@ -33347,7 +33354,8 @@ impl eframe::App for CadApp {
                         200, 230, 255, pulse_alpha);
                     if !body.is_empty()
                         && !self.draw_ttf_string(
-                            &painter, rect, &body, &font_name, *pos, height, 0.0,
+                            &painter, rect, &body, &font_name, *pos, height,
+                            self.text_dialog_angle_deg.to_radians(),
                             cad_kernel::TextHAlign::Left,
                             cad_kernel::TextVAlign::Baseline,
                             gb, go, gw, goo, gow, preview_col)
