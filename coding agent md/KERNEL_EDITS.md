@@ -14,6 +14,26 @@
 
 ---
 
+## Entry 052 — command line must not run while a modal file dialog is open
+
+- **Date:** 2026-07-21. **Area:** `cad_app/src/app.rs` — command-line pill
+  submit + focus, and the global Enter/Space cascade. Owner-reported.
+- **Bug:** with the Save As / Open dialog up, typing a filename like `text`
+  ran the TEXT command. The command-line `TextEdit` **re-requests focus every
+  frame** when nothing else is focused, so it stole focus from the dialog's
+  filename field; the typed word landed in `self.cmd` and Enter ran it.
+- **Fix.** (a) Command-line submit is gated `&& self.file_dialog.is_none()` so
+  Enter/Space can't dispatch while the dialog is up. (b) `file_dialog.is_some()`
+  added to `modal_textedit_active` so the pill stops stealing focus back from
+  the filename field (same mechanism already used for `layer_rename`). (c) The
+  global Enter/Space cascade trigger also gated `&& self.file_dialog.is_none()`
+  (alongside the existing font-popup gate).
+- **Risk:** low; purely narrows when the command line acts. `--release` green.
+- **Status:** local; owner to verify (name a file `text`/`line` in Save As →
+  no command runs).
+
+---
+
 ## Entry 051 — Fence/Window/Cross selection methods + select-step pill + Enter-repeat fix
 
 - **Date:** 2026-07-20. **Area:** `cad_kernel/src/parser.rs` (tokens/enum) +

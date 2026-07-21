@@ -13715,7 +13715,10 @@ impl CadApp {
         let submit_via_space = space_pressed
             && !self.cmd.trim_end_matches(' ').is_empty() && !in_text_body;
         if submit_via_space { self.cmd = self.cmd.trim_end_matches(' ').to_string(); }
-        if enter_pressed || submit_via_space {
+        // A modal file dialog (Save As / Open) owns the keyboard — the command
+        // line must NOT submit while it's up, or typing a filename like "text"
+        // runs the TEXT command.
+        if (enter_pressed || submit_via_space) && self.file_dialog.is_none() {
             if !self.cmd.trim().is_empty() {
                 let c = std::mem::take(&mut self.cmd);
                 self.run_command(&c);
@@ -13723,7 +13726,8 @@ impl CadApp {
             self.refocus_cmd = true;
         }
         let other_focused = ui.ctx().memory(|m| m.focused().is_some_and(|id| id != text_resp.id));
-        let modal_textedit_active = self.layer_rename.is_some();
+        // …and it must NOT steal focus back from the dialog's filename field.
+        let modal_textedit_active = self.layer_rename.is_some() || self.file_dialog.is_some();
         if modal_textedit_active {
             self.refocus_cmd = false;
         } else if self.refocus_cmd && !other_focused {
@@ -28623,7 +28627,9 @@ impl eframe::App for CadApp {
         // would cancel the text draft and wipe the buffer.
         let font_popup_open =
             ctx.memory(|m| m.is_popup_open(egui::Id::new("text_font_popup")));
-        let trigger = !font_popup_open
+        // A modal file dialog owns Enter/Space too (confirming a filename must
+        // not trigger the command cascade).
+        let trigger = !font_popup_open && self.file_dialog.is_none()
             && (enter_now || (space_now && cmd_is_empty && !in_text_body));
         // Persistent hatch pick-point — Enter ends the session.
         // Sits at the top of the cascade so it consumes Enter before
