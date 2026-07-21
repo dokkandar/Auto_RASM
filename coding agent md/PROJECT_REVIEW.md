@@ -1,5 +1,37 @@
 # PROJECT REVIEW — RUST-AutoRASM (for an incoming AI agent)
 
+> **2026-07-21 — GPU/TTF TEXT (real fonts + rotation + Arabic + AA) PUSHED to
+> origin.** Commits `e20aa9a → be5c300 → c3a74c0 → 66691ca` on
+> `windows-ui-session-2026-06-20`; `--release` 0 errors; owner-verified live.
+> Plan/rationale: `kernel mentor MD/TEXT_GPU_TTF_PLAN.md`. Ported (heavily
+> corrected) from the `auto_rasm` `text-guide.md`.
+> - **New crate `cad_text`** (workspace member): enumerates Windows fonts
+>   (`C:\Windows\Fonts` + user fonts, original-case display names), shapes with
+>   **rustybuzz** + **unicode-bidi** run reordering (Arabic/Hebrew RTL joining),
+>   extracts glyph outlines via **ttf-parser**, tessellates fills with **lyon**
+>   (NonZero = the TrueType rule) and flattens the perimeter, and lays glyphs
+>   into **world-space** triangle fills + outline segments (`RenderedGlyphs`),
+>   with a per-glyph tessellation cache. Headless unit-tested.
+> - **Render integration** (`draw_dobject` Text arm): text now draws real font
+>   outlines as a triangle **egui `Mesh`**, honouring **TRUE rotation** (the old
+>   egui path IGNORED `Text.angle`) and **bidi**. Works in both CPU + GPU render
+>   modes (GPU reaches it via the non-instanced overlay). egui `painter.text`
+>   stays as the fallback when no fonts are found / engine returns nothing.
+> - **Font picker**: the Text-style dialog font dropdown now lists every
+>   installed system font (scrollable) below the 2 egui built-ins; a style's
+>   chosen family drives the engine (case-insensitive resolve).
+> - **Anti-aliasing**: the raw Mesh has hard edges → the glyph perimeter is
+>   stroked with a thin **feathered egui line** (same color) to smooth it.
+> - **Key corrections vs the source guide**: glyph cache lives in the APP
+>   (`RefCell<FontManager>`), NOT on kernel `Text` (keeps it pure `Send+Sync`,
+>   no `cad_kernel⇄cad_text` cycle); reuse existing draw path instead of a
+>   bespoke GPU text pipeline; Windows fonts; CPU fallback kept.
+> - **DEFERRED (P3c/P4)**: per-entity **bold/italic/outline-mode/line_width**
+>   need new kernel `Text` fields (5 construction sites + DXF/RSM read at
+>   app.rs:11135/20475, dxf.rs:442/1672, rsm.rs:919) + dialog wiring + field
+>   serialization. Core text (position/height/angle/string/align/style) already
+>   round-trips via existing serialization. Memory: `project_autorasm_text_gpu_ttf`.
+>
 > **2026-07-20 (b) — SELECTION METHODS (Fence/Window/Cross) + SELECT UX PUSHED
 > to origin.** Commit `a6ef090` on `windows-ui-session-2026-06-20`; `--release`
 > 0 errors. KERNEL_EDITS `#051`. Builds on the same day's `#047`–`#050` (below).
