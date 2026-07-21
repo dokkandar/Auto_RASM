@@ -244,6 +244,11 @@ impl TextRenderer {
         // lyon's per-segment flattener — so curves can never be silently dropped
         // (which produced the faceting).
         let mut add = |cur: &mut Vec<Vec2>, x: f32, y: f32| {
+            // Reject non-finite coords (a degenerate curve can flatten to
+            // NaN/∞) — those drew as long stray lines shooting off the glyph.
+            if !x.is_finite() || !y.is_finite() {
+                return;
+            }
             let p = Vec2::new(x as f64, y as f64);
             if cur.last().map_or(true, |q: &Vec2| (q.x - p.x).abs() > eps
                 || (q.y - p.y).abs() > eps) {

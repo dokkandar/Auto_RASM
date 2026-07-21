@@ -10931,11 +10931,15 @@ impl CadApp {
                             }
                         });
                         if pf_highlight >= n { pf_highlight = n.saturating_sub(1); }
+                        // Hover moves the highlight ONLY when the mouse actually
+                        // moves — otherwise a still pointer sitting over the list
+                        // would fight the arrow keys (kept snapping back).
+                        let mouse_moved =
+                            ui.input(|i| i.pointer.delta() != egui::Vec2::ZERO);
                         egui::ScrollArea::vertical().max_height(280.0).show(ui, |ui| {
                             for (i, f) in choices.iter().enumerate() {
                                 let resp = ui.selectable_label(i == pf_highlight, f);
-                                // Mouse hover moves the highlight too (→ live preview).
-                                if resp.hovered() { pf_highlight = i; }
+                                if mouse_moved && resp.hovered() { pf_highlight = i; }
                                 if resp.clicked() { pf_highlight = i; pf_commit = true; }
                                 // Auto-scroll only on KEYBOARD nav so the mouse
                                 // isn't fought by scroll-to-highlight.
