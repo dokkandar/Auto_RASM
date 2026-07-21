@@ -1549,6 +1549,10 @@ pub struct CadApp {
     render_mode:  RenderMode,
     debug_open:   bool,
     gpu_renderer: StdArc<Mutex<GpuShapeRenderer>>,
+    /// TTF text engine (font enumeration + shaping + tessellation). RefCell:
+    /// `draw_dobject` gets `&CadApp`, but rendering mutates the per-glyph cache.
+    /// Empty/unavailable → the CPU `painter.text` fallback stays in charge.
+    font_manager: std::cell::RefCell<cad_text::FontManager>,
     /// One-shot guard so the GPU-init-failed → CPU auto-revert notice fires ONCE
     /// (the GL-thread callback can't mutate self, so the main thread polls the
     /// renderer's `init_error` each frame — GP4/WP1.7).
@@ -3216,6 +3220,7 @@ impl Default for CadApp {
             gpu_reverted_to_cpu: false,
             debug_open:   false,
             gpu_renderer: StdArc::new(Mutex::new(GpuShapeRenderer::default())),
+            font_manager: std::cell::RefCell::new(cad_text::FontManager::new()),
             sel_mask:     Vec::new(),
             last_viewport_count: 0,
             p_test_phase:   PTestPhase::Idle,
@@ -35559,6 +35564,46 @@ fn draw_dobject_thick(
             // Below ~4 px the text is illegible anyway; skip the layout.
             let size_px = (t.height * app.scale as f64) as f32;
             if size_px < 4.0 { return; }
+
+            // ── GPU/TTF path (cad_text) ───────────────────────────────────
+            // Real font outlines: glyph FILLS as a triangle `Mesh`, honouring
+            // true rotation + bidi (Arabic). Works in both CPU and GPU render
+            // modes (GPU reaches here via the non-instanced overlay). Falls
+            // through to the egui `painter.text` path below when the engine has
+            // no fonts installed or produced nothing for this string.
+            let ttf_font = app.doc.text_styles.get(t.style)
+                .map(|s| s.font_name.clone())
+                .unwrap_or_else(|| "standard".to_string());
+            if app.font_manager.borrow().is_ready() {
+                let req = cad_text::TextRequest {
+                    text: &t.text,
+                    font_name: &ttf_font,
+                    position: t.position,
+                    height: t.height,
+                    angle: t.angle,
+                    h_align: t.h_align,
+                    v_align: t.v_align,
+                    fill_mode: cad_text::FillMode::Fill,
+                };
+                let glyphs = app.font_manager.borrow_mut().render(&req);
+                if !glyphs.is_empty() {
+                    let mut mesh = egui::Mesh::default();
+                    for tri in &glyphs.fills {
+                        let base = mesh.vertices.len() as u32;
+                        for p in tri {
+                            mesh.vertices.push(egui::epaint::Vertex {
+                                pos: app.w2s(*p, rect),
+                                uv: egui::epaint::WHITE_UV,
+                                color,
+                            });
+                        }
+                        mesh.indices.extend_from_slice(&[base, base + 1, base + 2]);
+                    }
+                    painter.add(egui::Shape::mesh(mesh));
+                    return;
+                }
+            }
+
             let anchor = app.w2s(t.position, rect);
             let align = match (t.h_align, t.v_align) {
                 (cad_kernel::TextHAlign::Left,   cad_kernel::TextVAlign::Top)      => egui::Align2::LEFT_TOP,

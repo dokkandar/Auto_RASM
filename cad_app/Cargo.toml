@@ -9,6 +9,7 @@ path = "src/main.rs"
 
 [dependencies]
 cad_kernel = { path = "../cad_kernel" }
+cad_text   = { path = "../cad_text" }
 cad_io     = { path = "../cad_io" }
 cad_wall   = { path = "../cad_wall" }
 cad_raster = { path = "../cad_raster" }
