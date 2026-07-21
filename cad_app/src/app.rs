@@ -9706,10 +9706,44 @@ impl CadApp {
                             .selected_text(&dialog.font_name)
                             .width(220.0)
                             .show_ui(ui, |ui| {
+                                // First-letter type-ahead: a typed letter jumps
+                                // the selection to the next matching font.
+                                let mut ch: Option<char> = None;
+                                ui.input_mut(|i| {
+                                    i.events.retain(|e| match e {
+                                        egui::Event::Text(t) => {
+                                            if let Some(c) = t.chars().next_back() {
+                                                ch = Some(c);
+                                            }
+                                            false
+                                        }
+                                        _ => true,
+                                    });
+                                });
+                                if let (Some(c), false) =
+                                    (ch, font_choices.is_empty())
+                                {
+                                    let lc = c.to_ascii_lowercase();
+                                    let n = font_choices.len();
+                                    let cur = font_choices.iter()
+                                        .position(|f| f == &dialog.font_name)
+                                        .unwrap_or(0);
+                                    for k in 1..=n {
+                                        let idx = (cur + k) % n;
+                                        if font_choices[idx].to_lowercase()
+                                            .starts_with(lc) {
+                                            dialog.font_name = font_choices[idx].clone();
+                                            break;
+                                        }
+                                    }
+                                }
                                 egui::ScrollArea::vertical().max_height(280.0).show(ui, |ui| {
                                     for f in &font_choices {
-                                        ui.selectable_value(
+                                        let r = ui.selectable_value(
                                             &mut dialog.font_name, f.clone(), f);
+                                        if *f == dialog.font_name {
+                                            r.scroll_to_me(Some(egui::Align::Center));
+                                        }
                                     }
                                 });
                             });
@@ -10980,16 +11014,21 @@ impl CadApp {
                 ui.painter().rect(rect, egui::Rounding::same(crate::theme::radius::SM),
                     tc::SURFACE_0, egui::Stroke::new(1.0, tc::BORDER));
                 let p = ui.painter_at(rect);
-                let (letters, digits) = if cur.font_name == "monospace" {
-                    (egui::FontId::monospace(15.0), egui::FontId::monospace(12.0))
-                } else {
-                    (egui::FontId::proportional(15.0), egui::FontId::proportional(12.0))
-                };
-                // Two lines — letters over numerics.
-                p.text(egui::pos2(rect.center().x, rect.center().y - 9.0),
-                    egui::Align2::CENTER_CENTER, "AaBbCc", letters, tc::TEXT_PRIMARY);
-                p.text(egui::pos2(rect.center().x, rect.center().y + 9.0),
-                    egui::Align2::CENTER_CENTER, "0123456789", digits, tc::TEXT_MUTED);
+                // Preview in the ACTUAL selected font (+ italic/width); fall back
+                // to egui text when the engine has no fonts.
+                if !self.draw_ttf_swatch(&p, rect, "AaBbCc", &cur.font_name,
+                    cur.oblique, cur.width_factor, tc::TEXT_PRIMARY)
+                {
+                    let (letters, digits) = if cur.font_name == "monospace" {
+                        (egui::FontId::monospace(15.0), egui::FontId::monospace(12.0))
+                    } else {
+                        (egui::FontId::proportional(15.0), egui::FontId::proportional(12.0))
+                    };
+                    p.text(egui::pos2(rect.center().x, rect.center().y - 9.0),
+                        egui::Align2::CENTER_CENTER, "AaBbCc", letters, tc::TEXT_PRIMARY);
+                    p.text(egui::pos2(rect.center().x, rect.center().y + 9.0),
+                        egui::Align2::CENTER_CENTER, "0123456789", digits, tc::TEXT_MUTED);
+                }
             });
         });
         if let Some(i) = pick_style {
@@ -20979,6 +21018,52 @@ impl CadApp {
                 contour.iter().map(|p| self.w2s(*p, rect)).collect();
             painter.add(egui::Shape::closed_line(pts, stroke));
         }
+        true
+    }
+
+    /// Render a sample string FIT into a screen rect (the font-style preview
+    /// swatch), in the real TTF font + italic + width. Returns false if the
+    /// engine isn't ready → caller falls back to egui text.
+    fn draw_ttf_swatch(
+        &self, painter: &egui::Painter, rect: egui::Rect, text: &str,
+        font_name: &str, slant: f64, x_scale: f64, color: egui::Color32,
+    ) -> bool {
+        if text.is_empty() || !self.font_manager.borrow().is_ready() {
+            return false;
+        }
+        let req = cad_text::TextRequest {
+            text, font_name, position: Vec2::ZERO, height: 1.0, angle: 0.0,
+            h_align: cad_kernel::TextHAlign::Left,
+            v_align: cad_kernel::TextVAlign::Baseline,
+            fill_mode: cad_text::FillMode::Fill, slant,
+            x_scale: if x_scale.abs() < 1e-9 { 1.0 } else { x_scale },
+        };
+        let g = self.font_manager.borrow_mut().render(&req);
+        if g.fills.is_empty() {
+            return false;
+        }
+        let (mn, mx) = g.bbox;
+        let w = (mx.x - mn.x).max(1e-6);
+        let h = (mx.y - mn.y).max(1e-6);
+        let pad = 12.0_f64;
+        let scale = (((rect.width() as f64) - pad) / w)
+            .min(((rect.height() as f64) - pad) / h);
+        let (bcx, bcy) = ((mn.x + mx.x) * 0.5, (mn.y + mx.y) * 0.5);
+        let (cx, cy) = (rect.center().x, rect.center().y);
+        let to_scr = |p: Vec2| egui::pos2(
+            cx + ((p.x - bcx) * scale) as f32,
+            cy - ((p.y - bcy) * scale) as f32);
+        let mut mesh = egui::Mesh::default();
+        for tri in &g.fills {
+            let base = mesh.vertices.len() as u32;
+            for pt in tri {
+                mesh.vertices.push(egui::epaint::Vertex {
+                    pos: to_scr(*pt), uv: egui::epaint::WHITE_UV, color,
+                });
+            }
+            mesh.indices.extend_from_slice(&[base, base + 1, base + 2]);
+        }
+        painter.add(egui::Shape::mesh(mesh));
         true
     }
 

@@ -439,6 +439,10 @@ fn build_entity(kind: &str, fields: &[(i32, String)], doc: &Document) -> Option<
                 2 => cad_kernel::TextHAlign::Right,
                 _ => cad_kernel::TextHAlign::Left,
             };
+            // Standard 51/41 + AutoRASM XDATA (1070 flags / 1040 width / 1000 font).
+            let flags = get_i(1070).unwrap_or(0);
+            let font_name = fields.iter().find(|(c, _)| *c == 1000)
+                .map(|(_, v)| v.clone()).unwrap_or_default();
             Geom::Text(cad_kernel::Text {
                 position: Vec2::new(get_f(10)?, get_f(20)?),
                 height:   get_f(40)?,
@@ -447,9 +451,12 @@ fn build_entity(kind: &str, fields: &[(i32, String)], doc: &Document) -> Option<
                 h_align,
                 v_align:  cad_kernel::TextVAlign::Baseline,
                 style:    cad_kernel::TextStyleTable::STANDARD,
-                // Imported text inherits render specs from its style (font_name
-                // "" = inherit); per-entity overrides aren't in the DXF yet.
-                ..cad_kernel::Text::empty()
+                oblique:       get_f(51).unwrap_or(0.0).to_radians(),
+                width_factor:  get_f(41).unwrap_or(1.0),
+                bold:          flags & 1 != 0,
+                outline_only:  flags & 2 != 0,
+                outline_width: get_f(1040).unwrap_or(0.0),
+                font_name,
             })
         }
         "SPLINE" => {
@@ -874,10 +881,12 @@ fn write_tables(s: &mut String, doc: &Document, h: &mut HandleGen, obj: &ObjectH
     begin_table(s, h, "VIEW", 0); pair(s, 0, "ENDTAB");
     begin_table(s, h, "UCS",  0); pair(s, 0, "ENDTAB");
 
-    // ---- APPID (the ACAD registered application) ----
-    let ap_tbl = begin_table(s, h, "APPID", 1);
+    // ---- APPID (ACAD + our XDATA app for per-entity text specs) ----
+    let ap_tbl = begin_table(s, h, "APPID", 2);
     begin_record(s, h, "APPID", &ap_tbl, "AcDbRegAppTableRecord", 5);
     pair(s, 2, "ACAD"); pair_i(s, 70, 0);
+    begin_record(s, h, "APPID", &ap_tbl, "AcDbRegAppTableRecord", 5);
+    pair(s, 2, "AutoRASM"); pair_i(s, 70, 0);
     pair(s, 0, "ENDTAB");
 
     // ---- DIMSTYLE (STANDARD stub — record handle is code 105, not 5) ----
@@ -1186,12 +1195,32 @@ fn write_entity(s: &mut String, d: &DObject, doc: &Document, h: &mut HandleGen, 
             if t.angle.abs() > 1e-12 {
                 pair_f(s, 50, t.angle.to_degrees());
             }
+            // Standard, interoperable: 51 = oblique (italic), 41 = width factor.
+            if t.oblique.abs() > 1e-12 {
+                pair_f(s, 51, t.oblique.to_degrees());
+            }
+            if (t.width_factor - 1.0).abs() > 1e-9 {
+                pair_f(s, 41, t.width_factor);
+            }
             let halign_code = match t.h_align {
                 cad_kernel::TextHAlign::Left   => 0,
                 cad_kernel::TextHAlign::Center => 1,
                 cad_kernel::TextHAlign::Right  => 2,
             };
             if halign_code != 0 { pair_i(s, 72, halign_code); }
+            // AutoRASM-specific per-entity specs as XDATA (AutoCAD ignores an
+            // unregistered app; we register "AutoRASM" in the APPID table).
+            // 1070 flags: bit0 = bold, bit1 = outline-only. 1040 = outline pen
+            // width. 1000 = font name (only when overriding the style).
+            let flags = (t.bold as i32) | ((t.outline_only as i32) << 1);
+            if flags != 0 || t.outline_width > 1e-9 || !t.font_name.is_empty() {
+                pair(s, 1001, "AutoRASM");
+                pair_i(s, 1070, flags);
+                pair_f(s, 1040, t.outline_width);
+                if !t.font_name.is_empty() {
+                    pair(s, 1000, &t.font_name);
+                }
+            }
         }
         Geom::Dimension(d) => {
             // V1 DXF: dimensions are written as exploded geometry —
@@ -1680,7 +1709,13 @@ mod tests {
             h_align:  cad_kernel::TextHAlign::Right,
             v_align:  cad_kernel::TextVAlign::Baseline,
             style:    cad_kernel::TextStyleTable::STANDARD,
-            ..cad_kernel::Text::empty()
+            // Exercise the per-entity spec round-trip (51/41 + AutoRASM XDATA).
+            oblique:       12.0_f64.to_radians(),
+            width_factor:  0.85,
+            bold:          true,
+            outline_only:  true,
+            outline_width: 0.3,
+            font_name:     "Arial".into(),
         })));
         let back = round_trip(&doc);
         assert_eq!(back.dobjects.len(), 1, "text was dropped on import");
@@ -1691,6 +1726,11 @@ mod tests {
             assert!((t.position.y + 1.5).abs() < 1e-9);
             assert!((t.angle - 30.0_f64.to_radians()).abs() < 1e-6);
             assert_eq!(t.h_align, cad_kernel::TextHAlign::Right);
+            assert!((t.oblique - 12.0_f64.to_radians()).abs() < 1e-6, "oblique");
+            assert!((t.width_factor - 0.85).abs() < 1e-9, "width");
+            assert!(t.bold && t.outline_only, "bold/outline flags");
+            assert!((t.outline_width - 0.3).abs() < 1e-9, "outline width");
+            assert_eq!(t.font_name, "Arial");
         } else { panic!("expected Text, got a different geom"); }
     }
 
