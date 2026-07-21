@@ -10,7 +10,6 @@ use std::collections::HashMap;
 use cad_kernel::text::{HAlign, VAlign};
 use cad_kernel::Vec2;
 use lyon::math::point as lpoint;
-use lyon::path::iterator::PathIterator;
 use lyon::path::{Path as LPath, PathEvent};
 use lyon::tessellation::{
     BuffersBuilder, FillOptions, FillRule, FillTessellator, FillVertex, VertexBuffers,
@@ -241,17 +240,34 @@ impl TextRenderer {
         let eps = 0.05_f64;
         let mut outlines: Vec<Vec<Vec2>> = Vec::new();
         let mut cur: Vec<Vec2> = Vec::new();
-        for evt in path.iter().flattened(tol) {
+        // Iterate the RAW events and flatten each curve segment EXPLICITLY with
+        // lyon's per-segment flattener — so curves can never be silently dropped
+        // (which produced the faceting).
+        let mut add = |cur: &mut Vec<Vec2>, x: f32, y: f32| {
+            let p = Vec2::new(x as f64, y as f64);
+            if cur.last().map_or(true, |q: &Vec2| (q.x - p.x).abs() > eps
+                || (q.y - p.y).abs() > eps) {
+                cur.push(p);
+            }
+        };
+        for evt in path.iter() {
             match evt {
                 PathEvent::Begin { at } => {
-                    cur = vec![Vec2::new(at.x as f64, at.y as f64)];
+                    cur = Vec::new();
+                    add(&mut cur, at.x, at.y);
                 }
-                PathEvent::Line { to, .. } => {
-                    let p = Vec2::new(to.x as f64, to.y as f64);
-                    if cur.last().map_or(true, |q| (q.x - p.x).abs() > eps
-                        || (q.y - p.y).abs() > eps) {
-                        cur.push(p);
-                    }
+                PathEvent::Line { to, .. } => add(&mut cur, to.x, to.y),
+                PathEvent::Quadratic { from, ctrl, to } => {
+                    let seg = lyon::geom::QuadraticBezierSegment { from, ctrl, to };
+                    seg.for_each_flattened(tol, &mut |l: &lyon::geom::LineSegment<f32>| {
+                        add(&mut cur, l.to.x, l.to.y);
+                    });
+                }
+                PathEvent::Cubic { from, ctrl1, ctrl2, to } => {
+                    let seg = lyon::geom::CubicBezierSegment { from, ctrl1, ctrl2, to };
+                    seg.for_each_flattened(tol, &mut |l: &lyon::geom::LineSegment<f32>| {
+                        add(&mut cur, l.to.x, l.to.y);
+                    });
                 }
                 PathEvent::End { .. } => {
                     // Drop a trailing point coincident with the start (the
@@ -265,7 +281,6 @@ impl TextRenderer {
                         cur.clear();
                     }
                 }
-                _ => {}
             }
         }
 

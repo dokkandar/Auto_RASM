@@ -203,4 +203,20 @@ mod tests {
             "outline mode should emit segments"
         );
     }
+
+    #[test]
+    fn curvy_glyph_is_smooth_not_faceted() {
+        // A curvy glyph ('O') must flatten to MANY points — if curves were being
+        // dropped (the faceting bug), a contour would have only a handful.
+        let mut fm = FontManager::new();
+        if !fm.is_ready() {
+            return;
+        }
+        let g = fm.render(&req("O", FillMode::Outline));
+        let max_pts = g.outlines.iter().map(|c| c.len()).max().unwrap_or(0);
+        assert!(
+            max_pts >= 32,
+            "curve should flatten smoothly, got only {max_pts} points"
+        );
+    }
 }
