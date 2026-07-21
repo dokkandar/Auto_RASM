@@ -1207,7 +1207,19 @@ fn write_entity(s: &mut String, d: &DObject, doc: &Document, h: &mut HandleGen, 
                 cad_kernel::TextHAlign::Center => 1,
                 cad_kernel::TextHAlign::Right  => 2,
             };
-            if halign_code != 0 { pair_i(s, 72, halign_code); }
+            if halign_code != 0 {
+                pair_i(s, 72, halign_code);
+                // When justified, AutoCAD reads the alignment point (11/21), so
+                // mirror the insertion point there for a faithful round-trip.
+                pair_f(s, 11, t.position.x);
+                pair_f(s, 21, t.position.y);
+                pair_f(s, 31, 0.0);
+            }
+            // AutoCAD's TEXT entity REQUIRES a second `AcDbText` subclass marker
+            // (+ code 73) to terminate the entity before any XDATA — without it
+            // AutoCAD errors "Class separator for class AcDbText expected".
+            pair(s, 100, "AcDbText");
+            pair_i(s, 73, 0);   // vertical justification: 0 = baseline
             // AutoRASM-specific per-entity specs as XDATA (AutoCAD ignores an
             // unregistered app; we register "AutoRASM" in the APPID table).
             // 1070 flags: bit0 = bold, bit1 = outline-only. 1040 = outline pen
@@ -1243,6 +1255,10 @@ fn write_entity(s: &mut String, d: &DObject, doc: &Document, h: &mut HandleGen, 
             let st = doc.dim_styles.get(d.style)
                 .unwrap_or(doc.dim_styles.get(0).unwrap());
             pair(s, 1, &d.formatted_text(st));
+            // Second AcDbText subclass marker (AutoCAD requires it, same as the
+            // Text arm above) so dimension-as-TEXT also opens in AutoCAD.
+            pair(s, 100, "AcDbText");
+            pair_i(s, 73, 0);
         }
         Geom::BlockRef(br) => {
             // INSERT — the EXACT inverse of read_dxf's INSERT decode. The
