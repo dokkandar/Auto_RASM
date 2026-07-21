@@ -21,7 +21,8 @@ use crate::{FillMode, RenderedGlyphs, TextRequest};
 /// glyph's baseline pen point). Cached so each glyph is tessellated once ever.
 struct GlyphGeom {
     fills: Vec<[Vec2; 3]>,
-    outlines: Vec<[Vec2; 2]>,
+    /// Closed perimeter contours (font units, glyph-local).
+    outlines: Vec<Vec<Vec2>>,
 }
 
 /// A loaded font + its glyph cache.
@@ -109,9 +110,13 @@ impl TextRenderer {
 
         let (sin, cos) = req.angle.sin_cos();
         let pos = req.position;
-        // font-unit layout point → world point (align, scale, rotate, translate).
+        let slant_tan = req.slant.tan();
+        let x_scale = if req.x_scale.abs() < 1e-6 { 1.0 } else { req.x_scale };
+        // font-unit layout point → world point: width-scale + italic shear, then
+        // uniform scale, rotate, translate.
         let to_world = |lx: f64, ly: f64| -> Vec2 {
-            let qx = lx * s;
+            let sheared_x = lx * x_scale + ly * slant_tan;
+            let qx = sheared_x * s;
             let qy = ly * s;
             Vec2::new(
                 pos.x + qx * cos - qy * sin,
@@ -155,14 +160,15 @@ impl TextRenderer {
                     out.fills.push([a, b, c]);
                 }
             }
-            for seg in &geom.outlines {
-                let a = to_world(ox + seg[0].x, oy + seg[0].y);
-                let b = to_world(ox + seg[1].x, oy + seg[1].y);
-                for p in [a, b] {
-                    min = Vec2::new(min.x.min(p.x), min.y.min(p.y));
-                    max = Vec2::new(max.x.max(p.x), max.y.max(p.y));
+            for contour in &geom.outlines {
+                let mut wc: Vec<Vec2> = Vec::with_capacity(contour.len());
+                for p in contour {
+                    let w = to_world(ox + p.x, oy + p.y);
+                    min = Vec2::new(min.x.min(w.x), min.y.min(w.y));
+                    max = Vec2::new(max.x.max(w.x), max.y.max(w.y));
+                    wc.push(w);
                 }
-                out.outlines.push([a, b]);
+                out.outlines.push(wc);
             }
         }
 
@@ -254,18 +260,9 @@ impl TextRenderer {
             }
         }
 
-        // Outline: each contour becomes a closed loop of segments.
-        let mut outlines: Vec<[Vec2; 2]> = Vec::new();
-        for c in &contours {
-            if c.len() < 2 {
-                continue;
-            }
-            for w in c.windows(2) {
-                outlines.push([w[0], w[1]]);
-            }
-            // close the loop
-            outlines.push([c[c.len() - 1], c[0]]);
-        }
+        // Outline: keep each contour as a closed polyline (the caller closes
+        // it), so strokes get proper joins.
+        let outlines: Vec<Vec<Vec2>> = contours.into_iter().filter(|c| c.len() >= 2).collect();
 
         GlyphGeom { fills, outlines }
     }

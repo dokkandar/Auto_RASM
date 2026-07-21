@@ -9784,6 +9784,9 @@ impl CadApp {
                 width_factor:   1.0,
                 oblique:        0.0,
                 default_height: dialog.default_height,
+                bold:           false,
+                outline_only:   false,
+                outline_width:  0.0,
             };
             match dialog.editing_id {
                 Some(id) => {
@@ -11042,6 +11045,43 @@ impl CadApp {
                     text_tracking_glyph(&ui.painter_at(ir), ir, tc::TEXT_DISABLED);
                     pp_value_static(ui, box_w, "Auto", false)
                         .on_hover_text("Letter spacing — not in the kernel yet");
+                });
+            });
+        });
+        ui.add_space(8.0);
+        // Row 4 — Bold | Outline mode + pen width (functional, edit the style).
+        let (cur_bold, cur_outline, mut cur_owidth) = self.doc.text_styles.get(sid)
+            .map(|s| (s.bold, s.outline_only, s.outline_width)).unwrap_or((false, false, 0.0));
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
+            ui.vertical(|ui| {
+                ui.set_width(col_w);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(6.0, 0.0);
+                    if ui.selectable_label(cur_bold, "  Bold  ").clicked() {
+                        if let Some(s) = self.doc.text_styles.styles.get_mut(sid as usize) {
+                            s.bold = !cur_bold;
+                        }
+                    }
+                });
+            });
+            ui.add_space(gap);
+            ui.vertical(|ui| {
+                ui.set_width(col_w);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(6.0, 0.0);
+                    if ui.selectable_label(cur_outline, "Outline").clicked() {
+                        if let Some(s) = self.doc.text_styles.styles.get_mut(sid as usize) {
+                            s.outline_only = !cur_outline;
+                        }
+                    }
+                    let r = hatch_num_box(ui, box_w * 0.7, &mut cur_owidth, 0.1, 0.0..=100.0, "")
+                        .on_hover_text("Outline pen width (0 = hairline)");
+                    if r.changed() {
+                        if let Some(s) = self.doc.text_styles.styles.get_mut(sid as usize) {
+                            s.outline_width = cur_owidth.max(0.0);
+                        }
+                    }
                 });
             });
         });
@@ -35582,13 +35622,19 @@ fn draw_dobject_thick(
 
             // ── GPU/TTF path (cad_text) ───────────────────────────────────
             // Real font outlines: glyph FILLS as a triangle `Mesh`, honouring
-            // true rotation + bidi (Arabic). Works in both CPU and GPU render
-            // modes (GPU reaches here via the non-instanced overlay). Falls
-            // through to the egui `painter.text` path below when the engine has
-            // no fonts installed or produced nothing for this string.
-            let ttf_font = app.doc.text_styles.get(t.style)
-                .map(|s| s.font_name.clone())
+            // true rotation + bidi (Arabic) + the style's italic (oblique),
+            // width (width_factor), bold, and outline/fill mode. Works in both
+            // CPU and GPU render modes (GPU reaches here via the non-instanced
+            // overlay). Falls through to the egui `painter.text` path below when
+            // the engine has no fonts installed or produced nothing.
+            let style = app.doc.text_styles.get(t.style);
+            let ttf_font = style.map(|s| s.font_name.clone())
                 .unwrap_or_else(|| "standard".to_string());
+            let bold         = style.map(|s| s.bold).unwrap_or(false);
+            let outline_only = style.map(|s| s.outline_only).unwrap_or(false);
+            let slant        = style.map(|s| s.oblique).unwrap_or(0.0);
+            let x_scale      = style.map(|s| s.width_factor).unwrap_or(1.0);
+            let owidth       = style.map(|s| s.outline_width).unwrap_or(0.0);
             if app.font_manager.borrow().is_ready() {
                 let req = cad_text::TextRequest {
                     text: &t.text,
@@ -35598,35 +35644,48 @@ fn draw_dobject_thick(
                     angle: t.angle,
                     h_align: t.h_align,
                     v_align: t.v_align,
-                    fill_mode: cad_text::FillMode::Fill,
+                    fill_mode: if outline_only {
+                        cad_text::FillMode::Outline
+                    } else {
+                        cad_text::FillMode::Fill
+                    },
+                    slant,
+                    x_scale,
                 };
                 let glyphs = app.font_manager.borrow_mut().render(&req);
                 if !glyphs.is_empty() {
-                    let mut mesh = egui::Mesh::default();
-                    for tri in &glyphs.fills {
-                        let base = mesh.vertices.len() as u32;
-                        for p in tri {
-                            mesh.vertices.push(egui::epaint::Vertex {
-                                pos: app.w2s(*p, rect),
-                                uv: egui::epaint::WHITE_UV,
-                                color,
-                            });
+                    // Solid fill (skipped in outline-only mode).
+                    if !outline_only && !glyphs.fills.is_empty() {
+                        let mut mesh = egui::Mesh::default();
+                        for tri in &glyphs.fills {
+                            let base = mesh.vertices.len() as u32;
+                            for p in tri {
+                                mesh.vertices.push(egui::epaint::Vertex {
+                                    pos: app.w2s(*p, rect),
+                                    uv: egui::epaint::WHITE_UV,
+                                    color,
+                                });
+                            }
+                            mesh.indices.extend_from_slice(&[base, base + 1, base + 2]);
                         }
-                        mesh.indices.extend_from_slice(&[base, base + 1, base + 2]);
+                        painter.add(egui::Shape::mesh(mesh));
                     }
-                    painter.add(egui::Shape::mesh(mesh));
-                    // Anti-alias: the raw triangle Mesh has hard edges, so stroke
-                    // the glyph perimeter with a thin feathered line (egui AAs
-                    // lines) in the SAME color — smooths the edge without adding
-                    // a visible border.
-                    if !glyphs.outlines.is_empty() {
-                        let stroke = egui::Stroke::new(1.0, color);
-                        for seg in &glyphs.outlines {
-                            painter.line_segment(
-                                [app.w2s(seg[0], rect), app.w2s(seg[1], rect)],
-                                stroke,
-                            );
-                        }
+                    // Perimeter stroke on the closed contours: in outline mode
+                    // it IS the glyph (pen = style width); in fill mode it
+                    // anti-aliases the hard Mesh edge (thin) or thickens for
+                    // synthetic BOLD. Same color as the fill → no visible border.
+                    let stroke_px = if outline_only {
+                        ((owidth * app.scale as f64) as f32).max(1.0)
+                    } else if bold {
+                        (size_px * 0.07).clamp(2.0, 8.0)
+                    } else {
+                        1.0
+                    };
+                    let stroke = egui::Stroke::new(stroke_px, color);
+                    for contour in &glyphs.outlines {
+                        let pts: Vec<egui::Pos2> =
+                            contour.iter().map(|p| app.w2s(*p, rect)).collect();
+                        painter.add(egui::Shape::closed_line(pts, stroke));
                     }
                     return;
                 }

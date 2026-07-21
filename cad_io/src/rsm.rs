@@ -72,7 +72,7 @@ const MAGIC: [u8; 4] = *b"RSM\x01";
 //     HSI windows-ui branch shipped this as "v4"; renumbered to v7 here because
 //     our v4/v5/v6 were already taken by raster / mirror_x / scale_y. The width
 //     reader is therefore gated on ver >= 7 so v4..v6 files (no widths) load.
-const VERSION: u16  = 7;
+const VERSION: u16  = 8;   // v8: TextStyle bold / outline_only / outline_width
 
 // =============================================================================
 //   WRITER
@@ -228,6 +228,10 @@ fn write_text_style_table(w: &mut Vec<u8>, t: &cad_kernel::TextStyleTable) {
         write_f64(w, s.width_factor);
         write_f64(w, s.oblique);
         write_f64(w, s.default_height);
+        // v8+
+        write_u8(w, s.bold as u8);
+        write_u8(w, s.outline_only as u8);
+        write_f64(w, s.outline_width);
     }
 }
 
@@ -606,7 +610,7 @@ pub fn read_rsm(bytes: &[u8]) -> Result<Document, String> {
     // v3 — full style tables. Older files (v<3) had no style sections, so
     // synthesize the default tables (which is what those files relied on).
     let (text_styles, dim_styles, wall_styles) = if ver >= 3 {
-        let t = read_text_style_table(&mut r)?;
+        let t = read_text_style_table(&mut r, ver)?;
         let d = read_dim_style_table(&mut r)?;
         let wl = read_wall_style_table(&mut r)?;
         (t, d, wl)
@@ -762,16 +766,24 @@ fn read_block_table(
 }
 
 /// v3 — text style table (mirror of `write_text_style_table`).
-fn read_text_style_table(r: &mut R) -> Result<cad_kernel::TextStyleTable, String> {
+fn read_text_style_table(r: &mut R, ver: u16) -> Result<cad_kernel::TextStyleTable, String> {
     let n = r.u32()? as usize;
     let mut styles = Vec::with_capacity(n);
     for _ in 0..n {
+        let name = r.str()?;
+        let font_name = r.str()?;
+        let width_factor = r.f64()?;
+        let oblique = r.f64()?;
+        let default_height = r.f64()?;
+        // v8+ extended fields; pre-v8 files default them.
+        let (bold, outline_only, outline_width) = if ver >= 8 {
+            (r.u8()? != 0, r.u8()? != 0, r.f64()?)
+        } else {
+            (false, false, 0.0)
+        };
         styles.push(cad_kernel::TextStyle {
-            name:           r.str()?,
-            font_name:      r.str()?,
-            width_factor:   r.f64()?,
-            oblique:        r.f64()?,
-            default_height: r.f64()?,
+            name, font_name, width_factor, oblique, default_height,
+            bold, outline_only, outline_width,
         });
     }
     Ok(cad_kernel::TextStyleTable { styles })
@@ -1127,6 +1139,7 @@ mod tests {
         doc.text_styles.styles.push(cad_kernel::TextStyle {
             name: "NOTES".into(), font_name: "romans".into(),
             width_factor: 0.8, oblique: 0.15, default_height: 2.5,
+            bold: true, outline_only: true, outline_width: 0.5,
         });
 
         // Dim style: STANDARD + a spread of distinct values across types so

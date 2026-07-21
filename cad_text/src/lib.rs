@@ -46,8 +46,10 @@ impl Default for FillMode {
 pub struct RenderedGlyphs {
     /// Triangle soup: each entry is one filled triangle (3 world points).
     pub fills: Vec<[Vec2; 3]>,
-    /// Outline segments: each entry is one world-space line (2 endpoints).
-    pub outlines: Vec<[Vec2; 2]>,
+    /// Glyph perimeter as CLOSED contours (each a world-space polyline; the
+    /// caller closes it). Used to anti-alias the fill edge and to draw
+    /// outline-mode / bold strokes with proper joins.
+    pub outlines: Vec<Vec<Vec2>>,
     /// World-space bounding box `(min, max)` of the rendered text
     /// (`(ZERO, ZERO)` for empty input).
     pub bbox: (Vec2, Vec2),
@@ -89,6 +91,11 @@ pub struct TextRequest<'a> {
     pub h_align: HAlign,
     pub v_align: VAlign,
     pub fill_mode: FillMode,
+    /// Italic shear angle in radians (from the text style's `oblique`). 0 =
+    /// upright. Applied as an x-shear proportional to height.
+    pub slant: f64,
+    /// Horizontal scale (the style's `width_factor`). 1.0 = normal.
+    pub x_scale: f64,
 }
 
 /// Global font registry + per-font renderers.
@@ -166,6 +173,8 @@ mod tests {
             h_align: HAlign::Left,
             v_align: VAlign::Baseline,
             fill_mode: fill,
+            slant: 0.0,
+            x_scale: 1.0,
         }
     }
 

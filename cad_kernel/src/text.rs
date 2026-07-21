@@ -138,6 +138,14 @@ pub struct TextStyle {
     /// Default text height; 0.0 = use the entity's own `Text.height`.
     /// Non-zero forces every Text on this style to render at this height.
     pub default_height: f64,
+    /// Synthetic bold — the TTF renderer thickens the glyph edge (no separate
+    /// bold font file is loaded). `false` = regular weight.
+    pub bold:           bool,
+    /// Outline (stroke-only) rendering instead of solid fill.
+    pub outline_only:   bool,
+    /// Pen width (world units) for `outline_only` strokes. 0.0 = a hairline
+    /// (one screen pixel).
+    pub outline_width:  f64,
 }
 
 impl TextStyle {
@@ -151,6 +159,9 @@ impl TextStyle {
             width_factor:   1.0,
             oblique:        0.0,
             default_height: 0.0,
+            bold:           false,
+            outline_only:   false,
+            outline_width:  0.0,
         }
     }
 }
