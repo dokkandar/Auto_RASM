@@ -447,6 +447,9 @@ fn build_entity(kind: &str, fields: &[(i32, String)], doc: &Document) -> Option<
                 h_align,
                 v_align:  cad_kernel::TextVAlign::Baseline,
                 style:    cad_kernel::TextStyleTable::STANDARD,
+                // Imported text inherits render specs from its style (font_name
+                // "" = inherit); per-entity overrides aren't in the DXF yet.
+                ..cad_kernel::Text::empty()
             })
         }
         "SPLINE" => {
@@ -1677,6 +1680,7 @@ mod tests {
             h_align:  cad_kernel::TextHAlign::Right,
             v_align:  cad_kernel::TextVAlign::Baseline,
             style:    cad_kernel::TextStyleTable::STANDARD,
+            ..cad_kernel::Text::empty()
         })));
         let back = round_trip(&doc);
         assert_eq!(back.dobjects.len(), 1, "text was dropped on import");

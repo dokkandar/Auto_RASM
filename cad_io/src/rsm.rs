@@ -72,7 +72,7 @@ const MAGIC: [u8; 4] = *b"RSM\x01";
 //     HSI windows-ui branch shipped this as "v4"; renumbered to v7 here because
 //     our v4/v5/v6 were already taken by raster / mirror_x / scale_y. The width
 //     reader is therefore gated on ver >= 7 so v4..v6 files (no widths) load.
-const VERSION: u16  = 8;   // v8: TextStyle bold / outline_only / outline_width
+const VERSION: u16  = 9;   // v8: TextStyle bold/outline; v9: per-entity Text render specs
 
 // =============================================================================
 //   WRITER
@@ -481,6 +481,13 @@ fn write_geom(w: &mut Vec<u8>, g: &Geom) {
                 cad_kernel::TextVAlign::Top      => 3,
             });
             write_u32(w, t.style);
+            // v9+ per-entity render specs (snapshot).
+            write_str(w, &t.font_name);
+            write_u8(w, t.bold as u8);
+            write_f64(w, t.oblique);
+            write_f64(w, t.width_factor);
+            write_u8(w, t.outline_only as u8);
+            write_f64(w, t.outline_width);
         }
         Geom::Dimension(d) => {
             // tag 11 = Dimension. Encoding:
@@ -928,8 +935,16 @@ fn read_geom(r: &mut R, ver: u16) -> Result<Geom, String> {
                 _ => cad_kernel::TextVAlign::Baseline,
             };
             let style    = r.u32()?;
+            // v9+ per-entity render specs; older files inherit (font_name "").
+            let (font_name, bold, oblique, width_factor, outline_only, outline_width) =
+                if ver >= 9 {
+                    (r.str()?, r.u8()? != 0, r.f64()?, r.f64()?, r.u8()? != 0, r.f64()?)
+                } else {
+                    (String::new(), false, 0.0, 1.0, false, 0.0)
+                };
             Geom::Text(cad_kernel::Text {
                 position, height, angle, text, h_align, v_align, style,
+                font_name, bold, oblique, width_factor, outline_only, outline_width,
             })
         }
         11 => {

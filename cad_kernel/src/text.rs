@@ -66,6 +66,23 @@ pub struct Text {
     /// Index into `Document.text_styles`. `0` = the reserved
     /// `STANDARD` style; never deletable.
     pub style:    u32,
+    // ── Per-entity render properties (SNAPSHOT at placement) ──────────────
+    // These make every Text INDEPENDENT: editing a style (the "defaults
+    // template") never retro-changes already-placed text. The renderer reads
+    // THESE, not the style. `font_name == ""` means "inherit the style's font"
+    // (back-compat for text created before these fields existed).
+    /// Font family name. "" = inherit from the referenced style.
+    pub font_name:     String,
+    /// Synthetic bold (renderer thickens the edge).
+    pub bold:          bool,
+    /// Italic shear angle in radians (0 = upright).
+    pub oblique:       f64,
+    /// Horizontal scale (1.0 = normal).
+    pub width_factor:  f64,
+    /// Stroke-only (outline) rendering instead of solid fill.
+    pub outline_only:  bool,
+    /// Pen width (world units) for outline strokes; 0.0 = hairline.
+    pub outline_width: f64,
 }
 
 impl Text {
@@ -81,6 +98,12 @@ impl Text {
             h_align:  HAlign::Left,
             v_align:  VAlign::Baseline,
             style:    TextStyleTable::STANDARD,
+            font_name:     String::new(),
+            bold:          false,
+            oblique:       0.0,
+            width_factor:  1.0,
+            outline_only:  false,
+            outline_width: 0.0,
         }
     }
 

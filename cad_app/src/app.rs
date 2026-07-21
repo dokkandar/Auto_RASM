@@ -9664,9 +9664,11 @@ impl CadApp {
         // Snapshot available font names. v1 has exactly one ("standard");
         // when the LFF parser lands every loaded .lff joins this list
         // and the combo picks up new entries with no UI changes.
-        // Font choices the renderer can actually render today. When the
-        // LFF / SHX font loader lands these get appended automatically.
-        let font_choices: Vec<&'static str> = vec!["standard", "monospace"];
+        // Font choices: the two egui built-ins (CPU fallback) + every installed
+        // system font from the TTF engine.
+        let mut font_choices: Vec<String> =
+            vec!["standard".to_string(), "monospace".to_string()];
+        font_choices.extend(self.font_manager.borrow().names());
         egui::Window::new(if dialog.editing_id.is_some() {
                 "Edit Text Style"
             } else { "New Text Style" })
@@ -9693,12 +9695,12 @@ impl CadApp {
                             .selected_text(&dialog.font_name)
                             .width(220.0)
                             .show_ui(ui, |ui| {
-                                for f in &font_choices {
-                                    ui.selectable_value(
-                                        &mut dialog.font_name,
-                                        (*f).to_string(),
-                                        *f);
-                                }
+                                egui::ScrollArea::vertical().max_height(280.0).show(ui, |ui| {
+                                    for f in &font_choices {
+                                        ui.selectable_value(
+                                            &mut dialog.font_name, f.clone(), f);
+                                    }
+                                });
                             });
                         ui.end_row();
 
@@ -11191,6 +11193,11 @@ impl CadApp {
         let style = if (style_id as usize) < self.doc.text_styles.len() {
             style_id
         } else { cad_kernel::TextStyleTable::STANDARD };
+        // SNAPSHOT the style's render specs onto the entity, so this text is
+        // independent — later edits to the style never retro-change it, and the
+        // next text placed can differ freely (owner: "individual, not related").
+        let s = self.doc.text_styles.get(style).cloned()
+            .unwrap_or_else(cad_kernel::TextStyle::standard);
         self.add_dobject(
             Geom::Text(cad_kernel::Text {
                 position: pos,
@@ -11200,6 +11207,12 @@ impl CadApp {
                 h_align: halign,
                 v_align: cad_kernel::TextVAlign::Baseline,
                 style,
+                font_name:     s.font_name,
+                bold:          s.bold,
+                oblique:       s.oblique,
+                width_factor:  s.width_factor,
+                outline_only:  s.outline_only,
+                outline_width: s.outline_width,
             }),
             "canvas");
     }
@@ -20531,6 +20544,8 @@ impl CadApp {
         } else {
             cad_kernel::TextStyleTable::STANDARD
         };
+        let s = self.doc.text_styles.get(style).cloned()
+            .unwrap_or_else(cad_kernel::TextStyle::standard);
         self.add_dobject_undoable(
             Geom::Text(cad_kernel::Text {
                 position: pos,
@@ -20540,6 +20555,12 @@ impl CadApp {
                 h_align: cad_kernel::TextHAlign::Left,
                 v_align: cad_kernel::TextVAlign::Baseline,
                 style,
+                font_name:     s.font_name,
+                bold:          s.bold,
+                oblique:       s.oblique,
+                width_factor:  s.width_factor,
+                outline_only:  s.outline_only,
+                outline_width: s.outline_width,
             }),
             "canvas");
         self.history.push(format!(
@@ -35627,14 +35648,20 @@ fn draw_dobject_thick(
             // CPU and GPU render modes (GPU reaches here via the non-instanced
             // overlay). Falls through to the egui `painter.text` path below when
             // the engine has no fonts installed or produced nothing.
-            let style = app.doc.text_styles.get(t.style);
-            let ttf_font = style.map(|s| s.font_name.clone())
-                .unwrap_or_else(|| "standard".to_string());
-            let bold         = style.map(|s| s.bold).unwrap_or(false);
-            let outline_only = style.map(|s| s.outline_only).unwrap_or(false);
-            let slant        = style.map(|s| s.oblique).unwrap_or(0.0);
-            let x_scale      = style.map(|s| s.width_factor).unwrap_or(1.0);
-            let owidth       = style.map(|s| s.outline_width).unwrap_or(0.0);
+            // Per-entity render specs (snapshotted at placement → each text is
+            // independent). Font inherits from the style only when the entity
+            // leaves it blank (back-compat for pre-snapshot text).
+            let ttf_font = if !t.font_name.is_empty() {
+                t.font_name.clone()
+            } else {
+                app.doc.text_styles.get(t.style).map(|s| s.font_name.clone())
+                    .unwrap_or_else(|| "standard".to_string())
+            };
+            let bold         = t.bold;
+            let outline_only = t.outline_only;
+            let slant        = t.oblique;
+            let x_scale      = if t.width_factor.abs() < 1e-9 { 1.0 } else { t.width_factor };
+            let owidth       = t.outline_width;
             if app.font_manager.borrow().is_ready() {
                 let req = cad_text::TextRequest {
                     text: &t.text,
@@ -35677,7 +35704,10 @@ fn draw_dobject_thick(
                     let stroke_px = if outline_only {
                         ((owidth * app.scale as f64) as f32).max(1.0)
                     } else if bold {
-                        (size_px * 0.07).clamp(2.0, 8.0)
+                        // Proportional to the on-screen glyph size so bold stays
+                        // consistent across zoom. A small floor (not 2px) avoids
+                        // the "bleeding" blob on small/zoomed-out text.
+                        (size_px * 0.05).clamp(0.75, 12.0)
                     } else {
                         1.0
                     };
