@@ -6,9 +6,13 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 
-/// A lazily-built index of `family-name (lowercased) → font file path`.
+/// A lazily-built index of installed fonts. Lookup is case-insensitive; display
+/// keeps the font's original-case family name.
 pub(crate) struct FontIndex {
+    /// lowercased family name → file path (for resolution).
     pub map: HashMap<String, PathBuf>,
+    /// lowercased family name → original-case display name (for the picker).
+    pub display: HashMap<String, String>,
     /// Preferred default family key (lowercased) when a request names an unknown
     /// font — e.g. our current styles say "standard"/"monospace", not a real
     /// family.
@@ -36,6 +40,7 @@ impl FontIndex {
         }
 
         let mut map: HashMap<String, PathBuf> = HashMap::new();
+        let mut display: HashMap<String, String> = HashMap::new();
         for dir in dirs {
             let rd = match std::fs::read_dir(&dir) {
                 Ok(rd) => rd,
@@ -56,7 +61,9 @@ impl FontIndex {
                 };
                 if let Ok(face) = ttf_parser::Face::parse(&bytes, 0) {
                     if let Some(name) = family_name(&face) {
-                        map.entry(name.to_lowercase()).or_insert(path.clone());
+                        let key = name.to_lowercase();
+                        map.entry(key.clone()).or_insert(path.clone());
+                        display.entry(key).or_insert(name);
                     }
                 }
             }
@@ -73,7 +80,7 @@ impl FontIndex {
                 keys.first().map(|s| (*s).clone())
             });
 
-        FontIndex { map, default_key }
+        FontIndex { map, display, default_key }
     }
 
     /// Resolve a requested font name to a file path: exact family match, else
@@ -86,11 +93,12 @@ impl FontIndex {
         self.default_key.as_ref().and_then(|k| self.map.get(k))
     }
 
-    /// Sorted list of available family names (original case is lost — we store
-    /// lowercased keys; good enough for a picker in P1).
+    /// Sorted list of available family names in their original case (for the
+    /// font picker). Case-insensitive sort so "Arial" and "arial Narrow" order
+    /// naturally.
     pub fn names(&self) -> Vec<String> {
-        let mut v: Vec<String> = self.map.keys().cloned().collect();
-        v.sort();
+        let mut v: Vec<String> = self.display.values().cloned().collect();
+        v.sort_by_key(|s| s.to_lowercase());
         v
     }
 }

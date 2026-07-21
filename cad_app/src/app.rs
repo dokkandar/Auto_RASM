@@ -10836,6 +10836,9 @@ impl CadApp {
         let mut set_font: Option<String> = None;
         let mut do_new = false;
         let mut do_set_current = false;
+        // Real installed fonts (from the cad_text engine) offered alongside the
+        // two egui built-ins. Fetched once, before the UI closures capture `ui`.
+        let sys_fonts = self.font_manager.borrow().names();
         ui.horizontal_top(|ui| {
             ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
             // Left column — 3 equal boxes.
@@ -10860,10 +10863,22 @@ impl CadApp {
                 egui::popup_below_widget(ui, fid, &fr,
                     egui::PopupCloseBehavior::CloseOnClick, |ui| {
                         ui.set_min_width(lw.max(120.0));
+                        // egui built-ins (CPU fallback fonts) first, then every
+                        // installed system font from the TTF engine.
                         for f in ["standard", "monospace"] {
                             if ui.selectable_label(cur.font_name == f, f).clicked() {
                                 set_font = Some(f.to_string());
                             }
+                        }
+                        if !sys_fonts.is_empty() {
+                            ui.separator();
+                            egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
+                                for f in &sys_fonts {
+                                    if ui.selectable_label(&cur.font_name == f, f).clicked() {
+                                        set_font = Some(f.clone());
+                                    }
+                                }
+                            });
                         }
                     });
                 ui.add_space(8.0);
