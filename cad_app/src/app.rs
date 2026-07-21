@@ -20819,6 +20819,88 @@ impl CadApp {
         )
     }
 
+    /// Render a string via the TTF engine into `painter` (world→screen via
+    /// `rect`). Returns false if the engine isn't ready or produced nothing, so
+    /// the caller can fall back to egui text. Shared by committed Text, the
+    /// typing ghost preview, and the style preview box — so all three look
+    /// identical (real font + bold dilation + italic + outline).
+    #[allow(clippy::too_many_arguments)]
+    fn draw_ttf_string(
+        &self, painter: &egui::Painter, rect: egui::Rect, text: &str,
+        font_name: &str, pos: Vec2, height: f64, angle: f64,
+        h_align: cad_kernel::TextHAlign, v_align: cad_kernel::TextVAlign,
+        bold: bool, slant: f64, x_scale: f64, outline_only: bool,
+        owidth: f64, color: egui::Color32,
+    ) -> bool {
+        if text.is_empty() || !self.font_manager.borrow().is_ready() {
+            return false;
+        }
+        let size_px = (height * self.scale as f64) as f32;
+        let req = cad_text::TextRequest {
+            text,
+            font_name,
+            position: pos,
+            height,
+            angle,
+            h_align,
+            v_align,
+            fill_mode: if outline_only {
+                cad_text::FillMode::Outline
+            } else {
+                cad_text::FillMode::Fill
+            },
+            slant,
+            x_scale: if x_scale.abs() < 1e-9 { 1.0 } else { x_scale },
+        };
+        let glyphs = self.font_manager.borrow_mut().render(&req);
+        if glyphs.is_empty() {
+            return false;
+        }
+        if !outline_only && !glyphs.fills.is_empty() {
+            let mut mesh = egui::Mesh::default();
+            for tri in &glyphs.fills {
+                let base = mesh.vertices.len() as u32;
+                for p in tri {
+                    mesh.vertices.push(egui::epaint::Vertex {
+                        pos: self.w2s(*p, rect),
+                        uv: egui::epaint::WHITE_UV,
+                        color,
+                    });
+                }
+                mesh.indices.extend_from_slice(&[base, base + 1, base + 2]);
+            }
+            // Synthetic BOLD = 8-way fill dilation (spike-free — no thick stroke).
+            if bold {
+                let d = (size_px * 0.03).clamp(0.4, 6.0);
+                const DIRS: [(f32, f32); 8] = [
+                    (1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0),
+                    (0.7, 0.7), (-0.7, 0.7), (0.7, -0.7), (-0.7, -0.7),
+                ];
+                for (ux, uy) in DIRS {
+                    let mut m = mesh.clone();
+                    for v in &mut m.vertices {
+                        v.pos.x += ux * d;
+                        v.pos.y += uy * d;
+                    }
+                    painter.add(egui::Shape::mesh(m));
+                }
+            }
+            painter.add(egui::Shape::mesh(mesh));
+        }
+        let stroke_px = if outline_only {
+            ((owidth * self.scale as f64) as f32).max(1.0)
+        } else {
+            1.0
+        };
+        let stroke = egui::Stroke::new(stroke_px, color);
+        for contour in &glyphs.outlines {
+            let pts: Vec<egui::Pos2> =
+                contour.iter().map(|p| self.w2s(*p, rect)).collect();
+            painter.add(egui::Shape::closed_line(pts, stroke));
+        }
+        true
+    }
+
     fn s2w(&self, s: egui::Pos2, rect: egui::Rect) -> Vec2 {
         let c = rect.center();
         Vec2::new(
@@ -33152,19 +33234,23 @@ impl eframe::App for CadApp {
             //   2. else (cmd-line path)    → self.cmd  + env.TxHt
             //                                + STANDARD font
             if let TextDraftState::WaitingForString(pos) = &self.text_draft {
-                let (body, height, font_name) = if self.text_input_dialog_open {
-                    let f = self.doc.text_styles
-                        .get(self.text_input_dialog_style_id)
-                        .map(|s| s.font_name.clone())
-                        .unwrap_or_else(|| "standard".into());
-                    (self.text_input_dialog_buf.clone(),
-                     self.text_input_dialog_height,
-                     f)
-                } else {
-                    (self.cmd.trim_end_matches('\n').to_string(),
-                     self.env.TxHt,
-                     "standard".into())
-                };
+                // Preview specs mirror what commit_text_line will snapshot from
+                // the dialog's style, so the ghost matches the final text (font,
+                // bold, italic, width, outline).
+                let (body, height, font_name, gb, go, gw, goo, gow) =
+                    if self.text_input_dialog_open {
+                        let s = self.doc.text_styles
+                            .get(self.text_input_dialog_style_id).cloned()
+                            .unwrap_or_else(cad_kernel::TextStyle::standard);
+                        (self.text_input_dialog_buf.clone(),
+                         self.text_input_dialog_height,
+                         s.font_name, s.bold, s.oblique, s.width_factor,
+                         s.outline_only, s.outline_width)
+                    } else {
+                        (self.cmd.trim_end_matches('\n').to_string(),
+                         self.env.TxHt,
+                         "standard".into(), false, 0.0, 1.0, false, 0.0)
+                    };
                 let size_px = (height * self.scale as f64) as f32;
                 if size_px >= 4.0 {
                     let anchor = self.w2s(*pos, rect);
@@ -33172,7 +33258,14 @@ impl eframe::App for CadApp {
                     // committed dobject.
                     let preview_col = egui::Color32::from_rgba_unmultiplied(
                         200, 230, 255, pulse_alpha);
-                    if !body.is_empty() {
+                    if !body.is_empty()
+                        && !self.draw_ttf_string(
+                            &painter, rect, &body, &font_name, *pos, height, 0.0,
+                            cad_kernel::TextHAlign::Left,
+                            cad_kernel::TextVAlign::Baseline,
+                            gb, go, gw, goo, gow, preview_col)
+                    {
+                        // Engine not ready → egui fallback.
                         let font_id = font_id_for_font_name(&font_name, size_px);
                         painter.text(
                             anchor,
@@ -35657,69 +35750,12 @@ fn draw_dobject_thick(
                 app.doc.text_styles.get(t.style).map(|s| s.font_name.clone())
                     .unwrap_or_else(|| "standard".to_string())
             };
-            let bold         = t.bold;
-            let outline_only = t.outline_only;
-            let slant        = t.oblique;
-            let x_scale      = if t.width_factor.abs() < 1e-9 { 1.0 } else { t.width_factor };
-            let owidth       = t.outline_width;
-            if app.font_manager.borrow().is_ready() {
-                let req = cad_text::TextRequest {
-                    text: &t.text,
-                    font_name: &ttf_font,
-                    position: t.position,
-                    height: t.height,
-                    angle: t.angle,
-                    h_align: t.h_align,
-                    v_align: t.v_align,
-                    fill_mode: if outline_only {
-                        cad_text::FillMode::Outline
-                    } else {
-                        cad_text::FillMode::Fill
-                    },
-                    slant,
-                    x_scale,
-                };
-                let glyphs = app.font_manager.borrow_mut().render(&req);
-                if !glyphs.is_empty() {
-                    // Solid fill (skipped in outline-only mode).
-                    if !outline_only && !glyphs.fills.is_empty() {
-                        let mut mesh = egui::Mesh::default();
-                        for tri in &glyphs.fills {
-                            let base = mesh.vertices.len() as u32;
-                            for p in tri {
-                                mesh.vertices.push(egui::epaint::Vertex {
-                                    pos: app.w2s(*p, rect),
-                                    uv: egui::epaint::WHITE_UV,
-                                    color,
-                                });
-                            }
-                            mesh.indices.extend_from_slice(&[base, base + 1, base + 2]);
-                        }
-                        painter.add(egui::Shape::mesh(mesh));
-                    }
-                    // Perimeter stroke on the closed contours: in outline mode
-                    // it IS the glyph (pen = style width); in fill mode it
-                    // anti-aliases the hard Mesh edge (thin) or thickens for
-                    // synthetic BOLD. Same color as the fill → no visible border.
-                    let stroke_px = if outline_only {
-                        ((owidth * app.scale as f64) as f32).max(1.0)
-                    } else if bold {
-                        // Proportional to the on-screen glyph size so bold stays
-                        // consistent across zoom. A small floor (not 2px) avoids
-                        // the "bleeding" blob on small/zoomed-out text; a modest
-                        // factor keeps the stroke joins clean.
-                        (size_px * 0.04).clamp(0.6, 9.0)
-                    } else {
-                        1.0
-                    };
-                    let stroke = egui::Stroke::new(stroke_px, color);
-                    for contour in &glyphs.outlines {
-                        let pts: Vec<egui::Pos2> =
-                            contour.iter().map(|p| app.w2s(*p, rect)).collect();
-                        painter.add(egui::Shape::closed_line(pts, stroke));
-                    }
-                    return;
-                }
+            if app.draw_ttf_string(
+                painter, rect, &t.text, &ttf_font, t.position, t.height, t.angle,
+                t.h_align, t.v_align, t.bold, t.oblique, t.width_factor,
+                t.outline_only, t.outline_width, color,
+            ) {
+                return;
             }
 
             let anchor = app.w2s(t.position, rect);
