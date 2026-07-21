@@ -1828,10 +1828,9 @@ pub struct CadApp {
     text_dialog_oblique_deg: f64,
     /// Horizontal alignment for placed text (Parameter → align toggles).
     text_dialog_halign: cad_kernel::TextHAlign,
-    /// Font-picker (properties panel) keyboard state: type-to-filter text,
-    /// the arrow-highlighted row, and the font to restore on Esc. Live: the
+    /// Font-picker (properties panel) keyboard state: the arrow/type-ahead
+    /// highlighted row + the font armed when the popup opened. Live: the
     /// highlighted font is applied to the style each frame so the ghost updates.
-    font_picker_filter: String,
     font_picker_highlight: usize,
     font_picker_orig: Option<String>,
     /// Session Recorder — captures every user action / state transition
@@ -3319,7 +3318,6 @@ impl Default for CadApp {
             text_dialog_dock_state:
                 crate::dock::DockState::Floating(egui::pos2(720.0, 96.0)),
             text_dialog_oblique_deg: 0.0,
-            font_picker_filter: String::new(),
             font_picker_highlight: 0,
             font_picker_orig: None,
             text_dialog_halign: cad_kernel::TextHAlign::Left,
@@ -10856,7 +10854,6 @@ impl CadApp {
         // Font-picker keyboard state pulled into locals (nested egui closures
         // can't also borrow `self`). Written back after the layout closure.
         let font_popup_id = egui::Id::new("text_font_popup");
-        let mut pf_filter = self.font_picker_filter.clone();
         let mut pf_highlight = self.font_picker_highlight;
         let mut pf_commit = false;   // click a row → keep highlighted, close
         let mut pf_live: Option<String> = None;   // highlighted font (apply live)
@@ -10887,60 +10884,66 @@ impl CadApp {
                     ui.memory_mut(|m| m.toggle_popup(fid));
                     // Just opened → arm the picker at the current font.
                     if ui.memory(|m| m.is_popup_open(fid)) {
-                        pf_filter.clear();
                         pf_open_init = true;
                     }
                 }
                 egui::popup_below_widget(ui, fid, &fr,
                     egui::PopupCloseBehavior::CloseOnClickOutside, |ui| {
                         ui.set_min_width(lw.max(180.0));
-                        // A REAL focused TextEdit for the filter — egui routes
-                        // keystrokes here (NOT the text-buffer editor behind the
-                        // popup), so typing filters fonts without touching the
-                        // text being placed.
-                        let te = ui.add(egui::TextEdit::singleline(&mut pf_filter)
-                            .desired_width(f32::INFINITY)
-                            .hint_text("type to filter fonts…"));
-                        if pf_open_init { te.request_focus(); }
-                        // Only the ARROW keys are consumed (nav). Enter/Esc are
-                        // deliberately left alone so they can't clear the text
-                        // being placed; the popup commits on click / click-away.
-                        let mut arrowed = false;
-                        ui.input_mut(|i| {
-                            if i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown) {
-                                pf_highlight += 1; arrowed = true;
-                            }
-                            if i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp) {
-                                pf_highlight = pf_highlight.saturating_sub(1); arrowed = true;
-                            }
-                        });
-                        // Build the filtered choice list (built-ins always shown).
-                        let fl = pf_filter.to_lowercase();
+                        // Full list (built-ins + all system fonts). No search box:
+                        // type a LETTER to jump to fonts starting with it.
                         let mut choices: Vec<String> =
                             vec!["standard".into(), "monospace".into()];
-                        for f in &sys_fonts {
-                            if fl.is_empty() || f.to_lowercase().contains(&fl) {
-                                choices.push(f.clone());
+                        choices.extend(sys_fonts.iter().cloned());
+                        let n = choices.len();
+                        // Keyboard, all CONSUMED so nothing leaks to the text box:
+                        //   letter → jump to next font starting with it (cycles)
+                        //   ↑/↓    → move one row
+                        //   Enter  → commit + close
+                        let mut kb = false;
+                        ui.input_mut(|i| {
+                            // Type-ahead: consume Text events, take the last char.
+                            let mut ch: Option<char> = None;
+                            i.events.retain(|e| match e {
+                                egui::Event::Text(t) => {
+                                    if let Some(c) = t.chars().next_back() { ch = Some(c); }
+                                    false
+                                }
+                                _ => true,
+                            });
+                            if let Some(c) = ch {
+                                let lc = c.to_ascii_lowercase();
+                                for k in 1..=n {
+                                    let idx = (pf_highlight + k) % n.max(1);
+                                    if choices[idx].to_lowercase().starts_with(lc) {
+                                        pf_highlight = idx; kb = true; break;
+                                    }
+                                }
                             }
-                        }
-                        if pf_highlight >= choices.len() {
-                            pf_highlight = choices.len().saturating_sub(1);
-                        }
-                        ui.separator();
-                        egui::ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
+                            if i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown) {
+                                pf_highlight += 1; kb = true;
+                            }
+                            if i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp) {
+                                pf_highlight = pf_highlight.saturating_sub(1); kb = true;
+                            }
+                            if i.consume_key(egui::Modifiers::NONE, egui::Key::Enter) {
+                                pf_commit = true;
+                            }
+                        });
+                        if pf_highlight >= n { pf_highlight = n.saturating_sub(1); }
+                        egui::ScrollArea::vertical().max_height(280.0).show(ui, |ui| {
                             for (i, f) in choices.iter().enumerate() {
                                 let resp = ui.selectable_label(i == pf_highlight, f);
                                 // Mouse hover moves the highlight too (→ live preview).
                                 if resp.hovered() { pf_highlight = i; }
                                 if resp.clicked() { pf_highlight = i; pf_commit = true; }
-                                // Only auto-scroll on KEYBOARD nav, so the mouse
+                                // Auto-scroll only on KEYBOARD nav so the mouse
                                 // isn't fought by scroll-to-highlight.
-                                if arrowed && i == pf_highlight {
+                                if kb && i == pf_highlight {
                                     resp.scroll_to_me(Some(egui::Align::Center));
                                 }
                             }
                         });
-                        // The highlighted font is previewed live this frame.
                         pf_live = choices.get(pf_highlight).cloned();
                     });
                 ui.add_space(8.0);
@@ -10994,7 +10997,6 @@ impl CadApp {
             list.extend(sys_fonts.iter().cloned());
             pf_highlight = list.iter().position(|f| f == &cur.font_name).unwrap_or(0);
         }
-        self.font_picker_filter = pf_filter;
         self.font_picker_highlight = pf_highlight;
         let popup_open = ui.memory(|m| m.is_popup_open(font_popup_id));
         if popup_open {
@@ -28517,8 +28519,13 @@ impl eframe::App for CadApp {
         // repeat-last + 2-stage cancel logic below. We let the TextEdit
         // also see the space (harmless: cmd stays "trim-empty"), then
         // strip any leading whitespace at the end of this block.
-        let trigger = enter_now
-            || (space_now && cmd_is_empty && !in_text_body);
+        // While the font-picker popup is open, Enter/Space are the picker's
+        // (commit / type-ahead) — they must NOT reach this global cascade, which
+        // would cancel the text draft and wipe the buffer.
+        let font_popup_open =
+            ctx.memory(|m| m.is_popup_open(egui::Id::new("text_font_popup")));
+        let trigger = !font_popup_open
+            && (enter_now || (space_now && cmd_is_empty && !in_text_body));
         // Persistent hatch pick-point — Enter ends the session.
         // Sits at the top of the cascade so it consumes Enter before
         // any of the other handlers (which might re-run the last
