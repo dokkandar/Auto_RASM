@@ -1,5 +1,38 @@
 # PROJECT REVIEW — RUST-AutoRASM (for an incoming AI agent)
 
+> **2026-07-21 (b) — TEXT: PER-ENTITY SPECS + FONT PICKER + CURVE/RENDER FIXES
+> PUSHED to origin.** Commits `0cbb11f..3c7ac21` (13) on
+> `windows-ui-session-2026-06-20`; `--release` 0 errors; owner-verified in daily
+> use. Builds on the GPU/TTF text milestone below. Design/plan +
+> known-issues: `kernel mentor MD/TEXT_GPU_TTF_PLAN.md`, memory
+> `project_autorasm_text_gpu_ttf`.
+> - **Per-entity independence (P3c).** Each Text now SNAPSHOTS its own render
+>   specs at placement (font/bold/oblique/width_factor/outline_only/
+>   outline_width — added to kernel `Text`); the renderer reads the ENTITY, not
+>   the style, so editing a style never retro-changes already-placed text and
+>   every text is independent. Snapshot in `commit_text_line` +
+>   `commit_text_at_with_style`. Dialog: functional Bold + Outline toggles
+>   (italic via the existing oblique box, width via width_factor).
+> - **Serialization.** RSM bumped **v8** (TextStyle bold/outline/width) then
+>   **v9** (per-entity Text specs), both version-gated (old files default).
+> - **Curve rendering FIXED (was the recurring "faceted/broken" bug).** The
+>   contour builder used `path.iter().flattened()` + a `_ => {}` catch-all that
+>   SILENTLY DROPPED cubic (CFF/OTF) curve events → facets/broken glyphs on
+>   PostScript-outline fonts. Now every bezier segment is flattened EXPLICITLY
+>   (lyon `for_each_flattened`, quad+cubic); fill+outline both derive from the
+>   deduped contours; non-finite (NaN/∞) points rejected (killed stray lines).
+>   Bold = thin capped AA stroke (dilation was pixely). Regression test
+>   `curvy_glyph_is_smooth_not_faceted`.
+> - **Font picker** (main text panel): first-letter **type-ahead** (no search
+>   box) + ↑/↓ + **mouse-hover live preview** (hover only on mouse-move so it
+>   doesn't fight arrows) + Enter/click commit. The global Enter/Space/Esc
+>   handlers are GATED while the popup (`"text_font_popup"`) is open so nav keys
+>   can't clear the write box. **Ghost preview** while typing renders in the
+>   real selected font (shared `draw_ttf_string` helper). Space is literal.
+> - **KNOWN ISSUE (deferred):** a few fonts (e.g. **SuperFrench**) still stray-
+>   render on certain glyphs (likely open/self-intersecting contours). Also
+>   open: P4-DXF (bold/outline → DXF codes), the AaBbCc preview swatch.
+>
 > **2026-07-21 — GPU/TTF TEXT (real fonts + rotation + Arabic + AA) PUSHED to
 > origin.** Commits `e20aa9a → be5c300 → c3a74c0 → 66691ca` on
 > `windows-ui-session-2026-06-20`; `--release` 0 errors; owner-verified live.
