@@ -10894,23 +10894,30 @@ impl CadApp {
                 }
                 egui::popup_below_widget(ui, fid, &fr,
                     egui::PopupCloseBehavior::CloseOnClickOutside, |ui| {
-                        ui.set_min_width(lw.max(160.0));
-                        // Keyboard: type filters, ↑/↓ move, Enter keeps, Esc cancels.
-                        ui.input(|i| {
-                            for e in &i.events {
-                                match e {
-                                    egui::Event::Text(t) => pf_filter.push_str(t),
-                                    egui::Event::Key { key, pressed: true, .. } => match key {
-                                        egui::Key::Backspace => { pf_filter.pop(); }
-                                        egui::Key::ArrowDown => pf_highlight += 1,
-                                        egui::Key::ArrowUp   =>
-                                            pf_highlight = pf_highlight.saturating_sub(1),
-                                        egui::Key::Enter     => pf_commit = true,
-                                        egui::Key::Escape    => pf_cancel = true,
-                                        _ => {}
-                                    },
-                                    _ => {}
-                                }
+                        ui.set_min_width(lw.max(180.0));
+                        // A REAL focused TextEdit for the filter — egui routes
+                        // keystrokes here (NOT the text-buffer editor behind the
+                        // popup), so typing filters fonts without touching the
+                        // text being placed.
+                        let te = ui.add(egui::TextEdit::singleline(&mut pf_filter)
+                            .desired_width(f32::INFINITY)
+                            .hint_text("type to filter fonts…"));
+                        if pf_open_init { te.request_focus(); }
+                        // Nav keys are CONSUMED so they can't leak to the text
+                        // tool / dialog (that's what cleared the text before).
+                        let mut arrowed = false;
+                        ui.input_mut(|i| {
+                            if i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown) {
+                                pf_highlight += 1; arrowed = true;
+                            }
+                            if i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp) {
+                                pf_highlight = pf_highlight.saturating_sub(1); arrowed = true;
+                            }
+                            if i.consume_key(egui::Modifiers::NONE, egui::Key::Enter) {
+                                pf_commit = true;
+                            }
+                            if i.consume_key(egui::Modifiers::NONE, egui::Key::Escape) {
+                                pf_cancel = true;
                             }
                         });
                         // Build the filtered choice list (built-ins always shown).
@@ -10925,26 +10932,21 @@ impl CadApp {
                         if pf_highlight >= choices.len() {
                             pf_highlight = choices.len().saturating_sub(1);
                         }
-                        // Filter line.
-                        ui.horizontal(|ui| {
-                            ui.label("🔎");
-                            ui.label(if pf_filter.is_empty() {
-                                egui::RichText::new("type to filter…").weak()
-                            } else {
-                                egui::RichText::new(&pf_filter).strong()
-                            });
-                        });
                         ui.separator();
-                        egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
+                        egui::ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
                             for (i, f) in choices.iter().enumerate() {
                                 let resp = ui.selectable_label(i == pf_highlight, f);
+                                // Mouse hover moves the highlight too (→ live preview).
+                                if resp.hovered() { pf_highlight = i; }
                                 if resp.clicked() { pf_highlight = i; pf_commit = true; }
-                                if i == pf_highlight {
+                                // Only auto-scroll on KEYBOARD nav, so the mouse
+                                // isn't fought by scroll-to-highlight.
+                                if arrowed && i == pf_highlight {
                                     resp.scroll_to_me(Some(egui::Align::Center));
                                 }
                             }
                         });
-                        // The highlighted font is what we preview live this frame.
+                        // The highlighted font is previewed live this frame.
                         pf_live = choices.get(pf_highlight).cloned();
                     });
                 ui.add_space(8.0);
