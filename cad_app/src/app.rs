@@ -20869,28 +20869,18 @@ impl CadApp {
                 }
                 mesh.indices.extend_from_slice(&[base, base + 1, base + 2]);
             }
-            // Synthetic BOLD = 8-way fill dilation (spike-free — no thick stroke).
-            if bold {
-                let d = (size_px * 0.03).clamp(0.4, 6.0);
-                const DIRS: [(f32, f32); 8] = [
-                    (1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0),
-                    (0.7, 0.7), (-0.7, 0.7), (0.7, -0.7), (-0.7, -0.7),
-                ];
-                for (ux, uy) in DIRS {
-                    let mut m = mesh.clone();
-                    for v in &mut m.vertices {
-                        v.pos.x += ux * d;
-                        v.pos.y += uy * d;
-                    }
-                    painter.add(egui::Shape::mesh(m));
-                }
-            }
             painter.add(egui::Shape::mesh(mesh));
         }
+        // Perimeter stroke — egui feathers (anti-aliases) lines, so this both
+        // smooths the hard Mesh edge AND provides synthetic bold. Kept THIN
+        // (capped ≤3px) so miter joins don't overshoot into spikes on sharp
+        // terminals. Outline mode uses the style pen width instead.
         let stroke_px = if outline_only {
             ((owidth * self.scale as f64) as f32).max(1.0)
+        } else if bold {
+            (size_px * 0.028).clamp(1.4, 3.0)
         } else {
-            1.0
+            1.2
         };
         let stroke = egui::Stroke::new(stroke_px, color);
         for contour in &glyphs.outlines {
