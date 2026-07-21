@@ -35706,8 +35706,9 @@ fn draw_dobject_thick(
                     } else if bold {
                         // Proportional to the on-screen glyph size so bold stays
                         // consistent across zoom. A small floor (not 2px) avoids
-                        // the "bleeding" blob on small/zoomed-out text.
-                        (size_px * 0.05).clamp(0.75, 12.0)
+                        // the "bleeding" blob on small/zoomed-out text; a modest
+                        // factor keeps the stroke joins clean.
+                        (size_px * 0.04).clamp(0.6, 9.0)
                     } else {
                         1.0
                     };

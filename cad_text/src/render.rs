@@ -10,7 +10,8 @@ use std::collections::HashMap;
 use cad_kernel::text::{HAlign, VAlign};
 use cad_kernel::Vec2;
 use lyon::math::point as lpoint;
-use lyon::path::Path as LPath;
+use lyon::path::iterator::PathIterator;
+use lyon::path::{Path as LPath, PathEvent};
 use lyon::tessellation::{
     BuffersBuilder, FillOptions, FillRule, FillTessellator, FillVertex, VertexBuffers,
 };
@@ -130,7 +131,7 @@ impl TextRenderer {
         for (idx, g) in placed.iter().enumerate() {
             // Ensure the glyph is tessellated + cached (disjoint-borrow safe).
             if !self.cache.contains_key(&g.gid) {
-                let geom = Self::tessellate_glyph(&self.face, g.gid);
+                let geom = Self::tessellate_glyph(&self.face, g.gid, self.upm);
                 self.cache.insert(g.gid, geom);
             }
             let geom = &self.cache[&g.gid];
@@ -220,13 +221,14 @@ impl TextRenderer {
         (glyphs, pen_x)
     }
 
-    /// Tessellate one glyph's outline into fill triangles + outline segments,
-    /// in font units, glyph-local. Beziers are flattened for the outline and
-    /// handed to lyon (NonZero) for the fill.
-    fn tessellate_glyph(face: &ttf_parser::Face, gid: u16) -> GlyphGeom {
+    /// Tessellate one glyph's outline into fill triangles + smooth outline
+    /// contours, in font units, glyph-local. Both come from ONE lyon path: the
+    /// fill via the NonZero tessellator, the outline by flattening the SAME path
+    /// with a fine tolerance (so curves match the fill and don't look faceted).
+    fn tessellate_glyph(face: &ttf_parser::Face, gid: u16, upm: f64) -> GlyphGeom {
         let mut collector = OutlineCollector::new();
         face.outline_glyph(ttf_parser::GlyphId(gid), &mut collector);
-        let (path, contours) = collector.finish();
+        let path = collector.finish();
 
         // Fill: lyon NonZero (the TrueType winding rule).
         let mut fills: Vec<[Vec2; 3]> = Vec::new();
@@ -260,115 +262,81 @@ impl TextRenderer {
             }
         }
 
-        // Outline: keep each contour as a closed polyline (the caller closes
-        // it), so strokes get proper joins.
-        let outlines: Vec<Vec<Vec2>> = contours.into_iter().filter(|c| c.len() >= 2).collect();
+        // Outline: flatten the SAME path with a fine tolerance (~0.05% em), so
+        // curves are smooth and consistent with the fill. Each subpath becomes
+        // one closed contour (the caller closes it for the stroke).
+        let tol = (upm / 2000.0).max(0.3) as f32;
+        let mut outlines: Vec<Vec<Vec2>> = Vec::new();
+        let mut cur: Vec<Vec2> = Vec::new();
+        for evt in path.iter().flattened(tol) {
+            match evt {
+                PathEvent::Begin { at } => {
+                    cur = vec![Vec2::new(at.x as f64, at.y as f64)];
+                }
+                PathEvent::Line { to, .. } => {
+                    cur.push(Vec2::new(to.x as f64, to.y as f64));
+                }
+                PathEvent::End { .. } => {
+                    if cur.len() >= 2 {
+                        outlines.push(std::mem::take(&mut cur));
+                    } else {
+                        cur.clear();
+                    }
+                }
+                // Curves are gone after flattening.
+                _ => {}
+            }
+        }
 
         GlyphGeom { fills, outlines }
     }
 }
 
-/// Collects a glyph outline into BOTH a lyon path (for fill) and flattened
-/// polyline contours (for the outline stroke), in font units.
+/// Feeds a glyph outline into a lyon path (fill + flattening both derive from
+/// it). Font units.
 struct OutlineCollector {
     builder: lyon::path::path::Builder,
     open: bool,
-    contours: Vec<Vec<Vec2>>,
-    cur: Vec<Vec2>,
-    last: Vec2,
 }
 
 impl OutlineCollector {
     fn new() -> Self {
-        OutlineCollector {
-            builder: LPath::builder(),
-            open: false,
-            contours: Vec::new(),
-            cur: Vec::new(),
-            last: Vec2::ZERO,
-        }
+        OutlineCollector { builder: LPath::builder(), open: false }
     }
 
-    fn flush_contour(&mut self) {
+    fn finish(mut self) -> LPath {
         if self.open {
             self.builder.end(true);
-            self.open = false;
         }
-        if self.cur.len() > 1 {
-            self.contours.push(std::mem::take(&mut self.cur));
-        } else {
-            self.cur.clear();
-        }
-    }
-
-    fn finish(mut self) -> (LPath, Vec<Vec<Vec2>>) {
-        self.flush_contour();
-        (self.builder.build(), self.contours)
+        self.builder.build()
     }
 }
 
 impl ttf_parser::OutlineBuilder for OutlineCollector {
     fn move_to(&mut self, x: f32, y: f32) {
-        self.flush_contour();
+        if self.open {
+            self.builder.end(true);
+        }
         self.builder.begin(lpoint(x, y));
         self.open = true;
-        let p = Vec2::new(x as f64, y as f64);
-        self.cur.push(p);
-        self.last = p;
     }
 
     fn line_to(&mut self, x: f32, y: f32) {
         self.builder.line_to(lpoint(x, y));
-        let p = Vec2::new(x as f64, y as f64);
-        self.cur.push(p);
-        self.last = p;
     }
 
     fn quad_to(&mut self, x1: f32, y1: f32, x: f32, y: f32) {
-        self.builder
-            .quadratic_bezier_to(lpoint(x1, y1), lpoint(x, y));
-        let p0 = self.last;
-        let c = Vec2::new(x1 as f64, y1 as f64);
-        let p1 = Vec2::new(x as f64, y as f64);
-        const N: usize = 8;
-        for i in 1..=N {
-            let t = i as f64 / N as f64;
-            let it = 1.0 - t;
-            let pt = p0 * (it * it) + c * (2.0 * it * t) + p1 * (t * t);
-            self.cur.push(pt);
-        }
-        self.last = p1;
+        self.builder.quadratic_bezier_to(lpoint(x1, y1), lpoint(x, y));
     }
 
     fn curve_to(&mut self, x1: f32, y1: f32, x2: f32, y2: f32, x: f32, y: f32) {
-        self.builder
-            .cubic_bezier_to(lpoint(x1, y1), lpoint(x2, y2), lpoint(x, y));
-        let p0 = self.last;
-        let c1 = Vec2::new(x1 as f64, y1 as f64);
-        let c2 = Vec2::new(x2 as f64, y2 as f64);
-        let p1 = Vec2::new(x as f64, y as f64);
-        const N: usize = 12;
-        for i in 1..=N {
-            let t = i as f64 / N as f64;
-            let it = 1.0 - t;
-            let pt = p0 * (it * it * it)
-                + c1 * (3.0 * it * it * t)
-                + c2 * (3.0 * it * t * t)
-                + p1 * (t * t * t);
-            self.cur.push(pt);
-        }
-        self.last = p1;
+        self.builder.cubic_bezier_to(lpoint(x1, y1), lpoint(x2, y2), lpoint(x, y));
     }
 
     fn close(&mut self) {
         if self.open {
             self.builder.end(true);
             self.open = false;
-        }
-        if self.cur.len() > 1 {
-            self.contours.push(std::mem::take(&mut self.cur));
-        } else {
-            self.cur.clear();
         }
     }
 }
