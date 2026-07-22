@@ -1,5 +1,29 @@
 # PROJECT REVIEW — RUST-AutoRASM (for an incoming AI agent)
 
+> **2026-07-22 — TEXT single-click pick FIXED + IranNastaliq verified. PUSHED
+> (`1e2a61a..b9ad32b`).** Owner-verified.
+> - **IranNastaliq (Persian Nastaliq) font** — owner dropped the .ttf and asked
+>   to "implement" it. **No code needed:** it's installed in `C:\Windows\Fonts`
+>   (our picker scans that dir), reports family `IranNastaliq`, and the existing
+>   engine already shapes it correctly — a probe confirmed Persian joining
+>   (سلام → 3 glyphs, no `.notdef`), the Nastaliq **cursive cascade** (GPOS
+>   `y_offset` present, applied at render.rs:215), and clean tessellation (498
+>   tris, 0 non-finite pts). rustybuzz auto-selects the Arabic shaper (script
+>   need not be set). Note: this font's metrics are tall (ascender 3000 on a
+>   2048 em) so text renders ~1.25× the nominal height — expected, not a bug.
+> - **TEXT was only pickable near its anchor corner** — the kernel pick used
+>   `t.position.dist(p)` (distance to the bottom-left anchor), so with the ~10px
+>   tolerance a direct click on the letters missed and the user was forced to
+>   window/crossing-select text while every other dobject picks one-by-one.
+>   Surfaced now that real sizeable TTF text exists. **Fix:**
+>   `Text::distance_to_point` (cad_kernel/src/text.rs) now returns distance to
+>   the **(rotated) glyph bbox** (0 inside), honouring `angle` by inverse-
+>   rotating the query point about the anchor; `Geom::Text` pick calls it
+>   (geom.rs:1150). Window/crossing already used the bbox, so only direct-click
+>   pick changes. Regression test `click_inside_text_body_picks_it`. Cargo.lock
+>   also caught up with the `cad_text` dependency tree (lyon/rustybuzz/
+>   ttf-parser/unicode-bidi).
+>
 > **2026-07-21 (d) — TEXT write-box UX PUSHED (`b2a4b46..89beffa`).**
 > Owner-verified. (1) **Enter = Apply** in the Text write box (Shift+Enter = new
 > line, Space = space); the plain Enter is consumed before the multiline editor.
