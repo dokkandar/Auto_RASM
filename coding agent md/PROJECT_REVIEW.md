@@ -1,5 +1,35 @@
 # PROJECT REVIEW — RUST-AutoRASM (for an incoming AI agent)
 
+> **2026-07-22 (c) — MTEXT increments 1 & 2 + fixes. PUSHED (`15635da..882c1a9`).**
+> Owner-verified. Building a real multi-line MText paragraph object in verifiable
+> increments. 38 io + 226 kernel + 3 cad_text tests green.
+> - **Increment 1 (`15156f0`) — one paragraph = ONE dobject.** Multi-line Apply
+>   stores the whole paragraph in a single `Text` (was one dobject per line).
+>   `Text` gained `list_mode` (None/Bulleted/Numbered) + `line_spacing` as
+>   PROPERTIES; the list marker is applied at RENDER time (never baked into
+>   `text`) → numbered lists AUTO-RENUMBER. `bbox_unrotated` is multi-line
+>   (test `multiline_paragraph_bbox_grows_downward`). RSM **v11**; DXF exports a
+>   paragraph as stacked single-line TEXT records. App enum replaced by re-
+>   exported `cad_kernel::TextListKind`; `para_marked_lines(body,mode)` yields
+>   `(marker, body)` per visible line.
+> - **Increment 2 (`882c1a9`) — underline UNDER LETTERS ONLY.** Marker excluded
+>   from the underline: line drawn as one piece (correct bidi), underline TRIMMED
+>   by the marker advance on the reading-start side (LEFT for LTR, RIGHT for RTL
+>   via `text_starts_rtl`). `cad_text::RenderedGlyphs` now returns `advance`
+>   (pen width incl. trailing space); `draw_ttf_string` gains `ul_trim:(f64,f64)`.
+> - **Two fixes in `882c1a9`:** (1) FIRST Enter wiped the draft — global Enter
+>   cascade was gated on write-box focus only, but the first Enter hits a
+>   one-frame gap before focus registers; now ALSO suppressed while
+>   `text_draft == WaitingForString` (mid-type). Canvas Enter still works when the
+>   panel is merely docked. (2) Font first-letter type-ahead was intermittent —
+>   the write box (renders before the font popup) swallowed the letter while
+>   focused; now it SURRENDERS focus while the font popup is open.
+> - **NEXT (tomorrow) → Increment 3 = JUSTIFY.** Plan: add `HAlign::Justify`
+>   (u8 serialize = backward-compatible, likely NO RSM bump) + space/letter
+>   distribution to a column width in cad_text (the one-object model now provides
+>   the paragraph width). Carried limitation: underline is axis-aligned (rotated-
+>   underline still deferred).
+>
 > **2026-07-22 (b) — TEXT multi-line + lists + underline + Enter fix. PUSHED
 > (`2eb72ec..d7f642f`).** Owner-verified. 38 cad_io + 225 cad_kernel tests green.
 > - **Multi-line write box:** Shift+Enter = newline, plain Enter = Apply. egui
