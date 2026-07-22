@@ -50,7 +50,7 @@ pub mod hatch_resolve;
 // Convenience re-exports
 pub use math::{approx_eq, approx_zero, norm_angle, Vec2, EPS};
 pub use geom::{Arc, Circle, Ellipse, EllipseArc, Geom, Hatch, HatchPattern, Line, Point, PolyVertex, Polyline, Spline, Wall};
-pub use text::{HAlign as TextHAlign, Text, TextStyle, TextStyleTable, VAlign as TextVAlign};
+pub use text::{HAlign as TextHAlign, Text, TextListKind, TextStyle, TextStyleTable, VAlign as TextVAlign};
 pub use dim::{Dim, DimKind, DimStyle, DimStyleTable, LinearOrtho};
 pub use wallstyle::{WallStyle, WallStyleTable};
 pub use block::{Block, BlockParam, BlockRef, BlockTable, ParamVector, MAX_BLOCK_PARAMS};

@@ -458,6 +458,10 @@ fn build_entity(kind: &str, fields: &[(i32, String)], doc: &Document) -> Option<
                 outline_width: get_f(1040).unwrap_or(0.0),
                 underline:     flags & 4 != 0,
                 font_name,
+                // A DXF TEXT is a single line — paragraphs export as stacked
+                // TEXT records, so imports come back as single-line, no list.
+                list_mode:     cad_kernel::TextListKind::None,
+                line_spacing:  1.5,
             })
         }
         "SPLINE" => {
@@ -1226,58 +1230,78 @@ fn write_entity(s: &mut String, d: &DObject, doc: &Document, h: &mut HandleGen, 
         // (vertical alignment requires the second alignment point
         // at code 11/21/31 — skip for v1, defaults to Baseline).
         Geom::Text(t) => {
-            common(s, h, "TEXT");
-            pair(s, 100, "AcDbText");
-            pair_f(s, 10, t.position.x);
-            pair_f(s, 20, t.position.y);
-            pair_f(s, 30, 0.0);
-            pair_f(s, 40, t.height);
-            pair(s, 1, &t.text);
-            if t.angle.abs() > 1e-12 {
-                pair_f(s, 50, t.angle.to_degrees());
-            }
-            // Standard, interoperable: 51 = oblique (italic), 41 = width factor.
-            if t.oblique.abs() > 1e-12 {
-                pair_f(s, 51, t.oblique.to_degrees());
-            }
-            if (t.width_factor - 1.0).abs() > 1e-9 {
-                pair_f(s, 41, t.width_factor);
-            }
-            // Style reference → the font. A real TTF font points at its own
-            // STYLE record (written in the STYLE table); built-ins use STANDARD.
-            if let Some(font) = effective_text_font(t, doc) {
-                pair(s, 7, &font);
-            }
+            // DXF TEXT is single-line. A paragraph (`text` with '\n') exports as
+            // ONE TEXT per visible line, stacked down by line_spacing×height. The
+            // list marker (a render PROPERTY, never stored in `text`) is applied
+            // here; numbered lists auto-number. Each record gets its own handle
+            // via `common`. Single-line no-list text is byte-identical to before.
+            let dy = t.height * if t.line_spacing > 1e-6 { t.line_spacing } else { 1.5 };
+            let raw_lines: Vec<&str> = if t.text.is_empty() {
+                vec![""]
+            } else {
+                t.text.split('\n').collect()
+            };
+            let font_ref = effective_text_font(t, doc);
+            let flags = (t.bold as i32) | ((t.outline_only as i32) << 1)
+                | ((t.underline as i32) << 2);
             let halign_code = match t.h_align {
                 cad_kernel::TextHAlign::Left   => 0,
                 cad_kernel::TextHAlign::Center => 1,
                 cad_kernel::TextHAlign::Right  => 2,
             };
-            if halign_code != 0 {
-                pair_i(s, 72, halign_code);
-                // When justified, AutoCAD reads the alignment point (11/21), so
-                // mirror the insertion point there for a faithful round-trip.
-                pair_f(s, 11, t.position.x);
-                pair_f(s, 21, t.position.y);
-                pair_f(s, 31, 0.0);
-            }
-            // AutoCAD's TEXT entity REQUIRES a second `AcDbText` subclass marker
-            // (+ code 73) to terminate the entity before any XDATA — without it
-            // AutoCAD errors "Class separator for class AcDbText expected".
-            pair(s, 100, "AcDbText");
-            pair_i(s, 73, 0);   // vertical justification: 0 = baseline
-            // AutoRASM-specific per-entity specs as XDATA (AutoCAD ignores an
-            // unregistered app; we register "AutoRASM" in the APPID table).
-            // 1070 flags: bit0 = bold, bit1 = outline-only, bit2 = underline.
-            // 1040 = outline pen width. 1000 = font name (only when overriding).
-            let flags = (t.bold as i32) | ((t.outline_only as i32) << 1)
-                | ((t.underline as i32) << 2);
-            if flags != 0 || t.outline_width > 1e-9 || !t.font_name.is_empty() {
-                pair(s, 1001, "AutoRASM");
-                pair_i(s, 1070, flags);
-                pair_f(s, 1040, t.outline_width);
-                if !t.font_name.is_empty() {
-                    pair(s, 1000, &t.font_name);
+            let mut num = 1usize;
+            let mut idx = 0usize;
+            for raw in raw_lines {
+                let trimmed = raw.trim_end();
+                if trimmed.trim().is_empty() { continue; }
+                let line_text = match t.list_mode {
+                    cad_kernel::TextListKind::None     => trimmed.to_string(),
+                    cad_kernel::TextListKind::Bulleted => format!("• {trimmed}"),
+                    cad_kernel::TextListKind::Numbered => {
+                        let x = format!("{num}. {trimmed}"); num += 1; x
+                    }
+                };
+                let py = t.position.y - dy * (idx as f64);
+                idx += 1;
+                common(s, h, "TEXT");
+                pair(s, 100, "AcDbText");
+                pair_f(s, 10, t.position.x);
+                pair_f(s, 20, py);
+                pair_f(s, 30, 0.0);
+                pair_f(s, 40, t.height);
+                pair(s, 1, &line_text);
+                if t.angle.abs() > 1e-12 {
+                    pair_f(s, 50, t.angle.to_degrees());
+                }
+                // Standard, interoperable: 51 = oblique (italic), 41 = width.
+                if t.oblique.abs() > 1e-12 {
+                    pair_f(s, 51, t.oblique.to_degrees());
+                }
+                if (t.width_factor - 1.0).abs() > 1e-9 {
+                    pair_f(s, 41, t.width_factor);
+                }
+                // Style reference → the font (built-ins use STANDARD).
+                if let Some(font) = &font_ref {
+                    pair(s, 7, font);
+                }
+                if halign_code != 0 {
+                    pair_i(s, 72, halign_code);
+                    pair_f(s, 11, t.position.x);
+                    pair_f(s, 21, py);
+                    pair_f(s, 31, 0.0);
+                }
+                // AutoCAD needs a 2nd `AcDbText` marker + code 73 before XDATA.
+                pair(s, 100, "AcDbText");
+                pair_i(s, 73, 0);
+                // AutoRASM XDATA: 1070 flags (bit0 bold, bit1 outline, bit2
+                // underline), 1040 outline width, 1000 font override.
+                if flags != 0 || t.outline_width > 1e-9 || !t.font_name.is_empty() {
+                    pair(s, 1001, "AutoRASM");
+                    pair_i(s, 1070, flags);
+                    pair_f(s, 1040, t.outline_width);
+                    if !t.font_name.is_empty() {
+                        pair(s, 1000, &t.font_name);
+                    }
                 }
             }
         }
@@ -1780,6 +1804,8 @@ mod tests {
             outline_width: 0.3,
             underline:     true,
             font_name:     "Arial".into(),
+            list_mode:     cad_kernel::TextListKind::None,
+            line_spacing:  1.5,
         })));
         let back = round_trip(&doc);
         assert_eq!(back.dobjects.len(), 1, "text was dropped on import");

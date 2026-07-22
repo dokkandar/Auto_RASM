@@ -42,10 +42,21 @@ pub enum HAlign {
     Right,
 }
 
-/// Single-line text. The string is plain UTF-8 — special CAD escape
-/// codes like `%%c` (diameter symbol), `%%d` (degree), `%%p` (plus/
-/// minus) pass through literally for v1. Wire those at app-render time
-/// when needed (replace before drawing).
+/// Paragraph list decoration. The marker is applied at RENDER time (it is NOT
+/// part of `text`), so numbered lists auto-renumber when lines are edited and an
+/// underline can target the letters only rather than the marker.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum TextListKind {
+    #[default]
+    None,
+    Bulleted,
+    Numbered,
+}
+
+/// Text — a single string OR a multi-line paragraph (when `text` contains
+/// '\n'), rendered as ONE dobject. Plain UTF-8; CAD escape codes (`%%c`, `%%d`,
+/// `%%p`) pass through literally for v1. List markers / numbering are a
+/// `list_mode` PROPERTY applied at render, never baked into `text`.
 #[derive(Clone, Debug)]
 pub struct Text {
     /// Anchor point. The text's `h_align`/`v_align` determine which
@@ -85,6 +96,11 @@ pub struct Text {
     pub outline_width: f64,
     /// Underline — the renderer draws a line under the glyphs.
     pub underline:     bool,
+    /// Paragraph list decoration (bullet / number), applied at render time.
+    pub list_mode:     TextListKind,
+    /// Line spacing as a multiple of `height` for multi-line paragraphs
+    /// (`text` containing '\n'). 1.5 = the default CAD leading.
+    pub line_spacing:  f64,
 }
 
 impl Text {
@@ -107,33 +123,52 @@ impl Text {
             outline_only:  false,
             outline_width: 0.0,
             underline:     false,
+            list_mode:     TextListKind::None,
+            line_spacing:  1.5,
         }
     }
 
     /// Conservative bbox in world coords. Width is estimated as
-    /// `0.6 * height * char_count` (ISO 3098-ish average) — exact
-    /// per-glyph widths land when the LFF parser does. Height span =
-    /// height above baseline; descent is omitted for v1 (rare in
-    /// dim labels, the primary consumer).
+    /// `0.6 * height * char_count` (ISO 3098-ish average) over the WIDEST line
+    /// (plus a list-marker allowance) — exact per-glyph widths land with the
+    /// renderer. A multi-line paragraph (`text` with '\n') grows DOWNWARD from
+    /// the first line by `line_spacing × height` per line. Single-line text with
+    /// no list is identical to before.
     ///
     /// IGNORES rotation — returns the axis-aligned bbox of the text
     /// AT angle 0 around `position`. The renderer + spatial index
     /// callers either apply the rotation themselves or accept the
     /// loose bbox as a culling key (same approach as `Wall::bbox`).
     pub fn bbox_unrotated(&self) -> (Vec2, Vec2) {
-        let w = (self.text.chars().count() as f64) * self.height * 0.6;
+        let lines: Vec<&str> = if self.text.is_empty() {
+            vec![""]
+        } else {
+            self.text.split('\n').collect()
+        };
+        let n = lines.len().max(1);
+        // Allowance for the render-time list marker ("• " / "N. ").
+        let marker_chars = match self.list_mode {
+            TextListKind::None     => 0,
+            TextListKind::Bulleted => 2,
+            TextListKind::Numbered => 3,
+        };
+        let max_chars =
+            lines.iter().map(|l| l.chars().count()).max().unwrap_or(0) + marker_chars;
+        let w = (max_chars as f64) * self.height * 0.6;
         let h = self.height;
+        let line_h = h * if self.line_spacing > 1e-6 { self.line_spacing } else { 1.5 };
         let (left, right) = match self.h_align {
             HAlign::Left   => (0.0, w),
             HAlign::Center => (-w * 0.5, w * 0.5),
             HAlign::Right  => (-w, 0.0),
         };
-        let (bottom, top) = match self.v_align {
+        let (bottom1, top) = match self.v_align {
             VAlign::Baseline => (0.0, h),
             VAlign::Bottom   => (0.0, h),
             VAlign::Middle   => (-h * 0.5, h * 0.5),
             VAlign::Top      => (-h, 0.0),
         };
+        let bottom = bottom1 - (n as f64 - 1.0) * line_h;
         (
             Vec2::new(self.position.x + left,   self.position.y + bottom),
             Vec2::new(self.position.x + right,  self.position.y + top),
@@ -285,6 +320,29 @@ mod tests {
         // Empty string has zero width — bbox collapses horizontally.
         assert!((max.x - min.x).abs() < 1e-9);
         assert!((max.y - min.y - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn multiline_paragraph_bbox_grows_downward() {
+        // Two lines → the box extends below the anchor by one line's spacing,
+        // and its width tracks the WIDER line. One dobject, one bbox.
+        let mut t = Text::empty();
+        t.height = 10.0;
+        t.line_spacing = 1.5;
+        t.text = "short\nmuch longer line".into();
+        let (min, max) = t.bbox_unrotated();
+        // Top = +height (first line), bottom = -(n-1)*1.5*height = -15.
+        assert!((max.y - 10.0).abs() < 1e-9);
+        assert!((min.y + 15.0).abs() < 1e-9, "second line drops the box by 1.5×h");
+        // Width follows the longer line (16 chars × 10 × 0.6 = 96).
+        assert!((max.x - min.x - 96.0).abs() < 1e-6);
+        // A single-line Text is unchanged (baseline..height, width = chars×0.6×h).
+        let mut s = Text::empty();
+        s.height = 10.0;
+        s.text = "short".into();
+        let (smin, smax) = s.bbox_unrotated();
+        assert!((smax.y - smin.y - 10.0).abs() < 1e-9);
+        assert!((smax.x - smin.x - 30.0).abs() < 1e-6);
     }
 
     #[test]

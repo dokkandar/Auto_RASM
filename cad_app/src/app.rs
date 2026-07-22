@@ -2538,15 +2538,10 @@ pub enum TextDraftState {
     WaitingForString(Vec2),
 }
 
-/// Paragraph list decoration for the Text dialog. Applied as a literal per-line
-/// prefix at commit + in the ghost preview (NOT an auto-renumbering MTEXT field —
-/// the marker becomes part of each line's text and round-trips like any string).
-#[derive(Clone, Copy, PartialEq, Debug)]
-pub enum TextListMode {
-    None,
-    Bulleted,
-    Numbered,
-}
+/// Paragraph list decoration now lives in the kernel as a per-entity PROPERTY
+/// (`Text.list_mode`) applied at render time — so numbered lists auto-renumber
+/// and underline can target letters only. Alias keeps the app call-sites terse.
+use cad_kernel::TextListKind as TextListMode;
 
 /// Drafting state for the smart `dim` command. Single-tool flow that
 /// auto-decides the sub-kind based on what the first click hits:
@@ -11341,53 +11336,49 @@ impl CadApp {
         }
     }
 
-    /// Apply the current list mode as a per-line marker, returning the placeable
-    /// (non-empty) lines in order. `None` mode returns the trimmed lines as-is;
-    /// bulleted prefixes `• `, numbered prefixes `1. `, `2. `… counting only the
-    /// non-empty lines. Shared by the ghost preview and `commit_text_dialog` so
-    /// both show the SAME text.
-    fn decorate_lines(&self, body: &str) -> Vec<String> {
+    /// Decorate a paragraph's RAW lines with the list marker for `mode`,
+    /// returning the visible (non-empty) lines in order. `None` = trimmed lines
+    /// as-is; Bulleted prefixes `• `; Numbered prefixes `1. `, `2. `… counting
+    /// only non-empty lines (so it auto-renumbers). Used by the ghost preview
+    /// (dialog's mode) AND the entity renderer (the Text's own `list_mode`), so
+    /// both show identical text. The marker is NEVER stored in `Text.text`.
+    fn decorate_para_lines(&self, body: &str, mode: cad_kernel::TextListKind) -> Vec<String> {
         let mut out: Vec<String> = Vec::new();
         let mut n = 1usize;
         for line in body.split('\n') {
             let t = line.trim_end();
             if t.trim().is_empty() { continue; }
-            let decorated = match self.text_list_mode {
-                TextListMode::None     => t.to_string(),
-                TextListMode::Bulleted => format!("• {t}"),
-                TextListMode::Numbered => { let s = format!("{n}. {t}"); n += 1; s }
+            let decorated = match mode {
+                cad_kernel::TextListKind::None     => t.to_string(),
+                cad_kernel::TextListKind::Bulleted => format!("• {t}"),
+                cad_kernel::TextListKind::Numbered => { let s = format!("{n}. {t}"); n += 1; s }
             };
             out.push(decorated);
         }
         out
     }
 
-    /// Commit the panel's text at the current anchor (one Text dobject per
-    /// non-empty line, stacked down by 1.5×height), then STAY OPEN and re-arm
-    /// for the next anchor click (place-multiple, per the dialog template).
+    /// Commit the panel's text at the current anchor as ONE paragraph dobject
+    /// (multi-line stored in a single `Text`; list markers are a render-time
+    /// property, never baked). Then STAY OPEN and re-arm for the next anchor
+    /// click (place-multiple, per the dialog template).
     fn commit_text_dialog(&mut self) {
         let Some(pos) = self.text_input_dialog_anchor else {
             self.set_prompt(
                 "text: click an anchor first, then type + Apply  [Esc cancels]".to_string());
             return;
         };
-        let body = self.text_input_dialog_buf.clone();
+        let raw = self.text_input_dialog_buf.clone();
+        if raw.trim().is_empty() { return; }
+        // Trim trailing blank lines / whitespace; keep interior line structure.
+        let body = raw.trim_end_matches(|c| c == '\n' || c == ' ' || c == '\t').to_string();
         if body.trim().is_empty() { return; }
         let height   = self.text_input_dialog_height.max(1e-3);
         let style_id = self.text_input_dialog_style_id;
         let halign   = self.text_dialog_halign;
-        let dy = height * 1.5;
-        // Decorate with the list marker (if any); empty lines are dropped so the
-        // stacked lines have no gaps and numbering is contiguous.
-        let lines = self.decorate_lines(&body);
-        if lines.is_empty() { return; }
-        // WP1.9/B11: one undo entry for the whole Apply (which may place several
-        // stacked lines) — snapshot ONCE here; `commit_text_line` stays plain.
+        // One undo entry, one dobject for the whole Apply.
         self.snapshot_doc();
-        for (i, line) in lines.iter().enumerate() {
-            let p = Vec2::new(pos.x, pos.y - dy * (i as f64));
-            self.commit_text_line(p, line, height, style_id, halign);
-        }
+        self.commit_text_line(pos, &body, height, style_id, halign);
         // Stay open: clear the body + anchor, wait for the next anchor click.
         self.text_input_dialog_buf.clear();
         self.text_input_dialog_anchor = None;
@@ -11397,8 +11388,10 @@ impl CadApp {
             "text: click the next anchor, or grip → Close to finish  [Esc cancels]".to_string());
     }
 
-    /// Place ONE Text dobject with an explicit horizontal alignment. Mirrors
-    /// `commit_text_at_with_style` but carries the panel's `h_align` choice.
+    /// Place ONE Text/paragraph dobject with an explicit horizontal alignment.
+    /// `string` may be multi-line ('\n'); the dialog's `list_mode` is stored as
+    /// a render-time PROPERTY (markers are never baked into the text). Snapshots
+    /// the style's render specs so the entity is independent.
     fn commit_text_line(&mut self, pos: Vec2, string: &str, height: f64,
         style_id: u32, halign: cad_kernel::TextHAlign)
     {
@@ -11427,6 +11420,8 @@ impl CadApp {
                 outline_only:  s.outline_only,
                 outline_width: s.outline_width,
                 underline:     s.underline,
+                list_mode:     self.text_list_mode,
+                line_spacing:  1.5,
             }),
             "canvas");
     }
@@ -20785,6 +20780,8 @@ impl CadApp {
                 outline_only:  s.outline_only,
                 outline_width: s.outline_width,
                 underline:     s.underline,
+                list_mode:     cad_kernel::TextListKind::None,
+                line_spacing:  1.5,
             }),
             "canvas");
         self.history.push(format!(
@@ -33558,7 +33555,8 @@ impl eframe::App for CadApp {
                     // (no dialog) stays plain + left-aligned, one line.
                     let (lines, preview_halign): (Vec<String>, cad_kernel::TextHAlign) =
                         if self.text_input_dialog_open {
-                            (self.decorate_lines(&body), self.text_dialog_halign)
+                            (self.decorate_para_lines(&body, self.text_list_mode),
+                             self.text_dialog_halign)
                         } else {
                             (body.split('\n').map(|l| l.trim_end().to_string())
                                  .filter(|l| !l.trim().is_empty()).collect(),
@@ -36059,11 +36057,24 @@ fn draw_dobject_thick(
                 app.doc.text_styles.get(t.style).map(|s| s.font_name.clone())
                     .unwrap_or_else(|| "standard".to_string())
             };
-            if app.draw_ttf_string(
-                painter, rect, &t.text, &ttf_font, t.position, t.height, t.angle,
-                t.h_align, t.v_align, t.bold, t.oblique, t.width_factor,
-                t.outline_only, t.outline_width, t.underline, color,
-            ) {
+            // Paragraph: decorate each raw line with the list marker (a render-
+            // time PROPERTY — never stored in `t.text`, so numbered lists
+            // auto-renumber) and draw them stacked by `line_spacing × height`.
+            let plines = app.decorate_para_lines(&t.text, t.list_mode);
+            let dy = t.height * if t.line_spacing > 1e-6 { t.line_spacing } else { 1.5 };
+            let mut engine_ok = !plines.is_empty();
+            for (i, line) in plines.iter().enumerate() {
+                let lp = Vec2::new(t.position.x, t.position.y - dy * (i as f64));
+                if !app.draw_ttf_string(
+                    painter, rect, line, &ttf_font, lp, t.height, t.angle,
+                    t.h_align, t.v_align, t.bold, t.oblique, t.width_factor,
+                    t.outline_only, t.outline_width, t.underline, color,
+                ) {
+                    engine_ok = false;
+                    break;
+                }
+            }
+            if engine_ok {
                 return;
             }
 

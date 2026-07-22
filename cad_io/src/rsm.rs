@@ -72,7 +72,7 @@ const MAGIC: [u8; 4] = *b"RSM\x01";
 //     HSI windows-ui branch shipped this as "v4"; renumbered to v7 here because
 //     our v4/v5/v6 were already taken by raster / mirror_x / scale_y. The width
 //     reader is therefore gated on ver >= 7 so v4..v6 files (no widths) load.
-const VERSION: u16  = 10;  // v8: TextStyle bold/outline; v9: per-entity Text render specs; v10: underline
+const VERSION: u16  = 11;  // v8: TextStyle bold/outline; v9: per-entity Text specs; v10: underline; v11: paragraph list_mode/line_spacing
 
 // =============================================================================
 //   WRITER
@@ -492,6 +492,13 @@ fn write_geom(w: &mut Vec<u8>, g: &Geom) {
             write_f64(w, t.outline_width);
             // v10+
             write_u8(w, t.underline as u8);
+            // v11+ paragraph list decoration + line spacing.
+            write_u8(w, match t.list_mode {
+                cad_kernel::TextListKind::None     => 0,
+                cad_kernel::TextListKind::Bulleted => 1,
+                cad_kernel::TextListKind::Numbered => 2,
+            });
+            write_f64(w, t.line_spacing);
         }
         Geom::Dimension(d) => {
             // tag 11 = Dimension. Encoding:
@@ -950,10 +957,21 @@ fn read_geom(r: &mut R, ver: u16) -> Result<Geom, String> {
                 };
             // v10+ underline.
             let underline = if ver >= 10 { r.u8()? != 0 } else { false };
+            // v11+ paragraph list decoration + line spacing.
+            let (list_mode, line_spacing) = if ver >= 11 {
+                let lm = match r.u8()? {
+                    1 => cad_kernel::TextListKind::Bulleted,
+                    2 => cad_kernel::TextListKind::Numbered,
+                    _ => cad_kernel::TextListKind::None,
+                };
+                (lm, r.f64()?)
+            } else {
+                (cad_kernel::TextListKind::None, 1.5)
+            };
             Geom::Text(cad_kernel::Text {
                 position, height, angle, text, h_align, v_align, style,
                 font_name, bold, oblique, width_factor, outline_only, outline_width,
-                underline,
+                underline, list_mode, line_spacing,
             })
         }
         11 => {
