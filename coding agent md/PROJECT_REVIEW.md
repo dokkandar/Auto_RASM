@@ -1,5 +1,18 @@
 # PROJECT REVIEW — RUST-AutoRASM (for an incoming AI agent)
 
+> **2026-07-21 (d) — TEXT write-box UX PUSHED (`b2a4b46..89beffa`).**
+> Owner-verified. (1) **Enter = Apply** in the Text write box (Shift+Enter = new
+> line, Space = space); the plain Enter is consumed before the multiline editor.
+> (2) Root-caused the "Enter wipes the text" bug: the command-line pill
+> re-requests focus every frame and BEAT the write box's focus request after the
+> anchor click, so typing + Enter went to the command line. Fix: the Text write
+> box is now a modal editor like layer-rename/Save-As — while
+> `text_input_dialog_open` the command line does NOT steal focus, does NOT
+> submit, and the global Enter/Space cascade is gated (extends KERNEL_EDITS
+> #052). (3) Style-panel right column: preview swatch on TOP, New/Set-current
+> below (label-sized pills — an earlier full-width version was reverted). DXF
+> font-in-AutoCAD and Save-As-filename both owner-confirmed working.
+>
 > **2026-07-21 (c) — TEXT "finish the rest" batch PUSHED (`0e1fa6b..1469217`).**
 > `--release` 0 errors; 38 cad_io tests green. Items the owner asked to finish:
 > - **Italic = toggle** (standard ~12° oblique) + the old oblique box repurposed
