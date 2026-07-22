@@ -53,6 +53,10 @@ pub struct RenderedGlyphs {
     /// World-space bounding box `(min, max)` of the rendered text
     /// (`(ZERO, ZERO)` for empty input).
     pub bbox: (Vec2, Vec2),
+    /// Widest line's shaped pen ADVANCE in world units (includes trailing-space
+    /// advance, unlike `bbox` which is ink-only). Lets callers position text
+    /// that follows — e.g. to trim an underline past a list marker.
+    pub advance: f64,
 }
 
 impl Default for RenderedGlyphs {
@@ -62,6 +66,7 @@ impl Default for RenderedGlyphs {
             fills: Vec::new(),
             outlines: Vec::new(),
             bbox: (Vec2::ZERO, Vec2::ZERO),
+            advance: 0.0,
         }
     }
 }

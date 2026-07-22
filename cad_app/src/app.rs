@@ -10844,6 +10844,14 @@ impl CadApp {
             vis.extreme_bg_color = tc::SURFACE_0;
             vis.widgets.inactive.rounding = egui::Rounding::same(crate::theme::radius::SM);
         }
+        // While the font popup is open, the write box must NOT keep keyboard
+        // focus. The box's TextEdit renders BEFORE the popup, so if it stays
+        // focused it swallows the letters the popup's first-letter type-ahead
+        // needs (the intermittent "type-ahead sometimes doesn't work"). Surrender
+        // focus so keystrokes reach the picker; the picker owns Enter here too.
+        if ui.memory(|m| m.is_popup_open(egui::Id::new("text_font_popup"))) {
+            ui.memory_mut(|m| m.surrender_focus(te_id));
+        }
         // Enter (NO modifiers) in the write box = Apply — consume it BEFORE the
         // TextEdit so it never becomes text. Shift+Enter must fall THROUGH to the
         // multiline editor (its `return_key`) to make a new line.
@@ -11336,26 +11344,43 @@ impl CadApp {
         }
     }
 
-    /// Decorate a paragraph's RAW lines with the list marker for `mode`,
-    /// returning the visible (non-empty) lines in order. `None` = trimmed lines
-    /// as-is; Bulleted prefixes `• `; Numbered prefixes `1. `, `2. `… counting
-    /// only non-empty lines (so it auto-renumbers). Used by the ghost preview
-    /// (dialog's mode) AND the entity renderer (the Text's own `list_mode`), so
-    /// both show identical text. The marker is NEVER stored in `Text.text`.
-    fn decorate_para_lines(&self, body: &str, mode: cad_kernel::TextListKind) -> Vec<String> {
-        let mut out: Vec<String> = Vec::new();
+    /// Split a paragraph's RAW body into visible lines, each as
+    /// `(marker, body_text)`. `marker` is "" (None), "• " (Bulleted), or
+    /// "1. "/"2. "… (Numbered, counting only visible lines → auto-renumber).
+    /// The marker is a RENDER-time prefix and is NEVER stored in `Text.text`.
+    /// Keeping the marker separate lets the renderer underline the body only.
+    fn para_marked_lines(&self, body: &str, mode: cad_kernel::TextListKind)
+        -> Vec<(String, String)>
+    {
+        let mut out: Vec<(String, String)> = Vec::new();
         let mut n = 1usize;
         for line in body.split('\n') {
             let t = line.trim_end();
             if t.trim().is_empty() { continue; }
-            let decorated = match mode {
-                cad_kernel::TextListKind::None     => t.to_string(),
-                cad_kernel::TextListKind::Bulleted => format!("• {t}"),
-                cad_kernel::TextListKind::Numbered => { let s = format!("{n}. {t}"); n += 1; s }
+            let marker = match mode {
+                cad_kernel::TextListKind::None     => String::new(),
+                cad_kernel::TextListKind::Bulleted => "• ".to_string(),
+                cad_kernel::TextListKind::Numbered => { let m = format!("{n}. "); n += 1; m }
             };
-            out.push(decorated);
+            out.push((marker, t.to_string()));
         }
         out
+    }
+
+    /// Shaped pen ADVANCE (world units) of `text` in the given font/height —
+    /// used to trim an underline past a list marker. 0 if the engine isn't ready.
+    fn ttf_advance(&self, text: &str, font_name: &str, height: f64,
+        slant: f64, x_scale: f64) -> f64
+    {
+        if text.is_empty() || !self.font_manager.borrow().is_ready() { return 0.0; }
+        let req = cad_text::TextRequest {
+            text, font_name, position: Vec2::ZERO, height, angle: 0.0,
+            h_align: cad_kernel::TextHAlign::Left,
+            v_align: cad_kernel::TextVAlign::Baseline,
+            fill_mode: cad_text::FillMode::Fill, slant,
+            x_scale: if x_scale.abs() < 1e-9 { 1.0 } else { x_scale },
+        };
+        self.font_manager.borrow_mut().render(&req).advance
     }
 
     /// Commit the panel's text at the current anchor as ONE paragraph dobject
@@ -21051,7 +21076,7 @@ impl CadApp {
         font_name: &str, pos: Vec2, height: f64, angle: f64,
         h_align: cad_kernel::TextHAlign, v_align: cad_kernel::TextVAlign,
         bold: bool, slant: f64, x_scale: f64, outline_only: bool,
-        owidth: f64, underline: bool, color: egui::Color32,
+        owidth: f64, underline: bool, ul_trim: (f64, f64), color: egui::Color32,
     ) -> bool {
         if text.is_empty() || !self.font_manager.borrow().is_ready() {
             return false;
@@ -21115,10 +21140,17 @@ impl CadApp {
         if underline {
             let (mn, mx) = glyphs.bbox;
             let uy = mn.y - 0.06 * height;
-            let a = self.w2s(Vec2::new(mn.x, uy), rect);
-            let b = self.w2s(Vec2::new(mx.x, uy), rect);
-            let upx = (size_px * 0.055).clamp(1.0, 4.0);
-            painter.line_segment([a, b], egui::Stroke::new(upx, color));
+            // Trim the run's ends (world units) so a list marker at the reading
+            // start is NOT underlined — `ul_trim.0` from the left, `.1` from the
+            // right. Caller picks the side by text direction.
+            let x0 = mn.x + ul_trim.0;
+            let x1 = mx.x - ul_trim.1;
+            if x1 > x0 {
+                let a = self.w2s(Vec2::new(x0, uy), rect);
+                let b = self.w2s(Vec2::new(x1, uy), rect);
+                let upx = (size_px * 0.055).clamp(1.0, 4.0);
+                painter.line_segment([a, b], egui::Stroke::new(upx, color));
+            }
         }
         true
     }
@@ -28734,8 +28766,17 @@ impl eframe::App for CadApp {
             ctx.memory(|m| m.is_popup_open(egui::Id::new("text_font_popup")));
         // A modal file dialog or the Text write box owns Enter/Space too
         // (confirming a filename / applying text must not trigger the cascade).
+        // Suppress the global Enter/Space cascade while the user is actively
+        // entering text: either the write box holds focus, OR a text draft is
+        // mid-type (`WaitingForString`). The draft check also covers the ONE
+        // frame right after the anchor click where the box's focus isn't yet
+        // registered — without it, the FIRST Enter fired the cascade and wiped
+        // the draft. (Panel merely DOCKED with no active draft → Enter still
+        // works on the canvas, which was the whole point of the focus gate.)
+        let entering_text = text_box_focused
+            || matches!(self.text_draft, TextDraftState::WaitingForString(_));
         let trigger = !font_popup_open && self.file_dialog.is_none()
-            && !text_box_focused
+            && !entering_text
             && (enter_now || (space_now && cmd_is_empty && !in_text_body));
         // Persistent hatch pick-point — Enter ends the session.
         // Sits at the top of the cascade so it consumes Enter before
@@ -33553,34 +33594,43 @@ impl eframe::App for CadApp {
                     // per Text, stacked by 1.5×height, with the dialog's list
                     // markers (bullet / number) and alignment. The cmd-line path
                     // (no dialog) stays plain + left-aligned, one line.
-                    let (lines, preview_halign): (Vec<String>, cad_kernel::TextHAlign) =
+                    // (marker, body) per line so the preview underline also skips
+                    // the marker, matching what Apply will place.
+                    let (mlines, preview_halign): (Vec<(String, String)>, cad_kernel::TextHAlign) =
                         if self.text_input_dialog_open {
-                            (self.decorate_para_lines(&body, self.text_list_mode),
+                            (self.para_marked_lines(&body, self.text_list_mode),
                              self.text_dialog_halign)
                         } else {
-                            (body.split('\n').map(|l| l.trim_end().to_string())
-                                 .filter(|l| !l.trim().is_empty()).collect(),
+                            (body.split('\n').map(|l| (String::new(), l.trim_end().to_string()))
+                                 .filter(|(_, b)| !b.trim().is_empty()).collect(),
                              cad_kernel::TextHAlign::Left)
                         };
                     let dy = height * 1.5;
                     let mut engine_ok = true;
-                    for (i, line) in lines.iter().enumerate() {
+                    for (i, (marker, bodytext)) in mlines.iter().enumerate() {
                         let lp = Vec2::new(pos.x, pos.y - dy * (i as f64));
+                        let line = format!("{marker}{bodytext}");
+                        let ul_trim = if gu && !marker.is_empty() {
+                            let mw = self.ttf_advance(marker, &font_name, height, go, gw);
+                            if text_starts_rtl(bodytext) { (0.0, mw) } else { (mw, 0.0) }
+                        } else { (0.0, 0.0) };
                         if !self.draw_ttf_string(
-                            &painter, rect, line, &font_name, lp, height,
+                            &painter, rect, &line, &font_name, lp, height,
                             self.text_dialog_angle_deg.to_radians(),
                             preview_halign, cad_kernel::TextVAlign::Baseline,
-                            gb, go, gw, goo, gow, gu, preview_col)
+                            gb, go, gw, goo, gow, gu, ul_trim, preview_col)
                         {
                             engine_ok = false;
                             break;
                         }
                     }
-                    if !engine_ok && !lines.is_empty() {
+                    if !engine_ok && !mlines.is_empty() {
                         // Engine not ready → egui fallback (joined at the anchor).
                         let font_id = font_id_for_font_name(&font_name, size_px);
+                        let joined = mlines.iter()
+                            .map(|(m, b)| format!("{m}{b}")).collect::<Vec<_>>().join("\n");
                         painter.text(anchor, egui::Align2::LEFT_BOTTOM,
-                            &lines.join("\n"), font_id, preview_col);
+                            &joined, font_id, preview_col);
                     }
                     // Caret marker — always drawn so the user sees the
                     // anchor location even with an empty buffer.
@@ -35159,6 +35209,30 @@ fn font_id_for_font_name(name: &str, size_px: f32) -> egui::FontId {
     }
 }
 
+/// True when the string's first STRONG character is right-to-left (Arabic /
+/// Hebrew and their presentation forms). Used to decide which side a list marker
+/// lands on, so the underline trims the correct end. Neutral leading characters
+/// (digits, punctuation, spaces) are skipped.
+fn text_starts_rtl(s: &str) -> bool {
+    for c in s.chars() {
+        let u = c as u32;
+        let rtl = (0x0590..=0x05FF).contains(&u)   // Hebrew
+            || (0x0600..=0x06FF).contains(&u)       // Arabic
+            || (0x0700..=0x074F).contains(&u)       // Syriac
+            || (0x0750..=0x077F).contains(&u)       // Arabic Supplement
+            || (0x0780..=0x07BF).contains(&u)       // Thaana
+            || (0x08A0..=0x08FF).contains(&u)       // Arabic Extended-A
+            || (0xFB1D..=0xFDFF).contains(&u)       // Hebrew/Arabic presentation
+            || (0xFE70..=0xFEFF).contains(&u);      // Arabic presentation-B
+        let ltr = (u >= 0x41 && u <= 0x5A) || (u >= 0x61 && u <= 0x7A)  // Latin
+            || (0x00C0..=0x024F).contains(&u);      // Latin-1 supp / extended
+        if rtl { return true; }
+        if ltr { return false; }
+        // else neutral → keep scanning
+    }
+    false
+}
+
 /// Ellipse rubber-band: major guide line + perpendicular guide from major to
 /// cursor + a live full-ellipse polyline using the cursor's distance from the
 /// major-axis as the semi-minor.
@@ -36057,18 +36131,27 @@ fn draw_dobject_thick(
                 app.doc.text_styles.get(t.style).map(|s| s.font_name.clone())
                     .unwrap_or_else(|| "standard".to_string())
             };
-            // Paragraph: decorate each raw line with the list marker (a render-
-            // time PROPERTY — never stored in `t.text`, so numbered lists
-            // auto-renumber) and draw them stacked by `line_spacing × height`.
-            let plines = app.decorate_para_lines(&t.text, t.list_mode);
+            // Paragraph: each raw line splits into (marker, body). The marker is
+            // a render-time PROPERTY (never stored in `t.text`, so numbered lists
+            // auto-renumber). We draw the whole "marker+body" line for correct
+            // bidi layout, but TRIM the underline past the marker so only the
+            // letters are underlined — the marker sits at the reading start
+            // (LEFT for LTR, RIGHT for RTL), so we trim that side by its advance.
+            let plines = app.para_marked_lines(&t.text, t.list_mode);
             let dy = t.height * if t.line_spacing > 1e-6 { t.line_spacing } else { 1.5 };
             let mut engine_ok = !plines.is_empty();
-            for (i, line) in plines.iter().enumerate() {
+            for (i, (marker, bodytext)) in plines.iter().enumerate() {
                 let lp = Vec2::new(t.position.x, t.position.y - dy * (i as f64));
+                let line = format!("{marker}{bodytext}");
+                let ul_trim = if t.underline && !marker.is_empty() {
+                    let mw = app.ttf_advance(marker, &ttf_font, t.height,
+                        t.oblique, t.width_factor);
+                    if text_starts_rtl(bodytext) { (0.0, mw) } else { (mw, 0.0) }
+                } else { (0.0, 0.0) };
                 if !app.draw_ttf_string(
-                    painter, rect, line, &ttf_font, lp, t.height, t.angle,
+                    painter, rect, &line, &ttf_font, lp, t.height, t.angle,
                     t.h_align, t.v_align, t.bold, t.oblique, t.width_factor,
-                    t.outline_only, t.outline_width, t.underline, color,
+                    t.outline_only, t.outline_width, t.underline, ul_trim, color,
                 ) {
                     engine_ok = false;
                     break;

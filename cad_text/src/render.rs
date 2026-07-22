@@ -177,6 +177,10 @@ impl TextRenderer {
         } else {
             out.bbox = (min, max);
         }
+        // Widest line's pen advance in world units (font units × scale). Unlike
+        // bbox this includes trailing-space advance, so callers can position
+        // following content (e.g. trim an underline past a list marker).
+        out.advance = line_widths.iter().cloned().fold(0.0_f64, f64::max) * s;
         out
     }
 
