@@ -1831,6 +1831,8 @@ pub struct CadApp {
     text_dialog_angle_deg: f64,
     /// Horizontal alignment for placed text (Parameter → align toggles).
     text_dialog_halign: cad_kernel::TextHAlign,
+    /// Paragraph list mode (§3 PARAGRAPH/TOOLS): bulleted / numbered / none.
+    text_list_mode: TextListMode,
     /// Font-picker (properties panel) keyboard state: the arrow/type-ahead
     /// highlighted row + the font armed when the popup opened. Live: the
     /// highlighted font is applied to the style each frame so the ghost updates.
@@ -2534,6 +2536,16 @@ pub enum TextDraftState {
     Off,
     WaitingForPosition,
     WaitingForString(Vec2),
+}
+
+/// Paragraph list decoration for the Text dialog. Applied as a literal per-line
+/// prefix at commit + in the ghost preview (NOT an auto-renumbering MTEXT field —
+/// the marker becomes part of each line's text and round-trips like any string).
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum TextListMode {
+    None,
+    Bulleted,
+    Numbered,
 }
 
 /// Drafting state for the smart `dim` command. Single-tool flow that
@@ -3325,6 +3337,7 @@ impl Default for CadApp {
             font_picker_highlight: 0,
             font_picker_orig: None,
             text_dialog_halign: cad_kernel::TextHAlign::Left,
+            text_list_mode: TextListMode::None,
             dbg: crate::dbg_recorder::DbgRecorder::default(),
             dbg_window_open: false,
             dbg_note_buf:    String::new(),
@@ -9834,6 +9847,7 @@ impl CadApp {
                 bold:           false,
                 outline_only:   false,
                 outline_width:  0.0,
+                underline:      false,
             };
             match dialog.editing_id {
                 Some(id) => {
@@ -10814,9 +10828,13 @@ impl CadApp {
             if ready && resp.hovered() { ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
         });
 
-        // ── Content box — a PLAIN multi-line editor. Enter / Shift+Enter insert a
-        //    new line, Space inserts a space (owner #4); NO key commits or clears
-        //    the text (owner #3/#5). Only the Apply button places it.
+        // ── Content box — a multi-line editor. SHIFT+ENTER inserts a new line
+        //    (keep typing), plain ENTER = Apply, Space inserts a space. NOTE:
+        //    egui 0.30's multiline TextEdit only inserts a newline for its
+        //    `return_key` (default = plain Enter); Shift+Enter is otherwise
+        //    IGNORED. We consume plain Enter for Apply (below) AND remap the
+        //    return_key to Shift+Enter, so Shift+Enter makes the newline and
+        //    plain Enter never inserts one.
         ui.add_space(10.0);
         let sf = ui.style().override_font_id.clone();
         let sw = ui.visuals().widgets.clone();
@@ -10831,10 +10849,16 @@ impl CadApp {
             vis.extreme_bg_color = tc::SURFACE_0;
             vis.widgets.inactive.rounding = egui::Rounding::same(crate::theme::radius::SM);
         }
-        // Enter (no Shift) in the write box = Apply. Consume it BEFORE the
-        // TextEdit so no newline is inserted; Shift+Enter still makes a line and
-        // Space is still a literal space.
+        // Enter (NO modifiers) in the write box = Apply — consume it BEFORE the
+        // TextEdit so it never becomes text. Shift+Enter must fall THROUGH to the
+        // multiline editor (its `return_key`) to make a new line.
+        // ⚠ egui's `consume_key(NONE, …)` matches *logically* — a bare NONE
+        // pattern also matches Shift+Enter (it only checks that the pattern's
+        // required modifiers are present, not that no extra ones are). So we must
+        // guard on "no modifiers held" ourselves, or Shift+Enter applies too
+        // (the reported bug).
         if ui.memory(|m| m.has_focus(te_id))
+            && ui.input(|i| !i.modifiers.any())
             && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter))
         {
             do_apply = true;
@@ -10843,6 +10867,9 @@ impl CadApp {
             .id(te_id)
             .desired_width(f32::INFINITY)
             .desired_rows(3)
+            // Newline on SHIFT+Enter (not plain Enter — that's Apply).
+            .return_key(egui::KeyboardShortcut::new(
+                egui::Modifiers::SHIFT, egui::Key::Enter))
             .hint_text("Write here");
         let resp = ui.add_sized(egui::vec2(ui.available_width(), 72.0), edit);
         ui.visuals_mut().widgets = sw;
@@ -10871,7 +10898,8 @@ impl CadApp {
         let (hr, _) = ui.allocate_exact_size(
             egui::vec2(ui.available_width(), 14.0), egui::Sense::hover());
         ui.painter().text(hr.center(), egui::Align2::CENTER_CENTER,
-            "Click Apply to place the text", crate::theme::typ::hint(), tc::TEXT_MUTED);
+            "Shift+Enter = new line   ·   Enter or Apply = place",
+            crate::theme::typ::hint(), tc::TEXT_MUTED);
 
         if do_apply { self.commit_text_dialog(); }
     }
@@ -11235,15 +11263,33 @@ impl CadApp {
     fn text_paragraph_section(&mut self, ui: &mut egui::Ui) {
         let sz = 26.0;
         let ha = self.text_dialog_halign;
+        let lm = self.text_list_mode;
         let mut set_ha: Option<cad_kernel::TextHAlign> = None;
+        // Deferred (avoids borrowing self inside the closure): the click sets
+        // this, we apply it after the closure.
+        let mut set_list: Option<TextListMode> = None;
+        let mut toggle_underline = false;
+        let sid = self.text_input_dialog_style_id;
+        let cur_underline = self.doc.text_styles.get(sid)
+            .map(|s| s.underline).unwrap_or(false);
         // Row 1 — grouped toggles.
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing = egui::vec2(4.0, 0.0);
-            // Lists (stub).
-            pp_glyph_btn(ui, sz, false, false, |p, r, c| glyph_list(p, r, c, false))
-                .on_hover_text("Numbered list — not in the kernel yet");
-            pp_glyph_btn(ui, sz, false, false, |p, r, c| glyph_list(p, r, c, true))
-                .on_hover_text("Bulleted list — not in the kernel yet");
+            // Lists — bulleted / numbered, mutually exclusive toggles. Clicking
+            // the active one turns the list OFF. Applied as a per-line marker in
+            // the ghost preview + at commit.
+            let num_on = matches!(lm, TextListMode::Numbered);
+            let bul_on = matches!(lm, TextListMode::Bulleted);
+            if pp_glyph_btn(ui, sz, num_on, true, |p, r, c| glyph_list(p, r, c, false))
+                .on_hover_text("Numbered list (1. 2. 3.)").clicked()
+            {
+                set_list = Some(if num_on { TextListMode::None } else { TextListMode::Numbered });
+            }
+            if pp_glyph_btn(ui, sz, bul_on, true, |p, r, c| glyph_list(p, r, c, true))
+                .on_hover_text("Bulleted list (•)").clicked()
+            {
+                set_list = Some(if bul_on { TextListMode::None } else { TextListMode::Bulleted });
+            }
             ui.add_space(6.0);
             // Alignment (L / C / R functional; justify stub).
             for (mode, al) in [(0u8, Some(cad_kernel::TextHAlign::Left)),
@@ -11261,9 +11307,13 @@ impl CadApp {
                 if !enabled { resp.on_hover_text("Justify — arrives with multi-line (MTEXT)"); }
             }
             ui.add_space(6.0);
-            // abc underline (stub).
-            pp_glyph_btn(ui, sz, false, false, glyph_abc)
-                .on_hover_text("Underline — not in the kernel yet");
+            // abc — underline toggle (edits the current style; snapshot onto
+            // each placed Text at commit, like Bold).
+            if pp_glyph_btn(ui, sz, cur_underline, true, glyph_abc)
+                .on_hover_text("Underline").clicked()
+            {
+                toggle_underline = true;
+            }
         });
         ui.add_space(10.0);
         // Row 2 — Spell check checkbox … @ · find.
@@ -11283,6 +11333,33 @@ impl CadApp {
         // Row 3 — Edit Dictionary.
         pp_check_stub(ui, "Edit Dictionary");
         if let Some(al) = set_ha { self.text_dialog_halign = al; }
+        if let Some(m) = set_list { self.text_list_mode = m; }
+        if toggle_underline {
+            if let Some(s) = self.doc.text_styles.styles.get_mut(sid as usize) {
+                s.underline = !cur_underline;
+            }
+        }
+    }
+
+    /// Apply the current list mode as a per-line marker, returning the placeable
+    /// (non-empty) lines in order. `None` mode returns the trimmed lines as-is;
+    /// bulleted prefixes `• `, numbered prefixes `1. `, `2. `… counting only the
+    /// non-empty lines. Shared by the ghost preview and `commit_text_dialog` so
+    /// both show the SAME text.
+    fn decorate_lines(&self, body: &str) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        let mut n = 1usize;
+        for line in body.split('\n') {
+            let t = line.trim_end();
+            if t.trim().is_empty() { continue; }
+            let decorated = match self.text_list_mode {
+                TextListMode::None     => t.to_string(),
+                TextListMode::Bulleted => format!("• {t}"),
+                TextListMode::Numbered => { let s = format!("{n}. {t}"); n += 1; s }
+            };
+            out.push(decorated);
+        }
+        out
     }
 
     /// Commit the panel's text at the current anchor (one Text dobject per
@@ -11300,19 +11377,17 @@ impl CadApp {
         let style_id = self.text_input_dialog_style_id;
         let halign   = self.text_dialog_halign;
         let dy = height * 1.5;
+        // Decorate with the list marker (if any); empty lines are dropped so the
+        // stacked lines have no gaps and numbering is contiguous.
+        let lines = self.decorate_lines(&body);
+        if lines.is_empty() { return; }
         // WP1.9/B11: one undo entry for the whole Apply (which may place several
         // stacked lines) — snapshot ONCE here; `commit_text_line` stays plain.
-        // `body.trim()` is non-empty (guarded above), so ≥1 line will place.
         self.snapshot_doc();
-        let mut placed = 0usize;
-        for (i, line) in body.split('\n').enumerate() {
-            let t = line.trim_end();
-            if t.trim().is_empty() { continue; }
+        for (i, line) in lines.iter().enumerate() {
             let p = Vec2::new(pos.x, pos.y - dy * (i as f64));
-            self.commit_text_line(p, t, height, style_id, halign);
-            placed += 1;
+            self.commit_text_line(p, line, height, style_id, halign);
         }
-        if placed == 0 { return; }
         // Stay open: clear the body + anchor, wait for the next anchor click.
         self.text_input_dialog_buf.clear();
         self.text_input_dialog_anchor = None;
@@ -11351,6 +11426,7 @@ impl CadApp {
                 width_factor:  s.width_factor,
                 outline_only:  s.outline_only,
                 outline_width: s.outline_width,
+                underline:     s.underline,
             }),
             "canvas");
     }
@@ -20708,6 +20784,7 @@ impl CadApp {
                 width_factor:  s.width_factor,
                 outline_only:  s.outline_only,
                 outline_width: s.outline_width,
+                underline:     s.underline,
             }),
             "canvas");
         self.history.push(format!(
@@ -20977,7 +21054,7 @@ impl CadApp {
         font_name: &str, pos: Vec2, height: f64, angle: f64,
         h_align: cad_kernel::TextHAlign, v_align: cad_kernel::TextVAlign,
         bold: bool, slant: f64, x_scale: f64, outline_only: bool,
-        owidth: f64, color: egui::Color32,
+        owidth: f64, underline: bool, color: egui::Color32,
     ) -> bool {
         if text.is_empty() || !self.font_manager.borrow().is_ready() {
             return false;
@@ -21034,6 +21111,17 @@ impl CadApp {
             let pts: Vec<egui::Pos2> =
                 contour.iter().map(|p| self.w2s(*p, rect)).collect();
             painter.add(egui::Shape::closed_line(pts, stroke));
+        }
+        // Underline — a straight rule just under the glyph run's bbox. v1 is
+        // axis-aligned (fine for the common unrotated case); rotated-underline
+        // is refined when text moves to the multi-line MText object.
+        if underline {
+            let (mn, mx) = glyphs.bbox;
+            let uy = mn.y - 0.06 * height;
+            let a = self.w2s(Vec2::new(mn.x, uy), rect);
+            let b = self.w2s(Vec2::new(mx.x, uy), rect);
+            let upx = (size_px * 0.055).clamp(1.0, 4.0);
+            painter.line_segment([a, b], egui::Stroke::new(upx, color));
         }
         true
     }
@@ -28625,12 +28713,19 @@ impl eframe::App for CadApp {
         // body (or entering text height), Space is a LITERAL space —
         // never Enter. Without this gate, the empty-cmd Space trigger
         // would cancel the draft on the very first space character.
+        // The Text write box only OWNS Enter/Space while it actually holds
+        // keyboard focus — NOT merely while the (dockable) panel is open. Gating
+        // on panel-open killed Enter for canvas selection / repeat-last whenever
+        // the panel was left docked (a regression). Focus is precise: click the
+        // canvas → box loses focus → Enter finalises selection again.
+        let text_box_focused =
+            ctx.memory(|m| m.has_focus(egui::Id::new("text_dialog_content_edit")));
         let in_text_body = matches!(self.text_draft,
             TextDraftState::WaitingForString(_))
             || self.text_waiting_height
-            // Whenever the Text dialog is open, Space is ALWAYS a literal space
-            // in the write box — never the repeat/cancel trigger.
-            || self.text_input_dialog_open;
+            // While the write box is focused, Space is a literal space, never the
+            // repeat/cancel trigger.
+            || text_box_focused;
         // Item 4 — Space on a truly empty cmd line acts like Enter for the
         // repeat-last + 2-stage cancel logic below. We let the TextEdit
         // also see the space (harmless: cmd stays "trim-empty"), then
@@ -28643,7 +28738,7 @@ impl eframe::App for CadApp {
         // A modal file dialog or the Text write box owns Enter/Space too
         // (confirming a filename / applying text must not trigger the cascade).
         let trigger = !font_popup_open && self.file_dialog.is_none()
-            && !self.text_input_dialog_open
+            && !text_box_focused
             && (enter_now || (space_now && cmd_is_empty && !in_text_body));
         // Persistent hatch pick-point — Enter ends the session.
         // Sits at the top of the cascade so it consumes Enter before
@@ -33436,7 +33531,7 @@ impl eframe::App for CadApp {
                 // Preview specs mirror what commit_text_line will snapshot from
                 // the dialog's style, so the ghost matches the final text (font,
                 // bold, italic, width, outline).
-                let (body, height, font_name, gb, go, gw, goo, gow) =
+                let (body, height, font_name, gb, go, gw, goo, gow, gu) =
                     if self.text_input_dialog_open {
                         let s = self.doc.text_styles
                             .get(self.text_input_dialog_style_id).cloned()
@@ -33444,11 +33539,11 @@ impl eframe::App for CadApp {
                         (self.text_input_dialog_buf.clone(),
                          self.text_input_dialog_height,
                          s.font_name, s.bold, s.oblique, s.width_factor,
-                         s.outline_only, s.outline_width)
+                         s.outline_only, s.outline_width, s.underline)
                     } else {
                         (self.cmd.trim_end_matches('\n').to_string(),
                          self.env.TxHt,
-                         "standard".into(), false, 0.0, 1.0, false, 0.0)
+                         "standard".into(), false, 0.0, 1.0, false, 0.0, false)
                     };
                 let size_px = (height * self.scale as f64) as f32;
                 if size_px >= 4.0 {
@@ -33457,23 +33552,37 @@ impl eframe::App for CadApp {
                     // committed dobject.
                     let preview_col = egui::Color32::from_rgba_unmultiplied(
                         200, 230, 255, pulse_alpha);
-                    if !body.is_empty()
-                        && !self.draw_ttf_string(
-                            &painter, rect, &body, &font_name, *pos, height,
+                    // Live preview mirrors EXACTLY what Apply will place: one line
+                    // per Text, stacked by 1.5×height, with the dialog's list
+                    // markers (bullet / number) and alignment. The cmd-line path
+                    // (no dialog) stays plain + left-aligned, one line.
+                    let (lines, preview_halign): (Vec<String>, cad_kernel::TextHAlign) =
+                        if self.text_input_dialog_open {
+                            (self.decorate_lines(&body), self.text_dialog_halign)
+                        } else {
+                            (body.split('\n').map(|l| l.trim_end().to_string())
+                                 .filter(|l| !l.trim().is_empty()).collect(),
+                             cad_kernel::TextHAlign::Left)
+                        };
+                    let dy = height * 1.5;
+                    let mut engine_ok = true;
+                    for (i, line) in lines.iter().enumerate() {
+                        let lp = Vec2::new(pos.x, pos.y - dy * (i as f64));
+                        if !self.draw_ttf_string(
+                            &painter, rect, line, &font_name, lp, height,
                             self.text_dialog_angle_deg.to_radians(),
-                            cad_kernel::TextHAlign::Left,
-                            cad_kernel::TextVAlign::Baseline,
-                            gb, go, gw, goo, gow, preview_col)
-                    {
-                        // Engine not ready → egui fallback.
+                            preview_halign, cad_kernel::TextVAlign::Baseline,
+                            gb, go, gw, goo, gow, gu, preview_col)
+                        {
+                            engine_ok = false;
+                            break;
+                        }
+                    }
+                    if !engine_ok && !lines.is_empty() {
+                        // Engine not ready → egui fallback (joined at the anchor).
                         let font_id = font_id_for_font_name(&font_name, size_px);
-                        painter.text(
-                            anchor,
-                            egui::Align2::LEFT_BOTTOM,
-                            &body,
-                            font_id,
-                            preview_col,
-                        );
+                        painter.text(anchor, egui::Align2::LEFT_BOTTOM,
+                            &lines.join("\n"), font_id, preview_col);
                     }
                     // Caret marker — always drawn so the user sees the
                     // anchor location even with an empty buffer.
@@ -35953,7 +36062,7 @@ fn draw_dobject_thick(
             if app.draw_ttf_string(
                 painter, rect, &t.text, &ttf_font, t.position, t.height, t.angle,
                 t.h_align, t.v_align, t.bold, t.oblique, t.width_factor,
-                t.outline_only, t.outline_width, color,
+                t.outline_only, t.outline_width, t.underline, color,
             ) {
                 return;
             }

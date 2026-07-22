@@ -72,7 +72,7 @@ const MAGIC: [u8; 4] = *b"RSM\x01";
 //     HSI windows-ui branch shipped this as "v4"; renumbered to v7 here because
 //     our v4/v5/v6 were already taken by raster / mirror_x / scale_y. The width
 //     reader is therefore gated on ver >= 7 so v4..v6 files (no widths) load.
-const VERSION: u16  = 9;   // v8: TextStyle bold/outline; v9: per-entity Text render specs
+const VERSION: u16  = 10;  // v8: TextStyle bold/outline; v9: per-entity Text render specs; v10: underline
 
 // =============================================================================
 //   WRITER
@@ -232,6 +232,8 @@ fn write_text_style_table(w: &mut Vec<u8>, t: &cad_kernel::TextStyleTable) {
         write_u8(w, s.bold as u8);
         write_u8(w, s.outline_only as u8);
         write_f64(w, s.outline_width);
+        // v10+
+        write_u8(w, s.underline as u8);
     }
 }
 
@@ -488,6 +490,8 @@ fn write_geom(w: &mut Vec<u8>, g: &Geom) {
             write_f64(w, t.width_factor);
             write_u8(w, t.outline_only as u8);
             write_f64(w, t.outline_width);
+            // v10+
+            write_u8(w, t.underline as u8);
         }
         Geom::Dimension(d) => {
             // tag 11 = Dimension. Encoding:
@@ -788,9 +792,11 @@ fn read_text_style_table(r: &mut R, ver: u16) -> Result<cad_kernel::TextStyleTab
         } else {
             (false, false, 0.0)
         };
+        // v10+ underline.
+        let underline = if ver >= 10 { r.u8()? != 0 } else { false };
         styles.push(cad_kernel::TextStyle {
             name, font_name, width_factor, oblique, default_height,
-            bold, outline_only, outline_width,
+            bold, outline_only, outline_width, underline,
         });
     }
     Ok(cad_kernel::TextStyleTable { styles })
@@ -942,9 +948,12 @@ fn read_geom(r: &mut R, ver: u16) -> Result<Geom, String> {
                 } else {
                     (String::new(), false, 0.0, 1.0, false, 0.0)
                 };
+            // v10+ underline.
+            let underline = if ver >= 10 { r.u8()? != 0 } else { false };
             Geom::Text(cad_kernel::Text {
                 position, height, angle, text, h_align, v_align, style,
                 font_name, bold, oblique, width_factor, outline_only, outline_width,
+                underline,
             })
         }
         11 => {
@@ -1154,7 +1163,7 @@ mod tests {
         doc.text_styles.styles.push(cad_kernel::TextStyle {
             name: "NOTES".into(), font_name: "romans".into(),
             width_factor: 0.8, oblique: 0.15, default_height: 2.5,
-            bold: true, outline_only: true, outline_width: 0.5,
+            bold: true, outline_only: true, outline_width: 0.5, underline: true,
         });
 
         // Dim style: STANDARD + a spread of distinct values across types so

@@ -456,6 +456,7 @@ fn build_entity(kind: &str, fields: &[(i32, String)], doc: &Document) -> Option<
                 bold:          flags & 1 != 0,
                 outline_only:  flags & 2 != 0,
                 outline_width: get_f(1040).unwrap_or(0.0),
+                underline:     flags & 4 != 0,
                 font_name,
             })
         }
@@ -1267,9 +1268,10 @@ fn write_entity(s: &mut String, d: &DObject, doc: &Document, h: &mut HandleGen, 
             pair_i(s, 73, 0);   // vertical justification: 0 = baseline
             // AutoRASM-specific per-entity specs as XDATA (AutoCAD ignores an
             // unregistered app; we register "AutoRASM" in the APPID table).
-            // 1070 flags: bit0 = bold, bit1 = outline-only. 1040 = outline pen
-            // width. 1000 = font name (only when overriding the style).
-            let flags = (t.bold as i32) | ((t.outline_only as i32) << 1);
+            // 1070 flags: bit0 = bold, bit1 = outline-only, bit2 = underline.
+            // 1040 = outline pen width. 1000 = font name (only when overriding).
+            let flags = (t.bold as i32) | ((t.outline_only as i32) << 1)
+                | ((t.underline as i32) << 2);
             if flags != 0 || t.outline_width > 1e-9 || !t.font_name.is_empty() {
                 pair(s, 1001, "AutoRASM");
                 pair_i(s, 1070, flags);
@@ -1776,6 +1778,7 @@ mod tests {
             bold:          true,
             outline_only:  true,
             outline_width: 0.3,
+            underline:     true,
             font_name:     "Arial".into(),
         })));
         let back = round_trip(&doc);
@@ -1790,6 +1793,7 @@ mod tests {
             assert!((t.oblique - 12.0_f64.to_radians()).abs() < 1e-6, "oblique");
             assert!((t.width_factor - 0.85).abs() < 1e-9, "width");
             assert!(t.bold && t.outline_only, "bold/outline flags");
+            assert!(t.underline, "underline flag");
             assert!((t.outline_width - 0.3).abs() < 1e-9, "outline width");
             assert_eq!(t.font_name, "Arial");
         } else { panic!("expected Text, got a different geom"); }

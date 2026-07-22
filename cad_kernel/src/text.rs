@@ -83,6 +83,8 @@ pub struct Text {
     pub outline_only:  bool,
     /// Pen width (world units) for outline strokes; 0.0 = hairline.
     pub outline_width: f64,
+    /// Underline — the renderer draws a line under the glyphs.
+    pub underline:     bool,
 }
 
 impl Text {
@@ -104,6 +106,7 @@ impl Text {
             width_factor:  1.0,
             outline_only:  false,
             outline_width: 0.0,
+            underline:     false,
         }
     }
 
@@ -195,6 +198,8 @@ pub struct TextStyle {
     /// Pen width (world units) for `outline_only` strokes. 0.0 = a hairline
     /// (one screen pixel).
     pub outline_width:  f64,
+    /// Underline — renderer draws a line under the glyphs.
+    pub underline:      bool,
 }
 
 impl TextStyle {
@@ -211,6 +216,7 @@ impl TextStyle {
             bold:           false,
             outline_only:   false,
             outline_width:  0.0,
+            underline:      false,
         }
     }
 }
