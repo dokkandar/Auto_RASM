@@ -10831,6 +10831,14 @@ impl CadApp {
             vis.extreme_bg_color = tc::SURFACE_0;
             vis.widgets.inactive.rounding = egui::Rounding::same(crate::theme::radius::SM);
         }
+        // Enter (no Shift) in the write box = Apply. Consume it BEFORE the
+        // TextEdit so no newline is inserted; Shift+Enter still makes a line and
+        // Space is still a literal space.
+        if ui.memory(|m| m.has_focus(te_id))
+            && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter))
+        {
+            do_apply = true;
+        }
         let edit = egui::TextEdit::multiline(&mut self.text_input_dialog_buf)
             .id(te_id)
             .desired_width(f32::INFINITY)
@@ -10994,21 +11002,10 @@ impl CadApp {
                     .on_hover_text("Bold / Italic variants — coming with the font loader");
             });
             ui.add_space(gap);
-            // Right column — pills over preview.
+            // Right column — preview on TOP, then the New / Set-current buttons
+            // (their combined width + spacing spans the preview box width).
             ui.vertical(|ui| {
                 ui.set_width(rw);
-                // Pills sized to their OWN labels (not equal) so "Set current"
-                // sits properly inside its backfill; left-aligned in the row.
-                let neww = (ui.fonts(|f| f.layout_no_wrap("New".into(),
-                    crate::theme::typ::body(), tc::TEXT_PRIMARY).size().x) + 18.0).ceil();
-                let setw = (ui.fonts(|f| f.layout_no_wrap("Set current".into(),
-                    crate::theme::typ::body(), tc::TEXT_PRIMARY).size().x) + 18.0).ceil();
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing = egui::vec2(6.0, 0.0);
-                    if pp_pill(ui, neww, "New", true) { do_new = true; }
-                    if pp_pill(ui, setw, "Set current", false) { do_set_current = true; }
-                });
-                ui.add_space(8.0);
                 let ph = (col_h - PP_ROW_H - 8.0).max(24.0);
                 let (rect, _) = ui.allocate_exact_size(egui::vec2(rw, ph), egui::Sense::hover());
                 ui.painter().rect(rect, egui::Rounding::same(crate::theme::radius::SM),
@@ -11029,6 +11026,14 @@ impl CadApp {
                     p.text(egui::pos2(rect.center().x, rect.center().y + 9.0),
                         egui::Align2::CENTER_CENTER, "0123456789", digits, tc::TEXT_MUTED);
                 }
+                ui.add_space(8.0);
+                // Two equal buttons that together span the full box width.
+                let bw = ((rw - 6.0) * 0.5).max(24.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(6.0, 0.0);
+                    if pp_pill(ui, bw, "New", true) { do_new = true; }
+                    if pp_pill(ui, bw, "Set current", false) { do_set_current = true; }
+                });
             });
         });
         if let Some(i) = pick_style {
