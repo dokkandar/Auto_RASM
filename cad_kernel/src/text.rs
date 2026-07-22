@@ -136,6 +136,32 @@ impl Text {
             Vec2::new(self.position.x + right,  self.position.y + top),
         )
     }
+
+    /// Distance from a point to the text's (rotated) bounding box: `0.0` when
+    /// the point lies inside the box, otherwise the distance to its nearest
+    /// edge. So a click ANYWHERE on the text picks it — not just within a few
+    /// pixels of the anchor corner (the old `position.dist(p)` behaviour, which
+    /// forced users to window-select text). Honours `angle` by inverse-rotating
+    /// the query point into the un-rotated frame about `position`.
+    pub fn distance_to_point(&self, p: Vec2) -> f64 {
+        let local = if self.angle.abs() < 1e-12 {
+            p
+        } else {
+            // Rotate p by -angle about `position` (text rotated +angle ⇔ point
+            // rotated -angle in the text's own frame).
+            let (s, c) = (-self.angle).sin_cos();
+            let d = p - self.position;
+            Vec2::new(
+                self.position.x + d.x * c - d.y * s,
+                self.position.y + d.x * s + d.y * c,
+            )
+        };
+        let (min, max) = self.bbox_unrotated();
+        // Distance from `local` to the axis-aligned box [min,max] (0 if inside).
+        let dx = (min.x - local.x).max(0.0).max(local.x - max.x);
+        let dy = (min.y - local.y).max(0.0).max(local.y - max.y);
+        (dx * dx + dy * dy).sqrt()
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -253,6 +279,29 @@ mod tests {
         // Empty string has zero width — bbox collapses horizontally.
         assert!((max.x - min.x).abs() < 1e-9);
         assert!((max.y - min.y - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn click_inside_text_body_picks_it() {
+        // Reproduces the reported bug: a click on the text body (far from the
+        // anchor corner) must register a hit. "asd" h=20 at (-13.037,20.853),
+        // click at (-7.1, 26.573) — inside the box, ~8 units from the anchor.
+        let mut t = Text::empty();
+        t.text = "asd".into();
+        t.height = 20.0;
+        t.position = Vec2::new(-13.037, 20.853);
+        // Inside the box → distance 0 (old anchor-distance was ~8.3).
+        assert_eq!(t.distance_to_point(Vec2::new(-7.1, 26.573)), 0.0);
+        // A point well outside is still far.
+        assert!(t.distance_to_point(Vec2::new(100.0, 100.0)) > 50.0);
+        // Rotating 90° about the anchor moves the box; a point rotated the same
+        // way about the anchor still lands inside. Local body offset (5.72,6.0)
+        // maps to world offset (-6.0,5.72) under a +90° box rotation.
+        t.angle = std::f64::consts::FRAC_PI_2;
+        assert_eq!(
+            t.distance_to_point(Vec2::new(-13.037 - 6.0, 20.853 + 5.72)),
+            0.0
+        );
     }
 
     #[test]

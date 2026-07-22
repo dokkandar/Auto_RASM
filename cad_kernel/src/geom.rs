@@ -1144,10 +1144,9 @@ impl Geom {
                     _ => f64::INFINITY,
                 }
             }
-            // Text — distance to the anchor point. Good enough for
-            // click-pick; refine to bbox-distance when text starts
-            // occupying significant screen area.
-            Geom::Text(t) => t.position.dist(p),
+            // Text — distance to the (rotated) glyph bounding box, so a click
+            // ANYWHERE on the text picks it (not just near the anchor corner).
+            Geom::Text(t) => t.distance_to_point(p),
             // Dimension — distance to the VISIBLE outline (extension lines +
             // dim line, or leader for radius/diameter) so the user can click
             // ON the line, plus the def/grip points (text anchor + def pts)
