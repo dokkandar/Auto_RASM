@@ -11027,12 +11027,15 @@ impl CadApp {
                         egui::Align2::CENTER_CENTER, "0123456789", digits, tc::TEXT_MUTED);
                 }
                 ui.add_space(8.0);
-                // Two equal buttons that together span the full box width.
-                let bw = ((rw - 6.0) * 0.5).max(24.0);
+                // Pills sized to their OWN labels (original), left-aligned.
+                let neww = (ui.fonts(|f| f.layout_no_wrap("New".into(),
+                    crate::theme::typ::body(), tc::TEXT_PRIMARY).size().x) + 18.0).ceil();
+                let setw = (ui.fonts(|f| f.layout_no_wrap("Set current".into(),
+                    crate::theme::typ::body(), tc::TEXT_PRIMARY).size().x) + 18.0).ceil();
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing = egui::vec2(6.0, 0.0);
-                    if pp_pill(ui, bw, "New", true) { do_new = true; }
-                    if pp_pill(ui, bw, "Set current", false) { do_set_current = true; }
+                    if pp_pill(ui, neww, "New", true) { do_new = true; }
+                    if pp_pill(ui, setw, "Set current", false) { do_set_current = true; }
                 });
             });
         });
@@ -13720,10 +13723,11 @@ impl CadApp {
         let submit_via_space = space_pressed
             && !self.cmd.trim_end_matches(' ').is_empty() && !in_text_body;
         if submit_via_space { self.cmd = self.cmd.trim_end_matches(' ').to_string(); }
-        // A modal file dialog (Save As / Open) owns the keyboard — the command
-        // line must NOT submit while it's up, or typing a filename like "text"
-        // runs the TEXT command.
-        if (enter_pressed || submit_via_space) && self.file_dialog.is_none() {
+        // A modal file dialog (Save As / Open) OR the Text write box owns the
+        // keyboard — the command line must NOT submit while either is up, or the
+        // text you type (a filename, or the text body) runs as a command.
+        if (enter_pressed || submit_via_space)
+            && self.file_dialog.is_none() && !self.text_input_dialog_open {
             if !self.cmd.trim().is_empty() {
                 let c = std::mem::take(&mut self.cmd);
                 self.run_command(&c);
@@ -13731,8 +13735,12 @@ impl CadApp {
             self.refocus_cmd = true;
         }
         let other_focused = ui.ctx().memory(|m| m.focused().is_some_and(|id| id != text_resp.id));
-        // …and it must NOT steal focus back from the dialog's filename field.
-        let modal_textedit_active = self.layer_rename.is_some() || self.file_dialog.is_some();
+        // …and it must NOT steal focus back from the dialog's filename field OR
+        // from the Text write box (else the box loses focus after the anchor
+        // click and typing lands in the command line).
+        let modal_textedit_active = self.layer_rename.is_some()
+            || self.file_dialog.is_some()
+            || self.text_input_dialog_open;
         if modal_textedit_active {
             self.refocus_cmd = false;
         } else if self.refocus_cmd && !other_focused {
@@ -28632,9 +28640,10 @@ impl eframe::App for CadApp {
         // would cancel the text draft and wipe the buffer.
         let font_popup_open =
             ctx.memory(|m| m.is_popup_open(egui::Id::new("text_font_popup")));
-        // A modal file dialog owns Enter/Space too (confirming a filename must
-        // not trigger the command cascade).
+        // A modal file dialog or the Text write box owns Enter/Space too
+        // (confirming a filename / applying text must not trigger the cascade).
         let trigger = !font_popup_open && self.file_dialog.is_none()
+            && !self.text_input_dialog_open
             && (enter_now || (space_now && cmd_is_empty && !in_text_body));
         // Persistent hatch pick-point — Enter ends the session.
         // Sits at the top of the cascade so it consumes Enter before
