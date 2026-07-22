@@ -1,5 +1,33 @@
 # PROJECT REVIEW — RUST-AutoRASM (for an incoming AI agent)
 
+> **2026-07-22 (b) — TEXT multi-line + lists + underline + Enter fix. PUSHED
+> (`2eb72ec..d7f642f`).** Owner-verified. 38 cad_io + 225 cad_kernel tests green.
+> - **Multi-line write box:** Shift+Enter = newline, plain Enter = Apply. egui
+>   0.30 only inserts a newline for the TextEdit `return_key` (default plain
+>   Enter) AND `consume_key(NONE,Enter)` matches Shift+Enter too (matches_
+>   logically ignores EXTRA modifiers) — so the box was effectively single-line.
+>   Fix: `return_key = Shift+Enter` + the Apply-consume gated on `!modifiers.any()`.
+> - **Lists (§3 PARAGRAPH/TOOLS):** Bulleted (•) / Numbered (1. 2.) mutually-
+>   exclusive toggles → per-line marker via `decorate_lines`. Bidi already places
+>   the marker on the correct side (RIGHT for Arabic/Persian, LEFT for LTR —
+>   probe-verified). Live ghost preview now renders line-by-line at commit
+>   spacing with the dialog's alignment + markers (was hardcoded left, 1 block).
+> - **Underline:** per-entity `Text.underline` + `TextStyle.underline` (snapshot
+>   at commit like bold). `draw_ttf_string` draws a rule under the glyph run.
+>   **RSM v10** + **DXF** (STYLE/TEXT flag bit2 + AutoRASM XDATA) round-trip;
+>   `text_round_trip` asserts it. abc glyph in PARAGRAPH/TOOLS is the toggle.
+> - **Enter regression FIX:** the global Enter cascade (finalise selection /
+>   repeat-last) was gated on `!text_input_dialog_open`, so it died whenever the
+>   DOCKABLE text panel was open. Now gated on actual write-box focus
+>   (`has_focus("text_dialog_content_edit")`) — canvas Enter works panel-open or
+>   closed. (Cmd-line submit/refocus at 13806/13819 still panel-gated on purpose
+>   — preserves write-box focus ownership after the anchor click.)
+> - **KNOWN / NEXT — MText:** owner wants (1) one paragraph = ONE dobject (today
+>   each line is a separate Text), (2) underline UNDER LETTERS ONLY (today the
+>   marker is baked into the string so underline spans it), (3) true auto-
+>   renumbering lists, (4) justify. All four = a real multi-line **MText** entity
+>   (lines + list-type + justify + underline as PROPERTIES). Starting next.
+>
 > **2026-07-22 — TEXT single-click pick FIXED + IranNastaliq verified. PUSHED
 > (`1e2a61a..b9ad32b`).** Owner-verified.
 > - **IranNastaliq (Persian Nastaliq) font** — owner dropped the .ttf and asked
