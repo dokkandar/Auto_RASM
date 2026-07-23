@@ -21733,7 +21733,12 @@ impl CadApp {
     /// osnap always wins over both CARD and grid.
     fn apply_constraints(&self, raw: Vec2) -> Vec2 {
         let mut p = raw;
-        if self.env.CrdEnb {
+        // CARD (F8) locks the point to the anchor's H/V axis. For a RECTANGLE's
+        // OPPOSITE corner that forces a zero-width/height (degenerate) rectangle —
+        // the corner needs a free 2D point — so skip CARD there.
+        let rect_opposite_corner =
+            self.tool == Tool::Rectangle && self.pending.len() == 1;
+        if self.env.CrdEnb && !rect_opposite_corner {
             if let Some(a) = self.card_anchor() {
                 let dx = (p.x - a.x).abs();
                 let dy = (p.y - a.y).abs();
@@ -34192,8 +34197,17 @@ impl eframe::App for CadApp {
                                 None => cw,
                             };
                             let pts = self.rect_preview_pts(*a, b, rect);
+                            // Reflect the pen WIDTH in the ghost (thicker stroke =
+                            // width in px), so the preview matches what commit
+                            // produces; thin dashed hairline when width is 0.
+                            let rstroke = if self.rect_width > 1e-9 {
+                                let w_px = (self.rect_width * self.scale as f64) as f32;
+                                egui::Stroke::new(w_px.max(1.0), preview_col)
+                            } else {
+                                dash
+                            };
                             for seg in pts.windows(2) {
-                                painter.line_segment([seg[0], seg[1]], dash);
+                                painter.line_segment([seg[0], seg[1]], rstroke);
                             }
                         }
                         (Tool::Wall, [a]) => {
