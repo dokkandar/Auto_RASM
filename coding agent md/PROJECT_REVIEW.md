@@ -1,5 +1,27 @@
 # PROJECT REVIEW — RUST-AutoRASM (for an incoming AI agent)
 
+> **2026-07-23 (h) — DRAW: AutoCAD POLYGON command wired end-to-end. PUSHED
+> (`8f7ec95`).** Owner-verified. The `polygon` rail entry was a stub (glyph only, no
+> Tool/parser); now fully functional.
+> - **Kernel:** `ToolKind::Polygon` + parse `polygon` / `pol`. **App:** `Tool::Polygon`,
+>   a `polygon_state` machine, live ghost preview, commit as a CLOSED polyline
+>   (one LWPOLYLINE, like RECTANG). Regular-polygon math in `regular_polygon` /
+>   `poly_verts_through` (inscribed=vertex, circumscribed=edge-midpoint) /
+>   `poly_verts_edge`.
+> - **Flow:** sides (3–1024, **Enter = keep**) → centre + **Inscribed/Circumscribed**
+>   radius (type OR pick a point), or **Edge** (two points). **Width** sub-command
+>   (constant pen width, typed OR 2-point pick via the value-or-two-points
+>   mechanism; persists; previewed at weight). **Length** sub-command (type/measure
+>   edge length → click first vertex → aim direction, fixed length; mirrors the
+>   rect Dimension lock). Empty Enter accepts the default sides/fit.
+> - **Integration fixes (from live testing):** `polygon_state` added to
+>   `any_edit_active` / `any_command_active` / `supersede_active_command` (else the
+>   frame-end wiped the live prompt and supersede didn't recognise polygon);
+>   `polygon_run_input` now lets a real top-level command supersede instead of
+>   eating it; the canvas click intercept is keyed on `polygon_state` (not
+>   `self.tool`). Empty-Enter routed through the command submit for the sides/fit
+>   defaults. **10 new tests; full suite 104 pass / 0 fail.**
+>
 > **2026-07-23 (g) — UI: File / Quick-Access glyph redesign (line-art family).
 > PUSHED (`7134d56`).** Owner-verified. App-layer icon painting only (no parser/tool
 > edits), per `mentor MD/FILE_GLYPHS_MENTOR.md` + two owner-directed size deviations.
