@@ -921,6 +921,23 @@ fn parse_xy(s: &str) -> Option<Vec2> {
     Some(Vec2::new(a.trim().parse::<f64>().ok()?, b.trim().parse::<f64>().ok()?))
 }
 
+/// Parse an AutoCAD RELATIVE point typed after an anchor (the `@` forms) into an
+/// OFFSET from that anchor. `None` if it isn't a relative form.
+///   `@len<ang` — polar: `len` units at `ang` degrees, CCW from +X (east=0°)
+///   `@dx,dy`   — cartesian offset
+fn parse_relative_offset(s: &str) -> Option<Vec2> {
+    let body = s.trim().strip_prefix('@')?;
+    if let Some((len, ang)) = body.split_once('<') {
+        let len: f64 = len.trim().parse().ok()?;
+        let a = ang.trim().parse::<f64>().ok()?.to_radians();
+        Some(Vec2::new(len * a.cos(), len * a.sin()))
+    } else if let Some((dx, dy)) = body.split_once(',') {
+        Some(Vec2::new(dx.trim().parse().ok()?, dy.trim().parse().ok()?))
+    } else {
+        None
+    }
+}
+
 /// Parse an `nX` relative-scale factor (case-insensitive), e.g. `2x` → 2.0,
 /// `0.5x` → 0.5. Returns None for a bare number or an `nXP` (paper-space)
 /// factor — this app is model-space only and has no drawing limits, so only
@@ -973,7 +990,7 @@ fn current_hint(tool: Tool, arc_method: ArcMethod, n: usize) -> &'static str {
     match (tool, n) {
         (Tool::None,   _) => "select a tool above, or type a command below",
         (Tool::Line,   0) => "line: click first point",
-        (Tool::Line,   _) => "line: click next point  or [Close/Undo]",
+        (Tool::Line,   _) => "line: click next point   or type  dist / @len<ang   [ Close / Undo ]",
         (Tool::Wall,   0) => "wall: click first point of the run   (t = thickness)  [Esc exits]",
         (Tool::Wall,   _) => "wall: click next point; corners auto-join.  t = thickness · Enter ends run  [Esc cancels]",
         (Tool::Text,   _) => "text: click anchor position",
@@ -3755,10 +3772,28 @@ impl CadApp {
         self.extend_state = ExtendState::Off;
         if te { self.pre_op_selection.clear(); self.selection.clear(); }
 
-        // An active selection SESSION (a modify op mid-pick) is aborted too —
-        // this clears its basket + queued op. The early return above means a
-        // bare pickfirst selection (no session) never gets here.
-        if self.select_mode != SelectMode::Off { self.cancel_selection(); }
+        // A ForSelect session (the plain `select` command, OR a modify op's
+        // pick step) has built a basket in `self.selection`. CARRY it to the new
+        // command instead of cancelling — so `select … then move/copy/rotate/…`
+        // accepts the selection and moves straight to the next step (owner
+        // request; matches the "select then move keeps its selection" intent,
+        // now without needing an explicit Enter to finish `select`). Just end the
+        // session + drop any partial window/fence arming; `self.selection` stays.
+        // Other select modes (list / trim cutting-edges / extend boundary-edges)
+        // are still fully cancelled — their basket isn't the user's selection.
+        match self.select_mode {
+            SelectMode::Off => {}
+            SelectMode::ForSelect => {
+                self.select_mode         = SelectMode::Off;
+                self.queued_op           = QueuedOp::None;
+                self.window_first        = None;
+                self.armed_window_inside = None;
+                self.fence_armed         = false;
+                self.fence_first         = None;
+                self.select_remove_mode  = false;
+            }
+            _ => self.cancel_selection(),
+        }
 
         // The superseded command may still OWN the command-line prompt (e.g.
         // `stretch` set "stretch: crossing window …"). If the new command uses
@@ -4447,43 +4482,51 @@ impl CadApp {
                     Some(base)
                 } else { None };
             if let Some(anchor) = dde_anchor {
-                if let Ok(dist) = trimmed.parse::<f64>() {
+                // Resolve the NEXT point from a typed value:
+                //   @dx,dy / @len<angle → RELATIVE offset from the anchor (AutoCAD
+                //     polar/cartesian; the angle is explicit so no cursor needed),
+                //   bare number         → DDE: `dist` along the current cursor
+                //     direction (CARD-locked if ortho is on).
+                let resolved: Option<Vec2> = if let Some(off) = parse_relative_offset(trimmed) {
+                    Some(anchor + off)
+                } else if let Ok(dist) = trimmed.parse::<f64>() {
                     match self.last_cursor_raw_world {
                         Some(raw) => {
-                            let constrained = self.apply_constraints(raw);
-                            let dir = constrained - anchor;
+                            let dir = self.apply_constraints(raw) - anchor;
                             if dir.len() > EPS {
-                                let p = anchor + dir / dir.len() * dist;
-                                if self.tool == Tool::Line {
-                                    self.last_point = Some(p);
-                                    self.pending.push(p);
-                                    self.try_finalise();
-                                } else if let MoveState::WaitingForDest(base)
-                                    = self.move_state
-                                {
-                                    self.apply_move(p - base);
-                                    self.move_state = MoveState::Off;
-                                    self.clear_prompt();
-                                } else if let CopyState::WaitingForDest(base)
-                                    = self.copy_state
-                                {
-                                    self.apply_copy(p - base);
-                                    self.copy_state = CopyState::Off;
-                                    self.clear_prompt();
-                                } else if let StretchState::WaitingForDest(wmin, wmax, base)
-                                    = self.stretch_state
-                                {
-                                    self.apply_stretch(wmin, wmax, base, p);
-                                    self.stretch_state = StretchState::Off;
-                                    self.clear_prompt();
-                                }
+                                Some(anchor + dir / dir.len() * dist)
                             } else {
                                 self.history.push(
                                     "  ! move the cursor to set a direction, then type the distance".into());
+                                return;
                             }
                         }
-                        None => self.history.push(
-                            "  ! hover the canvas to set a direction, then type the distance".into()),
+                        None => {
+                            self.history.push(
+                                "  ! hover the canvas to set a direction, then type the distance".into());
+                            return;
+                        }
+                    }
+                } else {
+                    None
+                };
+                if let Some(p) = resolved {
+                    if self.tool == Tool::Line {
+                        self.last_point = Some(p);
+                        self.pending.push(p);
+                        self.try_finalise();
+                    } else if let MoveState::WaitingForDest(base) = self.move_state {
+                        self.apply_move(p - base);
+                        self.move_state = MoveState::Off;
+                        self.clear_prompt();
+                    } else if let CopyState::WaitingForDest(base) = self.copy_state {
+                        self.apply_copy(p - base);
+                        self.copy_state = CopyState::Off;
+                        self.clear_prompt();
+                    } else if let StretchState::WaitingForDest(wmin, wmax, base) = self.stretch_state {
+                        self.apply_stretch(wmin, wmax, base, p);
+                        self.stretch_state = StretchState::Off;
+                        self.clear_prompt();
                     }
                     return;
                 }
@@ -34112,6 +34155,19 @@ impl eframe::App for CadApp {
                     match (self.tool, self.pending.as_slice()) {
                         (Tool::Line, [a]) => {
                             painter.line_segment([self.w2s(*a, rect), cursor], dash);
+                            // Live length ∠ angle readout by the cursor — see the
+                            // direction, then just type the length (direct-distance
+                            // entry) or `@len<ang`. Angle is CCW from +X (east=0°).
+                            let d = cw - *a;
+                            let len = d.len();
+                            if len > EPS {
+                                let mut ang = d.y.atan2(d.x).to_degrees();
+                                if ang < 0.0 { ang += 360.0; }
+                                painter.text(cursor + egui::vec2(12.0, -12.0),
+                                    egui::Align2::LEFT_BOTTOM,
+                                    format!("{:.2}  \u{2220}{:.1}\u{00B0}", len, ang),
+                                    crate::theme::typ::data_value(), preview_col);
+                            }
                         }
                         (Tool::Rectangle, [a]) => {
                             // Rubber-band the shape the click will commit — the
