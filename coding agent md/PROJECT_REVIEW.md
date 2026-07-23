@@ -1,5 +1,32 @@
 # PROJECT REVIEW — RUST-AutoRASM (for an incoming AI agent)
 
+> **2026-07-23 (b) — TEXT command-pill sub-commands + fixes. PUSHED (`817bc61`).**
+> Owner-verified. Reworked the TEXT command bar to follow the **COMMAND-PILL
+> RULE** (now in memory `reference_autorasm_command_pill_rule` + a widget
+> visual): `[ A / B / C ]` slash-words = clickable chips routed through
+> `run_command`; values are NOTES not chip labels; no "Esc cancels".
+> - Prompt: `text: click anchor position  h=20 a=0°  [ Height / Angle ]`. Height
+>   & Angle are WORKING sub-commands (chip or keyword → value entry → Enter).
+> - **TEXT glyph** in the pill: `command_icon("text")` now maps to the existing
+>   "text" draw glyph (was `MenuIcon::None`).
+> - **Keyboard ownership by draft state:** write box owns the keyboard only in
+>   `WaitingForString` (after the anchor click); in `WaitingForPosition` the
+>   COMMAND LINE owns it so Height/Angle values can be typed. `text_input_dialog_
+>   focus=false` at command start (was true → box hogged focus).
+> - **Submit gate accepts the ENTER frame:** a singleline TextEdit surrenders
+>   focus ON Enter, so `has_focus` is already false there — also accept
+>   `lost_focus`, else the value never submitted (and stuck in the box). THE key
+>   fix for "value not accepted".
+> - **First-Enter Apply:** fires when a draft is active, not only when box focus
+>   settled (box misses focus 1 frame after the anchor click).
+> - **Height sync:** `[Height]` sets BOTH `env.TxHt` (pill note) AND
+>   `text_input_dialog_height` (dialog field + commit); command-start seeds the
+>   dialog height from `env.TxHt`. Angle already shared one field.
+> - Text excluded from the generic post-click `current_hint` refresh (~32140)
+>   that clobbered its flow prompt to step 0. Multi-line history newlines → " ⏎ "
+>   (was printing lines over the pill). Close chip removed (Esc handles it).
+> - **NEXT unchanged → Increment 3 = JUSTIFY.**
+>
 > **2026-07-23 — 2 Persian fonts + swatch AA + font type-ahead. PUSHED
 > (`f1df529`).** Owner-verified.
 > - **2 Persian Shekasteh fonts implemented (no code):** `Shekasteh_Beta`
