@@ -403,7 +403,7 @@ fn aci_mapping_path() -> std::path::PathBuf {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum Tool { None, Line, Circle, Arc, Ellipse, EllipseArc, Point, Polyline, Spline, Wall, Text, Dim, Rectangle }
+pub(crate) enum Tool { None, Line, Circle, Arc, Ellipse, EllipseArc, Point, Polyline, Spline, Wall, Text, Dim, Rectangle, Polygon }
 
 /// Sub-mode for the polyline draw tool — mirrors AutoCAD PLINE's Line /
 /// Arc toggle. `a` (or `arc`) switches Line→Arc; `l` (or `line`)
@@ -1016,6 +1016,9 @@ fn current_hint(tool: Tool, arc_method: ArcMethod, n: usize) -> &'static str {
         (Tool::Spline,   2) => "spline: click next control point  [Undo]",
         (Tool::Spline,   _) => "spline: click next control point  [Close / Undo]",
         (Tool::Arc,    _) => arc_method.hint(n),
+        // POLYGON drives its own prompt via `polygon_set_prompt`; this generic
+        // fallback is only used if that hasn't run yet.
+        (Tool::Polygon, _) => "polygon: enter number of sides",
     }
 }
 
@@ -1948,6 +1951,20 @@ pub struct CadApp {
     /// Dimension sub-command: locked L×W for the NEXT rectangle. One-shot —
     /// consumed the moment that rectangle is drawn.
     rect_dim: Option<(f64, f64)>,
+
+    // ---- POLYGON (AutoCAD POLYGON) ----
+    /// Regular-polygon side count; seeded from the last polygon (default 4).
+    poly_sides: u32,
+    /// Last-used Inscribed/Circumscribed fit (default Inscribed).
+    poly_fit: PolyFit,
+    /// Constant pen WIDTH for the polygon outline (polyline width). 0 = thin.
+    /// Persists across polygons, like `rect_width`.
+    poly_width: f64,
+    /// Edge length locked by the Length sub-command; the user then clicks the
+    /// first vertex and aims the direction. One-shot per Length invocation.
+    poly_edge_len: f64,
+    /// The polygon interaction phase.
+    polygon_state: PolygonState,
 
     // ---- Slice M.1 / M.2: trim / extend (two-basket) ----
     trim_state:   TrimState,
@@ -2887,6 +2904,33 @@ pub enum RectSub {
     Width,                 // awaiting pen width (type it, or click the 1st point)
     WidthP2(Vec2),         // width by 2 points: 1st point picked, awaiting 2nd
 }
+
+/// AutoCAD POLYGON fit: the circle the radius refers to.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PolyFit { Inscribed, Circumscribed }
+impl PolyFit {
+    fn label(self) -> &'static str {
+        match self { PolyFit::Inscribed => "Inscribed", PolyFit::Circumscribed => "Circumscribed" }
+    }
+}
+
+/// POLYGON interaction phases (AutoCAD): side count → centre + fit + radius, or
+/// an Edge defined by two points. The side count lives in `poly_sides`, the fit
+/// in `poly_fit`; these states carry the picked centre / first edge point.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum PolygonState {
+    Off,
+    AwaitingSides,          // "number of sides <n>" (Enter = keep)
+    AwaitingCenterOrEdge,   // click centre, or [Edge / Width / Length]
+    AwaitingWidth,          // pen-width entry: type a value, or click two points
+    AwaitingMode(Vec2),     // centre picked: [Inscribed/Circumscribed], or click radius
+    AwaitingRadius(Vec2),   // centre + fit chosen: type radius, or click a point
+    AwaitingEdge1,          // Edge mode: click first edge endpoint
+    AwaitingEdge2(Vec2),    // Edge mode: first endpoint picked, click second
+    AwaitingLength,         // Length mode: type edge length, or click two points
+    AwaitingLengthP1,       // edge length locked: click the first vertex
+    AwaitingLengthDir(Vec2),// first vertex picked: click to aim the edge direction
+}
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum AlignState {
     Off,
@@ -3390,6 +3434,11 @@ impl Default for CadApp {
             rect_sub: RectSub::None,
             value_pick_p1: None,
             rect_dim: None,
+            poly_sides: 4,
+            poly_fit: PolyFit::Inscribed,
+            poly_width: 0.0,
+            poly_edge_len: 0.0,
+            polygon_state: PolygonState::Off,
             trim_state:     TrimState::Off,
             extend_state:   ExtendState::Off,
             pre_op_selection: Vec::new(),
@@ -3480,6 +3529,7 @@ impl CadApp {
             || self.matchprops_state != MatchPropsState::Off
             || self.fillet_state     != FilletState::Off
             || self.chamfer_state    != ChamferState::Off
+            || self.polygon_state    != PolygonState::Off
             || self.picking_source
             || self.intersect_pending_click
     }
@@ -3703,6 +3753,7 @@ impl CadApp {
             || self.align_state != AlignState::Off
             || self.fillet_state != FilletState::Off
             || self.chamfer_state != ChamferState::Off
+            || self.polygon_state != PolygonState::Off
             || self.stretch_state != StretchState::Off
             || !matches!(self.trim_state, TrimState::Off)
             || !matches!(self.extend_state, ExtendState::Off)
@@ -3736,6 +3787,7 @@ impl CadApp {
         self.rect_sub = RectSub::None;
         self.value_pick_p1 = None;
         self.rect_dim = None;
+        self.polygon_state = PolygonState::Off;
         self.dim_draft = DimDraftState::Off;
         self.text_draft = TextDraftState::Off;
         self.pending_text = None;
@@ -3897,6 +3949,13 @@ impl CadApp {
                 }
             }
             return;
+        }
+
+        // ---- POLYGON typed input (side count / Edge / fit / radius) ------
+        // Consumed before the parser so "3", "e", "i", a radius, etc. reach the
+        // polygon phase instead of being parsed as commands.
+        if self.polygon_state != PolygonState::Off {
+            if self.polygon_run_input(trimmed) { return; }
         }
 
         // ---- Dim sub-command: force the next dimension's TYPE ------------
@@ -5447,10 +5506,13 @@ impl CadApp {
                     ToolKind::Polyline   => Tool::Polyline,
                     ToolKind::Spline     => Tool::Spline,
                     ToolKind::Rectangle  => Tool::Rectangle,
+                    ToolKind::Polygon    => Tool::Polygon,
                 };
                 self.pending.clear();
                 self.line_chain_start = None;   // fresh LINE chain
-                if self.tool == Tool::Rectangle {
+                if self.tool == Tool::Polygon {
+                    self.start_polygon();       // AutoCAD POLYGON: ask side count first
+                } else if self.tool == Tool::Rectangle {
                     // Fresh command → fillet/chamfer reset to 0 (owner rule); only
                     // pen WIDTH persists. Also drop any half-typed option + the
                     // one-shot Dimension lock. Then show the corner prompt + tag.
@@ -13981,6 +14043,11 @@ impl CadApp {
             if !self.cmd.trim().is_empty() {
                 let c = std::mem::take(&mut self.cmd);
                 self.run_command(&c);
+            } else if matches!(self.polygon_state,
+                PolygonState::AwaitingSides | PolygonState::AwaitingMode(_)) {
+                // Empty Enter accepts the current default (side count / fit) and
+                // advances — the command line otherwise swallows empty submits.
+                self.run_command("");
             }
             self.refocus_cmd = true;
         }
@@ -22067,6 +22134,9 @@ impl CadApp {
     /// is not in a scalar-value step (or the step already has its own canvas
     /// meaning, e.g. RECTANGLE Width, which owns its 2-point pick downstream).
     fn scalar_pick_label(&self) -> Option<&'static str> {
+        // POLYGON pen-width / edge-length entry.
+        if self.polygon_state == PolygonState::AwaitingWidth { return Some("polygon width"); }
+        if self.polygon_state == PolygonState::AwaitingLength { return Some("edge length"); }
         // Fillet / Chamfer TOOLS waiting for a typed distance.
         if self.fillet_waiting_radius { return Some("radius"); }
         match self.chamfer_dist_wait {
@@ -22108,6 +22178,300 @@ impl CadApp {
                 // Route through the normal command path — identical to typing it.
                 let s = format!("{d}");
                 self.run_command(&s);
+            }
+        }
+    }
+
+    // ===== POLYGON (AutoCAD POLYGON) ======================================
+
+    /// Enter the polygon tool: ask for the side count first (Enter keeps last).
+    fn start_polygon(&mut self) {
+        self.polygon_state = PolygonState::AwaitingSides;
+        self.pending.clear();
+        self.polygon_set_prompt();
+    }
+
+    /// Command-line prompt for the current polygon phase (COMMAND-PILL rule:
+    /// `[ Word ]` slash-words are clickable chips routed to `run_command`).
+    fn polygon_set_prompt(&mut self) {
+        let p = match self.polygon_state {
+            PolygonState::Off => return,
+            PolygonState::AwaitingSides =>
+                format!("polygon: enter number of sides <{}>  (Enter = keep)", self.poly_sides),
+            PolygonState::AwaitingCenterOrEdge => {
+                let wtag = if self.poly_width != 0.0 { format!(", w={}", self.poly_width) } else { String::new() };
+                format!("polygon: click CENTER   or [ Edge / Width / Length ]   <sides={}{}>", self.poly_sides, wtag)
+            }
+            PolygonState::AwaitingWidth => if self.poly_width != 0.0 {
+                format!("polygon: type line width, or click two points   <w={}>", self.poly_width)
+            } else { "polygon: type line width, or click two points".into() },
+            PolygonState::AwaitingLength =>
+                "polygon: type edge length, or click two points".into(),
+            PolygonState::AwaitingLengthP1 =>
+                format!("polygon: click FIRST vertex   <edge length={}, sides={}>", self.poly_edge_len, self.poly_sides),
+            PolygonState::AwaitingLengthDir(_) =>
+                format!("polygon: click to aim the edge direction   <edge length={}, sides={}>", self.poly_edge_len, self.poly_sides),
+            PolygonState::AwaitingMode(_) =>
+                format!("polygon: type radius or click a point   or [ Inscribed / Circumscribed ]   <{}, sides={}>  (Enter = {})",
+                    self.poly_fit.label(), self.poly_sides, self.poly_fit.label()),
+            PolygonState::AwaitingRadius(_) =>
+                format!("polygon: type radius, or click a point   <{}, sides={}>",
+                    self.poly_fit.label(), self.poly_sides),
+            PolygonState::AwaitingEdge1 =>
+                format!("polygon: click FIRST edge point   <sides={}>", self.poly_sides),
+            PolygonState::AwaitingEdge2(_) =>
+                format!("polygon: click SECOND edge point   <sides={}>", self.poly_sides),
+        };
+        self.set_prompt(p);
+    }
+
+    /// N regular-polygon vertices on the circumcircle of radius `r`, first vertex
+    /// at `start` radians, CCW.
+    fn regular_polygon(center: Vec2, r: f64, start: f64, n: u32) -> Vec<Vec2> {
+        let n = n.max(3);
+        let step = std::f64::consts::TAU / n as f64;
+        (0..n).map(|k| {
+            let a = start + k as f64 * step;
+            Vec2::new(center.x + r * a.cos(), center.y + r * a.sin())
+        }).collect()
+    }
+
+    /// Vertices for a centre + a "through" point (the picked radius point). Fit
+    /// decides whether the through-point is a VERTEX (inscribed) or an edge
+    /// MIDPOINT (circumscribed).
+    fn poly_verts_through(&self, center: Vec2, through: Vec2) -> Vec<Vec2> {
+        let n = self.poly_sides.max(3);
+        let d = through - center;
+        let dist = d.len().max(1e-9);
+        let ang = d.y.atan2(d.x);
+        let half = std::f64::consts::PI / n as f64;
+        match self.poly_fit {
+            PolyFit::Inscribed => Self::regular_polygon(center, dist, ang, n),
+            PolyFit::Circumscribed => {
+                let rv = dist / half.cos();           // apothem → circumradius
+                Self::regular_polygon(center, rv, ang - half, n)
+            }
+        }
+    }
+
+    /// Vertices for the Edge method: `p1`→`p2` is one edge; the polygon is built
+    /// to the LEFT of that direction (CCW), matching AutoCAD.
+    fn poly_verts_edge(&self, p1: Vec2, p2: Vec2) -> Vec<Vec2> {
+        let n = self.poly_sides.max(3);
+        let e = p2 - p1;
+        let l = e.len().max(1e-9);
+        let half = std::f64::consts::PI / n as f64;
+        let mid = Vec2::new((p1.x + p2.x) * 0.5, (p1.y + p2.y) * 0.5);
+        let apothem = (l * 0.5) / half.tan();
+        let n_left = Vec2::new(-e.y / l, e.x / l);    // CCW-left of p1→p2 (y-up world)
+        let center = Vec2::new(mid.x + n_left.x * apothem, mid.y + n_left.y * apothem);
+        let rv = l / (2.0 * half.sin());              // circumradius for edge length l
+        let md = mid - center;
+        Self::regular_polygon(center, rv, md.y.atan2(md.x) - half, n)
+    }
+
+    /// Commit `verts` as a closed polyline (one LWPOLYLINE, like RECTANG).
+    fn polygon_commit(&mut self, verts: Vec<Vec2>) {
+        if verts.len() < 3 { return; }
+        let n = verts.len();
+        let vertices: Vec<PolyVertex> =
+            verts.into_iter().map(|pos| PolyVertex { pos, bulge: 0.0 }).collect();
+        // Constant pen width across all segments (closed → one per vertex);
+        // empty = thin outline.
+        let widths = if self.poly_width > 1e-9 {
+            vec![(self.poly_width, self.poly_width); n]
+        } else { Vec::new() };
+        self.add_dobject_undoable(
+            Geom::Polyline(Polyline { vertices, closed: true, widths }),
+            "polygon");
+        self.polygon_state = PolygonState::Off;
+        self.tool = Tool::None;
+        self.clear_prompt();
+    }
+
+    /// A canvas click during the polygon tool — routed by phase.
+    fn polygon_click(&mut self, p: Vec2) {
+        match self.polygon_state {
+            // AwaitingSides expects a typed number; AwaitingWidth / AwaitingLength
+            // are owned by the generic value-by-two-points pick (see
+            // `scalar_pick_label`). Ignore stray canvas clicks in these.
+            PolygonState::Off | PolygonState::AwaitingSides
+            | PolygonState::AwaitingWidth | PolygonState::AwaitingLength => {}
+            PolygonState::AwaitingCenterOrEdge => {
+                self.polygon_state = PolygonState::AwaitingMode(p);
+                self.polygon_set_prompt();
+            }
+            // A click at the fit prompt accepts the current fit; this point is the
+            // radius → commit.
+            PolygonState::AwaitingMode(center) | PolygonState::AwaitingRadius(center) => {
+                let verts = self.poly_verts_through(center, p);
+                self.polygon_commit(verts);
+            }
+            PolygonState::AwaitingEdge1 => {
+                self.polygon_state = PolygonState::AwaitingEdge2(p);
+                self.polygon_set_prompt();
+            }
+            PolygonState::AwaitingEdge2(p1) => {
+                let verts = self.poly_verts_edge(p1, p);
+                self.polygon_commit(verts);
+            }
+            PolygonState::AwaitingLengthP1 => {
+                self.polygon_state = PolygonState::AwaitingLengthDir(p);
+                self.polygon_set_prompt();
+            }
+            PolygonState::AwaitingLengthDir(p1) => {
+                // Direction from p1 → click; edge length fixed at `poly_edge_len`.
+                let d = p - p1;
+                let dl = d.len();
+                if dl < 1e-9 { return; }              // no direction yet
+                let p2 = Vec2::new(p1.x + d.x / dl * self.poly_edge_len,
+                                   p1.y + d.y / dl * self.poly_edge_len);
+                let verts = self.poly_verts_edge(p1, p2);
+                self.polygon_commit(verts);
+            }
+        }
+    }
+
+    /// Typed input while the polygon tool is active (side count, Edge, fit,
+    /// radius). Returns `true` if the input was consumed by a polygon phase.
+    fn polygon_run_input(&mut self, trimmed: &str) -> bool {
+        let low = trimmed.to_ascii_lowercase();
+        // Let a genuinely NEW top-level command supersede the polygon flow rather
+        // than be eaten here (mirrors the rectangle sub-command guard). A bare
+        // number / x,y / the phase's own single-letter keywords stay with polygon;
+        // anything else that parses as a command (line, circle, move, polygon…)
+        // resets the flow and falls through to the normal supersede + dispatch.
+        let is_poly_keyword = matches!(low.as_str(),
+            "e" | "edge" | "w" | "width" | "l" | "length"
+            | "i" | "inscribed" | "c" | "circumscribed");
+        if !trimmed.is_empty()
+            && trimmed.parse::<f64>().is_err()
+            && parse_xy(trimmed).is_none()
+            && !is_poly_keyword
+            && cad_kernel::parser::parse(&low).is_ok()
+        {
+            self.polygon_state = PolygonState::Off;
+            return false;   // fall through → supersede + dispatch the new command
+        }
+        match self.polygon_state {
+            PolygonState::Off => false,
+            PolygonState::AwaitingSides => {
+                if trimmed.is_empty() {
+                    // Enter keeps the current side count.
+                } else if let Ok(n) = trimmed.parse::<u32>() {
+                    if (3..=1024).contains(&n) {
+                        self.poly_sides = n;
+                    } else {
+                        self.history.push("  ! sides must be 3–1024".into());
+                        self.polygon_set_prompt();
+                        return true;
+                    }
+                } else {
+                    self.history.push("  ! enter a whole number of sides (3–1024)".into());
+                    self.polygon_set_prompt();
+                    return true;
+                }
+                self.polygon_state = PolygonState::AwaitingCenterOrEdge;
+                self.history.push(format!("  polygon: {} sides — click centre, or [Edge]", self.poly_sides));
+                self.polygon_set_prompt();
+                true
+            }
+            PolygonState::AwaitingCenterOrEdge => {
+                match low.as_str() {
+                    "e" | "edge" => {
+                        self.polygon_state = PolygonState::AwaitingEdge1;
+                        self.polygon_set_prompt();
+                        true
+                    }
+                    "w" | "width" => {
+                        self.polygon_state = PolygonState::AwaitingWidth;
+                        self.polygon_set_prompt();
+                        true
+                    }
+                    "l" | "length" => {
+                        self.polygon_state = PolygonState::AwaitingLength;
+                        self.polygon_set_prompt();
+                        true
+                    }
+                    // A typed x,y sets the centre without a click.
+                    _ => match parse_xy(trimmed) {
+                        Some(v) => {
+                            self.polygon_state = PolygonState::AwaitingMode(v);
+                            self.polygon_set_prompt();
+                            true
+                        }
+                        None => {
+                            self.history.push("  ! click a centre point, or type Edge / Width / Length".into());
+                            true
+                        }
+                    },
+                }
+            }
+            PolygonState::AwaitingWidth => {
+                // Typed value (or the synthesised value from a 2-point pick). 0 =
+                // thin outline. Returns to the centre/edge prompt either way.
+                match trimmed.parse::<f64>() {
+                    Ok(w) if w >= 0.0 => {
+                        self.poly_width = w;
+                        self.history.push(format!("  polygon: line width = {}", w));
+                        self.polygon_state = PolygonState::AwaitingCenterOrEdge;
+                        self.polygon_set_prompt();
+                        true
+                    }
+                    Ok(_) => { self.history.push("  ! width must be ≥ 0".into()); true }
+                    Err(_) => { self.history.push("  ! enter a line width, or click two points".into()); true }
+                }
+            }
+            PolygonState::AwaitingLength => {
+                // Typed value (or the synthesised value from a 2-point pick) locks
+                // the edge length; the user then clicks the first vertex + aims.
+                match trimmed.parse::<f64>() {
+                    Ok(l) if l > 1e-9 => {
+                        self.poly_edge_len = l;
+                        self.history.push(format!("  polygon: edge length = {} — click first vertex, then aim", l));
+                        self.polygon_state = PolygonState::AwaitingLengthP1;
+                        self.polygon_set_prompt();
+                        true
+                    }
+                    _ => { self.history.push("  ! enter an edge length (>0), or click two points".into()); true }
+                }
+            }
+            PolygonState::AwaitingMode(center) => {
+                match low.as_str() {
+                    "i" | "inscribed"    => { self.poly_fit = PolyFit::Inscribed;
+                        self.polygon_state = PolygonState::AwaitingRadius(center); self.polygon_set_prompt(); true }
+                    "c" | "circumscribed" => { self.poly_fit = PolyFit::Circumscribed;
+                        self.polygon_state = PolygonState::AwaitingRadius(center); self.polygon_set_prompt(); true }
+                    "" => { self.polygon_state = PolygonState::AwaitingRadius(center); self.polygon_set_prompt(); true }
+                    _ => match trimmed.parse::<f64>() {
+                        // A typed radius here accepts the current fit and commits.
+                        Ok(r) if r.abs() > 1e-9 => {
+                            let verts = self.poly_verts_through(center, Vec2::new(center.x + r.abs(), center.y));
+                            self.polygon_commit(verts);
+                            true
+                        }
+                        _ => { self.history.push("  ! type a radius, click a point, or pick Inscribed/Circumscribed".into()); true }
+                    },
+                }
+            }
+            PolygonState::AwaitingRadius(center) => {
+                match trimmed.parse::<f64>() {
+                    Ok(r) if r.abs() > 1e-9 => {
+                        let verts = self.poly_verts_through(center, Vec2::new(center.x + r.abs(), center.y));
+                        self.polygon_commit(verts);
+                        true
+                    }
+                    _ => { self.history.push("  ! type a radius (>0) or click a point".into()); true }
+                }
+            }
+            // Edge / Length endpoints are picked by click, not typed — but swallow
+            // input so it isn't mis-parsed as a command mid-flow.
+            PolygonState::AwaitingEdge1 | PolygonState::AwaitingEdge2(_)
+            | PolygonState::AwaitingLengthP1 | PolygonState::AwaitingLengthDir(_) => {
+                match parse_xy(trimmed) {
+                    Some(v) => { self.polygon_click(v); true }
+                    None => { self.history.push("  ! click a point on the canvas".into()); true }
+                }
             }
         }
     }
@@ -26025,6 +26389,7 @@ fn tool_chip(t: Tool) -> Option<(&'static str, &'static str)> {
         Tool::Text       => ("text", "TEXT"),
         Tool::Dim        => ("dim", "DIM"),
         Tool::Rectangle  => ("rect", "RECTANGLE"),
+        Tool::Polygon    => ("polygon", "POLYGON"),
     })
 }
 
@@ -26088,6 +26453,7 @@ fn command_icon(token: &str) -> MenuIcon<'static> {
     match token {
         "dim" | "dimension" => return MenuIcon::Draw("dim"),
         "rect" | "rectangle" => return MenuIcon::Draw("rect"),
+        "polygon" => return MenuIcon::Draw("polygon"),
         "text" => return MenuIcon::Draw("text"),
         _ => {}
     }
@@ -27549,6 +27915,162 @@ mod rect_tests {
     }
 
     #[test]
+    fn polygon_parses_and_enters_tool() {
+        use cad_kernel::parser::{parse, Command, ToolKind};
+        assert!(matches!(parse("polygon"), Ok(Command::SetTool(ToolKind::Polygon))));
+        assert!(matches!(parse("pol"),     Ok(Command::SetTool(ToolKind::Polygon))));
+    }
+
+    #[test]
+    fn polygon_center_radius_builds_closed_ngon() {
+        let mut app = CadApp::default();
+        app.run_command("polygon");
+        assert_eq!(app.tool, Tool::Polygon);
+        assert_eq!(app.polygon_state, PolygonState::AwaitingSides);
+        app.run_command("6");
+        assert_eq!(app.poly_sides, 6);
+        assert_eq!(app.polygon_state, PolygonState::AwaitingCenterOrEdge);
+        app.polygon_click(Vec2::new(0.0, 0.0));          // centre
+        assert!(matches!(app.polygon_state, PolygonState::AwaitingMode(_)));
+        let before = app.doc.dobjects.len();
+        app.run_command("10");                           // radius → default fit, commit
+        assert_eq!(app.doc.dobjects.len(), before + 1);
+        match &app.doc.dobjects.last().unwrap().geom {
+            Geom::Polyline(pl) => { assert_eq!(pl.vertices.len(), 6); assert!(pl.closed); }
+            _ => panic!("polygon must commit as a closed polyline"),
+        }
+        assert_eq!(app.tool, Tool::None);                // committed → tool exits
+        assert_eq!(app.polygon_state, PolygonState::Off);
+    }
+
+    #[test]
+    fn polygon_inscribed_through_point_is_a_vertex() {
+        let mut app = CadApp::default();
+        app.poly_sides = 5; app.poly_fit = PolyFit::Inscribed;
+        let v = app.poly_verts_through(Vec2::new(0.0, 0.0), Vec2::new(7.0, 0.0));
+        assert_eq!(v.len(), 5);
+        assert!(v.iter().any(|q| (q.x - 7.0).abs() < 1e-6 && q.y.abs() < 1e-6));
+    }
+
+    #[test]
+    fn polygon_edge_method_reproduces_the_edge() {
+        let mut app = CadApp::default();
+        app.poly_sides = 4;
+        let v = app.poly_verts_edge(Vec2::new(0.0, 0.0), Vec2::new(10.0, 0.0));
+        assert_eq!(v.len(), 4);
+        let has = |p: Vec2| v.iter().any(|q| (q.x - p.x).abs() < 1e-6 && (q.y - p.y).abs() < 1e-6);
+        assert!(has(Vec2::new(0.0, 0.0)));
+        assert!(has(Vec2::new(10.0, 0.0)));
+    }
+
+    #[test]
+    fn polygon_width_subcommand_sets_constant_pen_width() {
+        let mut app = CadApp::default();
+        app.run_command("polygon");
+        app.run_command("4");
+        app.run_command("width");
+        assert_eq!(app.polygon_state, PolygonState::AwaitingWidth);
+        assert_eq!(app.scalar_pick_label(), Some("polygon width")); // 2-point pick armed
+        app.run_command("2.5");
+        assert_eq!(app.poly_width, 2.5);
+        assert_eq!(app.polygon_state, PolygonState::AwaitingCenterOrEdge);
+        app.polygon_click(Vec2::new(0.0, 0.0));      // centre
+        app.run_command("10");                        // radius → commit
+        match &app.doc.dobjects.last().unwrap().geom {
+            Geom::Polyline(pl) => {
+                assert_eq!(pl.widths.len(), pl.vertices.len());   // one per segment (closed)
+                assert!(pl.widths.iter().all(|&(s, e)| s == 2.5 && e == 2.5));
+            }
+            _ => panic!("polygon must commit as a polyline"),
+        }
+    }
+
+    #[test]
+    fn polygon_enter_accepts_default_sides_then_fit() {
+        // Empty Enter at the side-count prompt keeps the default and advances;
+        // empty Enter at the fit prompt accepts the current fit.
+        let mut app = CadApp::default();
+        app.poly_sides = 6;
+        app.run_command("polygon");
+        assert_eq!(app.polygon_state, PolygonState::AwaitingSides);
+        app.run_command("");                              // Enter = keep sides
+        assert_eq!(app.poly_sides, 6);
+        assert_eq!(app.polygon_state, PolygonState::AwaitingCenterOrEdge);
+        app.polygon_click(Vec2::new(0.0, 0.0));           // centre
+        assert!(matches!(app.polygon_state, PolygonState::AwaitingMode(_)));
+        app.run_command("");                              // Enter = accept fit
+        assert!(matches!(app.polygon_state, PolygonState::AwaitingRadius(_)));
+    }
+
+    #[test]
+    fn polygon_second_invocation_after_commit_is_clean() {
+        // Repro for "draws 1 polygon then nothing works": after a commit the
+        // state must be fully Off so the NEXT `polygon` re-enters cleanly and
+        // isn't eaten by the typed-input intercept.
+        let mut app = CadApp::default();
+        app.run_command("polygon");
+        app.run_command("8");
+        app.polygon_click(Vec2::new(0.0, 0.0));   // centre
+        app.run_command("10");                     // radius → commit
+        assert_eq!(app.polygon_state, PolygonState::Off);
+        assert_eq!(app.tool, Tool::None);
+        // Second polygon must start fresh.
+        app.run_command("polygon");
+        assert_eq!(app.tool, Tool::Polygon);
+        assert_eq!(app.polygon_state, PolygonState::AwaitingSides);
+        app.run_command("5");
+        assert_eq!(app.poly_sides, 5);
+        assert_eq!(app.polygon_state, PolygonState::AwaitingCenterOrEdge);
+        // A different command now supersedes cleanly (polygon state recognised).
+        app.run_command("line");
+        assert_eq!(app.tool, Tool::Line);
+        assert_eq!(app.polygon_state, PolygonState::Off);
+    }
+
+    #[test]
+    fn polygon_length_subcommand_builds_edge_of_that_length() {
+        let mut app = CadApp::default();
+        app.run_command("polygon");
+        app.run_command("6");
+        app.run_command("length");
+        assert_eq!(app.polygon_state, PolygonState::AwaitingLength);
+        assert_eq!(app.scalar_pick_label(), Some("edge length"));   // 2-point pick armed
+        app.run_command("5");
+        assert_eq!(app.poly_edge_len, 5.0);
+        assert_eq!(app.polygon_state, PolygonState::AwaitingLengthP1);
+        app.polygon_click(Vec2::new(0.0, 0.0));       // first vertex
+        assert!(matches!(app.polygon_state, PolygonState::AwaitingLengthDir(_)));
+        let before = app.doc.dobjects.len();
+        app.polygon_click(Vec2::new(100.0, 0.0));     // aim +x → commit; length fixed at 5
+        assert_eq!(app.doc.dobjects.len(), before + 1);
+        assert_eq!(app.tool, Tool::None);
+        match &app.doc.dobjects.last().unwrap().geom {
+            Geom::Polyline(pl) => {
+                assert_eq!(pl.vertices.len(), 6);
+                // First edge (v0→v1) must be exactly the locked length.
+                let a = pl.vertices[0].pos; let b = pl.vertices[1].pos;
+                assert!(((b - a).len() - 5.0).abs() < 1e-6);
+            }
+            _ => panic!("polygon must commit as a polyline"),
+        }
+    }
+
+    #[test]
+    fn polygon_edge_option_switches_to_edge_phase() {
+        let mut app = CadApp::default();
+        app.run_command("polygon");
+        app.run_command("3");
+        app.run_command("edge");
+        assert_eq!(app.polygon_state, PolygonState::AwaitingEdge1);
+        app.polygon_click(Vec2::new(0.0, 0.0));
+        assert!(matches!(app.polygon_state, PolygonState::AwaitingEdge2(_)));
+        let before = app.doc.dobjects.len();
+        app.polygon_click(Vec2::new(6.0, 0.0));          // second edge point → commit
+        assert_eq!(app.doc.dobjects.len(), before + 1);
+        assert_eq!(app.tool, Tool::None);
+    }
+
+    #[test]
     fn width_typed_value_works_mid_two_point_pick() {
         // After the 1st point is picked (WidthP2), a typed number still sets it.
         let mut app = CadApp::default();
@@ -28157,6 +28679,7 @@ fn tool_command_word(t: Tool) -> Option<&'static str> {
         Tool::Text       => "text",
         Tool::Dim        => "dim",
         Tool::Rectangle  => "rec",
+        Tool::Polygon    => "polygon",
         Tool::None       => return None,
     })
 }
@@ -28344,6 +28867,16 @@ fn tool_button(ui: &mut egui::Ui, current: &mut Tool, this: Tool, label: &str) -
                 [c + egui::vec2(-10.0, 8.0), c + egui::vec2(-10.0, -3.0)], pen);
             painter.line_segment(
                 [c + egui::vec2( 10.0, 8.0), c + egui::vec2( 10.0, -3.0)], pen);
+        }
+        Tool::Polygon => {
+            // A regular hexagon — the universal "polygon" icon.
+            let mut pts = Vec::with_capacity(7);
+            for k in 0..=6 {
+                let a = std::f32::consts::TAU * (k as f32 / 6.0) - std::f32::consts::FRAC_PI_2;
+                pts.push(c + egui::vec2(12.0 * a.cos(), 12.0 * a.sin()));
+            }
+            painter.add(egui::Shape::line(pts, pen));
+            dot(c);
         }
     }
 
@@ -31550,6 +32083,16 @@ impl eframe::App for CadApp {
                         return;
                     }
 
+                    // POLYGON (AutoCAD): the command owns its clicks via
+                    // `polygon_state` (centre / edge endpoints / radius point) —
+                    // never `pending`. Keyed on the state (like offset/fillet), not
+                    // `self.tool`, so it's robust to the tool being superseded.
+                    if self.polygon_state != PolygonState::Off {
+                        self.polygon_click(click_world);
+                        self.refocus_cmd = true;
+                        return;
+                    }
+
                     // ZOOM point pick (center / window corners). Consumes the
                     // click before any selection/tool handler. ObjectSel is NOT
                     // a point step — it falls through to normal selection.
@@ -34377,6 +34920,57 @@ impl eframe::App for CadApp {
                             crate::theme::typ::data_value(), preview_col);
                     }
 
+                    // POLYGON live ghost: the N-gon the next click / Enter commits.
+                    // Stroke at the pen width (like the rectangle ghost) so the
+                    // committed weight is previewed; width 0 = a thin dash.
+                    let pstroke = if self.poly_width > 1e-9 {
+                        egui::Stroke::new(
+                            ((self.poly_width * self.scale as f64) as f32).max(1.0), preview_col)
+                    } else { dash };
+                    match self.polygon_state {
+                        PolygonState::AwaitingMode(center)
+                        | PolygonState::AwaitingRadius(center) => {
+                            let cs = self.w2s(center, rect);
+                            painter.circle_filled(cs, 3.0, preview_col);
+                            painter.line_segment([cs, cursor], hint);
+                            let pts: Vec<egui::Pos2> = self.poly_verts_through(center, cw)
+                                .iter().map(|v| self.w2s(*v, rect)).collect();
+                            painter.add(egui::Shape::closed_line(pts, pstroke));
+                            painter.text(cursor + egui::vec2(12.0, -12.0),
+                                egui::Align2::LEFT_BOTTOM,
+                                format!("r={:.3}  n={}", (cw - center).len(), self.poly_sides),
+                                crate::theme::typ::data_value(), preview_col);
+                        }
+                        PolygonState::AwaitingEdge2(p1) => {
+                            let p1s = self.w2s(p1, rect);
+                            painter.circle_filled(p1s, 3.0, preview_col);
+                            painter.line_segment([p1s, cursor], dash);
+                            let pts: Vec<egui::Pos2> = self.poly_verts_edge(p1, cw)
+                                .iter().map(|v| self.w2s(*v, rect)).collect();
+                            painter.add(egui::Shape::closed_line(pts, pstroke));
+                        }
+                        PolygonState::AwaitingLengthDir(p1) => {
+                            // Fixed edge length, cursor only sets the direction.
+                            let d = cw - p1;
+                            let dl = d.len();
+                            if dl > 1e-9 {
+                                let p2 = Vec2::new(p1.x + d.x / dl * self.poly_edge_len,
+                                                   p1.y + d.y / dl * self.poly_edge_len);
+                                let p1s = self.w2s(p1, rect);
+                                painter.circle_filled(p1s, 3.0, preview_col);
+                                painter.line_segment([p1s, self.w2s(p2, rect)], hint);
+                                let pts: Vec<egui::Pos2> = self.poly_verts_edge(p1, p2)
+                                    .iter().map(|v| self.w2s(*v, rect)).collect();
+                                painter.add(egui::Shape::closed_line(pts, pstroke));
+                                painter.text(cursor + egui::vec2(12.0, -12.0),
+                                    egui::Align2::LEFT_BOTTOM,
+                                    format!("len={}  n={}", self.poly_edge_len, self.poly_sides),
+                                    crate::theme::typ::data_value(), preview_col);
+                            }
+                        }
+                        _ => {}
+                    }
+
                     // Tool::Line + Tool::Circle + Tool::Ellipse — independent
                     // of arc_method.
                     match (self.tool, self.pending.as_slice()) {
@@ -35364,6 +35958,7 @@ impl eframe::App for CadApp {
             || self.matchprops_state != MatchPropsState::Off
             || self.fillet_state     != FilletState::Off
             || self.chamfer_state    != ChamferState::Off
+            || self.polygon_state    != PolygonState::Off
             || self.picking_source
             || self.intersect_pending_click
             // Prompt-driven flows run with tool == None, so include them here or

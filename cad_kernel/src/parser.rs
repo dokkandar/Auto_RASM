@@ -296,6 +296,10 @@ pub enum ToolKind {
     /// (signed; negatives extend left/down). Committed as a CLOSED 4-vertex
     /// Polyline (one LWPOLYLINE, matching AutoCAD RECTANG).
     Rectangle,
+    /// Regular N-gon (AutoCAD POLYGON). The app prompts for the side count, then
+    /// a centre + Inscribed/Circumscribed radius, or an Edge (two points).
+    /// Committed as a CLOSED N-vertex Polyline (one LWPOLYLINE).
+    Polygon,
 }
 
 pub fn parse(line: &str) -> Result<Command, String> {
@@ -327,6 +331,7 @@ pub fn parse(line: &str) -> Result<Command, String> {
         "polyline" | "pl" | "pline" => parse_polyline(&toks[1..]),
         "spline"   | "spl"          => Ok(Command::SetTool(ToolKind::Spline)),
         "rectangle" | "rectang" | "rec" => Ok(Command::SetTool(ToolKind::Rectangle)),
+        "polygon" | "pol" => Ok(Command::SetTool(ToolKind::Polygon)),
         "arc"    | "a"  => parse_arc(&toks[1..]),
         "arc3p"         => parse_arc_3p(&toks[1..]),
         "arcse"         => parse_arc_se(&toks[1..]),
