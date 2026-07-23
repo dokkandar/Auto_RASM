@@ -1,5 +1,23 @@
 # PROJECT REVIEW — RUST-AutoRASM (for an incoming AI agent)
 
+> **2026-07-23 — 2 Persian fonts + swatch AA + font type-ahead. PUSHED
+> (`f1df529`).** Owner-verified.
+> - **2 Persian Shekasteh fonts implemented (no code):** `Shekasteh_Beta`
+>   (Shekasteh V2.001.ttf) + `Dima Shekasteh Free` (Dima Shekasteh.ttf). Copied
+>   into `%LOCALAPPDATA%\Microsoft\Windows\Fonts` (the dir the picker scans, no
+>   admin) — engine already shapes them (join + cascade + clean tessellation,
+>   probe-verified). Appear in the picker after an app restart. (Same pattern as
+>   IranNastaliq. Note the internal family names, not "Shekasteh"/"Dima".)
+> - **Font preview swatch crisp:** `draw_ttf_swatch` only drew the fill Mesh →
+>   jagged. Added the thin feathered perimeter stroke (same AA trick as
+>   `draw_ttf_string`).
+> - **Font type-ahead now deterministic:** was reading `Event::Text` (a focused
+>   TextEdit CONSUMES it → racy "sometimes doesn't work"). Now reads the pressed
+>   LETTER via `Event::Key` (TextEdit never consumes letter Key events); stray
+>   Text dropped while the popup is open so it doesn't leak into the write box.
+> - **NEXT unchanged → Increment 3 = JUSTIFY** (`HAlign::Justify` + spacing
+>   distribution to the paragraph column width).
+>
 > **2026-07-22 (c) — MTEXT increments 1 & 2 + fixes. PUSHED (`15635da..882c1a9`).**
 > Owner-verified. Building a real multi-line MText paragraph object in verifiable
 > increments. 38 io + 226 kernel + 3 cad_text tests green.
