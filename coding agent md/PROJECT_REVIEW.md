@@ -1,5 +1,23 @@
 # PROJECT REVIEW — RUST-AutoRASM (for an incoming AI agent)
 
+> **2026-07-23 (c) — COMMANDS: selection-carry + line @len<angle + readout. PUSHED
+> (`72a8bba`).** Owner-verified. (Interlude from the text feature — owner: "complete
+> the commands issues, then back to text".)
+> - **Selection carries to the next command:** `supersede_active_command` (~3761)
+>   no longer cancels a `ForSelect` session — it HANDS the basket to the new
+>   command. So `select … then move/copy/rotate/…` accepts the selection and goes
+>   straight to the next step, without an explicit Enter to finish `select`. Idle
+>   pickfirst already worked; other select modes (list / trim cutting-edges /
+>   extend boundary-edges) are still fully cancelled.
+> - **LINE `@len<ang` / `@dx,dy`:** AutoCAD relative point after the first point —
+>   polar (`len` units at `ang`° CCW from +X) or cartesian offset. New
+>   `parse_relative_offset`; the DDE block (~4467) resolves the next point from the
+>   relative form OR a bare distance. Works for move/copy/stretch dest too.
+> - **LINE live readout:** rubber-band shows `len ∠ angle` by the cursor → aim to
+>   set direction, type the length (direct-distance entry). Line next-point hint
+>   updated: `... or type dist / @len<ang [ Close / Undo ]`.
+> - **NEXT — back to text: Increment 3 = JUSTIFY.**
+>
 > **2026-07-23 (b) — TEXT command-pill sub-commands + fixes. PUSHED (`817bc61`).**
 > Owner-verified. Reworked the TEXT command bar to follow the **COMMAND-PILL
 > RULE** (now in memory `reference_autorasm_command_pill_rule` + a widget
