@@ -976,7 +976,7 @@ fn current_hint(tool: Tool, arc_method: ArcMethod, n: usize) -> &'static str {
         (Tool::Line,   _) => "line: click next point  or [Close/Undo]",
         (Tool::Wall,   0) => "wall: click first point of the run   (t = thickness)  [Esc exits]",
         (Tool::Wall,   _) => "wall: click next point; corners auto-join.  t = thickness · Enter ends run  [Esc cancels]",
-        (Tool::Text,   _) => "text: click anchor position    [Esc cancels]",
+        (Tool::Text,   _) => "text: click anchor position",
         (Tool::Dim,    _) => "dim: click defining point (D toggles radius/diameter, Esc cancels)",
         (Tool::Circle, 0) => "circle: click center",
         (Tool::Circle, _) => "circle: click point on circumference    [Esc cancels]",
@@ -1776,6 +1776,9 @@ pub struct CadApp {
     /// arms; the NEXT cmd-line input is consumed as the height value
     /// (NOT passed to the main parser). Mirrors `fillet_waiting_radius`.
     text_waiting_height: bool,
+    /// Text tool `angle`/`a` sub-option (mirrors `text_waiting_height`): a bare
+    /// `angle` arms this; the NEXT cmd-line input is the rotation angle (degrees).
+    text_waiting_angle: bool,
     /// Wall tool `t`/`thickness` sub-option: a bare `t` arms this; the NEXT
     /// cmd-line number is consumed as the wall thickness (persisted to
     /// `WlThk`). Mirrors `text_waiting_height`.
@@ -3308,6 +3311,7 @@ impl Default for CadApp {
             dim_force:      DimForce::Auto,
             pending_text:   None,
             text_waiting_height: false,
+            text_waiting_angle: false,
             wall_waiting_thickness: false,
             text_style_dialog: None,
             dim_style_dialog:  None,
@@ -3711,6 +3715,7 @@ impl CadApp {
         self.text_draft = TextDraftState::Off;
         self.pending_text = None;
         self.text_waiting_height = false;
+        self.text_waiting_angle = false;
         self.picking_source = false;
         self.snap_override = None;
 
@@ -4109,6 +4114,11 @@ impl CadApp {
                 match trimmed.parse::<f64>() {
                     Ok(v) if v > 1e-9 => {
                         self.env.TxHt = v;
+                        // Keep the DIALOG's height field in sync — commit_text_
+                        // dialog reads `text_input_dialog_height`, so without this
+                        // the pill set a new height but the placed text kept the
+                        // old one (angle stays synced because it shares one field).
+                        self.text_input_dialog_height = v;
                         let _ = self.env.save();
                         self.history.push(format!(
                             "  text: height → {}", v));
@@ -4119,9 +4129,30 @@ impl CadApp {
                         "  ! text: '{}' is not a number", trimmed)),
                 }
             }
-            self.set_prompt(format!(
-                "text: click anchor (H for height={}, Esc cancels)",
-                self.env.TxHt));
+            let p = self.text_anchor_prompt(false);
+            self.set_prompt(p);
+            return;
+        }
+
+        // (a2) `text_waiting_angle` was armed by a bare `angle`; this input IS
+        //      the rotation angle in degrees (blank = keep).
+        if self.text_waiting_angle {
+            self.text_waiting_angle = false;
+            if trimmed.is_empty() {
+                self.history.push(format!(
+                    "  text: angle kept at {}\u{00B0}", self.text_dialog_angle_deg));
+            } else {
+                match trimmed.parse::<f64>() {
+                    Ok(v) => {
+                        self.text_dialog_angle_deg = v;
+                        self.history.push(format!("  text: angle → {}\u{00B0}", v));
+                    }
+                    Err(_) => self.history.push(format!(
+                        "  ! text: '{}' is not a number", trimmed)),
+                }
+            }
+            let p = self.text_anchor_prompt(false);
+            self.set_prompt(p);
             return;
         }
 
@@ -4163,30 +4194,50 @@ impl CadApp {
         if self.text_draft == TextDraftState::WaitingForPosition {
             let lc = trimmed.to_ascii_lowercase();
             let toks: Vec<&str> = lc.split_whitespace().collect();
-            if !toks.is_empty() && (toks[0] == "h" || toks[0] == "height") {
+            let kw = toks.first().copied().unwrap_or("");
+            // HEIGHT sub-command chip / keyword.
+            if kw == "h" || kw == "height" {
                 if toks.len() == 1 {
-                    // Bare H — arm the next input as the value.
                     self.text_waiting_height = true;
-                    self.set_prompt(format!(
-                        "text: enter height <{}>:  [Enter to keep]",
-                        self.env.TxHt));
+                    self.set_prompt(format!("text: enter height <{}>", self.env.TxHt));
                 } else {
                     match toks[1].parse::<f64>() {
                         Ok(v) if v > 1e-9 => {
-                            self.env.TxHt = v;
+                            self.env.TxHt = v; self.text_input_dialog_height = v;
                             let _ = self.env.save();
-                            self.history.push(format!(
-                                "  text: height → {}", v));
-                            self.set_prompt(format!(
-                                "text: click anchor (H for height={}, Esc cancels)",
-                                self.env.TxHt));
+                            self.history.push(format!("  text: height → {}", v));
                         }
-                        Ok(_) => self.history.push(
-                            "  ! text: height must be positive".into()),
-                        Err(_) => self.history.push(format!(
-                            "  ! text: '{}' is not a number", toks[1])),
+                        Ok(_) => self.history.push("  ! text: height must be positive".into()),
+                        Err(_) => self.history.push(format!("  ! text: '{}' is not a number", toks[1])),
                     }
+                    let p = self.text_anchor_prompt(false);
+                    self.set_prompt(p);
                 }
+                return;
+            }
+            // ANGLE sub-command chip / keyword (rotation, degrees).
+            if kw == "a" || kw == "angle" {
+                if toks.len() == 1 {
+                    self.text_waiting_angle = true;
+                    self.set_prompt(format!(
+                        "text: enter angle\u{00B0} <{}>", self.text_dialog_angle_deg));
+                } else {
+                    match toks[1].parse::<f64>() {
+                        Ok(v) => {
+                            self.text_dialog_angle_deg = v;
+                            self.history.push(format!("  text: angle → {}\u{00B0}", v));
+                        }
+                        Err(_) => self.history.push(format!("  ! text: '{}' is not a number", toks[1])),
+                    }
+                    let p = self.text_anchor_prompt(false);
+                    self.set_prompt(p);
+                }
+                return;
+            }
+            // CLOSE chip / keyword — end the text session (mirrors grip→Close).
+            if kw == "close" {
+                self.close_text_dialog(true);
+                self.history.push("  text: finished".into());
                 return;
             }
         }
@@ -5761,11 +5812,12 @@ impl CadApp {
                 self.pending.clear();
                 self.text_draft = TextDraftState::WaitingForPosition;
                 self.text_waiting_height = false;
+                self.text_waiting_angle = false;
                 if let Some(string) = s_opt {
                     self.pending_text = Some(string.clone());
                     self.set_prompt(format!(
-                        "text: click anchor to place \"{}\"  (H for height={}, Esc cancels)",
-                        string, self.env.TxHt));
+                        "text: click anchor to place \"{}\"   h={}  a={}\u{00B0}   [ Height / Angle ]",
+                        string, self.env.TxHt, self.text_dialog_angle_deg));
                 } else {
                     self.pending_text = None;
                     // Dockable command dialogs are MUTUALLY EXCLUSIVE — close the
@@ -5778,7 +5830,13 @@ impl CadApp {
                     // oblique from the sticky style so the panel opens configured.
                     self.text_input_dialog_open   = true;
                     self.text_input_dialog_anchor = None;
-                    self.text_input_dialog_focus  = true;
+                    // Seed the dialog height from the sticky TxHt so the pill note,
+                    // the dialog field, and the placed text all agree from the start.
+                    self.text_input_dialog_height = self.env.TxHt.max(1e-3);
+                    // The write box takes focus only AFTER the anchor click
+                    // (WaitingForString). Before that, the command line owns the
+                    // keyboard so Height/Angle sub-commands can be typed.
+                    self.text_input_dialog_focus  = false;
                     self.text_input_dialog_buf.clear();
                     if (self.text_input_dialog_style_id as usize)
                         >= self.doc.text_styles.len()
@@ -5789,8 +5847,8 @@ impl CadApp {
                     self.text_input_dialog_height = self.env.TxHt.max(1e-3);
                     let sid = self.text_input_dialog_style_id;
                     self.seed_text_dialog_from_style(sid);
-                    self.set_prompt(
-                        "text: click anchor to place the text  [Esc cancels]".to_string());
+                    let p = self.text_anchor_prompt(false);
+                    self.set_prompt(p);
                 }
             }
             Ok(Command::Dim) => {
@@ -10765,6 +10823,20 @@ impl CadApp {
         }
     }
 
+    /// Live command-pill prompt for the text anchor step. Follows the COMMAND-
+    /// PILL RULE: current height/angle are plain NOTES; sub-commands are
+    /// clickable `[ … ]` chips (Height/Angle always; Close once a text was
+    /// placed, to end the multi-place session). Every chip word is handled by
+    /// the text intercepts in `run_command`.
+    fn text_anchor_prompt(&self, placed: bool) -> String {
+        let h = self.env.TxHt;
+        let a = self.text_dialog_angle_deg;
+        // Esc ends the session (after a placement) or cancels (before) — no
+        // Close chip needed. Height/Angle are the only sub-commands.
+        let verb = if placed { "click next anchor" } else { "click anchor position" };
+        format!("text: {verb}   h={h}  a={a}\u{00B0}   [ Height / Angle ]")
+    }
+
     /// Body of the dockable Text dialog: STYLE / PARAMETER / PARAGRAPH-TOOLS
     /// sections, then the Apply button, the "Write here" content box, and the
     /// Enter/Esc hint. Also drives Apply(Enter) / Esc keyboard handling.
@@ -10852,15 +10924,21 @@ impl CadApp {
         if ui.memory(|m| m.is_popup_open(egui::Id::new("text_font_popup"))) {
             ui.memory_mut(|m| m.surrender_focus(te_id));
         }
-        // Enter (NO modifiers) in the write box = Apply — consume it BEFORE the
-        // TextEdit so it never becomes text. Shift+Enter must fall THROUGH to the
-        // multiline editor (its `return_key`) to make a new line.
+        // Enter (NO modifiers) = Apply — consume it BEFORE the TextEdit so it
+        // never becomes text. Shift+Enter falls THROUGH to the editor's
+        // `return_key` to make a new line.
         // ⚠ egui's `consume_key(NONE, …)` matches *logically* — a bare NONE
-        // pattern also matches Shift+Enter (it only checks that the pattern's
-        // required modifiers are present, not that no extra ones are). So we must
-        // guard on "no modifiers held" ourselves, or Shift+Enter applies too
-        // (the reported bug).
-        if ui.memory(|m| m.has_focus(te_id))
+        // pattern also matches Shift+Enter (it only checks the pattern's required
+        // modifiers are present, not that no extra ones are). So we guard on "no
+        // modifiers held" ourselves, or Shift+Enter would apply too.
+        // Fire Apply whenever a draft is active (`WaitingForString`), NOT only
+        // when the box has focus: the box misses focus for the ONE frame right
+        // after the anchor click, which made the FIRST Enter a no-op ("first
+        // Enter doesn't apply"). Exclude the font popup (Enter commits a font).
+        let drafting = matches!(self.text_draft, TextDraftState::WaitingForString(_));
+        let font_popup = ui.memory(|m| m.is_popup_open(egui::Id::new("text_font_popup")));
+        if (ui.memory(|m| m.has_focus(te_id)) || drafting)
+            && !font_popup
             && ui.input(|i| !i.modifiers.any())
             && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter))
         {
@@ -10892,8 +10970,8 @@ impl CadApp {
         if (resp.gained_focus() || resp.clicked()) && self.tool != Tool::Text {
             self.tool = Tool::Text;
             self.text_draft = TextDraftState::WaitingForPosition;
-            self.set_prompt(
-                "text: click anchor to place the text  [grip → Close to finish]".to_string());
+            let p = self.text_anchor_prompt(false);
+            self.set_prompt(p);
         }
 
         // ── Hint ─────────────────────────────────────────────────────────
@@ -11398,7 +11476,7 @@ impl CadApp {
     fn commit_text_dialog(&mut self) {
         let Some(pos) = self.text_input_dialog_anchor else {
             self.set_prompt(
-                "text: click an anchor first, then type + Apply  [Esc cancels]".to_string());
+                "text: click anchor position".to_string());
             return;
         };
         let raw = self.text_input_dialog_buf.clone();
@@ -11417,8 +11495,8 @@ impl CadApp {
         self.text_input_dialog_anchor = None;
         self.text_draft = TextDraftState::WaitingForPosition;
         self.tool = Tool::Text;
-        self.set_prompt(
-            "text: click the next anchor, or grip → Close to finish  [Esc cancels]".to_string());
+        let p = self.text_anchor_prompt(true);
+        self.set_prompt(p);
     }
 
     /// Place ONE Text/paragraph dobject with an explicit horizontal alignment.
@@ -13830,8 +13908,19 @@ impl CadApp {
         // A modal file dialog (Save As / Open) OR the Text write box owns the
         // keyboard — the command line must NOT submit while either is up, or the
         // text you type (a filename, or the text body) runs as a command.
+        // Submit when the command line is closed-dialog, OR the command line
+        // itself explicitly HAS focus (the user clicked it) — so a text sub-
+        // command value (Height/Angle) can be typed while the Text panel is open.
+        // The write box owning focus still can't submit (its body is safe).
+        // Allow submit when the command line is closed-dialog, OR it is/was the
+        // active editor. `has_focus` alone fails on the ENTER frame — a singleline
+        // TextEdit SURRENDERS focus on Enter, so by this check it already reads
+        // `lost_focus`, not `has_focus`. Both mean "the user typed here + pressed
+        // Enter", so a text sub-command value (Height/Angle) submits correctly.
         if (enter_pressed || submit_via_space)
-            && self.file_dialog.is_none() && !self.text_input_dialog_open {
+            && self.file_dialog.is_none()
+            && (!self.text_input_dialog_open
+                || text_resp.has_focus() || text_resp.lost_focus()) {
             if !self.cmd.trim().is_empty() {
                 let c = std::mem::take(&mut self.cmd);
                 self.run_command(&c);
@@ -13839,12 +13928,16 @@ impl CadApp {
             self.refocus_cmd = true;
         }
         let other_focused = ui.ctx().memory(|m| m.focused().is_some_and(|id| id != text_resp.id));
-        // …and it must NOT steal focus back from the dialog's filename field OR
-        // from the Text write box (else the box loses focus after the anchor
-        // click and typing lands in the command line).
+        // The Text write box owns the keyboard ONLY while drafting the body
+        // (WaitingForString, after the anchor click). BEFORE the anchor
+        // (WaitingForPosition) the COMMAND LINE owns it, so the Height/Angle
+        // sub-command values can be typed. A layer-rename / file dialog is always
+        // modal.
+        let text_drafting_body =
+            matches!(self.text_draft, TextDraftState::WaitingForString(_));
         let modal_textedit_active = self.layer_rename.is_some()
             || self.file_dialog.is_some()
-            || self.text_input_dialog_open;
+            || (self.text_input_dialog_open && text_drafting_body);
         if modal_textedit_active {
             self.refocus_cmd = false;
         } else if self.refocus_cmd && !other_focused {
@@ -20819,7 +20912,7 @@ impl CadApp {
             "canvas");
         self.history.push(format!(
             "  + text: \"{}\" @ ({:.3},{:.3}) h={}",
-            string, pos.x, pos.y, height));
+            string.replace('\n', " ⏎ "), pos.x, pos.y, height));
         self.clear_prompt();
     }
 
@@ -20864,7 +20957,10 @@ impl CadApp {
     }
 
     fn add_dobject(&mut self, geom: Geom, origin: &str) {
-        let d = describe(&geom);
+        // Collapse newlines (multi-line text) to a visible marker so the history
+        // + recorder stay ONE line per entry — a raw '\n' printed the paragraph's
+        // lines over the pill/other rows (the "text above the pill get mixed" bug).
+        let d = describe(&geom).replace('\n', " ⏎ ");
         let kind = dobject_kind_name(&geom).to_string();
         let mut dobj = DObject::new(geom);
         self.stamp_fresh_style(&mut dobj.style);   // §5/WP6.1 fresh-draw stamp
@@ -22009,6 +22105,10 @@ impl CadApp {
                     // (opened when the command started). This click just sets the
                     // anchor; the user types in the panel and presses Apply/Enter.
                     self.text_draft = TextDraftState::WaitingForString(pos);
+                    // Drop any armed-but-unentered Height/Angle so it can't eat
+                    // the next command-line input.
+                    self.text_waiting_height = false;
+                    self.text_waiting_angle = false;
                     self.text_input_dialog_anchor = Some(pos);
                     self.text_input_dialog_focus  = true;   // focus the content box
                     if !self.text_input_dialog_open {
@@ -22027,7 +22127,7 @@ impl CadApp {
                         self.seed_text_dialog_from_style(sid);
                     }
                     self.set_prompt(
-                        "text: type the text, then Apply (Enter)  ·  Shift+Enter = new line  [Esc cancels]".to_string());
+                        "text: type in the panel, then Apply".to_string());
                 }
             }
             (Tool::Point, 1) => {
@@ -25822,6 +25922,7 @@ fn command_icon(token: &str) -> MenuIcon<'static> {
     match token {
         "dim" | "dimension" => return MenuIcon::Draw("dim"),
         "rect" | "rectangle" => return MenuIcon::Draw("rect"),
+        "text" => return MenuIcon::Draw("text"),
         _ => {}
     }
     for pref in ["draw.", "modify.", "edit.", "view.", "file.", ""] {
@@ -28631,6 +28732,7 @@ impl eframe::App for CadApp {
                 self.text_draft   = TextDraftState::Off;
                 self.pending_text = None;
                 self.text_waiting_height = false;
+                self.text_waiting_angle = false;
                 self.tool = Tool::None;
                 self.history.push("  text cancelled".into());
             }
@@ -28795,8 +28897,11 @@ impl eframe::App for CadApp {
         // registered — without it, the FIRST Enter fired the cascade and wiped
         // the draft. (Panel merely DOCKED with no active draft → Enter still
         // works on the canvas, which was the whole point of the focus gate.)
+        // Suppress the global Enter/Space cascade during ANY active text draft —
+        // Enter belongs to the write box (Apply) or the command line (Height/
+        // Angle value), never to repeat-last/finalise-selection.
         let entering_text = text_box_focused
-            || matches!(self.text_draft, TextDraftState::WaitingForString(_));
+            || !matches!(self.text_draft, TextDraftState::Off);
         let trigger = !font_popup_open && self.file_dialog.is_none()
             && !entering_text
             && (enter_now || (space_now && cmd_is_empty && !in_text_body));
@@ -32137,7 +32242,14 @@ impl eframe::App for CadApp {
                                     // Rectangle shows its settings tag.
                                     if self.tool == Tool::Rectangle {
                                         self.rect_set_prompt();
-                                    } else if self.tool != Tool::Polyline && self.tool != Tool::None {
+                                    } else if self.tool != Tool::Polyline
+                                        && self.tool != Tool::Text
+                                        && self.tool != Tool::None
+                                    {
+                                        // Text (like Polyline) drives its OWN prompt
+                                        // through the draft flow (anchor → type → Apply);
+                                        // the generic hint here would clobber it back to
+                                        // "click anchor position" right after the click.
                                         self.set_prompt(current_hint(
                                             self.tool, self.arc_method, self.pending.len()));
                                     }
@@ -34375,10 +34487,21 @@ impl eframe::App for CadApp {
                     egui::Color32::from_rgb(200, 220, 240),
                 );
             }
+            // Text drives its own prompt through the draft flow, so mirror the
+            // live command prompt here instead of the static hint — otherwise the
+            // overlay would keep saying "click anchor position" after the anchor
+            // is already set.
+            let overlay_hint: &str = if self.tool == Tool::Text
+                && !self.current_prompt.is_empty()
+            {
+                &self.current_prompt
+            } else {
+                current_hint(self.tool, self.arc_method, self.pending.len())
+            };
             painter.text(
                 rect.left_top() + egui::vec2(10.0, 28.0),
                 egui::Align2::LEFT_TOP,
-                current_hint(self.tool, self.arc_method, self.pending.len()),
+                overlay_hint,
                 crate::theme::typ::data_code(),
                 egui::Color32::from_rgb(255, 220, 120),
             );
