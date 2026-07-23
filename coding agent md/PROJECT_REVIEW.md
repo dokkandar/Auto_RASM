@@ -1,5 +1,13 @@
 # PROJECT REVIEW — RUST-AutoRASM (for an incoming AI agent)
 
+> **2026-07-23 (d) — Del key deletes during a plain `select` session. PUSHED
+> (`a5cc069`).** Owner-verified. The Del shortcut (~28824) was gated to bare idle
+> (`select_mode == Off`), so pressing Del while using the selection pointer / an
+> active `select` session did nothing. Now allowed when `select_mode == ForSelect
+> && queued_op == None`: `run_command("erase")` supersedes the session (which
+> CARRIES the basket, per 07-23 (c)) and deletes it. Queued-op select steps still
+> finalise with Enter.
+>
 > **2026-07-23 (c) — COMMANDS: selection-carry + line @len<angle + readout. PUSHED
 > (`72a8bba`).** Owner-verified. (Interlude from the text feature — owner: "complete
 > the commands issues, then back to text".)
