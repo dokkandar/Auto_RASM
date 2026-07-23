@@ -19769,6 +19769,10 @@ impl CadApp {
             QatAction::Open   => self.open_file_dialog(FileDialogMode::Open, ".rsm"),
             QatAction::Save   => self.do_save_current(),
             QatAction::SaveAs => self.open_file_dialog(FileDialogMode::Save, ".rsm"),
+            // Import isn't in the default toolbar set (`all()` omits it); the File
+            // menu drives it via the Import flyout. This arm keeps the match total
+            // and gives a sensible action if a user surfaces it another way.
+            QatAction::Import => self.open_file_dialog(FileDialogMode::Open, ".dxf"),
             QatAction::Undo   => self.run_command("undo"),
             QatAction::Redo   => self.run_command("redo"),
         }
@@ -24350,19 +24354,25 @@ pub enum QatAction {
     Open,
     Save,
     SaveAs,
+    Import,
     Undo,
     Redo,
 }
 
 impl QatAction {
     /// Every action offered in the customize drop window, in display order.
-    fn all() -> [QatAction; 6] {
+    /// Import is customizable (rendered with its cyan arrow when placed on the
+    /// bar) but off by default — see `default_set`.
+    fn all() -> [QatAction; 7] {
         [QatAction::New, QatAction::Open, QatAction::Save, QatAction::SaveAs,
-         QatAction::Undo, QatAction::Redo]
+         QatAction::Import, QatAction::Undo, QatAction::Redo]
     }
-    /// The shortcuts shown by default (first run / before customization).
+    /// The shortcuts shown by default (first run / before customization). Import
+    /// is intentionally omitted — it's driven from the File menu's Import flyout;
+    /// users can add it to the bar via the customize window.
     fn default_set() -> Vec<QatAction> {
-        QatAction::all().to_vec()
+        [QatAction::New, QatAction::Open, QatAction::Save, QatAction::SaveAs,
+         QatAction::Undo, QatAction::Redo].to_vec()
     }
     /// Human label for the customize list + tooltips.
     fn label(self) -> &'static str {
@@ -24371,6 +24381,7 @@ impl QatAction {
             QatAction::Open   => "Open…",
             QatAction::Save   => "Save",
             QatAction::SaveAs => "Save As",
+            QatAction::Import => "Import",
             QatAction::Undo   => "Undo",
             QatAction::Redo   => "Redo",
         }
@@ -24457,81 +24468,120 @@ fn qat_button(ui: &mut egui::Ui, act: QatAction) -> bool {
         painter.rect(rect, 4.0, egui::Color32::from_rgb(48, 58, 72), egui::Stroke::NONE);
     }
     let icol = if resp.hovered() { egui::Color32::from_rgb(225, 235, 245) } else { col };
-    paint_qat_icon(&painter, rect.shrink(6.0), act, icol);
+    // Category bar: the identity element carries ACCENT (accent = true). Glyph box
+    // = 20px, matching the Zoom / Dimension canvas-rail icons (render_canvas_rail
+    // uses a 20×20 `gr`), so File glyphs read the same size as the rail glyphs.
+    let gbox = egui::Rect::from_center_size(rect.center(), egui::vec2(20.0, 20.0));
+    paint_qat_icon(&painter, gbox, act, icol, true);
     resp.on_hover_text(act.label()).clicked()
 }
 
-/// Simple geometric glyphs for the QAT actions (placeholder art — clean and
-/// recognizable without needing image assets).
-fn paint_qat_icon(painter: &egui::Painter, r: egui::Rect, act: QatAction, col: egui::Color32) {
-    let st = egui::Stroke::new(1.6, col);
+/// File / Quick-Access glyphs, drawn in the shared line-art family
+/// (`FILE_GLYPHS_MENTOR.md`): stroke `RAIL_ICON_STROKE` (0.75) on the ~86%
+/// optical box, monochrome `tone`. `accent = true` (category bar only) tints the
+/// glyph's single identity element in `ACCENT`; menus pass `false` (flat grey).
+/// Undo/Redo stay `tone` in both contexts (§4). Geometry is in a 24-unit box
+/// mapped onto the optical inner rect.
+fn paint_qat_icon(painter: &egui::Painter, r: egui::Rect, act: QatAction,
+                  tone: egui::Color32, accent: bool) {
+    // Fill the SAME optical envelope as the Draw/Modify glyphs: those map a
+    // 24-unit box (content out to ±12) straight onto the icon box via ibox/24 —
+    // no shrink. The spec's File coords only occupy the inset 3.5–20.5 window, so
+    // mapping 0..24 → box would render them ~⅔ the size of a Draw glyph. Recentre
+    // on the content-bbox centre and magnify (`k`) so the widest glyph reaches
+    // the envelope edge, exactly like Draw. (Owner: "match Draw/Modify size".)
+    let c = r.center();
+    let s = r.width() / 24.0;                 // 24-unit envelope → full box (= draw ibox/24)
+    let k = 1.2;                              // magnify inset content to fill the envelope
+    let (cx0, cy0) = (13.0_f32, 12.75_f32);   // global content-bbox centre (24-box units)
+    let m = |x: f32, y: f32| egui::pos2(
+        c.x + (x - cx0) * k * s,
+        c.y + (y - cy0) * k * s);
+    let st  = egui::Stroke::new(RAIL_ICON_STROKE, tone);
+    let acc = if accent { crate::theme::color::ACCENT } else { tone };
+    let sta = egui::Stroke::new(RAIL_ICON_STROKE, acc);   // identity element
+    let closed = |pts: Vec<egui::Pos2>, s: egui::Stroke|
+        painter.add(egui::Shape::closed_line(pts, s));
+    let poly = |pts: Vec<egui::Pos2>, s: egui::Stroke|
+        painter.add(egui::Shape::line(pts, s));
+
     match act {
         QatAction::New => {
-            // A page with a folded top-right corner.
-            let fold = r.width() * 0.32;
-            let tl = r.left_top();
-            let tr = egui::pos2(r.right() - fold, r.top());
-            let pts = vec![
-                tl, tr,
-                egui::pos2(r.right(), r.top() + fold),
-                r.right_bottom(), r.left_bottom(), tl,
-            ];
-            painter.add(egui::Shape::closed_line(pts, st));
-            painter.line_segment([tr, egui::pos2(r.right(), r.top() + fold)], st);
-            painter.line_segment([tr, egui::pos2(r.right() - fold, r.top() + fold)], st);
-            painter.line_segment([egui::pos2(r.right() - fold, r.top() + fold),
-                                  egui::pos2(r.right(), r.top() + fold)], st);
+            // Dog-eared page + fold; A: plus.
+            closed(vec![m(6.5,3.5), m(14.0,3.5), m(17.5,7.0), m(17.5,20.5), m(6.5,20.5)], st);
+            poly(vec![m(14.0,3.5), m(14.0,7.0), m(17.5,7.0)], st);
+            poly(vec![m(12.0,11.5), m(12.0,16.5)], sta);
+            poly(vec![m(9.5,14.0), m(14.5,14.0)], sta);
         }
         QatAction::Open => {
-            // An open folder (trapezoid lid).
-            let y0 = r.top() + r.height() * 0.30;
-            painter.add(egui::Shape::closed_line(vec![
-                egui::pos2(r.left(), y0),
-                egui::pos2(r.left() + r.width() * 0.45, y0),
-                egui::pos2(r.left() + r.width() * 0.55, r.top() + r.height() * 0.12),
-                egui::pos2(r.right(), r.top() + r.height() * 0.12),
-                egui::pos2(r.right(), r.bottom()),
-                egui::pos2(r.left(), r.bottom()),
-            ], st));
+            // A: sheet peeking above the folder mouth; folder back + open front lid.
+            closed(vec![m(9.0,4.5), m(15.0,4.5), m(15.0,9.5), m(9.0,9.5)], sta);
+            closed(vec![m(3.5,8.5), m(3.5,18.5), m(20.5,18.5), m(20.5,10.5),
+                        m(11.2,10.5), m(9.7,8.5)], st);
+            closed(vec![m(3.5,18.5), m(6.0,12.5), m(22.5,12.5), m(20.0,18.5)], st);
         }
-        QatAction::Save | QatAction::SaveAs => {
-            // A floppy disk: outer square + label notch + shutter.
-            painter.rect_stroke(r, 2.0, st);
-            let top = egui::Rect::from_min_max(
-                egui::pos2(r.left() + r.width() * 0.22, r.top()),
-                egui::pos2(r.right() - r.width() * 0.18, r.top() + r.height() * 0.34));
-            painter.rect_stroke(top, 0.0, st);
-            let body = egui::Rect::from_min_max(
-                egui::pos2(r.left() + r.width() * 0.18, r.top() + r.height() * 0.52),
-                egui::pos2(r.right() - r.width() * 0.18, r.bottom() - r.height() * 0.10));
-            painter.rect_stroke(body, 0.0, st);
-            // Save-As: a small pencil stroke over the disk to mark "as…".
-            if matches!(act, QatAction::SaveAs) {
-                painter.line_segment(
-                    [egui::pos2(r.right() - 1.0, r.top() - 1.0),
-                     egui::pos2(r.right() - r.width() * 0.45, r.top() + r.height() * 0.45)],
-                    egui::Stroke::new(1.6, col));
-            }
+        QatAction::Save => {
+            // Cut-corner body + one label; A: shutter.
+            closed(vec![m(5.0,4.5), m(16.5,4.5), m(19.5,7.5), m(19.5,19.5), m(5.0,19.5)], st);
+            closed(vec![m(8.0,13.0), m(16.5,13.0), m(16.5,19.5), m(8.0,19.5)], st);
+            closed(vec![m(12.5,4.5), m(15.5,4.5), m(15.5,8.5), m(12.5,8.5)], sta);
+        }
+        QatAction::SaveAs => {
+            // Disk (opened to make room) + label; A: pencil inside the box.
+            poly(vec![m(4.5,4.5), m(14.0,4.5), m(16.5,7.0), m(16.5,15.5)], st);
+            poly(vec![m(4.5,15.5), m(4.5,19.5), m(12.0,19.5)], st);
+            poly(vec![m(4.5,15.5), m(4.5,4.5)], st);
+            closed(vec![m(7.0,4.5), m(12.5,4.5), m(12.5,8.5), m(7.0,8.5)], st);
+            closed(vec![m(14.5,20.5), m(20.5,14.5), m(22.0,16.0), m(16.0,22.0), m(14.0,22.0)], sta);
+            poly(vec![m(19.0,16.0), m(20.5,17.5)], sta);
+        }
+        QatAction::Import => {
+            // Tray + shoulders; A: arrow dropping in.
+            poly(vec![m(6.0,12.0), m(6.0,20.0), m(18.0,20.0), m(18.0,12.0)], st);
+            poly(vec![m(6.0,12.0), m(6.0,9.0), m(10.0,9.0)], st);
+            poly(vec![m(18.0,12.0), m(18.0,9.0), m(14.0,9.0)], st);
+            poly(vec![m(12.0,3.5), m(12.0,13.0)], sta);
+            poly(vec![m(9.0,10.0), m(12.0,13.0), m(15.0,10.0)], sta);
         }
         QatAction::Undo | QatAction::Redo => {
-            // A curved arrow. Redo is the mirror of Undo.
-            let mirror = matches!(act, QatAction::Redo);
-            let cy = r.center().y;
-            let mut pts = Vec::new();
-            for k in 0..=16 {
-                let t = k as f32 / 16.0;
-                let a = std::f32::consts::PI * (0.15 + t * 0.85);
-                let x = r.center().x + a.cos() * r.width() * 0.40;
-                let y = cy + a.sin() * r.height() * 0.34;
-                pts.push(egui::pos2(if mirror { 2.0 * r.center().x - x } else { x }, y));
-            }
-            painter.add(egui::Shape::line(pts.clone(), st));
-            // Arrowhead at the start of the arc.
-            if let Some(&head) = pts.first() {
-                let dx = if mirror { -1.0 } else { 1.0 };
-                painter.line_segment([head, head + egui::vec2(4.0 * dx, -4.0)], st);
-                painter.line_segment([head, head + egui::vec2(4.0 * dx, 4.0)], st);
-            }
+            // The owner's `undo copy.svg` contour as a thin OUTLINE (§4): flatten
+            // the cubics, stroke the closed path, no fill. tone in both contexts.
+            // Redo = horizontal mirror. Normalized by uniform scale (no Y-flip).
+            let redo = matches!(act, QatAction::Redo);
+            // Absolute SVG anchors: straight run P0..P4, then five cubic segments.
+            let mut sp: Vec<(f32, f32)> = vec![
+                (255.3, 411.9),   // P0
+                (274.5, 453.0),   // P1
+                (131.3, 436.9),   // P2
+                (211.0, 316.9),   // P3
+                (230.2, 358.0),   // P4
+            ];
+            let mut cubic = |sp: &mut Vec<(f32, f32)>,
+                             p0: (f32, f32), c1: (f32, f32), c2: (f32, f32), p3: (f32, f32)| {
+                const N: usize = 12;
+                for k in 1..=N {
+                    let t = k as f32 / N as f32;
+                    let u = 1.0 - t;
+                    let x = u*u*u*p0.0 + 3.0*u*u*t*c1.0 + 3.0*u*t*t*c2.0 + t*t*t*p3.0;
+                    let y = u*u*u*p0.1 + 3.0*u*u*t*c1.1 + 3.0*u*t*t*c2.1 + t*t*t*p3.1;
+                    sp.push((x, y));
+                }
+            };
+            cubic(&mut sp, (230.2,358.0), (232.9,356.5), (235.7,355.1), (238.5,353.8));
+            cubic(&mut sp, (238.5,353.8), (299.5,325.3), (372.2,351.8), (400.6,412.8));
+            cubic(&mut sp, (400.6,412.8), (401.6,414.9), (402.5,417.0), (403.3,419.1));
+            cubic(&mut sp, (403.3,419.1), (359.8,391.9), (305.5,388.6), (259.0,410.3));
+            cubic(&mut sp, (259.0,410.3), (257.7,410.7), (256.5,411.3), (255.3,411.9));
+            // Normalize: bbox centre (267.3, 384.95). Fill ~0.95 of the box width
+            // so the arrow sits at the same visual size as the other File glyphs
+            // (the arrow is ~2:1, so it fills the width and centres vertically).
+            let sa = 0.95 * r.width() / 272.0;
+            let sign = if redo { -1.0 } else { 1.0 };
+            let pts: Vec<egui::Pos2> = sp.iter().map(|&(x, y)| egui::pos2(
+                c.x + sign * (x - 267.3) * sa,
+                c.y +        (y - 384.95) * sa,
+            )).collect();
+            closed(pts, st);
         }
     }
 }
@@ -24981,6 +25031,7 @@ fn icon_for(key: &str) -> MenuIcon<'static> {
         "file.open"    => MenuIcon::Qat(QatAction::Open),
         "file.save"    => MenuIcon::Qat(QatAction::Save),
         "file.saveas"  => MenuIcon::Qat(QatAction::SaveAs),
+        "file.import"  => MenuIcon::Qat(QatAction::Import),
         // Draw.
         "draw.line"       => MenuIcon::Draw("line"),
         "draw.circle"     => MenuIcon::Draw("circle"),
@@ -24996,8 +25047,8 @@ fn icon_for(key: &str) -> MenuIcon<'static> {
         "draw.block"      => MenuIcon::Cmd(GlyphKind::Block),
         "draw.insert"     => MenuIcon::Cmd(GlyphKind::Insert),
         // Edit.
-        "edit.undo"      => MenuIcon::Cmd(GlyphKind::Undo),
-        "edit.redo"      => MenuIcon::Cmd(GlyphKind::Redo),
+        "edit.undo"      => MenuIcon::Qat(QatAction::Undo),
+        "edit.redo"      => MenuIcon::Qat(QatAction::Redo),
         "edit.copy"      => MenuIcon::Cmd(GlyphKind::Copy),
         "edit.erase"     => MenuIcon::Cmd(GlyphKind::Erase),
         "edit.matchprop" => MenuIcon::Cmd(GlyphKind::MatchProps),
@@ -25988,7 +26039,8 @@ fn paint_menu_icon(p: &egui::Painter, gc: egui::Pos2, ibox: f32, icon: &MenuIcon
         MenuIcon::Method(cmd, key) =>
             draw_method_glyph(p, gc, cmd, key, pen, ink, ink, ibox / GLYPH_BOX_METHOD),
         MenuIcon::Qat(act) =>
-            paint_qat_icon(p, egui::Rect::from_center_size(gc, egui::vec2(ibox, ibox)), *act, ink),
+            // Dropdown menus: flat grey, no accent (accent = false).
+            paint_qat_icon(p, egui::Rect::from_center_size(gc, egui::vec2(ibox, ibox)), *act, ink, false),
         MenuIcon::Check(on) => {
             let bx = egui::Rect::from_center_size(gc, egui::vec2(16.0, 16.0));
             let r4 = egui::Rounding::same(crate::theme::radius::SM);
@@ -29503,7 +29555,7 @@ impl eframe::App for CadApp {
                         { self.open_file_dialog(FileDialogMode::Save, ".rsm"); ui.close_menu(); }
                     menu_divider(ui, w);
                     // Import ▸ — generalized flyout (raster / vector).
-                    let (_ib, ia, irect) = paint_menu_row(ui, w, arrow_x, MenuIcon::None, "Import", nc, RowT::Arrow);
+                    let (_ib, ia, irect) = paint_menu_row(ui, w, arrow_x, icon_for("file.import"), "Import", nc, RowT::Arrow);
                     if ia { self.open_flyout(FlyMenu::Import, irect); }
                     menu_divider(ui, w);
                     if paint_menu_row(ui, w, arrow_x, MenuIcon::None, "New parametric sketch", nc, RowT::Plain).0 {
