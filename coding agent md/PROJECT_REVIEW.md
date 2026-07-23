@@ -1,5 +1,31 @@
 # PROJECT REVIEW — RUST-AutoRASM (for an incoming AI agent)
 
+> **2026-07-23 (f) — COMMANDS: generic "type a value OR pick two points" for scalar
+> prompts. PUSHED (`0e363e6`).** Owner-verified. Standing owner rule (memory
+> `feedback_autorasm_value_or_two_points`) now applies broadly: any command waiting
+> for a typed width/distance/radius can instead be set by clicking two points —
+> their distance becomes the value.
+> - **Mechanism (no per-command rewrite):** `scalar_pick_label()` reports when the
+>   active state is a typed-scalar step (and returns its label); when it is, a new
+>   highest-priority click handler (`value_pick_click`, inserted before the ZOOM/
+>   entity-pick chain ~31433) captures the 1st point into `value_pick_p1`, and the
+>   2nd click feeds the measured distance to the command's EXISTING number handler
+>   via `run_command(&d.to_string())`. So a typed value and a picked value take the
+>   identical path. `value_pick_p1` is cleared at the top of `run_command_inner`
+>   (a typed value abandons a half pick) and in the cancel/reset sweep.
+> - **Armed for:** RECTANGLE Fillet / Chamfer d1,d2 / Dimension length,width; the
+>   FILLET tool radius; the CHAMFER tool distances. RECTANGLE Width keeps its own
+>   `RectSub::WidthP2` pick (so `scalar_pick_label` returns None for it — no double
+>   arm). **OFFSET excluded on purpose:** every offset click already selects the
+>   object/side, so there's no click-free window to measure into; typing the
+>   distance still works.
+> - **Live ghost (~34260):** rubber-band + readout (`fillet radius=…`) after the 1st
+>   click, rendered OUTSIDE the `tool != None` gate (like the CIRCLE flow preview)
+>   so it shows for the FILLET/CHAMFER tools, which run with `tool == None`.
+> - Prompts updated to "type … , or click two points". 5 new tests
+>   (`scalar_pick_label_*`, `two_point_pick_*`, `typed_value_clears_*`); suite 100
+>   pass / 0 fail.
+>
 > **2026-07-23 (e) — RECTANGLE: F8/CARD off for opposite corner + ghost shows pen
 > width. PUSHED (`3a9eda2`).** Owner-verified. (1) `apply_constraints` (~21734)
 > skipped CARD (F8) for the rectangle's OPPOSITE corner (`tool==Rectangle &&
