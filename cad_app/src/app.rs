@@ -10978,25 +10978,33 @@ impl CadApp {
                         //   ↑/↓    → move one row
                         //   Enter  → commit + close
                         let mut kb = false;
-                        ui.input_mut(|i| {
-                            // Type-ahead: consume Text events, take the last char.
-                            let mut ch: Option<char> = None;
-                            i.events.retain(|e| match e {
-                                egui::Event::Text(t) => {
-                                    if let Some(c) = t.chars().next_back() { ch = Some(c); }
-                                    false
+                        // First-letter type-ahead: read the pressed LETTER via
+                        // Event::Key. A focused TextEdit consumes Event::Text but
+                        // NOT letter Key events, so this fires reliably regardless
+                        // of what holds focus (the old Text-based path was racy).
+                        // Jump to the next font whose name starts with the letter.
+                        let typed: Option<char> = ui.input(|i| {
+                            i.events.iter().rev().find_map(|e| match e {
+                                egui::Event::Key { key, pressed: true, modifiers, .. }
+                                    if !modifiers.ctrl && !modifiers.command
+                                        && !modifiers.alt =>
+                                {
+                                    let b = key.name().as_bytes();
+                                    (b.len() == 1 && b[0].is_ascii_alphabetic())
+                                        .then(|| (b[0] as char).to_ascii_lowercase())
                                 }
-                                _ => true,
-                            });
-                            if let Some(c) = ch {
-                                let lc = c.to_ascii_lowercase();
-                                for k in 1..=n {
-                                    let idx = (pf_highlight + k) % n.max(1);
-                                    if choices[idx].to_lowercase().starts_with(lc) {
-                                        pf_highlight = idx; kb = true; break;
-                                    }
+                                _ => None,
+                            })
+                        });
+                        if let Some(lc) = typed {
+                            for k in 1..=n {
+                                let idx = (pf_highlight + k) % n.max(1);
+                                if choices[idx].to_lowercase().starts_with(lc) {
+                                    pf_highlight = idx; kb = true; break;
                                 }
                             }
+                        }
+                        ui.input_mut(|i| {
                             if i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown) {
                                 pf_highlight += 1; kb = true;
                             }
@@ -21198,6 +21206,14 @@ impl CadApp {
             mesh.indices.extend_from_slice(&[base, base + 1, base + 2]);
         }
         painter.add(egui::Shape::mesh(mesh));
+        // Anti-alias the hard triangle-fill edge with a thin feathered perimeter
+        // stroke (egui feathers lines) — same trick as `draw_ttf_string`. Without
+        // it the swatch glyphs look jagged / low-res.
+        let stroke = egui::Stroke::new(1.0, color);
+        for contour in &g.outlines {
+            let pts: Vec<egui::Pos2> = contour.iter().map(|p| to_scr(*p)).collect();
+            painter.add(egui::Shape::closed_line(pts, stroke));
+        }
         true
     }
 
@@ -28764,6 +28780,12 @@ impl eframe::App for CadApp {
         // would cancel the text draft and wipe the buffer.
         let font_popup_open =
             ctx.memory(|m| m.is_popup_open(egui::Id::new("text_font_popup")));
+        // While the font popup is open, drop Text events so the typed letter
+        // doesn't ALSO leak into the write box — the picker reads the letter via
+        // Event::Key (which a TextEdit never consumes), so type-ahead is reliable.
+        if font_popup_open {
+            ctx.input_mut(|i| i.events.retain(|e| !matches!(e, egui::Event::Text(_))));
+        }
         // A modal file dialog or the Text write box owns Enter/Space too
         // (confirming a filename / applying text must not trigger the cascade).
         // Suppress the global Enter/Space cascade while the user is actively
