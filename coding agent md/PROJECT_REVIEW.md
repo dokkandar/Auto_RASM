@@ -1,5 +1,13 @@
 # PROJECT REVIEW — RUST-AutoRASM (for an incoming AI agent)
 
+> **2026-07-23 (e) — RECTANGLE: F8/CARD off for opposite corner + ghost shows pen
+> width. PUSHED (`3a9eda2`).** Owner-verified. (1) `apply_constraints` (~21734)
+> skipped CARD (F8) for the rectangle's OPPOSITE corner (`tool==Rectangle &&
+> pending.len()==1`) — CARD locked it to the first corner's H/V axis →
+> degenerate rectangle. (2) The rubber-band (~34199) now strokes the outline at
+> the pen width (`rect_width × scale`, px) instead of a thin dash, matching what
+> commit produces (width 0 = hairline).
+>
 > **2026-07-23 (d) — Del key deletes during a plain `select` session. PUSHED
 > (`a5cc069`).** Owner-verified. The Del shortcut (~28824) was gated to bare idle
 > (`select_mode == Off`), so pressing Del while using the selection pointer / an
