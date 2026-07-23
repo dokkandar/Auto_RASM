@@ -262,3 +262,72 @@ now MATCH the doc:
   6. **Dialog model** — single active command-dialog + passive stacking, or full
      docked stacking (`DIALOG_STANDARD_MENTOR.md §1b`)?
 - No `mentor MD/` files were edited. Coding paused pending the mentor's design.
+
+---
+
+## 10. 2026-07-20 → 2026-07-23 — TEXT SHIPPED (GPU/TTF + MText) + command work
+
+Big pass. Resolves several §9 questions and finalises the command-pill rule.
+All owner-verified + pushed on `windows-ui-session-2026-06-20` (through `8541471`).
+Behaviour changes are logged in `KERNEL_EDITS.md`; no `mentor MD/` files edited.
+
+### 10.1 TEXT engine — GPU/TTF (resolves §9 issues 2, 3, 5)
+- **New `cad_text` crate** (rustybuzz + unicode-bidi + ttf-parser + lyon): renders
+  real system fonts as glyph-fill triangle meshes via the egui painter — TRUE
+  rotation, italic shear, width-factor, bold, outline/fill, Arabic/Persian bidi.
+  This is the §9 **issue 2** answer (mesh tessellation, not `painter.text`).
+- **§9 issue 5 (input ownership) fixed:** the write box owns the keyboard only
+  while drafting the body (`WaitingForString`); the command line owns it before
+  the anchor click. Enter = Apply (fires on any active draft, not just settled
+  focus); Shift+Enter = newline; global Enter/Space cascade suppressed during a
+  text draft. Root-caused several "Enter destroys the text" / first-Enter bugs.
+- **Persian fonts** (IranNastaliq, Shekasteh_Beta, Dima Shekasteh Free): no code —
+  installed in the user fonts dir the picker scans; engine shapes the cursive
+  cascade correctly. KNOWN: a few highly-cursive glyphs stray-render (parked).
+
+### 10.2 MText (resolves §9 issue 3) — IN PROGRESS, increments 1–2 done
+- **One paragraph = ONE dobject** (was one Text per line). Kernel `Text` gained
+  `list_mode` (None/Bulleted/Numbered) + `line_spacing` as PROPERTIES; the list
+  marker is applied at RENDER time (never baked into `text`) → numbered lists
+  AUTO-RENUMBER. `bbox_unrotated` is multi-line. **RSM v11**, DXF exports a
+  paragraph as stacked single-line TEXT (valid; true MTEXT deferred).
+- **Underline** = per-entity property, drawn UNDER LETTERS ONLY (marker excluded
+  via advance-trim, correct side for LTR/RTL). Bold/italic/outline/width also
+  per-entity, snapshot at placement (each text independent).
+- **NEXT (text):** Increment 3 = **JUSTIFY** (likely `HAlign::Justify` + spacing
+  distribution). Then stubs (spell/find/@/dictionary/variant/letter-spacing).
+- Text now **picks by clicking anywhere on the glyphs** (kernel
+  `Text::distance_to_point` = bbox distance, was anchor-only).
+
+### 10.3 COMMAND-PILL RULE — finalised (formalises §1 rules 3 & 4)
+Owner was frustrated by repeated hand-rolled prompts; the rule is now written
+down (coding-agent memory `reference_autorasm_command_pill_rule`) and should be
+the authoritative reference the mentor lifts into `COMMAND_BAR_MENTOR.md`:
+- Prompt = `cmd: <instruction>   <notes>   [ Sub1 / Sub2 ]`.
+- `[ A / B / C ]` slash-separated SINGLE WORDS → clickable chips routed through
+  `run_command(word)`. Every chip word MUST be handled in that command's context.
+- Values are **NOTES** (plain text outside brackets), NEVER chip labels
+  (`[Height=20]` = dead chip). Active method chip renders in ACCENT.
+- `Esc`/`Enter`/multi-word → plain text, never a chip. No "Esc cancels" text.
+- **TEXT** now uses this: `text: click anchor position  h=20 a=0°  [ Height /
+  Angle ]`; Height/Angle are working sub-commands (chip → value entry → Enter).
+
+### 10.4 Command behaviour changes
+- **Pre-selection carries to any command:** a `ForSelect` session (plain `select`
+  OR a modify op's pick step) hands its basket to the next command on supersede
+  instead of cancelling — `select … then move/copy/…` accepts the selection and
+  proceeds. Other select modes (list/trim/extend) still cancel.
+- **LINE relative input:** `@len<ang` (polar) + `@dx,dy` (offset) after the first
+  point; works for move/copy/stretch dest. Live `len ∠ angle` readout on the
+  rubber-band (aim + type length = direct-distance entry).
+
+### 10.5 What the mentor should reconcile in `mentor MD/`
+- **`COMMAND_BAR_MENTOR.md`** — adopt §10.3 as the authoritative command-pill
+  rule (chips = slash-words routed to run_command; notes not chip labels; active
+  method accent; no Esc-cancels text).
+- **Text dialog MDs** — §9 issues 2/3/5 are resolved as above; issues 1/4/6
+  (header edge-to-edge, height rule, dialog stacking model) still await the
+  mentor's design.
+- **MText** — decide if DXF should emit a true **MTEXT** entity (currently stacked
+  TEXT) and whether justify lands as `HAlign::Justify` (kernel enum, u8 serialise,
+  backward-compatible).
