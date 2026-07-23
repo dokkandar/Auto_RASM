@@ -1939,6 +1939,12 @@ pub struct CadApp {
     rect_width: f64,
     /// Active sub-command value entry (Dimension / Fillet / Chamfer / Width).
     rect_sub: RectSub,
+    /// Generic "scalar value by two picked points" capture. Whenever a command
+    /// is waiting for a typed width/distance/radius/etc. (see `scalar_pick_label`),
+    /// the user may instead click two points; this holds the FIRST clicked point
+    /// while awaiting the second. The measured distance is fed to that command's
+    /// normal number handler, so typing the value still works identically.
+    value_pick_p1: Option<Vec2>,
     /// Dimension sub-command: locked L×W for the NEXT rectangle. One-shot —
     /// consumed the moment that rectangle is drawn.
     rect_dim: Option<(f64, f64)>,
@@ -3382,6 +3388,7 @@ impl Default for CadApp {
             rect_cham: (0.0, 0.0),
             rect_width: 0.0,
             rect_sub: RectSub::None,
+            value_pick_p1: None,
             rect_dim: None,
             trim_state:     TrimState::Off,
             extend_state:   ExtendState::Off,
@@ -3727,6 +3734,7 @@ impl CadApp {
         // RECTANGLE: drop the in-progress sub-command + one-shot dimension lock.
         // The corner STYLE + pen width persist as the current mode (AutoCAD).
         self.rect_sub = RectSub::None;
+        self.value_pick_p1 = None;
         self.rect_dim = None;
         self.dim_draft = DimDraftState::Off;
         self.text_draft = TextDraftState::Off;
@@ -3837,6 +3845,12 @@ impl CadApp {
         let trimmed = raw.trim();
         // Any non-empty input cancels the 2-stage-Enter notice.
         self.empty_enter_count_in_select = 0;
+        // A typed value (or any command) resolves / abandons a half-finished
+        // "value by two points" pick, so the leftover first point can't be
+        // mistaken for the start of the next measurement. The 2-point path
+        // itself clears this before it synthesises the measured value, so this
+        // never fires mid-measurement.
+        self.value_pick_p1 = None;
         // SESSION RECORDER — capture every cmd-line invocation BEFORE
         // the intercepts run. The parsed result is recorded only after
         // parsing succeeds; pre-parser intercepts (text body, fillet
@@ -4689,7 +4703,7 @@ impl CadApp {
                 self.chamfer_dist_wait = ChamferDistWait::WaitingD2(d1);
                 self.history.push(format!("  chamfer: first distance → {}", d1));
                 self.set_prompt(format!(
-                    "chamfer: second distance <{}> (Enter = same as first)  [Esc=cancel]", d1));
+                    "chamfer: type second distance, or click two points <{}> (Enter = same as first)  [Esc=cancel]", d1));
                 return;
             }
             ChamferDistWait::WaitingD2(d1) => {
@@ -5010,7 +5024,7 @@ impl CadApp {
                     // above and sets the radius.
                     self.fillet_waiting_radius = true;
                     self.set_prompt(format!(
-                        "fillet: radius <{}> (Enter = keep)  [Esc=cancel]",
+                        "fillet: type radius, or click two points <{}> (Enter = keep)  [Esc=cancel]",
                         self.env.FltRad));
                     return;
                 }
@@ -5081,7 +5095,7 @@ impl CadApp {
                     // each step keeps the current default.
                     self.chamfer_dist_wait = ChamferDistWait::WaitingD1;
                     self.set_prompt(format!(
-                        "chamfer: first distance <{}> (Enter = keep)  [Esc=cancel]",
+                        "chamfer: type first distance, or click two points <{}> (Enter = keep)  [Esc=cancel]",
                         self.env.ChmDs1));
                     return;
                 }
@@ -22042,6 +22056,58 @@ impl CadApp {
         if parts.is_empty() { String::new() } else { format!("  <{}>", parts.join(", ")) }
     }
 
+    /// When the active command is waiting for a typed scalar (width / distance /
+    /// radius / …), return a short label for it. `Some(_)` also arms the generic
+    /// "value by two points" canvas pick: while it holds, a canvas click measures
+    /// the value instead of doing the command's normal pick. `None` = the command
+    /// is not in a scalar-value step (or the step already has its own canvas
+    /// meaning, e.g. RECTANGLE Width, which owns its 2-point pick downstream).
+    fn scalar_pick_label(&self) -> Option<&'static str> {
+        // Fillet / Chamfer TOOLS waiting for a typed distance.
+        if self.fillet_waiting_radius { return Some("radius"); }
+        match self.chamfer_dist_wait {
+            ChamferDistWait::WaitingD1    => return Some("first chamfer distance"),
+            ChamferDistWait::WaitingD2(_) => return Some("second chamfer distance"),
+            ChamferDistWait::Off => {}
+        }
+        // RECTANGLE sub-command value entry.
+        match self.rect_sub {
+            RectSub::Fillet      => Some("fillet radius"),
+            RectSub::Chamfer1    => Some("first chamfer distance"),
+            RectSub::Chamfer2(_) => Some("second chamfer distance"),
+            RectSub::DimLen      => Some("length"),
+            RectSub::DimWid(_)   => Some("width"),
+            // Width / WidthP2 keep their own dedicated 2-point pick.
+            _ => None,
+        }
+    }
+
+    /// Generic "value by two points" click. Fired (before any command-specific
+    /// click handler) whenever `scalar_pick_label` is `Some`. The first click
+    /// stores the anchor; the second measures the distance and feeds it to the
+    /// active command's ordinary number handler via `run_command`, so a typed
+    /// value and a picked value take exactly the same path.
+    fn value_pick_click(&mut self, p: Vec2) {
+        match self.value_pick_p1 {
+            None => {
+                let label = self.scalar_pick_label().unwrap_or("value");
+                self.value_pick_p1 = Some(p);
+                self.history.push(format!(
+                    "  {label}: first point set — click the second point (or type the value)"));
+            }
+            Some(p1) => {
+                let d = (p - p1).len();
+                // Cleared BEFORE run_command so the top-of-run_command reset
+                // is a no-op and the value isn't seen as a stale first point.
+                self.value_pick_p1 = None;
+                self.history.push(format!("  measured {d:.4} from two points"));
+                // Route through the normal command path — identical to typing it.
+                let s = format!("{d}");
+                self.run_command(&s);
+            }
+        }
+    }
+
     /// Set the command-pill prompt for RECTANGLE, reflecting the active
     /// sub-command value entry or the base corner step. Persisted settings show
     /// as a `<…>` tag; the value being edited shows its current default so the
@@ -22054,17 +22120,17 @@ impl CadApp {
             } else {
                 format!("rectangle: click OPPOSITE corner — or type  width height  or [Dimension]{}", tag)
             },
-            RectSub::DimLen             => "rectangle: enter length".into(),
-            RectSub::DimWid(l)          => format!("rectangle: enter width   <length={}>", l),
+            RectSub::DimLen             => "rectangle: type length, or click two points".into(),
+            RectSub::DimWid(l)          => format!("rectangle: type width, or click two points   <length={}>", l),
             RectSub::Fillet             => if self.rect_fillet != 0.0 {
-                format!("rectangle: enter fillet radius   <r={}>", self.rect_fillet)
-            } else { "rectangle: enter fillet radius".into() },
+                format!("rectangle: type fillet radius, or click two points   <r={}>", self.rect_fillet)
+            } else { "rectangle: type fillet radius, or click two points".into() },
             RectSub::Chamfer1           => if self.rect_cham.0 != 0.0 {
-                format!("rectangle: enter first chamfer distance   <d1={}>", self.rect_cham.0)
-            } else { "rectangle: enter first chamfer distance".into() },
+                format!("rectangle: type first chamfer distance, or click two points   <d1={}>", self.rect_cham.0)
+            } else { "rectangle: type first chamfer distance, or click two points".into() },
             RectSub::Chamfer2(_)        => if self.rect_cham.1 != 0.0 {
-                format!("rectangle: enter second chamfer distance   <d2={}>", self.rect_cham.1)
-            } else { "rectangle: enter second chamfer distance".into() },
+                format!("rectangle: type second chamfer distance, or click two points   <d2={}>", self.rect_cham.1)
+            } else { "rectangle: type second chamfer distance, or click two points".into() },
             RectSub::Width              => if self.rect_width != 0.0 {
                 format!("rectangle: type line width, or click two points   <w={}>", self.rect_width)
             } else { "rectangle: type line width, or click two points".into() },
@@ -27371,6 +27437,66 @@ mod rect_tests {
     }
 
     #[test]
+    fn scalar_pick_label_reflects_active_value_step() {
+        let mut app = CadApp::default();
+        app.tool = Tool::Rectangle;
+        assert_eq!(app.scalar_pick_label(), None);      // no value step yet
+        app.run_command("fillet");
+        assert_eq!(app.scalar_pick_label(), Some("fillet radius"));
+        // RECTANGLE Width keeps its OWN 2-point pick — must NOT arm the generic one.
+        app.run_command("2");                            // resolve fillet
+        app.run_command("width");
+        assert_eq!(app.rect_sub, RectSub::Width);
+        assert_eq!(app.scalar_pick_label(), None);
+    }
+
+    #[test]
+    fn two_point_pick_sets_a_scalar_like_typing_it() {
+        // Generic path: while a command waits for a scalar, two clicks measure it
+        // and feed the distance to the same handler a typed value would hit.
+        let mut app = CadApp::default();
+        app.tool = Tool::Rectangle;
+        app.run_command("fillet");
+        assert_eq!(app.scalar_pick_label(), Some("fillet radius"));
+        app.value_pick_click(Vec2::new(0.0, 0.0));       // first point
+        assert_eq!(app.value_pick_p1, Some(Vec2::new(0.0, 0.0)));
+        app.value_pick_click(Vec2::new(3.0, 4.0));       // second point → dist 5
+        assert_eq!(app.rect_fillet, 5.0);
+        assert_eq!(app.rect_mode, RectMode::Fillet);
+        assert_eq!(app.rect_sub, RectSub::None);
+        assert_eq!(app.value_pick_p1, None);             // pick consumed
+        assert_eq!(app.scalar_pick_label(), None);       // step complete
+    }
+
+    #[test]
+    fn two_point_pick_chains_dimension_length_then_width() {
+        let mut app = CadApp::default();
+        app.tool = Tool::Rectangle;
+        app.run_command("dimension");
+        assert_eq!(app.scalar_pick_label(), Some("length"));
+        app.value_pick_click(Vec2::new(0.0, 0.0));
+        app.value_pick_click(Vec2::new(5.0, 0.0));       // length = 5
+        assert_eq!(app.scalar_pick_label(), Some("width"));   // advanced to width
+        app.value_pick_click(Vec2::new(0.0, 0.0));
+        app.value_pick_click(Vec2::new(0.0, 3.0));       // width = 3
+        assert_eq!(app.rect_dim, Some((5.0, 3.0)));
+    }
+
+    #[test]
+    fn typed_value_clears_a_half_finished_two_point_pick() {
+        // First point picked, then the user TYPES the value instead — the stale
+        // first point must not leak into the next measurement.
+        let mut app = CadApp::default();
+        app.tool = Tool::Rectangle;
+        app.run_command("fillet");
+        app.value_pick_click(Vec2::new(1.0, 1.0));       // half a pick
+        assert_eq!(app.value_pick_p1, Some(Vec2::new(1.0, 1.0)));
+        app.run_command("2");                            // type it instead
+        assert_eq!(app.rect_fillet, 2.0);
+        assert_eq!(app.value_pick_p1, None);             // stale point cleared
+    }
+
+    #[test]
     fn width_typed_value_works_mid_two_point_pick() {
         // After the 1st point is picked (WidthP2), a typed number still sets it.
         let mut app = CadApp::default();
@@ -29195,7 +29321,7 @@ impl eframe::App for CadApp {
                             self.history.push(format!(
                                 "  chamfer: first distance kept at {}", d1));
                             self.set_prompt(format!(
-                                "chamfer: second distance <{}> (Enter = same as first)  [Esc=cancel]", d1));
+                                "chamfer: type second distance, or click two points <{}> (Enter = same as first)  [Esc=cancel]", d1));
                         }
                     }
                     ChamferDistWait::WaitingD2(d1) => {
@@ -31359,6 +31485,17 @@ impl eframe::App for CadApp {
                                 active_tool:  format!("{:?}", self.tool),
                                 active_state,
                             });
+                    }
+
+                    // GENERIC value-by-two-points. When the active command is
+                    // waiting for a typed scalar (fillet/chamfer/dimension width,
+                    // radius, …) the user may click two points instead; their
+                    // distance becomes the value. Highest priority so it beats
+                    // every command-specific click handler (edge/object picks).
+                    if self.scalar_pick_label().is_some() {
+                        self.value_pick_click(click_world);
+                        self.refocus_cmd = true;
+                        return;
                     }
 
                     // ZOOM point pick (center / window corners). Consumes the
@@ -34120,6 +34257,31 @@ impl eframe::App for CadApp {
                     }
                 }
             }
+            // ---- GENERIC value-by-2-points live ghost ---------------------
+            // Rendered OUTSIDE the tool gate: the scalar prompts that arm it run
+            // with tool == None (FILLET / CHAMFER / DIM tools) as well as
+            // tool == Rectangle (rectangle sub-commands). After the first point
+            // is picked, rubber-band to the cursor with the live measured value.
+            // (RECTANGLE Width keeps its own preview inside the tool block.)
+            if let (Some(p1), Some(label)) =
+                (self.value_pick_p1, self.scalar_pick_label())
+            {
+                if let Some(raw_cursor) = resp.hover_pos() {
+                    let cw = self.cursor_world_constrained(
+                        Some(raw_cursor), rect, snap_hit.map(|h| h.point))
+                        .unwrap_or_else(|| self.s2w(raw_cursor, rect));
+                    let cursor = self.w2s(cw, rect);
+                    let p1s = self.w2s(p1, rect);
+                    let dash = egui::Stroke::new(1.0, preview_col);
+                    painter.circle_filled(p1s, 4.0, preview_col);
+                    painter.line_segment([p1s, cursor], dash);
+                    painter.text(cursor + egui::vec2(12.0, -12.0),
+                        egui::Align2::LEFT_BOTTOM,
+                        format!("{}={:.3}", label, (cw - p1).len()),
+                        crate::theme::typ::data_value(), preview_col);
+                }
+            }
+
             if self.tool != Tool::None {
                 // Off-canvas (cursor over a rail / outside the canvas): the
                 // hover-gated preview below won't run, so keep the in-progress
