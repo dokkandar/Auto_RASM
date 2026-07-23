@@ -28821,6 +28821,14 @@ impl eframe::App for CadApp {
         // works even on the frame right after a drag-select where a typed `e`
         // could be dropped by egui's end-of-frame focus grant. Guarded so it
         // never fires while editing text or running another command/flow.
+        // select_mode: allow Del in bare idle (Off) AND in a plain `select`
+        // session (ForSelect + no queued op) — the "selection pointer" case where
+        // the user selected dobjects then pressed Del. `run_command("erase")`
+        // supersedes the ForSelect session (which now CARRIES the basket) and
+        // deletes it. A queued-op select step (move/erase/…) still uses Enter.
+        let del_select_ok = self.select_mode == SelectMode::Off
+            || (self.select_mode == SelectMode::ForSelect
+                && self.queued_op == QueuedOp::None);
         if ctx.input(|i| i.key_pressed(egui::Key::Delete))
             && !self.selection.is_empty()
             && self.layer_rename.is_none()
@@ -28828,7 +28836,7 @@ impl eframe::App for CadApp {
             && self.cmd_flow.is_none()
             && self.zoom_state == ZoomState::Off
             && self.tool == Tool::None
-            && self.select_mode == SelectMode::Off
+            && del_select_ok
             && self.text_draft == TextDraftState::Off
             && !self.text_waiting_height
         {
