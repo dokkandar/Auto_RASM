@@ -1,5 +1,25 @@
 # PROJECT REVIEW — RUST-AutoRASM (for an incoming AI agent)
 
+> **2026-07-23 (g) — UI: File / Quick-Access glyph redesign (line-art family).
+> PUSHED (`7134d56`).** Owner-verified. App-layer icon painting only (no parser/tool
+> edits), per `mentor MD/FILE_GLYPHS_MENTOR.md` + two owner-directed size deviations.
+> - **Retired the 1.6px `paint_qat_icon`** → one shared line-art routine
+>   `paint_qat_icon(painter, r, act, tone, accent)`: 0.75 `RAIL_ICON_STROKE`, round
+>   cap/join. New · Open · Save · Save As · Import · Undo · Redo redrawn (24-box coords).
+> - **Accent gating:** menus flat grey (`accent=false`); category bar tints ONE
+>   identity element cyan (New +, Open sheet, Save shutter, Save-As pencil, Import
+>   arrow); Undo/Redo stay tone in both. New geometry — Save = cut-corner body + one
+>   label + shutter; Save-As pencil inside the box; NEW Import glyph (tray + arrow);
+>   Undo/Redo = owner's `undo copy.svg` contour flattened to a thin closed outline
+>   (Redo mirrored). **Edit menu** Undo/Redo switched to this arrow glyph too.
+> - **`QatAction::Import`** added — customizable via the QAT window, OFF the default bar.
+> - **DEVIATION 1 (owner, overrides spec §1):** dropped the `r.shrink(0.07)` optical
+>   box and magnify the inset content (k≈1.2, recentred on the content bbox) so File
+>   glyphs fill the SAME envelope as Draw/Modify glyphs (`ibox/24`) — the spec sizing
+>   rendered them ~⅔ size. **DEVIATION 2 (owner):** category-bar glyph box = 20×20
+>   (matches the Zoom/Dimension canvas-rail `gr`), so bar glyphs match the rail size.
+> - UI-mentor handoff (`MENTOR_HANDOFF_PROMPT_UI.md`) updated to reconcile the spec.
+>
 > **2026-07-23 (f) — COMMANDS: generic "type a value OR pick two points" for scalar
 > prompts. PUSHED (`0e363e6`).** Owner-verified. Standing owner rule (memory
 > `feedback_autorasm_value_or_two_points`) now applies broadly: any command waiting

@@ -57,9 +57,36 @@ proposal** — reconcile your `mentor MD/` docs to the shipped reality.
    edge-to-edge), #4 (height/scroll rule), #6 (dialog stacking model) = still
    yours to design.**
 
+4. **File / Quick-Access glyphs SHIPPED (`FILE_GLYPHS_MENTOR.md`) — reconcile the
+   spec to the shipped result; two owner-directed deviations.** PUSHED (`7134d56`),
+   owner-verified. The bespoke 1.6px `paint_qat_icon` is retired; New · Open · Save ·
+   Save As · Import · Undo · Redo now draw in the line-art family (0.75 stroke,
+   round cap/join), one shared routine `paint_qat_icon(painter, r, act, tone, accent)`.
+   - **Accent gating exactly as specced:** menus flat grey (`accent=false`); the
+     category bar tints ONE identity element cyan (New +, Open sheet, Save shutter,
+     Save-As pencil, Import arrow); Undo/Redo stay `tone` in both.
+   - **Geometry per §3/§4 as specced:** Save = cut-corner body + one label + shutter;
+     Save-As pencil inside the box; NEW Import glyph (tray + arrow); Undo/Redo = the
+     owner's `undo copy.svg` contour flattened to a thin closed outline, Redo mirrored.
+     Also: the **Edit menu**'s Undo/Redo now use this same arrow glyph (were Cmd glyphs).
+   - **DEVIATION 1 — sizing (owner call, overrides §1):** the spec's `r.shrink(0.07)`
+     optical box + the inset 3.5–20.5 content made the glyphs render ~⅔ the size of a
+     Draw/Modify glyph. Shipped instead **drops the 0.07 shrink and magnifies the inset
+     content** (k≈1.2, recentred on the content bbox) so a File glyph fills the SAME
+     envelope as a Draw glyph (`ibox/24`, content to ~±12). Owner: "match Draw/Modify size."
+   - **DEVIATION 2 — bar glyph box (owner call):** the category-bar glyph box is **20×20**
+     (matching the Zoom/Dimension canvas-rail `gr`), not the button-shrink size, so bar
+     File glyphs read the same size as the rail glyphs.
+   - **Import** is a new `QatAction` variant: customizable via the QAT window, but OFF
+     the default bar (adding a default toolbar button is beyond icon-painting scope).
+   - **Do:** update `FILE_GLYPHS_MENTOR.md` §1 (and §5 exit criteria) to record the two
+     deviations as the shipped truth — the size rule is now "fill the Draw/Modify
+     envelope," not "86% inner with inset content."
+
 **Do (main outstanding UI work is the Text dialog):** create/update a text-dialog
 `mentor MD/` doc to record item 2 as authoritative, verify `COMMAND_BAR_MENTOR.md
-§10` matches item 1, and settle your remaining issues #1/#4/#6. **Do not** edit
-code or `coding agent md/`. Note anything you'd design differently for the owner.
+§10` matches item 1, reconcile `FILE_GLYPHS_MENTOR.md` to item 4, and settle your
+remaining issues #1/#4/#6. **Do not** edit code or `coding agent md/`. Note anything
+you'd design differently for the owner.
 
 ---
