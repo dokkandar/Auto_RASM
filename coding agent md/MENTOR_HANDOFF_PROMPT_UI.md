@@ -83,9 +83,29 @@ proposal** — reconcile your `mentor MD/` docs to the shipped reality.
      deviations as the shipped truth — the size rule is now "fill the Draw/Modify
      envelope," not "86% inner with inset content."
 
+5. **View / Zoom glyphs SHIPPED (`VIEW_GLYPHS_MENTOR.md`) — reconcile to shipped;
+   two owner-directed additions/deviations.** PUSHED (`4d7011a`), owner-verified.
+   Implemented per spec: the shared magnifier badge on every View glyph (drawn last,
+   cyan on rail / tone in menu via a new `accent` param on `paint_zoom_icon`); motifs
+   per §2 (Extents fit-arrows, Window dashed marquee, Previous = two stacked frames,
+   Reset = viewport + crosshair + dot, Selected gains the badge); `ZoomIcon::All`
+   (sheet + objects) → `zoom_all()`; `MenuIcon::Zoom` variant; View menu rows all show
+   glyphs with the Zoom All row added (order Extents/All/Window/Previous/Reset).
+   - **DEVIATION — sizing (owner call, same as File glyphs #4):** rather than the
+     literal 24-box→86%-inner mapping (which renders the inset motif+badge ~¾ size),
+     the shipped code maps the 24-box CONTENT WINDOW (~3.2–21.3) to fill the box, so
+     the View glyphs match the size of the other rail/menu glyphs. Update
+     `VIEW_GLYPHS_MENTOR.md` §3 to record "fill the box like the other glyphs."
+   - **ADDITION beyond the spec (owner request):** Zoom All also joins the zoom rail
+     `default_set` (not just the menu). And a **rail hover** affordance was added:
+     the draw-rail's cyan hover bar, rotated to the horizontal canvas rail as a **2px
+     ACCENT underline** under the hovered icon — applied to BOTH the zoom and dimension
+     rails (shared `render_canvas_rail`). Worth reflecting in `CANVAS_RAIL_MENTOR.md`.
+
 **Do (main outstanding UI work is the Text dialog):** create/update a text-dialog
 `mentor MD/` doc to record item 2 as authoritative, verify `COMMAND_BAR_MENTOR.md
-§10` matches item 1, reconcile `FILE_GLYPHS_MENTOR.md` to item 4, and settle your
+§10` matches item 1, reconcile `FILE_GLYPHS_MENTOR.md` to item 4 and
+`VIEW_GLYPHS_MENTOR.md` to item 5, and settle your
 remaining issues #1/#4/#6. **Do not** edit code or `coding agent md/`. Note anything
 you'd design differently for the owner.
 

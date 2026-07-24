@@ -1,5 +1,23 @@
 # PROJECT REVIEW — RUST-AutoRASM (for an incoming AI agent)
 
+> **2026-07-24 (c) — UI: View/Zoom glyph redesign + Zoom All + accent rail-hover.
+> PUSHED (`4d7011a`).** Owner-verified. App-layer only, per
+> `mentor MD/VIEW_GLYPHS_MENTOR.md`.
+> - **Shared magnifier badge** on every View glyph (lens 16.9,16.9 r3 + handle to
+>   21.3,21.3), drawn last — cyan on the rail, tone in the menu (new `accent` param
+>   on `paint_zoom_icon`). Motifs redrawn: Extents = fit-arrows from (8,8); Window =
+>   dashed marquee; **Previous = two stacked frames** (was an arc → read as Undo);
+>   **Reset = viewport + crosshair + dot** (was a house → read as Home); Selected
+>   gains the badge. **NEW `ZoomIcon::All`** (sheet + objects) → `zoom_all()`.
+> - 24-box **content window mapped to fill the 86% box** so the glyphs match the
+>   other rail glyphs' size (owner: "follow existing glyph size"). `MenuIcon::Zoom`
+>   variant + dispatch; View menu rows show glyphs; **Zoom All row** added
+>   (Extents/All/Window/Previous/Reset) + on the **rail `default_set`**.
+> - **Rail hover:** the draw-rail's cyan hover bar, rotated to the horizontal canvas
+>   rail as a **2px ACCENT underline** under the hovered icon (shared
+>   `render_canvas_rail` → both zoom AND dim rails).
+> - `zoom_all() == zoom_extents()` today (no drawing-limits concept) — intentional (§5).
+>
 > **2026-07-24 (b) — F8/CARD muted for circle-3P/2P + ellipse + ellipse-arc.
 > PUSHED (`e7f7134`).** Owner-verified. With CARD on, these point picks were
 > H/V-locked to the previous point (circle-3P collinear → degenerate; ellipse
