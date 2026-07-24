@@ -2928,8 +2928,9 @@ pub enum PolygonState {
     AwaitingEdge1,          // Edge mode: click first edge endpoint
     AwaitingEdge2(Vec2),    // Edge mode: first endpoint picked, click second
     AwaitingLength,         // Length mode: type edge length, or click two points
-    AwaitingLengthP1,       // edge length locked: click the first vertex
+    AwaitingLengthP1,       // edge length locked: click the first vertex, or [Center]
     AwaitingLengthDir(Vec2),// first vertex picked: click to aim the edge direction
+    AwaitingLengthCenter,   // edge length locked, Center chosen: click the centre
 }
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum AlignState {
@@ -14024,6 +14025,14 @@ impl CadApp {
         let submit_via_space = space_pressed
             && !self.cmd.trim_end_matches(' ').is_empty() && !in_text_body;
         if submit_via_space { self.cmd = self.cmd.trim_end_matches(' ').to_string(); }
+        // AutoCAD: Space confirms like Enter. A non-empty cmd already submits via
+        // space (above); an EMPTY space at a default-accepting prompt (polygon
+        // side count / fit) should accept the default too — otherwise the space
+        // char is just inserted and nothing happens.
+        let poly_wants_default = matches!(self.polygon_state,
+            PolygonState::AwaitingSides | PolygonState::AwaitingMode(_));
+        let submit_default_via_space =
+            space_pressed && !in_text_body && self.cmd.trim().is_empty() && poly_wants_default;
         // A modal file dialog (Save As / Open) OR the Text write box owns the
         // keyboard — the command line must NOT submit while either is up, or the
         // text you type (a filename, or the text body) runs as a command.
@@ -14036,17 +14045,18 @@ impl CadApp {
         // TextEdit SURRENDERS focus on Enter, so by this check it already reads
         // `lost_focus`, not `has_focus`. Both mean "the user typed here + pressed
         // Enter", so a text sub-command value (Height/Angle) submits correctly.
-        if (enter_pressed || submit_via_space)
+        if (enter_pressed || submit_via_space || submit_default_via_space)
             && self.file_dialog.is_none()
             && (!self.text_input_dialog_open
                 || text_resp.has_focus() || text_resp.lost_focus()) {
             if !self.cmd.trim().is_empty() {
                 let c = std::mem::take(&mut self.cmd);
                 self.run_command(&c);
-            } else if matches!(self.polygon_state,
-                PolygonState::AwaitingSides | PolygonState::AwaitingMode(_)) {
-                // Empty Enter accepts the current default (side count / fit) and
-                // advances — the command line otherwise swallows empty submits.
+            } else if poly_wants_default {
+                // Empty Enter / Space accepts the current default (side count /
+                // fit) and advances — the command line otherwise swallows empty
+                // submits, and a space would just be inserted as a character.
+                self.cmd.clear();   // drop any space char egui inserted this frame
                 self.run_command("");
             }
             self.refocus_cmd = true;
@@ -22197,7 +22207,7 @@ impl CadApp {
         let p = match self.polygon_state {
             PolygonState::Off => return,
             PolygonState::AwaitingSides =>
-                format!("polygon: enter number of sides <{}>  (Enter = keep)", self.poly_sides),
+                format!("polygon: enter number of sides <{}>", self.poly_sides),
             PolygonState::AwaitingCenterOrEdge => {
                 let wtag = if self.poly_width != 0.0 { format!(", w={}", self.poly_width) } else { String::new() };
                 format!("polygon: click CENTER   or [ Edge / Width / Length ]   <sides={}{}>", self.poly_sides, wtag)
@@ -22208,12 +22218,14 @@ impl CadApp {
             PolygonState::AwaitingLength =>
                 "polygon: type edge length, or click two points".into(),
             PolygonState::AwaitingLengthP1 =>
-                format!("polygon: click FIRST vertex   <edge length={}, sides={}>", self.poly_edge_len, self.poly_sides),
+                format!("polygon: click FIRST vertex   or [ Center ]   <edge length={}, sides={}>", self.poly_edge_len, self.poly_sides),
             PolygonState::AwaitingLengthDir(_) =>
                 format!("polygon: click to aim the edge direction   <edge length={}, sides={}>", self.poly_edge_len, self.poly_sides),
+            PolygonState::AwaitingLengthCenter =>
+                format!("polygon: click CENTER   <edge length={}, sides={}>", self.poly_edge_len, self.poly_sides),
             PolygonState::AwaitingMode(_) =>
-                format!("polygon: type radius or click a point   or [ Inscribed / Circumscribed ]   <{}, sides={}>  (Enter = {})",
-                    self.poly_fit.label(), self.poly_sides, self.poly_fit.label()),
+                format!("polygon: type radius or click a point   or [ Inscribed / Circumscribed ]   <{}, sides={}>",
+                    self.poly_fit.label(), self.poly_sides),
             PolygonState::AwaitingRadius(_) =>
                 format!("polygon: type radius, or click a point   <{}, sides={}>",
                     self.poly_fit.label(), self.poly_sides),
@@ -22270,6 +22282,17 @@ impl CadApp {
         Self::regular_polygon(center, rv, md.y.atan2(md.x) - half, n)
     }
 
+    /// Vertices for a centre placement whose SIZE is locked by the edge length
+    /// (Length ▸ Center). Circumradius R = L / (2·sin(π/n)); default orientation
+    /// gives a flat bottom edge.
+    fn poly_verts_center_len(&self, center: Vec2) -> Vec<Vec2> {
+        let n = self.poly_sides.max(3);
+        let half = std::f64::consts::PI / n as f64;
+        let r = self.poly_edge_len / (2.0 * half.sin());
+        let start = -std::f64::consts::FRAC_PI_2 - half;   // flat bottom edge
+        Self::regular_polygon(center, r, start, n)
+    }
+
     /// Commit `verts` as a closed polyline (one LWPOLYLINE, like RECTANG).
     fn polygon_commit(&mut self, verts: Vec<Vec2>) {
         if verts.len() < 3 { return; }
@@ -22319,6 +22342,10 @@ impl CadApp {
                 self.polygon_state = PolygonState::AwaitingLengthDir(p);
                 self.polygon_set_prompt();
             }
+            PolygonState::AwaitingLengthCenter => {
+                let verts = self.poly_verts_center_len(p);
+                self.polygon_commit(verts);
+            }
             PolygonState::AwaitingLengthDir(p1) => {
                 // Direction from p1 → click; edge length fixed at `poly_edge_len`.
                 let d = p - p1;
@@ -22343,7 +22370,8 @@ impl CadApp {
         // resets the flow and falls through to the normal supersede + dispatch.
         let is_poly_keyword = matches!(low.as_str(),
             "e" | "edge" | "w" | "width" | "l" | "length"
-            | "i" | "inscribed" | "c" | "circumscribed");
+            | "i" | "inscribed" | "c" | "circumscribed"
+            | "center" | "cen");
         if !trimmed.is_empty()
             && trimmed.parse::<f64>().is_err()
             && parse_xy(trimmed).is_none()
@@ -22464,10 +22492,23 @@ impl CadApp {
                     _ => { self.history.push("  ! type a radius (>0) or click a point".into()); true }
                 }
             }
-            // Edge / Length endpoints are picked by click, not typed — but swallow
-            // input so it isn't mis-parsed as a command mid-flow.
+            // Length ▸ first vertex: also offers a Center placement.
+            PolygonState::AwaitingLengthP1 => {
+                if low == "center" || low == "cen" {
+                    self.polygon_state = PolygonState::AwaitingLengthCenter;
+                    self.polygon_set_prompt();
+                    true
+                } else {
+                    match parse_xy(trimmed) {
+                        Some(v) => { self.polygon_click(v); true }
+                        None => { self.history.push("  ! click the first vertex, or type Center".into()); true }
+                    }
+                }
+            }
+            // Edge / Length endpoints (+ Length-Center) are picked by click, not
+            // typed — but swallow input so it isn't mis-parsed as a command.
             PolygonState::AwaitingEdge1 | PolygonState::AwaitingEdge2(_)
-            | PolygonState::AwaitingLengthP1 | PolygonState::AwaitingLengthDir(_) => {
+            | PolygonState::AwaitingLengthDir(_) | PolygonState::AwaitingLengthCenter => {
                 match parse_xy(trimmed) {
                     Some(v) => { self.polygon_click(v); true }
                     None => { self.history.push("  ! click a point on the canvas".into()); true }
@@ -28050,6 +28091,31 @@ mod rect_tests {
                 // First edge (v0→v1) must be exactly the locked length.
                 let a = pl.vertices[0].pos; let b = pl.vertices[1].pos;
                 assert!(((b - a).len() - 5.0).abs() < 1e-6);
+            }
+            _ => panic!("polygon must commit as a polyline"),
+        }
+    }
+
+    #[test]
+    fn polygon_length_center_places_by_centre_with_locked_size() {
+        let mut app = CadApp::default();
+        app.run_command("polygon");
+        app.run_command("4");
+        app.run_command("length");
+        app.run_command("10");                        // edge length = 10
+        assert_eq!(app.polygon_state, PolygonState::AwaitingLengthP1);
+        app.run_command("center");                    // choose Center placement
+        assert_eq!(app.polygon_state, PolygonState::AwaitingLengthCenter);
+        let before = app.doc.dobjects.len();
+        app.polygon_click(Vec2::new(0.0, 0.0));       // centre → commit
+        assert_eq!(app.doc.dobjects.len(), before + 1);
+        assert_eq!(app.tool, Tool::None);
+        match &app.doc.dobjects.last().unwrap().geom {
+            Geom::Polyline(pl) => {
+                assert_eq!(pl.vertices.len(), 4);
+                // Every edge of a square with edge length 10 is 10 long.
+                let a = pl.vertices[0].pos; let b = pl.vertices[1].pos;
+                assert!(((b - a).len() - 10.0).abs() < 1e-6);
             }
             _ => panic!("polygon must commit as a polyline"),
         }
@@ -34948,6 +35014,16 @@ impl eframe::App for CadApp {
                             let pts: Vec<egui::Pos2> = self.poly_verts_edge(p1, cw)
                                 .iter().map(|v| self.w2s(*v, rect)).collect();
                             painter.add(egui::Shape::closed_line(pts, pstroke));
+                        }
+                        PolygonState::AwaitingLengthCenter => {
+                            // Size locked by the edge length; cursor is the centre.
+                            let pts: Vec<egui::Pos2> = self.poly_verts_center_len(cw)
+                                .iter().map(|v| self.w2s(*v, rect)).collect();
+                            painter.add(egui::Shape::closed_line(pts, pstroke));
+                            painter.text(cursor + egui::vec2(12.0, -12.0),
+                                egui::Align2::LEFT_BOTTOM,
+                                format!("len={}  n={}", self.poly_edge_len, self.poly_sides),
+                                crate::theme::typ::data_value(), preview_col);
                         }
                         PolygonState::AwaitingLengthDir(p1) => {
                             // Fixed edge length, cursor only sets the direction.
