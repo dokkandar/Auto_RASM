@@ -991,8 +991,8 @@ fn current_hint(tool: Tool, arc_method: ArcMethod, n: usize) -> &'static str {
         (Tool::None,   _) => "select a tool above, or type a command below",
         (Tool::Line,   0) => "line: click first point",
         (Tool::Line,   _) => "line: click next point   or type  dist / @len<ang   [ Close / Undo ]",
-        (Tool::Wall,   0) => "wall: click first point of the run   (t = thickness)  [Esc exits]",
-        (Tool::Wall,   _) => "wall: click next point; corners auto-join.  t = thickness · Enter ends run  [Esc cancels]",
+        (Tool::Wall,   0) => "wall: click first point   [ Thickness / Centerline ]",
+        (Tool::Wall,   _) => "wall: click next point   [ Thickness / Centerline ]",
         (Tool::Text,   _) => "text: click anchor position",
         (Tool::Dim,    _) => "dim: click defining point (D toggles radius/diameter, Esc cancels)",
         (Tool::Circle, 0) => "circle: click center",
@@ -3970,6 +3970,47 @@ impl CadApp {
             return;
         }
 
+        // ---- WALL sub-options: thickness (typed OR 2-point) + corners toggle.
+        // Consumed before the parser so "t", "corners", a bare thickness, etc.
+        // reach the wall tool instead of erroring as commands.
+        if self.tool == Tool::Wall {
+            let low = trimmed.to_ascii_lowercase();
+            let mut set_thk: Option<f64> = None;
+            if low == "t" || low == "thickness" {
+                self.wall_waiting_thickness = true;
+                let p = self.wall_prompt();
+                self.set_prompt(p);
+                return;
+            } else if low == "centerline" || low == "cl" || low == "center" {
+                self.env.WlCnL = !self.env.WlCnL;
+                let _ = self.env.save();
+                self.history.push(format!("  wall: centerline {}",
+                    if self.env.WlCnL { "ON" } else { "OFF" }));
+                let p = self.wall_prompt();
+                self.set_prompt(p);
+                return;
+            } else if let Some(rest) = low.strip_prefix('t') {
+                // `t5` / `t 5` — set directly.
+                if let Ok(v) = rest.trim().parse::<f64>() { set_thk = Some(v); }
+            } else if self.wall_waiting_thickness {
+                // Armed: a bare number (typed OR the 2-point pick) sets it.
+                if let Ok(v) = trimmed.parse::<f64>() { set_thk = Some(v); }
+            }
+            if let Some(v) = set_thk {
+                if v > 1e-9 {
+                    self.env.WlThk = v;
+                    let _ = self.env.save();
+                    self.history.push(format!("  wall: thickness = {}", v));
+                } else {
+                    self.history.push("  ! wall: thickness must be positive".into());
+                }
+                self.wall_waiting_thickness = false;
+                let p = self.wall_prompt();
+                self.set_prompt(p);
+                return;
+            }
+        }
+
         // ---- POINT: the [ Style ] chip (or typing `style`) opens the picker.
         if self.tool == Tool::Point && trimmed.eq_ignore_ascii_case("style") {
             self.point_style_picker_open = true;
@@ -5544,6 +5585,9 @@ impl CadApp {
                 } else if self.tool == Tool::Point {
                     let p = self.point_prompt();   // shows current style + [ Style ] chip
                     self.set_prompt(p);
+                } else if self.tool == Tool::Wall {
+                    let p = self.wall_prompt();     // current thickness/corners + chips
+                    self.set_prompt(p);
                 } else if self.tool == Tool::Rectangle {
                     // Fresh command → fillet/chamfer reset to 0 (owner rule); only
                     // pen WIDTH persists. Also drop any half-typed option + the
@@ -6141,9 +6185,10 @@ impl CadApp {
                 }
                 self.tool = Tool::Wall;
                 self.pending.clear();
-                self.history.push(format!(
-                    "  wall: thickness {} — click first centerline endpoint  [Esc cancels]",
-                    self.env.WlThk));
+                // Show the FULL live prompt (glyph + WALL + step + chips) from the
+                // start — not just after the first click.
+                let p = self.wall_prompt();
+                self.set_prompt(p);
             }
             Ok(Command::Offset(d_opt)) => {
                 // AutoCAD-style flow:
@@ -13906,15 +13951,25 @@ impl CadApp {
         //     it (§1). Direct paint (no flow) keeps the pill fixed + the top line
         //     whole. Inset 32 (§6). ---
         let hist_bottom = pill_top - CMD_PAD_TOP;
-        let hp = ui.painter_at(egui::Rect::from_min_max(
-            egui::pos2(full.left(), full.top()), egui::pos2(full.right(), hist_bottom)));
+        // §4 history — a READ-ONLY *selectable* log (drag to select, Ctrl+C to
+        // copy; not editable). Bottom-anchored so the newest line sits just above
+        // the pill gap, exactly like the old direct-paint layout.
         let start = self.history.len().saturating_sub(CMD_HIST_LINES);
-        let mut hy = hist_bottom - line_h;              // newest just above the gap
-        for h in self.history[start..].iter().rev() {
-            if hy < full.top() - 0.5 { break; }
-            hp.text(egui::pos2(full.left() + inset, hy), egui::Align2::LEFT_TOP,
-                h, mono_id.clone(), tc::TEXT_MUTED);
-            hy -= line_h;
+        let lines = &self.history[start..];
+        if !lines.is_empty() {
+            let text = lines.join("\n");
+            let block_h = (lines.len() as f32 * line_h).min(hist_bottom - full.top());
+            let block_rect = egui::Rect::from_min_max(
+                egui::pos2(full.left() + inset, hist_bottom - block_h),
+                egui::pos2(full.right() - inset, hist_bottom));
+            // Left-top aligned child ui (ui.put centers — we want left align, as
+            // the old direct-paint did).
+            ui.allocate_ui_at_rect(block_rect, |ui| {
+                ui.add(egui::Label::new(
+                    egui::RichText::new(text).font(mono_id.clone()).color(tc::TEXT_MUTED))
+                    .selectable(true)
+                    .wrap_mode(egui::TextWrapMode::Extend));
+            });
         }
 
         // --- §5 input pill: bottom-anchored above the panel bottom ---
@@ -20120,6 +20175,18 @@ impl CadApp {
             point_style_name(self.current_point_style), pct)
     }
 
+    /// Live command-pill prompt for the Wall tool (WALL): current thickness +
+    /// corner-join state as a note, with `[ Thickness / Corners ]` chips.
+    fn wall_prompt(&self) -> String {
+        if self.wall_waiting_thickness {
+            return format!("wall: type thickness, or click two points   <thk={}>", self.env.WlThk);
+        }
+        let cl = if self.env.WlCnL { "centerline on" } else { "centerline off" };
+        let verb = if self.pending.is_empty() { "click first point" } else { "click next point" };
+        format!("wall: {}   <thk={}, {}>   [ Thickness / Centerline ]",
+            verb, self.env.WlThk, cl)
+    }
+
     // ---------------------------------------------------------------------
     // USER-ENVIRONMENT SETTINGS window — registry-driven (varreg::VARS).
     // Left sidebar = sections; right panel = typed rows with status badges.
@@ -22329,6 +22396,8 @@ impl CadApp {
         // POLYGON pen-width / edge-length entry.
         if self.polygon_state == PolygonState::AwaitingWidth { return Some("polygon width"); }
         if self.polygon_state == PolygonState::AwaitingLength { return Some("edge length"); }
+        // WALL thickness entry (armed by the Thickness chip).
+        if self.wall_waiting_thickness { return Some("wall thickness"); }
         // Fillet / Chamfer TOOLS waiting for a typed distance.
         if self.fillet_waiting_radius { return Some("radius"); }
         match self.chamfer_dist_wait {
@@ -30351,36 +30420,9 @@ impl eframe::App for CadApp {
             }
         }
 
-        // Wall `t`/`thickness` sub-option — set the wall thickness mid
-        // command (persists to WlThk). `t` alone arms a wait for the next
-        // number; `t <val>` (or `t5`) sets it directly; when armed, a bare
-        // number sets it. Eaten before the parser so `t` isn't a bad cmd.
-        if self.tool == Tool::Wall && enter_now && !cmd_is_empty {
-            let s = self.cmd.trim().to_ascii_lowercase();
-            let mut new_thk: Option<f64> = None;
-            let mut handled = false;
-            if s == "t" || s == "thickness" {
-                self.wall_waiting_thickness = true;
-                self.set_prompt(format!(
-                    "wall: type thickness then Enter  (current {})", self.env.WlThk));
-                handled = true;
-            } else if let Some(rest) = s.strip_prefix('t') {
-                if let Ok(v) = rest.trim().parse::<f64>() { new_thk = Some(v); handled = true; }
-            } else if self.wall_waiting_thickness {
-                if let Ok(v) = s.parse::<f64>() { new_thk = Some(v); handled = true; }
-            }
-            if let Some(v) = new_thk {
-                if v > 1e-9 {
-                    self.env.WlThk = v;
-                    let _ = self.env.save();
-                    self.history.push(format!("  wall: thickness = {}", v));
-                } else {
-                    self.history.push("  ! wall: thickness must be positive".into());
-                }
-                self.wall_waiting_thickness = false;
-            }
-            if handled { self.cmd.clear(); }
-        }
+        // (Wall thickness / corners are handled by the run_command intercept —
+        // the old post-submit handler here was dead: the command input already
+        // consumed the text via mem::take before this ran.)
 
         // ---- TOP BAR: logo (spanning) + Quick Access row + menu categories
         // The AutoRASM logo sits in a tall left column that spans BOTH the
@@ -33422,6 +33464,10 @@ impl eframe::App for CadApp {
                                         // Point keeps its live style prompt (current
                                         // style note + [ Style ] chip), not the static hint.
                                         let p = self.point_prompt();
+                                        self.set_prompt(p);
+                                    } else if self.tool == Tool::Wall {
+                                        // Wall keeps its live thickness/corners prompt.
+                                        let p = self.wall_prompt();
                                         self.set_prompt(p);
                                     } else if self.tool != Tool::Polyline
                                         && self.tool != Tool::Text
