@@ -1,5 +1,15 @@
 # PROJECT REVIEW — RUST-AutoRASM (for an incoming AI agent)
 
+> **2026-07-24 (b) — F8/CARD muted for circle-3P/2P + ellipse + ellipse-arc.
+> PUSHED (`e7f7134`).** Owner-verified. With CARD on, these point picks were
+> H/V-locked to the previous point (circle-3P collinear → degenerate; ellipse
+> forced axis-aligned, major-axis end couldn't set rotation). `apply_constraints`
+> now mutes CARD for ELLIPSE/ELLIPSE-ARC axis picks (centre stays free) and the
+> CIRCLE 3P/2P points-on-circle steps (`P3b/P3c/P2b`, via `circle_flow_free_point`).
+> Both the committed point and the ghost route through `apply_constraints`, so
+> they agree; F8 stays active for every other command. Same pattern as the
+> rectangle-corner CARD exception. No need to toggle F8 off.
+>
 > **2026-07-24 (a) — POLYGON refinements. PUSHED (`0654a0c`).** Owner-verified.
 > (1) **Length ▸ Center:** after the edge length, "click FIRST vertex or [Center]" —
 > Center places the polygon by its centre with size locked by the edge length
