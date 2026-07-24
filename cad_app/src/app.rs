@@ -20997,6 +20997,10 @@ impl CadApp {
             "  ⟳ rotate: {} dobject(s) by {:.2}° around ({:.2}, {:.2})",
             n, angle.to_degrees(), pivot.x, pivot.y
         ));
+        // Deselect on completion so the objects read as "fixed" (no lingering
+        // grips), matching MOVE — otherwise the user had to Esc / click to clear.
+        if !self.selection.is_empty() { self.selection_prev = self.selection.clone(); }
+        self.selection.clear();
         self.intersections.clear();
         self.index_dirty = true;
         self.gpu_dirty = true;
@@ -21021,6 +21025,10 @@ impl CadApp {
         self.history.push(format!(
             "  ⟳+ rotate-copy: {} new dobject(s) at {:.2}° around ({:.2}, {:.2})",
             n, angle.to_degrees(), pivot.x, pivot.y));
+        // Deselect on completion (the originals stay; the new copies aren't
+        // selected) so the command reads as finished.
+        if !self.selection.is_empty() { self.selection_prev = self.selection.clone(); }
+        self.selection.clear();
         self.intersections.clear();
         self.index_dirty = true;
         self.gpu_dirty = true;
