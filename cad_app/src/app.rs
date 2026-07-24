@@ -8663,6 +8663,7 @@ impl CadApp {
     fn run_zoom_icon(&mut self, ic: ZoomIcon) {
         match ic {
             ZoomIcon::Extents  => self.zoom_extents(),
+            ZoomIcon::All      => self.zoom_all(),         // == Extents today (§5)
             ZoomIcon::Window   => self.zoom_start("w"),   // ZOOM Window → WinFirst
             ZoomIcon::Previous => self.zoom_previous(),   // view-history back
             ZoomIcon::Selected => self.zoom_start("o"),   // ZOOM Object → ObjectSel
@@ -8822,6 +8823,13 @@ impl CadApp {
                 egui::Sense::click_and_drag());
             if ir.hovered() {
                 p.rect_filled(cell.shrink(3.0), egui::Rounding::same(crate::theme::radius::SM), hover_bg);
+                // Accent underline — the draw-rail's cyan hover bar rotated to this
+                // horizontal rail: a 2px ACCENT bar along the cell's bottom edge, so
+                // the hovered zoom/dim icon reads clearly (owner: hover not notable).
+                let under = egui::Rect::from_min_size(
+                    egui::pos2(cell.left() + 3.0, cell.bottom() - 3.0),
+                    egui::vec2(icon_w - 6.0, 2.0));
+                p.rect_filled(under, egui::Rounding::ZERO, tc::ACCENT);
             }
             let tone = if ir.hovered() { tc::TEXT_PRIMARY } else { icon_tone };
             let gr = egui::Rect::from_center_size(
@@ -25271,7 +25279,7 @@ enum BoolField { ScreenStats, Debug, TrimDebug, HatchDebug, UiInspect, CmdDump }
 /// method-aware glyph; `Qat` reuses the toolbar New/Open/Save art; `Check(on)` is
 /// a §8 toggle (cyan check in the slot when on). `None` reserves the empty 20px slot.
 enum MenuIcon<'a> { Draw(&'static str), Cmd(GlyphKind), Method(&'a str, &'a str),
-                    Qat(QatAction), Check(bool), None }
+                    Qat(QatAction), Zoom(ZoomIcon), Check(bool), None }
 
 /// A row's trailing content (§1) — ONE enum for both `menu_hug_geometry` (measure)
 /// and `paint_menu_row` (paint). LINE part (grouped right after the name): `Code` =
@@ -26002,16 +26010,17 @@ struct SpecsDnd { pos: usize }
 /// Order = `default_set()`; individually closable (right-click → Close) and
 /// restored by the grip's Reset.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum ZoomIcon { Extents, Window, Previous, Selected, Reset }
+enum ZoomIcon { Extents, All, Window, Previous, Selected, Reset }
 impl ZoomIcon {
     /// Default icon set + order (also what Reset restores).
     fn default_set() -> Vec<ZoomIcon> {
-        vec![ZoomIcon::Extents, ZoomIcon::Window, ZoomIcon::Previous,
+        vec![ZoomIcon::Extents, ZoomIcon::All, ZoomIcon::Window, ZoomIcon::Previous,
              ZoomIcon::Selected, ZoomIcon::Reset]
     }
     fn label(self) -> &'static str {
         match self {
             ZoomIcon::Extents  => "Zoom Extents",
+            ZoomIcon::All      => "Zoom All",
             ZoomIcon::Window   => "Zoom Window",
             ZoomIcon::Previous => "Zoom Previous",
             ZoomIcon::Selected => "Zoom Selected",
@@ -26056,7 +26065,7 @@ impl RailIcon {
     fn key(self) -> &'static str { self.label() }
     fn paint(self, p: &egui::Painter, r: egui::Rect, tone: egui::Color32) {
         match self {
-            RailIcon::Zoom(z) => paint_zoom_icon(p, r, z, tone),
+            RailIcon::Zoom(z) => paint_zoom_icon(p, r, z, tone, true),   // rail: lens = cyan
             RailIcon::Dim(d)  => paint_dim_icon(p, r, d, tone),
         }
     }
@@ -26251,77 +26260,70 @@ fn dashed_rect(p: &egui::Painter, r: egui::Rect, st: egui::Stroke) {
 /// Paint one Zoom-rail glyph (CANVAS_RAIL §2/§6): thin monochrome line art. Every
 /// glyph is fit to the SAME optical box `inner` (~86% of `r`) so all rail icons
 /// read the same size; round glyphs use a slightly larger radius (§2 allowance).
-fn paint_zoom_icon(p: &egui::Painter, r: egui::Rect, ic: ZoomIcon, tone: egui::Color32) {
-    let st = egui::Stroke::new(RAIL_ICON_STROKE, tone);   // §2 shared thin stroke
-    let c = r.center();
-    let inner = r.shrink(r.width() * 0.07);               // ~86% uniform optical box
-    let seg = |a: egui::Pos2, b: egui::Pos2| p.line_segment([a, b], st);
-    let head = |tip: egui::Pos2, dir: egui::Vec2, s: f32| {
-        let nrm = egui::vec2(-dir.y, dir.x);
-        p.line_segment([tip, tip - dir * s + nrm * s * 0.6], st);
-        p.line_segment([tip, tip - dir * s - nrm * s * 0.6], st);
-    };
+/// View / Zoom glyphs (`VIEW_GLYPHS_MENTOR.md`): each command's motif in the
+/// upper-left + the SHARED magnifier badge at bottom-right, drawn last. Geometry
+/// is in a 24-unit box whose CONTENT window (~3.2–21.3, motif + badge) is mapped
+/// to fill the ~86% optical box — matching the size of the other rail glyphs.
+/// `accent = true` (rail) tints the lens badge cyan; `false` (menu) keeps it tone.
+fn paint_zoom_icon(p: &egui::Painter, r: egui::Rect, ic: ZoomIcon,
+                   tone: egui::Color32, accent: bool) {
+    let st  = egui::Stroke::new(RAIL_ICON_STROKE, tone);
+    let acc = if accent { crate::theme::color::ACCENT } else { tone };
+    let sta = egui::Stroke::new(RAIL_ICON_STROKE, acc);   // §1 badge (the lens)
+    let inner = r.shrink(r.width() * 0.07);
+    // 24-box content window → inner (fills the box like the other glyphs).
+    let (lo, hi) = (3.2_f32, 21.3_f32);
+    let sc = inner.width() / (hi - lo);
+    let m = |x: f32, y: f32| egui::pos2(
+        inner.left() + (x - lo) * sc,
+        inner.top()  + (y - lo) * sc);
+    let seg  = |a: egui::Pos2, b: egui::Pos2| p.line_segment([a, b], st);
+    let rect = |x0: f32, y0: f32, x1: f32, y1: f32, s: egui::Stroke|
+        p.rect_stroke(egui::Rect::from_two_pos(m(x0, y0), m(x1, y1)), egui::Rounding::ZERO, s);
+    let drect = |x0: f32, y0: f32, x1: f32, y1: f32|
+        dashed_rect(p, egui::Rect::from_two_pos(m(x0, y0), m(x1, y1)), st);
+
     match ic {
         ZoomIcon::Extents => {
-            // Four outward corner arrows (fit-to-view) filling `inner`.
-            let g = inner.width() * 0.18;
-            let (tl, tr) = (inner.left_top(), inner.right_top());
-            let (bl, br) = (inner.left_bottom(), inner.right_bottom());
-            let d = 0.70710677_f32;   // 1/√2
-            seg(c + egui::vec2(-g, -g), tl); head(tl, egui::vec2(-d, -d), 4.0);
-            seg(c + egui::vec2( g, -g), tr); head(tr, egui::vec2( d, -d), 4.0);
-            seg(c + egui::vec2(-g,  g), bl); head(bl, egui::vec2(-d,  d), 4.0);
-            seg(c + egui::vec2( g,  g), br); head(br, egui::vec2( d,  d), 4.0);
+            // Four fit-arrows radiating from (8,8) to the compact corners; each
+            // head is two short perpendicular strokes at the corner.
+            seg(m(8.0,8.0), m(3.2,3.2));   seg(m(3.2,3.2), m(5.4,3.2));   seg(m(3.2,3.2), m(3.2,5.4));
+            seg(m(8.0,8.0), m(12.8,3.2));  seg(m(12.8,3.2), m(10.6,3.2)); seg(m(12.8,3.2), m(12.8,5.4));
+            seg(m(8.0,8.0), m(3.2,12.8));  seg(m(3.2,12.8), m(5.4,12.8)); seg(m(3.2,12.8), m(3.2,10.6));
+            seg(m(8.0,8.0), m(12.8,12.8)); seg(m(12.8,12.8), m(10.6,12.8)); seg(m(12.8,12.8), m(12.8,10.6));
+        }
+        ZoomIcon::All => {
+            // Full sheet frame + objects inside — "show everything".
+            rect(3.5, 3.5, 13.5, 13.5, st);
+            p.circle_stroke(m(6.8, 6.8), 1.6 * sc, st);
+            rect(8.8, 8.6, 12.0, 11.8, st);
         }
         ZoomIcon::Window => {
-            dashed_rect(p, inner, st);
+            drect(3.5, 3.5, 13.5, 13.5);   // dashed marquee
         }
         ZoomIcon::Previous => {
-            // Counter-clockwise back-arc + arrowhead — sized to fill `inner`.
-            let rad = r.width() * 0.42;
-            let start = -0.5_f32;
-            let end = start + std::f32::consts::PI * 1.55;
-            let steps = 22;
-            let mut prev = c + egui::vec2(start.cos() * rad, start.sin() * rad);
-            for i in 1..=steps {
-                let a = start + (end - start) * i as f32 / steps as f32;
-                let cur = c + egui::vec2(a.cos() * rad, a.sin() * rad);
-                seg(prev, cur);
-                prev = cur;
-            }
-            let a = end;
-            let tip = c + egui::vec2(a.cos() * rad, a.sin() * rad);
-            let tang = egui::vec2(-a.sin(), a.cos());
-            head(tip, tang, 4.0);
+            // Two stacked view frames: dashed "previous" behind, solid "current".
+            drect(3.5, 5.0, 11.0, 11.0);
+            rect(7.0, 8.5, 14.5, 14.5, st);
         }
         ZoomIcon::Selected => {
-            dashed_rect(p, inner, st);
-            let s = inner.width() * 0.40;
-            p.rect_filled(egui::Rect::from_center_size(c, egui::vec2(s, s)),
+            // Dashed marquee + a filled object inside (rail-only glyph).
+            drect(3.5, 3.5, 13.5, 13.5);
+            p.rect_filled(egui::Rect::from_two_pos(m(6.9, 6.9), m(10.1, 10.1)),
                 egui::Rounding::ZERO, tone);
         }
         ZoomIcon::Reset => {
-            // House / home filling `inner` (apex at top, base at bottom).
-            let bw = inner.width() * 0.34;   // body half-width
-            let ov = inner.width() * 0.16;   // roof overhang
-            let lx = c.x - bw;
-            let rx = c.x + bw;
-            let apex_y  = inner.top();
-            let eaves_y = inner.top() + inner.height() * 0.42;
-            let base_y  = inner.bottom();
-            seg(egui::pos2(lx - ov, eaves_y), egui::pos2(c.x, apex_y));
-            seg(egui::pos2(rx + ov, eaves_y), egui::pos2(c.x, apex_y));
-            seg(egui::pos2(lx, eaves_y), egui::pos2(lx, base_y));
-            seg(egui::pos2(rx, eaves_y), egui::pos2(rx, base_y));
-            seg(egui::pos2(lx, base_y),  egui::pos2(rx, base_y));
-            seg(egui::pos2(lx, eaves_y), egui::pos2(rx, eaves_y));
-            let dw = bw * 0.5;
-            let dtop = base_y - (base_y - eaves_y) * 0.55;
-            seg(egui::pos2(c.x - dw, base_y), egui::pos2(c.x - dw, dtop));
-            seg(egui::pos2(c.x + dw, base_y), egui::pos2(c.x + dw, dtop));
-            seg(egui::pos2(c.x - dw, dtop),   egui::pos2(c.x + dw, dtop));
+            // Viewport + recenter crosshair + filled centre dot (not a house).
+            rect(3.5, 3.5, 13.5, 13.5, st);
+            seg(m(8.5, 5.4), m(8.5, 11.6));
+            seg(m(5.4, 8.5), m(11.6, 8.5));
+            p.circle_filled(m(8.5, 8.5), 1.3 * sc, tone);
         }
     }
+
+    // §1 shared magnifier badge — drawn LAST (on top), accent element.
+    p.circle_stroke(m(16.9, 16.9), 3.0 * sc, sta);
+    p.line_segment([m(19.0, 19.0), m(21.3, 21.3)], sta);
 }
 
 /// Paint one Dimension-rail glyph (CANVAS_RAIL §6b): thin monochrome line art fit
@@ -26463,6 +26465,9 @@ fn paint_menu_icon(p: &egui::Painter, gc: egui::Pos2, ibox: f32, icon: &MenuIcon
         MenuIcon::Qat(act) =>
             // Dropdown menus: flat grey, no accent (accent = false).
             paint_qat_icon(p, egui::Rect::from_center_size(gc, egui::vec2(ibox, ibox)), *act, ink, false),
+        MenuIcon::Zoom(z) =>
+            // View menu: flat grey, no lens accent (accent = false).
+            paint_zoom_icon(p, egui::Rect::from_center_size(gc, egui::vec2(ibox, ibox)), *z, ink, false),
         MenuIcon::Check(on) => {
             let bx = egui::Rect::from_center_size(gc, egui::vec2(16.0, 16.0));
             let r4 = egui::Rounding::same(crate::theme::radius::SM);
@@ -30425,18 +30430,21 @@ impl eframe::App for CadApp {
                     let nc = PP_TEXT;
                     let (arrow_x, w) = menu_hug_geometry(ui, &[
                         ("Zoom Extents", RowT::Plain),
+                        ("Zoom All", RowT::Plain),
                         ("Zoom Window", RowT::Plain),
                         ("Zoom Previous", RowT::Plain),
                         ("Reset View", RowT::Plain),
                     ]);
                     ui.set_width(w);
-                    if paint_menu_row(ui, w, arrow_x, MenuIcon::None, "Zoom Extents", nc, RowT::Plain).0
+                    if paint_menu_row(ui, w, arrow_x, MenuIcon::Zoom(ZoomIcon::Extents), "Zoom Extents", nc, RowT::Plain).0
                         { self.zoom_extents(); ui.close_menu(); }
-                    if paint_menu_row(ui, w, arrow_x, MenuIcon::None, "Zoom Window", nc, RowT::Plain).0
+                    if paint_menu_row(ui, w, arrow_x, MenuIcon::Zoom(ZoomIcon::All), "Zoom All", nc, RowT::Plain).0
+                        { self.zoom_all(); ui.close_menu(); }
+                    if paint_menu_row(ui, w, arrow_x, MenuIcon::Zoom(ZoomIcon::Window), "Zoom Window", nc, RowT::Plain).0
                         { self.zoom_start("w"); ui.close_menu(); }
-                    if paint_menu_row(ui, w, arrow_x, MenuIcon::None, "Zoom Previous", nc, RowT::Plain).0
+                    if paint_menu_row(ui, w, arrow_x, MenuIcon::Zoom(ZoomIcon::Previous), "Zoom Previous", nc, RowT::Plain).0
                         { self.zoom_previous(); ui.close_menu(); }
-                    if paint_menu_row(ui, w, arrow_x, MenuIcon::None, "Reset View", nc, RowT::Plain).0 {
+                    if paint_menu_row(ui, w, arrow_x, MenuIcon::Zoom(ZoomIcon::Reset), "Reset View", nc, RowT::Plain).0 {
                         self.view_push_history();
                         self.scale = 20.0;
                         self.world_offset = egui::vec2(0.0, 0.0);
