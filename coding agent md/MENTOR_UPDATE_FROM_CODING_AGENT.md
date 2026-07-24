@@ -331,3 +331,61 @@ the authoritative reference the mentor lifts into `COMMAND_BAR_MENTOR.md`:
 - **MText** — decide if DXF should emit a true **MTEXT** entity (currently stacked
   TEXT) and whether justify lands as `HAlign::Justify` (kernel enum, u8 serialise,
   backward-compatible).
+
+---
+
+## 11. 2026-07-23 → 2026-07-24 — command-pill sweep + POLYGON/POINT + glyphs
+
+Large app-layer batch (all owner-verified + pushed). **Kernel/parser touches are
+minimal and additive** (flagged below); everything else is app-layer UI + behaviour.
+
+### 11.1 KERNEL / PARSER edits (the only ones — additive, backward-compatible)
+- **`ToolKind::Polygon` + `parse("polygon"|"pol") → SetTool(Polygon)`** — new
+  interactive tool (AutoCAD POLYGON). No geometry type added; commits as a CLOSED
+  `Polyline` (LWPOLYLINE), like RECTANG.
+- **`parse_point`: bare `point`/`po` now returns `SetTool(ToolKind::Point)`** (was
+  `Err("usage: point x,y")` — the command never entered the tool). `point x,y`
+  still adds directly. *(These are the only parser changes; log in `KERNEL_EDITS.md`.)*
+- **No kernel geometry/format changes.** `Point { style: u8 /*PDMODE*/, size: f32
+  /*PDSIZE*/ }` fields already existed and are now fully used (render + picker).
+
+### 11.2 Behaviour patterns established (mentor: fold into the command-bar spec)
+- **Generic "value OR 2 points"** (`scalar_pick_label` + `value_pick_click`): any
+  scalar prompt (width/distance/radius/edge-length/pen-width) accepts a typed value
+  OR a 2-point canvas pick that synthesises the measured distance into the same
+  handler. Armed for rect fillet/chamfer/dim, fillet/chamfer tools, polygon
+  width/length, wall thickness. Live rubber-band + readout.
+- **Command-state predicate registration (GOTCHA).** Any multi-step command driven
+  by a state field (not `self.tool`) MUST be added to `any_edit_active`,
+  `any_command_active`, and `supersede_active_command`, and its click intercept
+  keyed on the STATE, not `self.tool` — else the frame-end wipes its live prompt
+  and clicks route wrong (hit while wiring POLYGON).
+- **F8/CARD mute list.** `apply_constraints` now mutes CARD for point picks where an
+  H/V lock breaks the geometry: rectangle opposite corner, ELLIPSE/ELLIPSE-ARC axis
+  picks, CIRCLE 3P/2P points-on-circle. Same fn feeds commit + ghost so they agree.
+- **Op completion deselects.** Move already cleared the selection on apply; ROTATE
+  now matches (apply_rotate + rotate-copy) so a finished op reads as "fixed" (no
+  lingering grips / Esc needed). Mentor: make "op ends → deselect" the documented rule.
+- **Live-prompt "no Esc/Enter clutter"** enforced across move/copy/rotate/wall/point;
+  sub-commands are `[ Word ]` chips, state shown as `<note>`. Command-name mislabels
+  fixed (WALL "corners" → **Centerline**; `WlCnL` = the dashed centerline).
+
+### 11.3 Glyph / picker work (UI — mentor owns the specs)
+- **File/Quick-Access glyphs** (`FILE_GLYPHS_MENTOR.md`) + **View/Zoom glyphs**
+  (`VIEW_GLYPHS_MENTOR.md`) shipped — see `MENTOR_HANDOFF_PROMPT_UI.md` items 4 & 5
+  (two owner-directed sizing deviations: map the 24-box **content window** to fill
+  the box so glyphs match the other rail/menu glyphs, not the literal 86% inset).
+- **POINT styles** (`POINT_STYLE_MENTOR.md`): 8 PDMODE styles at every render site,
+  Size %, draw-rail ▾ picker (tile grid + slider) + `[ Style ]` pill chip.
+- **Rail hover** (owner): the draw-rail's cyan hover bar rotated to the horizontal
+  canvas rail as a 2px ACCENT underline (zoom + dim rails).
+- **Command log selectable:** the history above the pill is now a read-only
+  *selectable* label (Ctrl+C). The pill's live-prompt text stays non-selectable
+  (clickable chips conflict with drag-select).
+
+### 11.4 What the mentor should reconcile
+- Kernel/arch: confirm the two additive parser edits (§11.1) are acceptable and log
+  them; nothing else touches the kernel. Consider whether POLYGON should ever be a
+  first-class kernel entity (today it's a Polyline — fine).
+- UI: `FILE_GLYPHS_MENTOR.md` / `VIEW_GLYPHS_MENTOR.md` sizing deviations,
+  `POINT_STYLE_MENTOR.md`, and the command-bar spec additions in §11.2.

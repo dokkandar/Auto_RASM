@@ -1,5 +1,19 @@
 # PROJECT REVIEW — RUST-AutoRASM (for an incoming AI agent)
 
+> **2026-07-24 (e) — MOVE/COPY/ROTATE live-prompt cleanup + rotate deselect.
+> PUSHED (`e099187`, `c378c53`).** Owner-verified. App-layer.
+> - **MOVE/COPY:** pill advances to "click destination point" after the base
+>   click (handler updated history but not the pill); clears to idle
+>   "> type a command" on completion; removed "[Esc=cancel]". Idle hint now keys
+>   on "no chip + no select session" (not `!running`) so a lingering tokenless
+>   prompt after an op no longer leaves a bare `>` with no hint.
+> - **ROTATE:** prompt rewritten to the pill rule — no Esc, no pivot coords,
+>   "specify angle", `[ Reference / Copy ]` chips + `<copy on/off>` note (the
+>   angle-step handler already accepts `reference`/`copy`).
+> - **ROTATE deselect:** `apply_rotate` (+ rotate-copy) now clear the selection on
+>   completion like `apply_move` — a typed-angle rotate left the objects selected
+>   (grips) needing Esc to "fix"; now they finalize + deselect on Enter.
+>
 > **2026-07-24 (d) — POINT styles + WALL prompt + selectable command log. PUSHED
 > (`d003789`, `02f08a6`).** Owner-verified. App-layer.
 > - **POINT** (`POINT_STYLE_MENTOR.md`): `paint_point_style` draws all 8 PDMODE
