@@ -1,5 +1,25 @@
 # PROJECT REVIEW — RUST-AutoRASM (for an incoming AI agent)
 
+> **2026-07-24 (d) — POINT styles + WALL prompt + selectable command log. PUSHED
+> (`d003789`, `02f08a6`).** Owner-verified. App-layer.
+> - **POINT** (`POINT_STYLE_MENTOR.md`): `paint_point_style` draws all 8 PDMODE
+>   styles (`&7`/`&32`/`&64` decode) at every render site (main/selected/GPU
+>   line-buffer); Size % via `point_half_px`/`point_half_world` (PDSIZE). New
+>   `current_point_style/size` stamped on new points. Draw-rail ▾ opens a picker
+>   flyout (4×2 tile grid + Size % slider); a `[ Style ]` pill chip opens it too,
+>   with the current style shown in the live prompt. **Fixes:** `parse_point` bare
+>   `point` now enters the tool (was `usage: point x,y`); points were sub-pixel-
+>   culled (zero bbox) → now exempt; post-click prompt refresh no longer clobbers
+>   the Point/Wall live prompt.
+> - **WALL:** live pill prompt (glyph+WALL+step+`<thk,centerline>`+`[ Thickness /
+>   Centerline ]`) from the start; **[ Thickness ]** = type OR 2-point pick;
+>   **[ Centerline ]** toggles `WlCnL` (the dashed centerline — the old "corners
+>   auto-join" label was WRONG; `WlCnL` = wall centerline). Removed Enter/Esc text.
+> - **COMMAND BAR:** the history log is now a read-only **selectable** label
+>   (drag-select + Ctrl+C; left-aligned, bottom-anchored) — was painter-drawn.
+>   NOTE: the pill's live-prompt text stays non-selectable (its clickable chips
+>   conflict with drag-select); only the log is selectable.
+>
 > **2026-07-24 (c) — UI: View/Zoom glyph redesign + Zoom All + accent rail-hover.
 > PUSHED (`4d7011a`).** Owner-verified. App-layer only, per
 > `mentor MD/VIEW_GLYPHS_MENTOR.md`.
