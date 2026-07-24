@@ -1,5 +1,13 @@
 # PROJECT REVIEW — RUST-AutoRASM (for an incoming AI agent)
 
+> **2026-07-24 (a) — POLYGON refinements. PUSHED (`0654a0c`).** Owner-verified.
+> (1) **Length ▸ Center:** after the edge length, "click FIRST vertex or [Center]" —
+> Center places the polygon by its centre with size locked by the edge length
+> (circumradius = L/(2·sin(π/n)), flat-bottom); live ghost follows the cursor.
+> (2) **Enter AND Space accept defaults** at the side-count + Inscribed/Circumscribed
+> prompts (AutoCAD: Space confirms like Enter; empty-space was previously just
+> inserted as a char). (3) Dropped the redundant "(Enter = keep)" prompt text.
+>
 > **2026-07-23 (h) — DRAW: AutoCAD POLYGON command wired end-to-end. PUSHED
 > (`8f7ec95`).** Owner-verified. The `polygon` rail entry was a stub (glyph only, no
 > Tool/parser); now fully functional.
