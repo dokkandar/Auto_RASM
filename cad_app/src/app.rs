@@ -5356,9 +5356,8 @@ impl CadApp {
                 "c" | "cp" | "copy" => {
                     self.rotate_copy = !self.rotate_copy;
                     self.set_prompt(format!(
-                        "rotate (pivot=({:.2},{:.2})): copy {} — click to pick angle, type number, R=reference",
-                        pivot.x, pivot.y,
-                        if self.rotate_copy { "ON" } else { "off" }));
+                        "rotate: specify angle   <copy {}>   [ Reference / Copy ]",
+                        if self.rotate_copy { "on" } else { "off" }));
                     return;
                 }
                 _ => {
@@ -5806,7 +5805,7 @@ impl CadApp {
                 } else {
                     self.rotate_state = RotateState::WaitingForPivot;
                     self.set_prompt(format!(
-                        "rotate ({} dobject(s)): click PIVOT point  [Esc=cancel]",
+                        "rotate ({} dobject(s)): click pivot point",
                         self.selection.len()));
                 }
             }
@@ -6267,7 +6266,7 @@ impl CadApp {
                     // selection's bbox is the test region (whole-object move).
                     let (mn, mx) = self.selection_bbox();
                     self.stretch_state = StretchState::WaitingForBase(mn, mx);
-                    self.set_prompt("stretch: click BASE point  [Esc=cancel]");
+                    self.set_prompt("stretch: click base point");
                 }
             }
             Ok(Command::Trim) => {
@@ -6295,7 +6294,7 @@ impl CadApp {
                 } else {
                     self.move_state = MoveState::WaitingForBase;
                     self.set_prompt(format!(
-                        "move ({} dobject(s)): click BASE point  [Esc=cancel]",
+                        "move ({} dobject(s)): click base point",
                         self.selection.len()));
                 }
             }
@@ -6658,19 +6657,19 @@ impl CadApp {
             QueuedOp::Move => {
                 self.move_state = MoveState::WaitingForBase;
                 self.set_prompt(format!(
-                    "move ({} dobject(s)): click BASE point  [Esc=cancel]",
+                    "move ({} dobject(s)): click base point",
                     self.selection.len()));
             }
             QueuedOp::Copy => {
                 self.copy_state = CopyState::WaitingForBase;
                 self.set_prompt(format!(
-                    "copy ({} dobject(s)): click BASE point  [Esc=cancel]",
+                    "copy ({} dobject(s)): click base point",
                     self.selection.len()));
             }
             QueuedOp::Rotate => {
                 self.rotate_state = RotateState::WaitingForPivot;
                 self.set_prompt(format!(
-                    "rotate ({} dobject(s)): click PIVOT  [Esc=cancel]",
+                    "rotate ({} dobject(s)): click pivot point",
                     self.selection.len()));
             }
             QueuedOp::Scale => {
@@ -6719,7 +6718,7 @@ impl CadApp {
             }
             QueuedOp::BlockDef(name) => {
                 self.set_prompt(format!(
-                    "block '{}' ({} dobject(s)): click BASE point  [Esc=cancel]",
+                    "block '{}' ({} dobject(s)): click base point",
                     name, self.selection.len()));
                 self.block_def_state = BlockDefState::WaitingForBase { name };
             }
@@ -6739,7 +6738,7 @@ impl CadApp {
                     .unwrap_or_else(|| self.selection_bbox());
                 self.stretch_state = StretchState::WaitingForBase(mn, mx);
                 self.set_prompt(format!(
-                    "stretch ({} dobject(s)): click BASE point  [Esc=cancel]",
+                    "stretch ({} dobject(s)): click base point",
                     self.selection.len()));
             }
             QueuedOp::Explode => {
@@ -14100,7 +14099,11 @@ impl CadApp {
             .frame(false)
             .font(mono.clone())
             .desired_width(text_rect.width());
-        if chip.is_none() && !running {
+        // Show the idle hint whenever the pill isn't displaying a command chip or
+        // an active selection session — i.e. it's effectively idle. (Keying on
+        // `!running` alone missed the case where a stale/tokenless prompt lingers
+        // after an op like MOVE finishes, leaving a bare `>` with no hint.)
+        if chip.is_none() && self.select_mode == SelectMode::Off {
             te = te.hint_text("type a command");
         }
         let text_resp = ui.put(text_rect, te);
@@ -16685,7 +16688,7 @@ impl CadApp {
                 name));
         } else {
             self.set_prompt(format!(
-                "block '{}' ({} dobject(s)): click BASE point  [Esc=cancel]",
+                "block '{}' ({} dobject(s)): click base point",
                 name, self.selection.len()));
             self.block_def_state = BlockDefState::WaitingForBase { name };
         }
@@ -32581,14 +32584,19 @@ impl eframe::App for CadApp {
                                 self.history.push(format!(
                                     "    move: BASE = ({:.3}, {:.3}) — click DESTINATION",
                                     click_world.x, click_world.y));
+                                self.set_prompt(format!(
+                                    "move ({} dobject(s)): click destination point",
+                                    self.selection.len()));
                             }
                             MoveState::WaitingForDest(base) => {
                                 let v = click_world - base;
+                                let n = self.selection.len();
                                 self.apply_move(v);
                                 self.move_state = MoveState::Off;
                                 self.history.push(format!(
                                     "  move ✓ vector ({:.3}, {:.3}) applied to {} dobject(s)",
-                                    v.x, v.y, self.selection.len()));
+                                    v.x, v.y, n));
+                                self.clear_prompt();   // → idle "type a command"
                             }
                             MoveState::Off => unreachable!(),
                         }
@@ -32600,11 +32608,15 @@ impl eframe::App for CadApp {
                                 self.history.push(format!(
                                     "    copy: BASE = ({:.3}, {:.3}) — click DESTINATION",
                                     click_world.x, click_world.y));
+                                self.set_prompt(format!(
+                                    "copy ({} dobject(s)): click destination point",
+                                    self.selection.len()));
                             }
                             CopyState::WaitingForDest(base) => {
                                 let v = click_world - base;
                                 self.apply_copy(v);
                                 self.copy_state = CopyState::Off;
+                                self.clear_prompt();   // → idle "type a command"
                             }
                             CopyState::Off => unreachable!(),
                         }
@@ -32627,9 +32639,8 @@ impl eframe::App for CadApp {
                             RotateState::WaitingForPivot => {
                                 self.rotate_state = RotateState::WaitingForAngle(click_world);
                                 self.set_prompt(format!(
-                                    "rotate (pivot=({:.2},{:.2})): click to pick angle, or type number (CCW=+), R=reference, C={}",
-                                    click_world.x, click_world.y,
-                                    if self.rotate_copy { "copy ON" } else { "copy off" }));
+                                    "rotate: specify angle   <copy {}>   [ Reference / Copy ]",
+                                    if self.rotate_copy { "on" } else { "off" }));
                             }
                             RotateState::WaitingForAngle(pivot) => {
                                 // Default: angle from pivot to click point.
