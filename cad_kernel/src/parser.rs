@@ -593,8 +593,13 @@ fn parse_line(args: &[&str]) -> Result<Command, String> {
 }
 
 fn parse_point(args: &[&str]) -> Result<Command, String> {
+    // Bare `point` / `po` → enter the interactive Point tool (click to place,
+    // stamping the current style/size). With a coordinate, add immediately.
+    if args.is_empty() {
+        return Ok(Command::SetTool(ToolKind::Point));
+    }
     if args.len() != 1 {
-        return Err("usage: point x,y".into());
+        return Err("usage: point  OR  point x,y".into());
     }
     Ok(Command::Add(Geom::Point(Point {
         location: parse_pt(args[0])?,

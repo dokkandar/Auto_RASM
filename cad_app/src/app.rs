@@ -1005,7 +1005,7 @@ fn current_hint(tool: Tool, arc_method: ArcMethod, n: usize) -> &'static str {
         (Tool::EllipseArc, 2) => "ell.arc: click a point on the minor side",
         (Tool::EllipseArc, 3) => "ell.arc: click START point on the ellipse",
         (Tool::EllipseArc, _) => "ell.arc: click END point on the ellipse (CCW)    [Esc cancels]",
-        (Tool::Point, _) => "point: click to place    [Esc cancels]",
+        (Tool::Point, _) => "point: click to place a point   ( ▾ picks the style )",
         (Tool::Rectangle, 0) => "rectangle: click FIRST corner  or [Dimension / Fillet / Chamfer / Width]",
         (Tool::Rectangle, _) => "rectangle: click OPPOSITE corner — or type  width height  or [Dimension]",
         (Tool::Polyline, 0) => "polyline: click first vertex",
@@ -1965,6 +1965,19 @@ pub struct CadApp {
     poly_edge_len: f64,
     /// The polygon interaction phase.
     polygon_state: PolygonState,
+
+    // ---- POINT style/size (POINT_STYLE §6) ----
+    /// Current point display style (PDMODE) stamped onto each new Point.
+    current_point_style: u8,
+    /// Current point size (PDSIZE): negative = % of view, positive = drawing
+    /// units, 0 = default. Default -5.0 = 5% of the viewport height.
+    current_point_size: f32,
+    /// Point-style picker flyout (draw-rail ▾ on the Point glyph): open flag +
+    /// anchor position. Stays open until a click-outside (§5). `just_opened`
+    /// skips the outside-click test on the frame it opens (like the QAT window).
+    point_style_picker_open: bool,
+    point_style_picker_pos: Option<egui::Pos2>,
+    point_style_picker_just_opened: bool,
 
     // ---- Slice M.1 / M.2: trim / extend (two-basket) ----
     trim_state:   TrimState,
@@ -3440,6 +3453,11 @@ impl Default for CadApp {
             poly_width: 0.0,
             poly_edge_len: 0.0,
             polygon_state: PolygonState::Off,
+            current_point_style: 0,
+            current_point_size: -5.0,
+            point_style_picker_open: false,
+            point_style_picker_pos: None,
+            point_style_picker_just_opened: false,
             trim_state:     TrimState::Off,
             extend_state:   ExtendState::Off,
             pre_op_selection: Vec::new(),
@@ -3948,6 +3966,16 @@ impl CadApp {
                             "Enter new value for {} <{}>:  [Esc=cancel]", name, cur));
                     }
                 }
+            }
+            return;
+        }
+
+        // ---- POINT: the [ Style ] chip (or typing `style`) opens the picker.
+        if self.tool == Tool::Point && trimmed.eq_ignore_ascii_case("style") {
+            self.point_style_picker_open = true;
+            self.point_style_picker_just_opened = true;
+            if self.point_style_picker_pos.is_none() {
+                self.point_style_picker_pos = Some(egui::pos2(90.0, 200.0));
             }
             return;
         }
@@ -5513,6 +5541,9 @@ impl CadApp {
                 self.line_chain_start = None;   // fresh LINE chain
                 if self.tool == Tool::Polygon {
                     self.start_polygon();       // AutoCAD POLYGON: ask side count first
+                } else if self.tool == Tool::Point {
+                    let p = self.point_prompt();   // shows current style + [ Style ] chip
+                    self.set_prompt(p);
                 } else if self.tool == Tool::Rectangle {
                     // Fresh command → fillet/chamfer reset to 0 (owner rule); only
                     // pen WIDTH persists. Also drop any half-typed option + the
@@ -14200,6 +14231,9 @@ impl CadApp {
         let mut open_grip = false;
         let mut grip_screen: Option<egui::Rect> = None;
         let mut open_method: Option<(String, egui::Rect)> = None;
+        // POINT glyph gets a method triangle too, but it opens the point-STYLE
+        // picker (a grid+size flyout), not a method list.
+        let mut open_point_picker: Option<egui::Rect> = None;
         let mut hover_tip: Option<(String, egui::Rect)> = None;
         let mut open_remove: Option<(crate::command::CommandId, String, egui::Rect)> = None;
         let mut drag_from: Option<usize> = None;
@@ -14302,8 +14336,10 @@ impl CadApp {
                         }
                     }
                     // §4 method triangle (45° corner fold, bottom-right, 2px in).
+                    // POINT shows it too → opens the style picker.
+                    let has_tri = !methods.is_empty() || cmd == "point";
                     let mut tri_rect = Rect::NOTHING;
-                    if !methods.is_empty() && !dragging {
+                    if has_tri && !dragging {
                         // 10% smaller + shifted 2px further left (§ owner).
                         let (ins, sz) = (4.0, 5.4);
                         let (rx, by) = (band.right() - ins, band.bottom() - 2.0);
@@ -14320,10 +14356,12 @@ impl CadApp {
                     if resp.secondary_clicked() { open_remove = Some((id.clone(), name.clone(), band)); }
                     // Left-click: triangle → method flyout, body → run command.
                     if resp.clicked() {
-                        let on_tri = !methods.is_empty()
+                        let on_tri = has_tri
                             && resp.interact_pointer_pos().is_some_and(|q| tri_rect.contains(q));
-                        if on_tri { open_method = Some((cmd.to_string(), band)); }
-                        else { clicked = Some(id.clone()); }
+                        if on_tri {
+                            if cmd == "point" { open_point_picker = Some(band); }
+                            else { open_method = Some((cmd.to_string(), band)); }
+                        } else { clicked = Some(id.clone()); }
                     }
                     if dragging { drag_from = Some(i); }
                     if resp.drag_stopped() { drag_release = Some(i); }
@@ -14397,6 +14435,12 @@ impl CadApp {
                     if is_draw { self.draw_rail_grip_menu = false; } else { self.modify_rail_grip_menu = false; }
                 }
             } else if is_draw { self.draw_rail_grip_menu = false; } else { self.modify_rail_grip_menu = false; }
+        }
+        // POINT style picker: the ▾ triangle toggles the grid+size flyout.
+        if let Some(band) = open_point_picker {
+            self.point_style_picker_open = !self.point_style_picker_open;
+            self.point_style_picker_pos = Some(egui::pos2(band.right() + 4.0, band.top()));
+            if self.point_style_picker_open { self.point_style_picker_just_opened = true; }
         }
         // §4 method flyout: opened by a triangle click; toggles if re-clicked.
         let opened_method_this_frame = open_method.is_some();
@@ -19962,6 +20006,120 @@ impl CadApp {
         }
     }
 
+    /// Point-style picker flyout (POINT_STYLE §5): a 4×2 grid of the 8 styles + a
+    /// Size % row. Picking a tile / changing size sets the current style/size AND
+    /// applies to any selected points. Stays open; closes on Esc or click-outside.
+    fn render_point_style_picker(&mut self, ctx: &egui::Context) {
+        if !self.point_style_picker_open { return; }
+        use crate::theme::color as tc;
+        const STYLES: [(u8, &str); 8] = [
+            (0, "Dot"), (2, "Plus"), (3, "Cross"), (32, "Circle · Dot"),
+            (35, "Circle · X"), (64, "Square · Dot"), (67, "Square · X"), (96, "Circle + Square"),
+        ];
+        let pos = self.point_style_picker_pos.unwrap_or(egui::pos2(120.0, 120.0));
+        let cur_style = self.current_point_style;
+        let cur_pct = if self.current_point_size < 0.0 { -self.current_point_size } else { 5.0 };
+        let mut picked: Option<u8> = None;
+        let mut new_size: Option<f32> = None;
+
+        let frame = egui::Frame::popup(&ctx.style())
+            .fill(tc::SURFACE_3)
+            .stroke(egui::Stroke::new(1.0, tc::BORDER))
+            .rounding(egui::Rounding::same(4.0))
+            .inner_margin(egui::Margin::same(9.0));
+
+        let win = egui::Area::new(egui::Id::new("point_style_picker"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(pos)
+            .show(ctx, |ui| {
+                frame.show(ui, |ui| {
+                    let tile = 30.0_f32;
+                    ui.set_width(tile * 4.0 + 6.0 * 3.0);
+                    ui.label(egui::RichText::new("POINT STYLE").size(11.0).color(tc::TEXT_MUTED));
+                    ui.add_space(5.0);
+                    egui::Grid::new("pt_style_grid").spacing(egui::vec2(6.0, 6.0)).show(ui, |ui| {
+                        for (idx, (pd, name)) in STYLES.iter().enumerate() {
+                            let (rect, resp) = ui.allocate_exact_size(
+                                egui::vec2(tile, tile), egui::Sense::click());
+                            let is_cur = cur_style == *pd;
+                            let bg = if resp.hovered() { tc::SURFACE_2 } else { tc::SURFACE_0 };
+                            let (bw, bc) = if is_cur { (2.0, tc::ACCENT) } else { (1.0, tc::BORDER) };
+                            ui.painter().rect(rect, egui::Rounding::same(4.0), bg, egui::Stroke::new(bw, bc));
+                            paint_point_style(ui.painter(), rect.center(), *pd, tile * 0.30,
+                                egui::Stroke::new(RAIL_ICON_STROKE, tc::TEXT_PRIMARY));
+                            if resp.on_hover_text(*name).clicked() { picked = Some(*pd); }
+                            if idx % 4 == 3 { ui.end_row(); }
+                        }
+                    });
+                    ui.add_space(7.0);
+                    let (dr, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 1.0), egui::Sense::hover());
+                    ui.painter().line_segment([dr.left_center(), dr.right_center()],
+                        egui::Stroke::new(1.0, egui::Color32::from_rgb(0x46, 0x52, 0x5E)));
+                    ui.add_space(7.0);
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new("Size").color(tc::TEXT_SECONDARY));
+                        let mut pct = cur_pct;
+                        let sl = ui.add(egui::Slider::new(&mut pct, 1.0..=20.0).show_value(false));
+                        let dv = ui.add(egui::DragValue::new(&mut pct).suffix(" %").speed(0.2).range(1.0..=20.0));
+                        if sl.changed() || dv.changed() { new_size = Some(-pct); }
+                    });
+                });
+            });
+
+        if let Some(pd) = picked {
+            self.current_point_style = pd;
+            if !self.selection.is_empty() { self.snapshot_doc(); }
+            self.apply_point_style_to_selection(Some(pd), None);
+        }
+        if let Some(sz) = new_size {
+            self.current_point_size = sz;
+            self.apply_point_style_to_selection(None, Some(sz));
+        }
+        // Keep the live Point prompt's current-style note in sync.
+        if (picked.is_some() || new_size.is_some()) && self.tool == Tool::Point {
+            let p = self.point_prompt();
+            self.set_prompt(p);
+        }
+        // Dismiss: Esc, or a click outside (skip the frame it opened).
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.point_style_picker_open = false;
+        } else if self.point_style_picker_just_opened {
+            self.point_style_picker_just_opened = false;
+        } else {
+            let rect = win.response.rect;
+            let outside = ctx.input(|i| i.pointer.any_pressed()
+                && i.pointer.interact_pos().is_some_and(|p| !rect.contains(p)));
+            if outside { self.point_style_picker_open = false; }
+        }
+    }
+
+    /// Apply a new point style and/or size to every selected Point (POINT_STYLE §5).
+    fn apply_point_style_to_selection(&mut self, style: Option<u8>, size: Option<f32>) {
+        if self.selection.is_empty() { return; }
+        let sel = self.selection.clone();
+        let mut changed = false;
+        for i in sel {
+            if let Some(d) = self.doc.dobjects.get_mut(i) {
+                if let Geom::Point(p) = &mut d.geom {
+                    if let Some(s) = style { p.style = s; }
+                    if let Some(z) = size  { p.size  = z; }
+                    changed = true;
+                }
+            }
+        }
+        if changed { self.index_dirty = true; self.gpu_dirty = true; }
+    }
+
+    /// Live command-pill prompt for the Point tool: shows the current style/size
+    /// as a note and a `[ Style ]` chip that opens the picker (routes to the
+    /// `style` keyword — see the run_command intercept).
+    fn point_prompt(&self) -> String {
+        let pct = if self.current_point_size < 0.0 { -self.current_point_size }
+                  else { self.current_point_size };
+        format!("point: click to place a point   <{}, {:.0}%>   [ Style ]",
+            point_style_name(self.current_point_style), pct)
+    }
+
     // ---------------------------------------------------------------------
     // USER-ENVIRONMENT SETTINGS window — registry-driven (varreg::VARS).
     // Left sidebar = sections; right panel = typed rows with status badges.
@@ -22681,7 +22839,9 @@ impl CadApp {
                 let loc = self.pending[0];
                 self.pending.clear();
                 self.add_dobject_undoable(Geom::Point(Point {
-                    location: loc, style: 0, size: 0.0,
+                    location: loc,
+                    style: self.current_point_style,
+                    size: self.current_point_size,
                 }), "canvas");
             }
             // Polyline never finalises via the click-count path — it
@@ -26324,6 +26484,119 @@ fn paint_zoom_icon(p: &egui::Painter, r: egui::Rect, ic: ZoomIcon,
     // §1 shared magnifier badge — drawn LAST (on top), accent element.
     p.circle_stroke(m(16.9, 16.9), 3.0 * sc, sta);
     p.line_segment([m(19.0, 19.0), m(21.3, 21.3)], sta);
+}
+
+/// Short display name for a PDMODE point style (the curated set of 8).
+fn point_style_name(pd: u8) -> &'static str {
+    match pd {
+        0 => "Dot", 2 => "Plus", 3 => "Cross", 32 => "Circle·Dot",
+        35 => "Circle·X", 64 => "Square·Dot", 67 => "Square·X", 96 => "Circle+Square",
+        _ => "custom",
+    }
+}
+
+/// POINT display marker (`POINT_STYLE_MENTOR.md`), PDMODE-dispatched, centred at
+/// `c` (screen px) with enclosing half-size `half` (px). Used by BOTH the canvas
+/// (object stroke) and the UI tiles/rail glyph (0.75 line-art) — the caller picks
+/// the stroke. PDMODE decode (§3): base `pdmode & 7` = 0 dot / 2 plus / 3 cross
+/// (1 = blank); `& 32` adds a circle; `& 64` adds a square. Base-0 draws a centre
+/// dot (marks the true location under an enclosing shape).
+fn paint_point_style(p: &egui::Painter, c: egui::Pos2, pdmode: u8, half: f32,
+                     stroke: egui::Stroke) {
+    let col    = stroke.color;
+    let base   = pdmode & 7;
+    let circle = pdmode & 32 != 0;
+    let square = pdmode & 64 != 0;
+    if square {
+        p.rect_stroke(egui::Rect::from_center_size(c, egui::vec2(half * 2.0, half * 2.0)),
+            egui::Rounding::ZERO, stroke);
+    }
+    if circle {
+        // Inscribe the circle when it shares the marker with a square.
+        p.circle_stroke(c, if square { half * 0.9 } else { half }, stroke);
+    }
+    let arm = half * 0.98;                 // arms reach the box edge (§2)
+    match base {
+        2 => {                             // plus
+            p.line_segment([c - egui::vec2(arm, 0.0), c + egui::vec2(arm, 0.0)], stroke);
+            p.line_segment([c - egui::vec2(0.0, arm), c + egui::vec2(0.0, arm)], stroke);
+        }
+        3 => {                             // cross ×
+            let d = arm * 0.72;
+            p.line_segment([c - egui::vec2(d, d), c + egui::vec2(d, d)], stroke);
+            p.line_segment([c + egui::vec2(d, -d), c - egui::vec2(d, -d)], stroke);
+        }
+        _ => {}                            // 0 = dot (below), 1 = blank
+    }
+    if base == 0 {                         // Dot / Circle·Dot / Square·Dot / Circle+Square
+        let dr = if circle || square { (half * 0.26).max(1.2) } else { (half * 0.42).max(1.6) };
+        p.circle_filled(c, dr, col);
+    }
+}
+
+/// Screen half-size (px) for a point marker from `Point.size` (PDSIZE convention,
+/// §4): size < 0 = |size|% of the viewport height (constant on-screen size);
+/// size > 0 = drawing units; size == 0 = default ~5% of view.
+fn point_half_px(size: f32, scale: f32, viewport_h_px: f32) -> f32 {
+    let h = if size < 0.0 {
+        (-size / 100.0) * viewport_h_px * 0.5
+    } else if size > 0.0 {
+        size * scale * 0.5
+    } else {
+        0.05 * viewport_h_px * 0.5
+    };
+    h.clamp(2.0, viewport_h_px * 0.5)
+}
+
+/// World half-size for a point marker (GPU line-buffer path — same PDSIZE
+/// convention as `point_half_px`, but in drawing units). `view_h` = world height
+/// of the viewport.
+fn point_half_world(size: f32, view_h: f64) -> f64 {
+    let s = size as f64;
+    if s < 0.0 { (-s / 100.0) * view_h * 0.5 }
+    else if s > 0.0 { s * 0.5 }
+    else { 0.05 * view_h * 0.5 }
+}
+
+/// PDMODE point marker as world-space segments (GPU path — no painter, so filled
+/// dots/circles are approximated: the circle is a 20-gon, the centre dot a tiny
+/// plus). Same decode as `paint_point_style`.
+fn point_style_segments(loc: Vec2, pdmode: u8, half: f64) -> Vec<(Vec2, Vec2)> {
+    let (x, y) = (loc.x, loc.y);
+    let base   = pdmode & 7;
+    let circle = pdmode & 32 != 0;
+    let square = pdmode & 64 != 0;
+    let mut segs: Vec<(Vec2, Vec2)> = Vec::new();
+    if square {
+        let h = half;
+        let c = [Vec2::new(x-h,y-h), Vec2::new(x+h,y-h), Vec2::new(x+h,y+h), Vec2::new(x-h,y+h)];
+        for k in 0..4 { segs.push((c[k], c[(k+1) % 4])); }
+    }
+    if circle {
+        let r = if square { half * 0.9 } else { half };
+        let n = 20;
+        let mut prev = Vec2::new(x + r, y);
+        for i in 1..=n {
+            let a = std::f64::consts::TAU * i as f64 / n as f64;
+            let cur = Vec2::new(x + r * a.cos(), y + r * a.sin());
+            segs.push((prev, cur)); prev = cur;
+        }
+    }
+    let arm = half * 0.98;
+    match base {
+        2 => { segs.push((Vec2::new(x-arm,y), Vec2::new(x+arm,y)));
+               segs.push((Vec2::new(x,y-arm), Vec2::new(x,y+arm))); }
+        3 => { let d = arm * 0.72;
+               segs.push((Vec2::new(x-d,y-d), Vec2::new(x+d,y+d)));
+               segs.push((Vec2::new(x-d,y+d), Vec2::new(x+d,y-d))); }
+        _ => {}
+    }
+    if base == 0 {
+        let d = if circle || square { half * 0.18 } else { half * 0.3 };
+        segs.push((Vec2::new(x-d,y), Vec2::new(x+d,y)));
+        segs.push((Vec2::new(x,y-d), Vec2::new(x,y+d)));
+    }
+    segs
 }
 
 /// Paint one Dimension-rail glyph (CANVAS_RAIL §6b): thin monochrome line art fit
@@ -30633,6 +30906,8 @@ impl eframe::App for CadApp {
         self.menubar_rect = topbar_ir.response.rect;
         // The customize drop window (anchored just under the QAT bar).
         self.qat_customize_window(ctx);
+        // Point-style picker flyout (draw-rail ▾ on the Point glyph).
+        self.render_point_style_picker(ctx);
 
         // ---- top toolbar ------------------------------------------------
         // Top toolbar — all draw/modify icons moved to the left rails, so this
@@ -33143,6 +33418,11 @@ impl eframe::App for CadApp {
                                     // Rectangle shows its settings tag.
                                     if self.tool == Tool::Rectangle {
                                         self.rect_set_prompt();
+                                    } else if self.tool == Tool::Point {
+                                        // Point keeps its live style prompt (current
+                                        // style note + [ Style ] chip), not the static hint.
+                                        let p = self.point_prompt();
+                                        self.set_prompt(p);
                                     } else if self.tool != Tool::Polyline
                                         && self.tool != Tool::Text
                                         && self.tool != Tool::None
@@ -33523,7 +33803,12 @@ impl eframe::App for CadApp {
                         }
                         let bbox_px = (emax.x - emin.x).max(emax.y - emin.y) as f32 * self.scale;
                         let in_selection = self.sel_mask.get(i).copied().unwrap_or(false);
+                        // POINTs have a ZERO-size bbox but render as a visible marker,
+                        // so they must NOT be sub-pixel-culled (they never pass the
+                        // < 1px test otherwise — the "points invisible" bug).
+                        let is_point = matches!(e.geom, Geom::Point(_));
                         if bbox_px < 1.0
+                            && !is_point
                             && self.selected != Some(i)
                             && snap_source != Some(i)
                             && !in_selection
@@ -33795,15 +34080,12 @@ impl eframe::App for CadApp {
                                 gpu_push_seg(&mut lines, l.a, l.b, ox, oy, half_w, packed);
                             }
                             Geom::Point(pt) => {
-                                let s = 4.0 / sc as f64;
-                                gpu_push_seg(&mut lines,
-                                    Vec2::new(pt.location.x - s, pt.location.y),
-                                    Vec2::new(pt.location.x + s, pt.location.y),
-                                    ox, oy, half_w, packed);
-                                gpu_push_seg(&mut lines,
-                                    Vec2::new(pt.location.x, pt.location.y - s),
-                                    Vec2::new(pt.location.x, pt.location.y + s),
-                                    ox, oy, half_w, packed);
+                                // PDMODE style as world-space segments (POINT_STYLE §3).
+                                let view_h = (v_max.y - v_min.y).abs();
+                                let half = point_half_world(pt.size, view_h).max(2.0 / sc as f64);
+                                for (a, b) in point_style_segments(pt.location, pt.style, half) {
+                                    gpu_push_seg(&mut lines, a, b, ox, oy, half_w, packed);
+                                }
                             }
                             Geom::Arc(a) => {
                                 // Analytic arc SDF — no CPU tessellation.
@@ -37142,15 +37424,11 @@ fn draw_dobject_thick(
             painter.add(egui::Shape::line(pts, stroke));
         }
         Geom::Point(pt) => {
-            // POINT renders as a small cross-hair glyph at the location.
-            // PDMODE / PDSIZE will dispatch glyph variants when wired;
-            // today every point draws the same '+'.
+            // POINT renders per its PDMODE style + PDSIZE at the location
+            // (POINT_STYLE §3). Canvas uses the object's own draw stroke.
             let sp = app.w2s(pt.location, rect);
-            let s = 4.0_f32;
-            painter.line_segment(
-                [egui::pos2(sp.x - s, sp.y), egui::pos2(sp.x + s, sp.y)], stroke);
-            painter.line_segment(
-                [egui::pos2(sp.x, sp.y - s), egui::pos2(sp.x, sp.y + s)], stroke);
+            let half = point_half_px(pt.size, app.scale as f32, rect.height());
+            paint_point_style(painter, sp, pt.style, half, stroke);
         }
         Geom::Polyline(p) => {
             // Tapered-width polyline → filled strips per segment. Otherwise the
@@ -38021,14 +38299,11 @@ fn draw_dobject_dashed(
             push_dashed(pts);
         }
         Geom::Point(pt) => {
-            // Point glyph stays solid even when "selected" — dashing a
-            // 4-pixel cross is meaningless.
+            // Point marker stays solid even when "selected" — dashing a small
+            // marker is meaningless. Same PDMODE dispatch as the solid render.
             let sp = app.w2s(pt.location, rect);
-            let s = 4.0_f32;
-            painter.line_segment(
-                [egui::pos2(sp.x - s, sp.y), egui::pos2(sp.x + s, sp.y)], stroke);
-            painter.line_segment(
-                [egui::pos2(sp.x, sp.y - s), egui::pos2(sp.x, sp.y + s)], stroke);
+            let half = point_half_px(pt.size, app.scale as f32, rect.height());
+            paint_point_style(painter, sp, pt.style, half, stroke);
         }
         Geom::Polyline(p) => {
             // Same bulge-aware tessellation as the solid render — when
