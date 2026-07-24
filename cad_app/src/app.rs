@@ -21818,6 +21818,15 @@ impl CadApp {
         None
     }
 
+    /// True while the CIRCLE flow is picking a point that lies ON the circle at
+    /// an arbitrary position (3P second/third point, 2P diameter end). CARD must
+    /// be muted there — otherwise the point is H/V-locked to the previous one,
+    /// making the defining points collinear (degenerate circle).
+    fn circle_flow_free_point(&self) -> bool {
+        matches!(&self.cmd_flow, Some(f) if matches!(f.circle,
+            CircleStep::P3b(_) | CircleStep::P3c(..) | CircleStep::P2b(_)))
+    }
+
     /// Apply CARD + grid-snap constraints to a raw world position. Order:
     ///   1. CARD first if enabled AND an anchor exists — projects onto
     ///      whichever axis from the anchor is closer (ONLY horizontal or
@@ -21828,12 +21837,19 @@ impl CadApp {
     /// osnap always wins over both CARD and grid.
     fn apply_constraints(&self, raw: Vec2) -> Vec2 {
         let mut p = raw;
-        // CARD (F8) locks the point to the anchor's H/V axis. For a RECTANGLE's
-        // OPPOSITE corner that forces a zero-width/height (degenerate) rectangle —
-        // the corner needs a free 2D point — so skip CARD there.
-        let rect_opposite_corner =
-            self.tool == Tool::Rectangle && self.pending.len() == 1;
-        if self.env.CrdEnb && !rect_opposite_corner {
+        // CARD (F8) locks the point to the anchor's H/V axis. MUTE it where an
+        // H/V lock breaks the geometry:
+        //  - RECTANGLE opposite corner (needs a free 2D corner; else degenerate).
+        //  - ELLIPSE / ELLIPSE-ARC axis picks (the major-axis end sets rotation
+        //    and the minor point sets b at ANY angle; locking forces axis-aligned
+        //    ellipses and breaks the definition). The centre has no anchor, so it
+        //    stays free regardless.
+        //  - CIRCLE 3P / 2P points-on-circle (arbitrary points; see helper).
+        let card_muted =
+            (self.tool == Tool::Rectangle && self.pending.len() == 1)
+            || matches!(self.tool, Tool::Ellipse | Tool::EllipseArc)
+            || self.circle_flow_free_point();
+        if self.env.CrdEnb && !card_muted {
             if let Some(a) = self.card_anchor() {
                 let dx = (p.x - a.x).abs();
                 let dy = (p.y - a.y).abs();
@@ -28134,6 +28150,29 @@ mod rect_tests {
         app.polygon_click(Vec2::new(6.0, 0.0));          // second edge point → commit
         assert_eq!(app.doc.dobjects.len(), before + 1);
         assert_eq!(app.tool, Tool::None);
+    }
+
+    #[test]
+    fn f8_card_muted_for_ellipse_and_circle_free_points() {
+        let mut app = CadApp::default();
+        app.env.CrdEnb = true;      // F8 / CARD on
+        app.env.GrdSnp = false;
+
+        // ELLIPSE major-axis end must stay FREE (not H/V-locked to the centre).
+        app.tool = Tool::Ellipse;
+        app.pending = vec![Vec2::new(0.0, 0.0)];
+        assert_eq!(app.apply_constraints(Vec2::new(10.0, 3.0)), Vec2::new(10.0, 3.0));
+
+        // CONTROL: a LINE second point IS still H/V-locked (CARD active elsewhere).
+        app.tool = Tool::Line;
+        assert_eq!(app.apply_constraints(Vec2::new(10.0, 3.0)), Vec2::new(10.0, 0.0));
+
+        // CIRCLE 3P point-on-circle must stay free.
+        app.tool = Tool::None;
+        app.pending.clear();
+        app.cmd_flow = Some(CmdFlow { name: "circle", circle: CircleStep::P3b(Vec2::new(0.0, 0.0)) });
+        assert!(app.circle_flow_free_point());
+        assert_eq!(app.apply_constraints(Vec2::new(10.0, 3.0)), Vec2::new(10.0, 3.0));
     }
 
     #[test]
