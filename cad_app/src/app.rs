@@ -5444,6 +5444,30 @@ impl CadApp {
         } else {
             raw.to_string()
         };
+        // ---- TRIM / EXTEND target phase: still the RUNNING command --------
+        // Typed input is a sub-command (Fence / Undo), NOT a new command — no
+        // hijack (typing `f` mustn't jump to Fillet, `line` mustn't start Line).
+        let in_trim_target = matches!(self.trim_state,
+            TrimState::PickingTargets(_) | TrimState::PickingTargetsAll);
+        let in_ext_target = matches!(self.extend_state,
+            ExtendState::PickingTargets(_) | ExtendState::PickingTargetsAll);
+        if in_trim_target || in_ext_target {
+            match raw.trim().to_ascii_lowercase().as_str() {
+                "f" | "fence" if in_trim_target => {   // arm a trim-fence
+                    self.fence_armed = true;
+                    self.fence_first = None;
+                    self.set_prompt("trim: fence — click first point");
+                    return;
+                }
+                // undo/redo stay live so a bad cut can be fixed without leaving.
+                "u" | "undo" | "redo" | "" => {}
+                _ => {   // swallow — never launch a new command mid-trim
+                    self.history.push(
+                        "  (still trimming — click a target, Fence, or Enter/Esc to finish)".into());
+                    return;
+                }
+            }
+        }
         let parsed = parse(&effective);
         // Commit-on-interrupt: starting a real command while a PLINE/SPLINE draw
         // is in progress FINISHES it — placed vertices are never discarded.
@@ -6575,6 +6599,7 @@ impl CadApp {
                     self.history.push(
                         "  trim — every dobject is a cutter (warm orange). Click each TARGET to cut. Enter / Esc to finish.".into());
                     self.trim_state = TrimState::PickingTargetsAll;
+                    self.set_prompt("trim: click objects to trim, or Fence   [ Fence ]");
                     return;
                 }
                 self.trim_dbg(format!(
@@ -6588,6 +6613,7 @@ impl CadApp {
                     "  trim — {} cutter(s) ready (warm orange). Click each TARGET to cut. Enter / Esc to finish.",
                     cutters.len()));
                 self.trim_state = TrimState::PickingTargets(cutters);
+                self.set_prompt("trim: click objects to trim, or Fence   [ Fence ]");
                 return;
             }
             SelectMode::ForBoundaryEdges => {
@@ -19732,6 +19758,48 @@ impl CadApp {
         geoms.into_iter().map(DObject::new).collect()
     }
 
+    /// Trim-FENCE: trim every dobject the fence segment p→q crosses, at the
+    /// crossing point (the piece the fence passes through is removed). Reuses
+    /// `apply_trim_pick` per crossing and re-remaps the stored cutter list
+    /// after each cut (same patch the single-click target flow does), so
+    /// stored cutter indices stay valid across several trims.
+    fn apply_trim_fence(&mut self, p: Vec2, q: Vec2) {
+        let all_mode = matches!(self.trim_state, TrimState::PickingTargetsAll);
+        let fence = Geom::Line(cad_kernel::Line { a: p, b: q });
+        // Crossing points of the fence segment with the CURRENT geometry.
+        let mut picks: Vec<Vec2> = Vec::new();
+        for i in 0..self.doc.dobjects.len() {
+            for ip in intersect(&self.doc.dobjects[i].geom, &fence) { picks.push(ip); }
+        }
+        let tol = 8.0 / self.scale as f64;
+        let mut cuts = 0usize;
+        for pick in picks {
+            // cutters: dynamic in all-mode; the (remapped) stored list otherwise.
+            let cutters: Vec<usize> = if all_mode {
+                (0..self.doc.dobjects.len()).collect()
+            } else if let TrimState::PickingTargets(c) = &self.trim_state {
+                c.clone()
+            } else { break; };
+            // Re-resolve the target by position — indices shift as we trim.
+            let Some(tgt) = self.nearest_entity_under(pick, tol) else { continue };
+            let n_before = self.doc.dobjects.len();
+            let tgt_was_cutter = cutters.contains(&tgt);
+            let did = self.apply_trim_pick(&cutters, tgt, pick);
+            let n_after = self.doc.dobjects.len();
+            if did && !all_mode {
+                let n_pieces = n_after + 1 - n_before;
+                let first_new = n_after - n_pieces;
+                if let TrimState::PickingTargets(c) = &mut self.trim_state {
+                    c.retain(|&i| i != tgt);
+                    for c_i in c.iter_mut() { if *c_i > tgt { *c_i -= 1; } }
+                    if tgt_was_cutter && n_pieces > 0 { c.extend(first_new..n_after); }
+                }
+            }
+            if did { cuts += 1; }
+        }
+        self.history.push(format!("  trim (fence): {} cut(s)", cuts));
+    }
+
     fn apply_trim_pick(&mut self, cutters: &[usize], target_idx: usize, pick: Vec2) -> bool {
         let before_dobj_count = self.doc.dobjects.len();
         let _trim_pick_dbg = (cutters.to_vec(), target_idx, pick);
@@ -32774,7 +32842,7 @@ impl eframe::App for CadApp {
                             ScaleState::Off => unreachable!(),
                         }
                         self.refocus_cmd = true;
-                    } else if matches!(
+                    } else if !self.fence_armed && matches!(
                         self.trim_state,
                         TrimState::PickingTargets(_) | TrimState::PickingTargetsAll)
                     {
@@ -33217,20 +33285,31 @@ impl eframe::App for CadApp {
                             MirrorState::Off => unreachable!(),
                         }
                         self.refocus_cmd = true;
-                    } else if self.select_mode != SelectMode::Off && self.fence_armed {
-                        // FENCE: two clicks define a crossing line. The first
-                        // click parks in `fence_first`; the second runs the
-                        // fence test and disarms. Takes priority over the
-                        // window/nearest-entity logic below.
+                    } else if self.fence_armed && (self.select_mode != SelectMode::Off
+                        || matches!(self.trim_state,
+                            TrimState::PickingTargets(_) | TrimState::PickingTargetsAll))
+                    {
+                        // FENCE: two clicks define a crossing line. First click
+                        // parks in `fence_first`; the second runs it and disarms.
+                        // In a TRIM target phase it trims every crossed object;
+                        // otherwise it adds the crossed dobjects to the selection.
                         let shift = ctx.input(|i| i.modifiers.shift);
                         let alt   = ctx.input(|i| i.modifiers.alt);
+                        let trimming = matches!(self.trim_state,
+                            TrimState::PickingTargets(_) | TrimState::PickingTargetsAll);
                         if let Some(first) = self.fence_first.take() {
-                            self.add_fence_selection(first, world, shift, alt);
+                            if trimming {
+                                self.apply_trim_fence(first, world);
+                                self.set_prompt("trim: click objects to trim, or Fence   [ Fence ]");
+                            } else {
+                                self.add_fence_selection(first, world, shift, alt);
+                            }
                             self.fence_armed = false;
                         } else {
                             self.fence_first = Some(world);
                             self.history.push(
                                 "    fence: click SECOND point (the line's other end)".into());
+                            if trimming { self.set_prompt("trim: fence — click second point"); }
                         }
                         self.refocus_cmd = true;
                     } else if self.select_mode != SelectMode::Off {
