@@ -5433,10 +5433,12 @@ impl CadApp {
             match lc.as_str() {
                 "w"                                => "window".to_string(),
                 "c" | "cr"                         => "crossing".to_string(),
+                "f"                                => "fence".to_string(),
                 "a"                                => "all".to_string(),
                 "b" | "bef"                        => "before".to_string(),
                 "l"                                => "last".to_string(),
                 "n"                                => "none".to_string(),
+                "r" | "rem"                        => "remove".to_string(),
                 _                                  => raw.to_string(),
             }
         } else {
@@ -6269,16 +6271,16 @@ impl CadApp {
                 self.trim_dbg_session_start("TRIM");
                 self.trim_state = TrimState::SelectingCutters;
                 self.begin_selection(SelectMode::ForCuttingEdges);
-                self.set_prompt(
-                    "trim: pick CUTTING edges (Enter = all)  [w/c/a/b/l/n  Esc=cancel]");
+                // The selection-method chips are auto-appended while a select
+                // session is active — don't duplicate them (or Esc/Enter text) here.
+                self.set_prompt("trim: select dobjects");
             }
             Ok(Command::Extend) => {
                 self.pre_op_selection = std::mem::take(&mut self.selection);
                 self.trim_dbg_session_start("EXTEND");
                 self.extend_state = ExtendState::SelectingBoundaries;
                 self.begin_selection(SelectMode::ForBoundaryEdges);
-                self.set_prompt(
-                    "extend: pick BOUNDARY edges (Enter = all)  [w/c/a/b/l/n  Esc=cancel]");
+                self.set_prompt("extend: select dobjects");
             }
             Ok(Command::Move) => {
                 if self.selection.is_empty() {
@@ -19598,11 +19600,11 @@ impl CadApp {
             self.doc.dobjects.len(), self.selection.len()));
     }
 
-    /// Wipe + open the debug log at the start of a fresh trim/extend
-    /// session. Called from the command handlers.
+    /// Wipe the debug log at the start of a fresh trim/extend session (the
+    /// window is NOT auto-opened — it's an opt-in diagnostic). Called from the
+    /// command handlers.
     fn trim_dbg_session_start(&mut self, op: &str) {
         self.trim_debug_log.clear();
-        self.trim_debug_open = true;
         self.trim_dbg(format!("=== {} session START ===", op));
         self.trim_dbg(format!(
             "  pre_op_selection = {:?}", self.pre_op_selection));
@@ -36126,10 +36128,10 @@ impl eframe::App for CadApp {
             // blue); right-to-left = "crossing" window (dashed green).
             if self.select_mode != SelectMode::Off {
                 let label = match self.select_mode {
-                    SelectMode::ForList         => "LIST: select dobjects, Enter when done (Esc cancels)",
-                    SelectMode::ForSelect       => "SELECT: pick dobjects, Enter when done (Esc cancels)",
-                    SelectMode::ForCuttingEdges => "TRIM: pick CUTTING edges, Enter when done (Esc cancels)",
-                    SelectMode::ForBoundaryEdges=> "EXTEND: pick BOUNDARY edges, Enter when done (Esc cancels)",
+                    SelectMode::ForList         => "LIST: select dobjects, Enter when done",
+                    SelectMode::ForSelect       => "SELECT: select dobjects, Enter when done",
+                    SelectMode::ForCuttingEdges => "TRIM: select dobjects, Enter when done",
+                    SelectMode::ForBoundaryEdges=> "EXTEND: select dobjects, Enter when done",
                     SelectMode::Off             => unreachable!(),
                 };
                 painter.text(
