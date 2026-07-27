@@ -218,6 +218,36 @@ pub fn solve_faces(this: &Wall, all: &[Wall]) -> Option<WallFaces> {
                 if let Some(m) = pA { right.1 = m; }
                 if let Some(m) = pB { left.1  = m; }
             }
+
+            // Compound case: this shared node ALSO sits on ANOTHER wall's SPAN
+            // (a corner dropped mid-wall via nea/per). Keep the mitred faces
+            // from poking THROUGH that host — trim any node-side end that landed
+            // INSIDE the host back to its near face, so the corner butts it.
+            if let Some(h) = all.iter().find(|h| {
+                !same_wall(this, h) && !h.is_curved()
+                    && (h.start - node).len() >= JOIN_TOL && (h.end - node).len() >= JOIN_TOL
+                    && !near_parallel(this_out, h.end - h.start)
+                    && tee_contact(node, h).is_some()
+            }) {
+                let hlen = (h.end - h.start).len();
+                if hlen >= JOIN_TOL {
+                    let hn = ((h.end - h.start) / hlen).perp();
+                    let side = if this_out.dot(hn) >= 0.0 { 1.0 } else { -1.0 };
+                    let foff = hn * side * (h.thickness * 0.5);
+                    let (fa, fb) = (h.start + foff, h.end + foff);   // near-face line
+                    let inside = |p: Vec2| (p - fa).dot(hn) * (-side) > 1e-9; // past near face → in host
+                    let clip = |p: Vec2, face_pt: Vec2| -> Vec2 {
+                        if inside(p) { line_intersect(face_pt, dt, fa, fb - fa).unwrap_or(p) } else { p }
+                    };
+                    if at_start {
+                        left.0  = clip(left.0,  ll.a);
+                        right.0 = clip(right.0, rl.a);
+                    } else {
+                        left.1  = clip(left.1,  ll.a);
+                        right.1 = clip(right.1, rl.a);
+                    }
+                }
+            }
             continue;   // corner handled — never also T-trim the same node
         }
 
@@ -602,6 +632,26 @@ mod tests {
         let fa = solve_faces(&a, &[a, b]).unwrap();
         assert!(fa.bevels.is_empty(), "90° must not bevel, got {:?}", fa.bevels);
         assert!(close(fa.left.0, Vec2::new(1.0, 1.0)));
+    }
+
+    #[test]
+    fn corner_dropped_on_a_wall_span_butts_the_host() {
+        // Two walls meet in a V whose shared node sits ON a horizontal host
+        // wall's near face (a corner attached mid-wall via nea). The corner's
+        // node-side faces must NOT dip below the near face (y=+2) into the host
+        // — they butt it. The host still opens under them (T-stem path).
+        let host = Wall { start: Vec2::new(0.0, 0.0), end: Vec2::new(40.0, 0.0), thickness: 4.0, style: 0, bulge: 0.0 };
+        let w13 = Wall { start: Vec2::new(35.0, 20.0), end: Vec2::new(20.0, 2.0), thickness: 2.0, style: 0, bulge: 0.0 };
+        let w14 = Wall { start: Vec2::new(20.0, 2.0), end: Vec2::new(5.0, 20.0), thickness: 2.0, style: 0, bulge: 0.0 };
+        let all = vec![host, w13, w14];
+        let f13 = solve_faces(&w13, &all).unwrap();   // node is w13.end → .1 ends
+        let f14 = solve_faces(&w14, &all).unwrap();   // node is w14.start → .0 ends
+        for y in [f13.left.1.y, f13.right.1.y, f14.left.0.y, f14.right.0.y] {
+            assert!(y >= 2.0 - 1e-6, "corner face poked into host (y={y})");
+        }
+        // host opens its near face where the corner attaches
+        let (l, _r) = solve_face_segments(&host, &all).unwrap();
+        assert!(l.len() >= 2, "host near face should open under the attached corner, got {l:?}");
     }
 
     #[test]
