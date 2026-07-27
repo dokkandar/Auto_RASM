@@ -4,7 +4,7 @@ rem Windows wrapper mirroring dwgconv.sh: run the built dwgconv against the
 rem local .NET install.  Usage:  dwgconv.cmd <in.(dwg^|dxf)> <out.(dwg^|dxf)>
 rem Prefers `dotnet` on PATH; falls back to %DOTNET_ROOT% or %USERPROFILE%\.dotnet.
 set "HERE=%~dp0"
-set "DLL=%HERE%bin\Release\net10.0\dwgconv.dll"
+set "DLL=%HERE%bin\Release\net8.0\dwgconv.dll"
 
 where dotnet >nul 2>nul
 if %ERRORLEVEL%==0 (

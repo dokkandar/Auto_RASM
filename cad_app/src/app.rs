@@ -39029,8 +39029,10 @@ impl CadApp {
 // ================= DWG open (from dokkandar/Auto_RASM, cross-platform) =================
 
 /// Locate a DWG→DXF converter. Order: `RUSTCAD_DWGCONV` env override, the repo
-/// `tools/dwgconv` wrapper (`.cmd` on Windows, `.sh` elsewhere), `~/.local/bin`,
-/// then PATH. Returns None if none found (DWG open then reports a clear error).
+/// `tools/dwgconv` wrapper (`.cmd` on Windows, `.sh` elsewhere — dev `cargo run`),
+/// `~/.local/bin`, a PACKAGED self-contained `dwgconv(.exe)` beside the app binary
+/// (or a `dwgconv/` subfolder next to it — the deploy/wall-panel path, no .NET
+/// runtime needed), then PATH. None if nothing found (DWG open reports a clear error).
 fn dwg_converter() -> Option<String> {
     if let Ok(c) = std::env::var("RUSTCAD_DWGCONV") {
         let c = c.trim().to_string();
@@ -39046,6 +39048,16 @@ fn dwg_converter() -> Option<String> {
     if let Some(home) = std::env::var_os("HOME") {
         let w = std::path::Path::new(&home).join(".local/bin/dwgconv");
         if w.is_file() { return Some(w.to_string_lossy().to_string()); }
+    }
+    // Deploy: a self-contained `dwgconv(.exe)` shipped NEXT TO the app binary, or
+    // in a `dwgconv/` subfolder beside it (Phase B's `dotnet publish` output).
+    let packaged = if cfg!(windows) { "dwgconv.exe" } else { "dwgconv" };
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            for cand in [dir.join(packaged), dir.join("dwgconv").join(packaged)] {
+                if cand.is_file() { return Some(cand.to_string_lossy().to_string()); }
+            }
+        }
     }
     for name in ["dwgconv", wrapper] {
         if std::process::Command::new(name).output().is_ok() {

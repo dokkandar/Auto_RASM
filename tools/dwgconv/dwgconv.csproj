@@ -5,8 +5,9 @@
        converts the foreign format to DXF (which cad_io reads natively). -->
   <PropertyGroup>
     <OutputType>Exe</OutputType>
-    <!-- Matches the installed SDK (dotnet-sdk 10.x on this machine). -->
-    <TargetFramework>net10.0</TargetFramework>
+    <!-- .NET 8 LTS (owner-chosen; broadest + most stable). Keep in sync with the
+         DLL path in dwgconv.cmd / dwgconv.sh (bin/Release/net8.0/). -->
+    <TargetFramework>net8.0</TargetFramework>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <AssemblyName>dwgconv</AssemblyName>
@@ -14,7 +15,10 @@
   </PropertyGroup>
 
   <ItemGroup>
-    <!-- Pin to a known version once verified; "*" pulls the latest on restore. -->
+    <!-- PHASE B TODO: after the first `dotnet restore`, read the resolved
+         ACadSharp version and PIN it here (replace "*") for reproducible builds.
+         Left floating only because the version can't be resolved offline (no
+         .NET SDK installed yet). Record the pinned version in that commit. -->
     <PackageReference Include="ACadSharp" Version="*" />
   </ItemGroup>
 
