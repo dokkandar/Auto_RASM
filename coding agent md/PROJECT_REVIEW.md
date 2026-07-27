@@ -1,5 +1,18 @@
 # PROJECT REVIEW — RUST-AutoRASM (for an incoming AI agent)
 
+> **2026-07-27 (d) — MIRROR: Copy toggle (default ON) + prompt cleanup + deselect.
+> App-layer.** Extends the transform-command family (move/rotate/scale) to mirror.
+> - **Copy toggle replaces Keep/Erase.** New `mirror_copy` bool (**defaults ON** =
+>   keep a mirrored copy). Prompt (`mirror_prompt()`): "mirror (N dobject(s)): click
+>   first axis point   `<copy on/off>`   `[ Copy ]`" then "…click second axis point…".
+>   `[ Copy ]` chip (`c`/`copy`) toggles mid-command.
+> - **Second axis click COMMITS** immediately with the current copy state
+>   (`apply_mirror(a, b, mirror_copy)`); the `MirrorState::AwaitingKeep` variant +
+>   its Enter/typed y-n handlers + ghost arms were removed. The toggle is one-shot:
+>   after commit (and on start/cancel) `mirror_copy` reverts to the default ON.
+> - **Deselect on commit:** the in-place flip branch of `apply_mirror` now clears
+>   the selection (the keep-copy branch already did) — matches MOVE/ROTATE/SCALE.
+>
 > **2026-07-27 (c) — SCALE live-prompt cleanup + deselect-on-commit. App-layer.**
 > Mirrors the ROTATE work in 2026-07-24 (e).
 > - **Prompt (command-pill rule):** base step = "scale (N dobject(s)): click base
