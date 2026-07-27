@@ -10,6 +10,106 @@ use crate::math::{Vec2, EPS};
 use crate::geom::{Arc, Circle, Ellipse, EllipseArc, Geom, Line, PolyVertex, Polyline, Wall};
 use crate::join::{bulge_from_arc, polyline_segments, JOIN_EPS};
 
+/// AutoCAD-correct TRIM survivors. `bounds` = sorted parameters
+/// [target_start, …intersection_ts…, target_end]. The clicked interval is the
+/// one containing `pick_t`; ONLY that interval is removed. Everything to the
+/// LEFT stays as ONE continuous piece, everything to the RIGHT as one piece —
+/// intersections outside the clicked interval do NOT split. Net survivors 0/1/2.
+/// (Was a nested fn in `trim_at`; hoisted so the polyline trim can share it.)
+fn surviving_segments(bounds: &[f64], pick_t: f64, eps: f64) -> Vec<(f64, f64)> {
+    let n = bounds.len();
+    if n < 2 { return Vec::new(); }
+    let mut clicked: Option<(f64, f64)> = None;
+    for i in 0..n - 1 {
+        let (t1, t2) = (bounds[i], bounds[i + 1]);
+        if (t2 - t1) <= eps { continue; }
+        if pick_t >= t1 - eps && pick_t <= t2 + eps { clicked = Some((t1, t2)); break; }
+    }
+    let Some((left, right)) = clicked else {
+        return vec![(bounds[0], bounds[n - 1])];
+    };
+    let mut out = Vec::new();
+    if left - bounds[0] > eps { out.push((bounds[0], left)); }
+    if bounds[n - 1] - right > eps { out.push((right, bounds[n - 1])); }
+    out
+}
+
+/// Whole-curve TRIM for an OPEN, STRAIGHT (no-bulge), width-less polyline: the
+/// polyline is treated as ONE continuous path, cut at the cutter crossings
+/// bracketing the click — NOT segment-by-segment. This is the fix for "the
+/// cutting edge should cut a polyline like any other dobject" — clicking a
+/// segment that itself misses the cutter no longer deletes that whole segment.
+///
+/// Global parameter `gp = i + t` (segment index `i`, fraction `t∈[0,1]`).
+/// Returns `None` (caller falls back to the per-segment path) when the polyline
+/// has bulges/widths, or no cutter crosses it at all.
+fn trim_polyline_whole(
+    p: &Polyline, cutters: &[Geom], pick: Vec2, edge_mode: bool,
+) -> Option<Vec<Geom>> {
+    use crate::intersect::intersect;
+    if p.closed || !p.widths.is_empty() { return None; }
+    if p.vertices.iter().any(|v| v.bulge.abs() > 1e-12) { return None; } // straight only
+    let vs: Vec<Vec2> = p.vertices.iter().map(|v| v.pos).collect();
+    let n = vs.len();
+    if n < 2 { return None; }
+    let nseg = n - 1;
+    // Local param of point `q` on segment i (v[i]→v[i+1]).
+    let t_on = |i: usize, q: Vec2| -> f64 {
+        let (a, b) = (vs[i], vs[i + 1]);
+        let d = b - a;
+        let l2 = d.len_sq();
+        if l2 < EPS { 0.0 } else { ((q - a).dot(d) / l2).clamp(0.0, 1.0) }
+    };
+    let point_at = |gp: f64| -> Vec2 {
+        let i = (gp.floor() as usize).min(nseg - 1);
+        let t = (gp - i as f64).clamp(0.0, 1.0);
+        vs[i] + (vs[i + 1] - vs[i]) * t
+    };
+    // Cutter crossings → global params.
+    let mut cut_gp: Vec<f64> = Vec::new();
+    for i in 0..nseg {
+        let seg = Geom::Line(Line { a: vs[i], b: vs[i + 1] });
+        for c in cutters {
+            let c_eff = if edge_mode { c.extended_for_edgemode() } else { c.clone() };
+            for h in intersect(&seg, &c_eff) {
+                let t = t_on(i, h);
+                if t > 1e-9 && t < 1.0 - 1e-9 { cut_gp.push(i as f64 + t); }
+            }
+        }
+    }
+    if cut_gp.is_empty() { return None; }   // nothing crosses → per-segment fallback
+    cut_gp.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    cut_gp.dedup_by(|a, b| (*a - *b).abs() < 1e-9);
+    // Pick's global param (nearest segment).
+    let pick_gp = {
+        let mut best = (f64::INFINITY, 0.0_f64);
+        for i in 0..nseg {
+            let seg = Geom::Line(Line { a: vs[i], b: vs[i + 1] });
+            let d = seg.distance_to_point(pick);
+            if d < best.0 { best = (d, i as f64 + t_on(i, pick)); }
+        }
+        best.1
+    };
+    let mut bounds = vec![0.0_f64];
+    bounds.extend(&cut_gp);
+    bounds.push(nseg as f64);
+    // Build a polyline for each surviving [lo, hi] global-param interval.
+    let mut out = Vec::new();
+    for (lo, hi) in surviving_segments(&bounds, pick_gp, 1e-9) {
+        let mut verts: Vec<PolyVertex> = vec![PolyVertex { pos: point_at(lo), bulge: 0.0 }];
+        let mut k = lo.floor() as usize + 1;
+        while (k as f64) < hi - 1e-9 { verts.push(PolyVertex { pos: vs[k], bulge: 0.0 }); k += 1; }
+        let endp = point_at(hi);
+        if verts.last().map_or(true, |v| (v.pos - endp).len() > 1e-9) {
+            verts.push(PolyVertex { pos: endp, bulge: 0.0 });
+        }
+        if verts.len() >= 2 {
+            out.push(Geom::Polyline(Polyline { vertices: verts, closed: false, widths: Vec::new() }));
+        }
+    }
+    Some(out)
+}
+
 /// Trim an OPEN, width-carrying polyline while keeping CONNECTED runs (so
 /// mitred corners and per-segment widths survive). The clicked segment is
 /// trimmed; the polyline splits into a "before" run (vertices up to the clicked
@@ -175,60 +275,6 @@ impl Geom {
             return Err("trim: target has no intersection with the cutting edges");
         }
 
-        /// AutoCAD-correct TRIM survivors. `bounds` = sorted parameters
-        /// [target_start, …intersection_ts…, target_end]. The clicked
-        /// interval is the one containing `pick_t`; that interval is the
-        /// only thing removed. Everything to the LEFT of the clicked
-        /// interval stays as ONE continuous piece (target_start → left
-        /// boundary of clicked interval), and everything to the RIGHT
-        /// stays as ONE continuous piece (right boundary → target_end).
-        /// Cutter intersections that lie OUTSIDE the clicked interval do
-        /// NOT cause splits — the line passes through them uninterrupted.
-        ///
-        /// Net survivors: 0, 1, or 2 pieces.
-        ///   0 → clicked interval spans the whole target (degenerate cut).
-        ///   1 → click is in the FIRST or LAST interval; the other end
-        ///       survives as one continuous piece (typical case for a
-        ///       line crossing a closed cutter from outside).
-        ///   2 → click is in a MIDDLE interval; removing it disconnects
-        ///       the target into two pieces.
-        ///
-        /// Earlier the algorithm kept every non-clicked interval as its
-        /// own piece (over-split — the trim docs in
-        /// `feedback_rust_cad_trim_breaks_into_all_segments` reflect the
-        /// old rule). Confirmed bug 2026-06-08: trimming a line outside
-        /// an ellipse produced 2 separate dobjects (Inside + Outside-B)
-        /// when only Outside-A should have been removed.
-        fn surviving_segments(bounds: &[f64], pick_t: f64, eps: f64) -> Vec<(f64, f64)> {
-            let n = bounds.len();
-            if n < 2 { return Vec::new(); }
-            // Find the interval containing `pick_t`.
-            let mut clicked: Option<(f64, f64)> = None;
-            for i in 0..n - 1 {
-                let t1 = bounds[i];
-                let t2 = bounds[i + 1];
-                if (t2 - t1) <= eps { continue; }   // skip empty intervals
-                if pick_t >= t1 - eps && pick_t <= t2 + eps {
-                    clicked = Some((t1, t2));
-                    break;
-                }
-            }
-            let Some((left, right)) = clicked else {
-                // Pick fell outside all intervals (shouldn't happen for
-                // clamped pick_t) — defensively keep the whole target.
-                return vec![(bounds[0], bounds[n - 1])];
-            };
-            let mut out = Vec::new();
-            // Left survivor: target_start → left edge of clicked interval.
-            if left - bounds[0] > eps {
-                out.push((bounds[0], left));
-            }
-            // Right survivor: right edge of clicked interval → target_end.
-            if bounds[n - 1] - right > eps {
-                out.push((right, bounds[n - 1]));
-            }
-            out
-        }
 
         match self {
             Geom::Line(l) => {
@@ -389,6 +435,12 @@ impl Geom {
                 // clicked segment splits it into a "before" run and an "after"
                 // run at the cut; a segment that meets no cutter is removed.
                 if !p.closed {
+                    // Straight, width-less open polyline: trim the WHOLE path at
+                    // the cutter crossings (a cutting edge cuts it like any other
+                    // dobject). Bulge/width polylines fall back to per-segment.
+                    if let Some(pieces) = trim_polyline_whole(p, cutters, pick, edge_mode) {
+                        return Ok(pieces);
+                    }
                     return Ok(trim_polyline_connected(p, &segs, best_i, cutters, pick, edge_mode));
                 }
                 // CLOSED polyline: EXPLODE into independent Line/Arc segments (v1).

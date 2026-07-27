@@ -2969,22 +2969,49 @@ mod fillet_chamfer_join_tests {
             a: Vec2::new(2.0, -1.0), b: Vec2::new(2.0, 5.0),
         });
         let pieces = g.trim_at(&[cutter], Vec2::new(3.0, 0.0), false).unwrap();
-        // Open polylines now keep CONNECTED runs: the cut splits this into two
-        // polylines — (0,0)→(2,0) and (4,0)→(4,4) — instead of exploding to
-        // bare Lines, so the surviving structure stays a polyline.
-        assert_eq!(pieces.len(), 2);
-        for p in &pieces { assert!(matches!(p, Geom::Polyline(_))); }
-        // First run starts at (0,0) and ends at the cut (2,0); second is the
-        // untouched vertical leg.
+        // WHOLE-CURVE trim (a cutting edge cuts the polyline like any other
+        // dobject): the single cut at (2,0) splits it into (0,0)→(2,0) and the
+        // rest → (2,0)→(4,0)→(4,4). The click at (3,0) is in the SECOND part, so
+        // that entire part is removed (to the polyline's end) — NOT just the
+        // clicked vertex-to-vertex sub-segment. One piece survives: (0,0)→(2,0).
+        assert_eq!(pieces.len(), 1);
+        assert!(matches!(pieces[0], Geom::Polyline(_)));
+        if let Geom::Polyline(pl) = &pieces[0] {
+            assert_eq!(pl.vertices.len(), 2);
+            assert!(approx_eq(pl.vertices[0].pos.x, 0.0) && approx_eq(pl.vertices[0].pos.y, 0.0));
+            assert!(approx_eq(pl.vertices[1].pos.x, 2.0) && approx_eq(pl.vertices[1].pos.y, 0.0));
+        }
+    }
+
+    #[test]
+    fn trim_polyline_middle_piece_between_two_cutters() {
+        // Open polyline (0,0)→(10,0)→(10,10). Two vertical cutters at x=3 and
+        // x=7 both cross the horizontal leg. Click at (5,0) — the MIDDLE piece
+        // (3,0)→(7,0) is removed, leaving (0,0)→(3,0) and (7,0)→(10,0)→(10,10).
+        let pl = Polyline {
+            vertices: vec![
+                PolyVertex { pos: Vec2::new(0.0, 0.0), bulge: 0.0 },
+                PolyVertex { pos: Vec2::new(10.0, 0.0), bulge: 0.0 },
+                PolyVertex { pos: Vec2::new(10.0, 10.0), bulge: 0.0 },
+            ],
+            closed: false, widths: Vec::new(),
+        };
+        let cutters = vec![
+            Geom::Line(Line { a: Vec2::new(3.0, -1.0), b: Vec2::new(3.0, 1.0) }),
+            Geom::Line(Line { a: Vec2::new(7.0, -1.0), b: Vec2::new(7.0, 1.0) }),
+        ];
+        let pieces = Geom::Polyline(pl).trim_at(&cutters, Vec2::new(5.0, 0.0), false).unwrap();
+        assert_eq!(pieces.len(), 2, "expected two survivors, got {pieces:?}");
         let ends: Vec<(Vec2, Vec2)> = pieces.iter().map(|g| {
             if let Geom::Polyline(pl) = g {
                 (pl.vertices.first().unwrap().pos, pl.vertices.last().unwrap().pos)
             } else { unreachable!() }
         }).collect();
         assert!(ends.iter().any(|&(a, b)|
-            approx_eq(a.x, 0.0) && approx_eq(a.y, 0.0) && approx_eq(b.x, 2.0) && approx_eq(b.y, 0.0)));
+            approx_eq(a.x, 0.0) && approx_eq(b.x, 3.0) && approx_eq(b.y, 0.0)), "left piece: {ends:?}");
         assert!(ends.iter().any(|&(a, b)|
-            approx_eq(a.x, 4.0) && approx_eq(a.y, 0.0) && approx_eq(b.x, 4.0) && approx_eq(b.y, 4.0)));
+            approx_eq(a.x, 7.0) && approx_eq(a.y, 0.0) && approx_eq(b.x, 10.0) && approx_eq(b.y, 10.0)),
+            "right piece to the end: {ends:?}");
     }
 
     #[test]
