@@ -16279,6 +16279,25 @@ impl CadApp {
                                 .selected_text(cur_drive)
                                 .width(52.0)
                                 .show_ui(ui, |ui| {
+                                    // Common-folder shortcuts (Desktop / Home) first,
+                                    // then the drive roots.
+                                    if let Some(home) = std::env::var_os("USERPROFILE")
+                                        .or_else(|| std::env::var_os("HOME"))
+                                    {
+                                        let desktop = std::path::PathBuf::from(&home).join("Desktop");
+                                        if desktop.is_dir()
+                                            && ui.selectable_label(false, "Desktop").clicked()
+                                        {
+                                            navigate = Some(desktop);
+                                        }
+                                        let hp = std::path::PathBuf::from(&home);
+                                        if hp.is_dir()
+                                            && ui.selectable_label(false, "Home").clicked()
+                                        {
+                                            navigate = Some(hp);
+                                        }
+                                        ui.separator();
+                                    }
                                     for root in list_drive_roots() {
                                         let label = root.to_string_lossy().to_string();
                                         if ui.selectable_label(false, &label).clicked() {
@@ -16327,6 +16346,11 @@ impl CadApp {
                             let before = dlg.ext.clone();
                             ui.selectable_value(&mut dlg.ext, ".dxf".to_string(), "DXF (*.dxf)");
                             ui.selectable_value(&mut dlg.ext, ".rsm".to_string(), "Native (*.rsm)");
+                            // DWG is OPEN-only (converted via the external converter);
+                            // Save writes .dxf / .rsm.
+                            if dlg.mode == FileDialogMode::Open {
+                                ui.selectable_value(&mut dlg.ext, ".dwg".to_string(), "DWG (*.dwg)");
+                            }
                             if dlg.mode == FileDialogMode::Open && dlg.ext != before
                                 && !dlg.filename.to_ascii_lowercase().ends_with(&dlg.ext)
                             {
