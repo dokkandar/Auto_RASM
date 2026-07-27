@@ -388,8 +388,18 @@ fn build_entity(kind: &str, fields: &[(i32, String)], doc: &Document) -> Option<
         "ARC" => {
             let sa = get_f(50)?.to_radians();
             let ea = get_f(51)?.to_radians();
-            let sweep = (ea - sa).rem_euclid(std::f64::consts::TAU);
-            let sweep = if sweep < 1e-9 { std::f64::consts::TAU } else { sweep };
+            // `start == end` is ambiguous: the RAW (un-wrapped) difference tells
+            // them apart. raw≈0 is a DEGENERATE zero-length arc — AutoCAD emits
+            // these from spline-fit / explode and renders nothing, so DROP it.
+            // raw≈±360 is a true full circle written as an arc → TAU. The old
+            // `sweep<1e-9 → TAU` collapsed BOTH to a full circle, so a degenerate
+            // arc imported as a spurious CIRCLE (bug: unwanted circle on block insert).
+            let raw = ea - sa;
+            let sweep = raw.rem_euclid(std::f64::consts::TAU);
+            let sweep = if sweep < 1e-9 {
+                if raw.abs() < 1e-6 { return None; }   // degenerate → skip
+                std::f64::consts::TAU                    // genuine full circle
+            } else { sweep };
             Geom::Arc(Arc {
                 center: Vec2::new(get_f(10)?, get_f(20)?),
                 radius: get_f(40)?,
@@ -1424,6 +1434,28 @@ mod tests {
             }
             other => panic!("expected BlockRef, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn degenerate_arc_is_dropped_full_circle_arc_kept() {
+        // Three ARCs: start==end (degenerate → drop), 0..360 (true full circle
+        // → keep as TAU), 0..90 (normal quarter → keep). Regression for the
+        // "unwanted circle on block import" bug.
+        let dxf = "\
+0\nSECTION\n2\nENTITIES\n\
+0\nARC\n8\n0\n10\n0.0\n20\n0.0\n40\n1.0\n50\n45.0\n51\n45.0\n\
+0\nARC\n8\n0\n10\n5.0\n20\n0.0\n40\n1.0\n50\n0.0\n51\n360.0\n\
+0\nARC\n8\n0\n10\n10.0\n20\n0.0\n40\n1.0\n50\n0.0\n51\n90.0\n\
+0\nENDSEC\n0\nEOF\n";
+        let doc = read_dxf(dxf).expect("parse");
+        let arcs: Vec<&Arc> = doc.dobjects.iter()
+            .filter_map(|d| if let Geom::Arc(a) = &d.geom { Some(a) } else { None })
+            .collect();
+        assert_eq!(arcs.len(), 2, "degenerate start==end arc must be dropped");
+        assert!(arcs.iter().any(|a| (a.sweep_angle - std::f64::consts::TAU).abs() < 1e-9),
+            "0..360 arc kept as a full circle");
+        assert!(arcs.iter().any(|a| (a.sweep_angle - std::f64::consts::FRAC_PI_2).abs() < 1e-9),
+            "0..90 arc kept as a quarter");
     }
 
     #[test]
