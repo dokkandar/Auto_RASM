@@ -21054,6 +21054,10 @@ impl CadApp {
             "  ⊕ scale: {} dobject(s) by {:.3}× around ({:.2}, {:.2})",
             n, factor, pivot.x, pivot.y
         ));
+        // Deselect on completion so the objects read as "fixed" (no lingering
+        // grips), matching MOVE/ROTATE — otherwise the user had to Esc / click.
+        if !self.selection.is_empty() { self.selection_prev = self.selection.clone(); }
+        self.selection.clear();
         self.intersections.clear();
         self.index_dirty = true;
         self.gpu_dirty = true;
@@ -21077,6 +21081,10 @@ impl CadApp {
         self.history.push(format!(
             "  ⊕+ scale-copy: {} new dobject(s) by {:.3}× around ({:.2}, {:.2})",
             n, factor, pivot.x, pivot.y));
+        // Deselect on completion (originals stay; new copies aren't selected)
+        // so the command reads as finished — matches ROTATE-copy.
+        if !self.selection.is_empty() { self.selection_prev = self.selection.clone(); }
+        self.selection.clear();
         self.intersections.clear();
         self.index_dirty = true;
         self.gpu_dirty = true;
