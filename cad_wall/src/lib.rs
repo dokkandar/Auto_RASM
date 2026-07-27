@@ -127,47 +127,69 @@ pub fn solve_faces(this: &Wall, all: &[Wall]) -> Option<WallFaces> {
     let cap = MITER_LIMIT * this.thickness * 0.5;   // max spike length from node
 
     for (node, at_start) in [(this.start, true), (this.end, false)] {
-        // ---- Scenario 1: L-corner — a neighbour shares THIS node ---------
-        let neighbor = all.iter().find(|n| {
-            !same_wall(this, n)
-                && !n.is_curved()   // curved corner walls meet tangentially — no miter
-                && ((n.start - node).len() < JOIN_TOL || (n.end - node).len() < JOIN_TOL)
-        });
-        if let Some(n) = neighbor {
+        // ---- Scenario 1: shared-node corner (L, or a Y where 3+ walls meet).
+        // "left-out" / "right-out" = this wall's faces relative to its OUTGOING
+        // direction (away from the node).
+        //   node == start: stored left is left-out  (node endpoint = .a)
+        //   node == end:   stored right is left-out (node endpoint = .b)
+        let this_lo = if at_start { ll } else { rl };
+        let this_ro = if at_start { rl } else { ll };
+        let this_out = if at_start { dt } else { -dt };   // dir away from node
+        let this_ang = this_out.y.atan2(this_out.x);
+
+        // Every OTHER straight wall that shares this node, with its own
+        // outgoing dir + faces, keyed by CCW angle from this wall. The face
+        // that closes the wedge on this wall's LEFT is the CCW-adjacent wall's
+        // RIGHT-out face; on the RIGHT it's the CW-adjacent wall's LEFT-out.
+        // With one neighbour (a plain L) CCW == CW == that wall — identical to
+        // the old pairwise miter. With several, each face meets the correct
+        // angular neighbour, so a wall dropped onto the joint of two others
+        // (a Y) cleans up too.
+        let mut others: Vec<(f64, Vec2, cad_kernel::Line, cad_kernel::Line)> = Vec::new();
+        for n in all {
+            if same_wall(this, n) || n.is_curved() { continue; }
+            let at_s = (n.start - node).len() < JOIN_TOL;
+            let at_e = (n.end - node).len() < JOIN_TOL;
+            if at_s == at_e { continue; }   // not incident, or degenerate both-ends
             let (Some(nl), Some(nr)) = (n.left_line(), n.right_line()) else { continue };
-            let n_at_start = (n.start - node).len() < JOIN_TOL;
+            let out = if at_s { n.end - n.start } else { n.start - n.end };
+            if out.len() < 1e-12 { continue; }
+            let lo = if at_s { nl } else { nr };   // n's left-out
+            let ro = if at_s { nr } else { nl };   // n's right-out
+            let mut delta = out.y.atan2(out.x) - this_ang;
+            while delta <= 1e-9 { delta += std::f64::consts::TAU; }   // (0, 2π]
+            others.push((delta, out, lo, ro));
+        }
 
-            // "left-out" / "right-out" = faces relative to the outgoing dir.
-            //   node == start: stored left is left-out  (node endpoint = .a)
-            //   node == end:   stored right is left-out (node endpoint = .b)
-            let this_lo = if at_start { ll } else { rl };
-            let this_ro = if at_start { rl } else { ll };
-            let n_lo    = if n_at_start { nl } else { nr };
-            let n_ro    = if n_at_start { nr } else { nl };
+        if !others.is_empty() {
+            // CCW-adjacent = smallest positive angle; CW-adjacent = largest.
+            let ccw = *others.iter()
+                .min_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal)).unwrap();
+            let cw = *others.iter()
+                .max_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal)).unwrap();
+            let (ccw_out, ccw_ro) = (ccw.1, ccw.3);
+            let (cw_out,  cw_lo)  = (cw.1,  cw.2);
 
-            // mA rides this_lo (paired with the neighbour's n_ro); mB rides
-            // this_ro (paired with n_lo). One is the CONVEX (outer) miter, the
-            // other the CONCAVE (inner) — at a sharp V both sit the same
-            // distance out, so distance alone can't tell them apart. Only the
-            // convex corner is ever bevelled; the concave one is a valid sharp
-            // interior vertex and must be left alone (bevelling it produced the
-            // little triangle artefacts at acute tips).
-            let mA = line_intersect(this_lo.a, dt, n_ro.a, n_ro.b - n_ro.a);
-            let mB = line_intersect(this_ro.a, dt, n_lo.a, n_lo.b - n_lo.a);
+            // mA rides this_lo (meets the CCW neighbour's right-out); mB rides
+            // this_ro (meets the CW neighbour's left-out). One is the CONVEX
+            // (outer) miter, the other CONCAVE (inner). Only the convex corner
+            // is ever bevelled; the concave one is a valid sharp interior vertex
+            // (bevelling it produced the little triangle artefacts at acute tips).
+            let mA = line_intersect(this_lo.a, dt, ccw_ro.a, ccw_ro.b - ccw_ro.a);
+            let mB = line_intersect(this_ro.a, dt, cw_lo.a,  cw_lo.b  - cw_lo.a);
 
-            // Bisector pointing INTO the interior angle (the concave side).
-            let body_this = if at_start { this.end - this.start } else { this.start - this.end };
-            let body_n    = if n_at_start { n.end - n.start } else { n.start - n.end };
-            let concave = {
-                let (la, lb) = (body_this.len(), body_n.len());
-                if la < 1e-12 || lb < 1e-12 { Vec2::new(0.0, 0.0) }
-                else { body_this / la + body_n / lb }
+            // Bisector INTO the wedge interior (concave side) for each pairing.
+            let bis = |a: Vec2, b: Vec2| {
+                let (la, lb) = (a.len(), b.len());
+                if la < 1e-12 || lb < 1e-12 { Vec2::new(0.0, 0.0) } else { a / la + b / lb }
             };
+            let concave_a = bis(this_out, ccw_out);
+            let concave_b = bis(this_out, cw_out);
 
             // Bevel a face's node-side point only if it is the CONVEX miter AND
             // runs past the limit. Returns the (possibly bevelled) point; pushes
             // the bevel connector when it cuts.
-            let place = |m: Option<Vec2>,
+            let place = |m: Option<Vec2>, concave: Vec2,
                          this_face: &cad_kernel::Line, n_face: &cad_kernel::Line,
                          bevels: &mut Vec<(Vec2, Vec2)>| -> Option<Vec2> {
                 let m = m?;
@@ -186,8 +208,8 @@ pub fn solve_faces(this: &Wall, all: &[Wall]) -> Option<WallFaces> {
                 }
                 Some(m)
             };
-            let pA = place(mA, &this_lo, &n_ro, &mut bevels);
-            let pB = place(mB, &this_ro, &n_lo, &mut bevels);
+            let pA = place(mA, concave_a, &this_lo, &ccw_ro, &mut bevels);
+            let pB = place(mB, concave_b, &this_ro, &cw_lo,  &mut bevels);
 
             if at_start {
                 if let Some(m) = pA { left.0  = m; }
@@ -196,7 +218,7 @@ pub fn solve_faces(this: &Wall, all: &[Wall]) -> Option<WallFaces> {
                 if let Some(m) = pA { right.1 = m; }
                 if let Some(m) = pB { left.1  = m; }
             }
-            continue;   // L handled — never also T-trim the same node
+            continue;   // corner handled — never also T-trim the same node
         }
 
         // ---- Scenario 2b: T-junction — THIS node lands on a wall's span --
@@ -580,6 +602,33 @@ mod tests {
         let fa = solve_faces(&a, &[a, b]).unwrap();
         assert!(fa.bevels.is_empty(), "90° must not bevel, got {:?}", fa.bevels);
         assert!(close(fa.left.0, Vec2::new(1.0, 1.0)));
+    }
+
+    #[test]
+    fn y_junction_three_walls_share_a_node_cleanly() {
+        // Three walls meeting at the origin, 120° apart (a wall dropped onto the
+        // joint of two others). Each wall's two node-side face ends must meet
+        // exactly one neighbour's face end — three shared corners, no floating
+        // faces, no bevels (was messy: only ONE neighbour got mitred).
+        let a = Vec2::new(10.0, 0.0);
+        let b = Vec2::new(-5.0, 8.66);
+        let c = Vec2::new(-5.0, -8.66);
+        let w0 = Wall { start: Vec2::new(0.0, 0.0), end: a, thickness: 2.0, style: 0, bulge: 0.0 };
+        let w1 = Wall { start: Vec2::new(0.0, 0.0), end: b, thickness: 2.0, style: 0, bulge: 0.0 };
+        let w2 = Wall { start: Vec2::new(0.0, 0.0), end: c, thickness: 2.0, style: 0, bulge: 0.0 };
+        let all = vec![w0, w1, w2];
+        let mut pts = Vec::new();
+        for w in &all {
+            let f = solve_faces(w, &all).unwrap();
+            assert!(f.bevels.is_empty(), "120° Y must not bevel: {:?}", f.bevels);
+            pts.push(f.left.0);   // all three start at the node → node-side is .0
+            pts.push(f.right.0);
+        }
+        for (i, p) in pts.iter().enumerate() {
+            let shared = pts.iter().enumerate()
+                .filter(|(j, q)| *j != i && close(*p, **q)).count();
+            assert_eq!(shared, 1, "face end {i} {:?} not shared by exactly one other", p);
+        }
     }
 
     #[test]
