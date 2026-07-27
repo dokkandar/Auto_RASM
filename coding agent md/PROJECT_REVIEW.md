@@ -1,5 +1,17 @@
 # PROJECT REVIEW — RUST-AutoRASM (for an incoming AI agent)
 
+> **2026-07-27 (c) — SCALE live-prompt cleanup + deselect-on-commit. App-layer.**
+> Mirrors the ROTATE work in 2026-07-24 (e).
+> - **Prompt (command-pill rule):** base step = "scale (N dobject(s)): click base
+>   point" (removed `[Esc=cancel]`); factor step = "scale: specify scale factor
+>   `<copy on/off>` `[ Reference / Copy ]`" (removed pivot coords, "= distance from
+>   pivot", "type number", "R=reference/C="); reference step = "scale-R: specify new
+>   length `<ref=..>`". Reference/Copy are now chips → `r|reference` / `c|copy`.
+> - **Deselect on commit:** `apply_scale` + `apply_scale_or_copy` (copy branch) now
+>   clear the selection on commit (stash → `selection_prev`), like `apply_rotate` —
+>   objects read as "fixed", no lingering grips. All four commit routes
+>   (typed/clicked × factor/reference) funnel through `apply_scale_or_copy`.
+>
 > **2026-07-27 (b) — DWG open ENABLED (.NET 8 build) + title-bar filename.
 > Owner-verified ("it works"). App/tool layer.** Per
 > `kernel mentor MD/WP_DWG_ENABLE_PROMPT.md`.
