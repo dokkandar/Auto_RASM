@@ -1,5 +1,23 @@
 # PROJECT REVIEW — RUST-AutoRASM (for an incoming AI agent)
 
+> **2026-07-27 (b) — DWG open ENABLED (.NET 8 build) + title-bar filename.
+> Owner-verified ("it works"). App/tool layer.** Per
+> `kernel mentor MD/WP_DWG_ENABLE_PROMPT.md`.
+> - **DWG open now runs.** The code was already in-branch (dokkandar merge); this
+>   built + packaged it. **.NET 8 SDK 8.0.423 installed at `C:\Users\hsili\.dotnet`**
+>   (user-profile, no admin, NOT on PATH). `tools/dwgconv` → `TargetFramework=net8.0`,
+>   **ACadSharp pinned `3.6.35`**, `dwgconv.cmd/.sh` DLL path `bin/Release/net8.0/`.
+>   `dotnet publish -r win-x64 --self-contained` → standalone `dist/dwgconv.exe`
+>   (no runtime on the wall panels). `.gitignore` excludes `bin/obj/dist`.
+> - **`dwg_converter()` locator** gains a deploy step: a packaged `dwgconv.exe`
+>   beside the app binary (or a `dwgconv/` subfolder) before the PATH fallback.
+> - Verified DWG→DXF via BOTH the self-contained exe and the dev `.cmd`. (ACadSharp
+>   DWG-*write* fails on minimal DXFs w/o a STANDARD style — irrelevant; open-only.)
+>   See memory `project-autorasm-dwg-dotnet`.
+> - **Title-bar filename:** to the LEFT of "AutoRASM 2026", the current file name
+>   (incl. extension, from `current_file`) renders in the category-row text size
+>   (egui `Button` style, muted). Blank for an unsaved drawing.
+>
 > **2026-07-27 (a) — WALL junction cleanup overhaul + WALL command polish.
 > PUSHED (`1e02cbd`..`4a14c52`).** Owner-verified case-by-case. `cad_wall` crate
 > (junction solver) + `cad_kernel/snap.rs` + `cad_app` (WALL command). The
