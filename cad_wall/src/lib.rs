@@ -254,24 +254,36 @@ pub fn solve_faces(this: &Wall, all: &[Wall]) -> Option<WallFaces> {
         // ---- Scenario 2b: T-junction — THIS node lands on a wall's span --
         // Trim (or extend) this wall's node-side faces to the through wall's
         // NEAR face, so the stem butts cleanly against the surface instead of
-        // poking half-thickness into it.
-        let host = all.iter().find(|h| {
+        // poking half-thickness into it. If the endpoint lands where SEVERAL
+        // walls meet (e.g. on the X-crossing of two others), each face butts the
+        // NEAREST host near-face — so the stem never pokes through any of them.
+        let hosts: Vec<&Wall> = all.iter().filter(|h| {
             !same_wall(this, h) && !h.is_curved()
                 && !near_parallel(dt, h.end - h.start)
                 && tee_contact(node, h).is_some()
-        });
-        if let Some(h) = host {
-            let hlen = (h.end - h.start).len();
-            if hlen < JOIN_TOL { continue; }
-            let hn = ((h.end - h.start) / hlen).perp();        // host unit normal
-            // Body direction (from node into the rest of THIS wall) picks the
-            // host face on the stem's side = the NEAR face.
+        }).collect();
+        if !hosts.is_empty() {
             let body = if at_start { this.end - this.start } else { this.start - this.end };
-            let side = if body.dot(hn) >= 0.0 { 1.0 } else { -1.0 };
-            let foff = hn * side * (h.thickness * 0.5);
-            let (fa, fb) = (h.start + foff, h.end + foff);     // near-face line
-            let ml = line_intersect(ll.a, dt, fa, fb - fa);
-            let mr = line_intersect(rl.a, dt, fa, fb - fa);
+            // Best trim of one face line (through `fp`, dir `dt`): the near-face
+            // hit CLOSEST to the node among all hosts.
+            let best = |fp: Vec2| -> Option<Vec2> {
+                let mut best: Option<(f64, Vec2)> = None;
+                for h in &hosts {
+                    let hlen = (h.end - h.start).len();
+                    if hlen < JOIN_TOL { continue; }
+                    let hn = ((h.end - h.start) / hlen).perp();      // host unit normal
+                    let side = if body.dot(hn) >= 0.0 { 1.0 } else { -1.0 };  // near = stem side
+                    let foff = hn * side * (h.thickness * 0.5);
+                    let (fa, fb) = (h.start + foff, h.end + foff);   // near-face line
+                    if let Some(m) = line_intersect(fp, dt, fa, fb - fa) {
+                        let d = (m - node).len();
+                        if best.map_or(true, |(bd, _)| d < bd) { best = Some((d, m)); }
+                    }
+                }
+                best.map(|(_, m)| m)
+            };
+            let ml = best(ll.a);
+            let mr = best(rl.a);
             if at_start {
                 if let Some(m) = ml { left.0  = m; }
                 if let Some(m) = mr { right.0 = m; }
@@ -583,6 +595,23 @@ mod tests {
             assert_eq!(r.len(), 1, "far face stays whole (stem end y={end_y})");
             assert!((l[0].1.x - 9.0).abs() < 1e-6 && (l[1].0.x - 11.0).abs() < 1e-6,
                 "opening not at stem faces (stem end y={end_y}): {l:?}");
+        }
+    }
+
+    #[test]
+    fn stem_ending_on_a_crossing_of_two_walls_butts_the_nearest() {
+        // A wall ends where two OTHER walls cross. Its node-side faces must butt
+        // the nearest host near-face — never shoot half-thickness past the
+        // junction (the reported "wall to one joint of two others" case).
+        let h1 = Wall { start: Vec2::new(0.0, 0.0), end: Vec2::new(40.0, 0.0), thickness: 4.0, style: 0, bulge: 0.0 };
+        let h2 = Wall { start: Vec2::new(10.0, -20.0), end: Vec2::new(30.0, 20.0), thickness: 4.0, style: 0, bulge: 0.0 };
+        // both pass through (20,0); the stem comes up from the lower-left to it.
+        let stem = Wall { start: Vec2::new(5.0, -25.0), end: Vec2::new(20.0, 0.0), thickness: 2.0, style: 0, bulge: 0.0 };
+        let all = vec![h1, h2, stem];
+        let f = solve_faces(&stem, &all).unwrap();
+        let node = Vec2::new(20.0, 0.0);
+        for p in [f.left.1, f.right.1] {
+            assert!((p - node).len() <= 6.0, "stem face pokes far past the junction: {:?}", p);
         }
     }
 
