@@ -301,14 +301,24 @@ pub fn solve_face_segments(this: &Wall, all: &[Wall]) -> Option<(Vec<(Vec2, Vec2
 
     // Scenario 2b (through side): walls whose ENDPOINT lands on THIS wall's
     // span (T-stems). Each opens THIS wall's NEAR face only (the face on the
-    // stem's side); the far face stays whole. `(footprint quad, near_is_left)`.
+    // stem's side); the far face stays whole.
+    //
+    // The opening is the span where the STEM'S TWO FACE LINES cross this wall's
+    // near-face line — NOT a clip of the stem's raw footprint quad. When the
+    // stem is snapped to the face (the normal case) its quad only grazes the
+    // near face, so a quad-clip fired only intermittently (the "first two OK,
+    // last one messed up" report). The face-line crossings are deterministic
+    // and coincide exactly with the stem's trimmed ends. Stored as
+    // `(near_is_left, q_left, q_right)`.
     let this_dir = this.end - this.start;
     let tn = {
         let l = this_dir.len();
         if l < JOIN_TOL { return None; }
         (this_dir / l).perp()
     };
-    let mut tee_stems: Vec<([Vec2; 4], bool)> = Vec::new();
+    let this_ll = this.left_line();
+    let this_rl = this.right_line();
+    let mut tee_open: Vec<(bool, Vec2, Vec2)> = Vec::new();
     for n in all {
         if same_wall(this, n) || n.is_curved() || near_parallel(this_dir, n.end - n.start) {
             continue;
@@ -321,14 +331,24 @@ pub fn solve_face_segments(this: &Wall, all: &[Wall]) -> Option<(Vec<(Vec2, Vec2
         } else {
             None
         };
-        if let (Some((ep, far)), Some(quad)) = (contact, wall_quad(n)) {
-            let near_is_left = (far - ep).dot(tn) >= 0.0;   // stem body side
-            tee_stems.push((quad, near_is_left));
+        let Some((ep, far)) = contact else { continue };
+        let near_is_left = (far - ep).dot(tn) >= 0.0;               // stem body side
+        let near = if near_is_left { this_ll } else { this_rl };
+        let (Some(near), Some(nl), Some(nr)) = (near, n.left_line(), n.right_line())
+            else { continue };
+        let ndir = n.end - n.start;
+        // where the stem's two faces cross this wall's near-face line
+        let q_l = line_intersect(nl.a, ndir, near.a, near.b - near.a);
+        let q_r = line_intersect(nr.a, ndir, near.a, near.b - near.a);
+        if let (Some(q_l), Some(q_r)) = (q_l, q_r) {
+            tee_open.push((near_is_left, q_l, q_r));
         }
     }
 
     let trim = |seg: (Vec2, Vec2), is_left: bool| -> Vec<(Vec2, Vec2)> {
         let (s0, s1) = seg;
+        let len2 = (s1 - s0).dot(s1 - s0).max(1e-18);
+        let proj = |q: Vec2| ((q - s0).dot(s1 - s0)) / len2;   // param of q on seg
         let mut removed: Vec<(f64, f64)> = Vec::new();
         for n in &crossers {
             if let Some(quad) = wall_quad(n) {
@@ -340,12 +360,12 @@ pub fn solve_face_segments(this: &Wall, all: &[Wall]) -> Option<(Vec<(Vec2, Vec2
                 }
             }
         }
-        for (quad, near_is_left) in &tee_stems {
+        for (near_is_left, q_l, q_r) in &tee_open {
             if *near_is_left != is_left { continue; }   // near face only
-            if let Some((ti, to)) = clip_segment_convex(s0, s1, quad) {
-                if to - ti > 1e-9 {
-                    removed.push((ti.max(0.0), to.min(1.0)));
-                }
+            let (a, b) = (proj(*q_l), proj(*q_r));
+            let (lo, hi) = (a.min(b), a.max(b));
+            if hi - lo > 1e-9 {
+                removed.push((lo.clamp(0.0, 1.0), hi.clamp(0.0, 1.0)));
             }
         }
         let d = s1 - s0;
@@ -481,6 +501,23 @@ mod tests {
         assert_eq!(r.len(), 1, "far face should stay whole, got {r:?}");
         assert!((l[0].1.x - 4.0).abs() < 1e-6, "gap start {:?}", l[0].1);
         assert!((l[1].0.x - 6.0).abs() < 1e-6, "gap end {:?}", l[1].0);
+    }
+
+    #[test]
+    fn t_junction_opening_is_stable_short_exact_and_deep() {
+        // The SAME opening must appear whether the stem stops a little SHORT of
+        // the near face, exactly ON it, or pokes a little PAST — the flaky
+        // "first two OK, last messed up" case. Opening = where the stem's faces
+        // (x=9 and x=11) cross the near face (y=+2), regardless of stem depth.
+        let host = Wall { start: Vec2::new(0.0, 0.0), end: Vec2::new(20.0, 0.0), thickness: 4.0, style: 0, bulge: 0.0 };
+        for end_y in [3.0_f64, 2.0, 1.0] {   // short of / on / past the near face
+            let stem = Wall { start: Vec2::new(10.0, 8.0), end: Vec2::new(10.0, end_y), thickness: 2.0, style: 0, bulge: 0.0 };
+            let (l, r) = solve_face_segments(&host, &vec![host, stem]).unwrap();
+            assert_eq!(l.len(), 2, "near face must open (stem end y={end_y}), got {l:?}");
+            assert_eq!(r.len(), 1, "far face stays whole (stem end y={end_y})");
+            assert!((l[0].1.x - 9.0).abs() < 1e-6 && (l[1].0.x - 11.0).abs() < 1e-6,
+                "opening not at stem faces (stem end y={end_y}): {l:?}");
+        }
     }
 
     #[test]
