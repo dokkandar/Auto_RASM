@@ -6255,7 +6255,7 @@ impl CadApp {
                     self.begin_selection(SelectMode::ForSelect);
                     self.queued_op = QueuedOp::Stretch;
                     self.set_prompt(
-                        "stretch: crossing window to select (Shift-click excludes)");
+                        "stretch: crossing window to select");
                 } else {
                     // Select-first (pickfirst): no crossing box → the whole
                     // selection's bbox is the test region (whole-object move).
@@ -33017,9 +33017,7 @@ impl eframe::App for CadApp {
                         match self.stretch_state {
                             StretchState::WaitingForBase(wmin, wmax) => {
                                 self.stretch_state = StretchState::WaitingForDest(wmin, wmax, click_world);
-                                self.set_prompt("stretch: click DESTINATION point  [Esc=cancel]");
-                                self.history.push(
-                                    "    stretch: BASE captured — click DESTINATION".into());
+                                self.set_prompt("stretch: click destination point");
                             }
                             StretchState::WaitingForDest(wmin, wmax, base) => {
                                 self.apply_stretch(wmin, wmax, base, click_world);
@@ -36068,6 +36066,32 @@ impl eframe::App for CadApp {
                         self.w2s(wmin, rect), self.w2s(wmax, rect));
                     painter.rect_stroke(r, 0.0, egui::Stroke::new(1.0,
                         egui::Color32::from_rgba_unmultiplied(140, 220, 100, 160)));
+                    // Grips on the SELECTED vertices — every def point inside the
+                    // window (exactly the set `stretch_one` moves). They ride the
+                    // move vector: still at the original spot while picking the
+                    // base, tracking the ghost once dragging to the destination.
+                    let inside = |p: Vec2| p.x >= wmin.x && p.x <= wmax.x
+                                        && p.y >= wmin.y && p.y <= wmax.y;
+                    let gv = if let StretchState::WaitingForDest(_, _, base) = self.stretch_state {
+                        self.cursor_world_constrained(resp.hover_pos(), rect,
+                                snap_hit.map(|h| h.point))
+                            .map(|cw| cw - base).unwrap_or(Vec2::ZERO)
+                    } else { Vec2::ZERO };
+                    let grip_col = egui::Color32::from_rgb(80, 170, 255);
+                    let grip_out = egui::Stroke::new(1.0, egui::Color32::WHITE);
+                    for &i in &self.selection {
+                        if let Some(d) = self.doc.dobjects.get(i) {
+                            for p in geom_def_points(&d.geom) {
+                                if inside(p) {
+                                    let sp = self.w2s(p + gv, rect);
+                                    let gr = egui::Rect::from_min_max(
+                                        egui::pos2(sp.x - 4.0, sp.y - 4.0),
+                                        egui::pos2(sp.x + 4.0, sp.y + 4.0));
+                                    painter.rect(gr, 1.0, grip_col, grip_out);
+                                }
+                            }
+                        }
+                    }
                     if let StretchState::WaitingForDest(_, _, base) = self.stretch_state {
                         let cur = self.cursor_world_constrained(
                             resp.hover_pos(), rect, snap_hit.map(|h| h.point));
