@@ -15,11 +15,9 @@
   </PropertyGroup>
 
   <ItemGroup>
-    <!-- PHASE B TODO: after the first `dotnet restore`, read the resolved
-         ACadSharp version and PIN it here (replace "*") for reproducible builds.
-         Left floating only because the version can't be resolved offline (no
-         .NET SDK installed yet). Record the pinned version in that commit. -->
-    <PackageReference Include="ACadSharp" Version="*" />
+    <!-- Pinned to the version resolved by the first restore under .NET 8 SDK
+         8.0.423 (was "*"). Bump deliberately, not silently on restore. -->
+    <PackageReference Include="ACadSharp" Version="3.6.35" />
   </ItemGroup>
 
 </Project>
