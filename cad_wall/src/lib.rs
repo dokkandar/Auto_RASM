@@ -35,14 +35,15 @@ use cad_kernel::{Vec2, Wall};
 /// World-unit tolerance for treating two wall endpoints as the same node.
 pub const JOIN_TOL: f64 = 1e-4;
 
-/// Miter limit. A sharp corner's OUTER miter runs to a point at distance
-/// `half_thickness / sin(halfAngle)` from the node — unbounded as the angle
-/// gets acute (the "spike"). When that distance exceeds `MITER_LIMIT *
+/// Miter limit. A sharp corner's OUTER (convex) miter runs to a point at
+/// distance `half_thickness / sin(halfAngle)` from the node — unbounded as the
+/// angle gets acute (the "spike"). When that distance exceeds `MITER_LIMIT *
 /// half_thickness` the spike is replaced by a flat BEVEL cut, exactly like
-/// AutoCAD's MITERLIMIT. 3.0 keeps a true miter for everything down to ~40°
-/// between the walls and bevels only sharper folds. (90° tip = 1.41·half,
-/// well under the limit, so square corners are never touched.)
-pub const MITER_LIMIT: f64 = 3.0;
+/// AutoCAD's MITERLIMIT. 8.0 keeps a true, sharp miter for every normal corner
+/// (down to ~7° between the walls — a 25° corner's tip is 4.6·half, well under
+/// the limit) and bevels ONLY pathological near-hairpin folds. The concave
+/// (inner) corner is NEVER bevelled — it is a valid sharp interior vertex.
+pub const MITER_LIMIT: f64 = 8.0;
 
 /// Derived (possibly mitred) faces of one wall — each a single segment, plus
 /// any bevel connectors added where an over-limit acute corner was cut.
@@ -145,21 +146,34 @@ pub fn solve_faces(this: &Wall, all: &[Wall]) -> Option<WallFaces> {
             let n_ro    = if n_at_start { nr } else { nl };
 
             // mA rides this_lo (paired with the neighbour's n_ro); mB rides
-            // this_ro (paired with n_lo). A face is bevelled whenever its OWN
-            // miter runs past `cap` — usually just the OUTER face, but a near
-            // hair-pin fold spikes BOTH, so each is judged independently.
+            // this_ro (paired with n_lo). One is the CONVEX (outer) miter, the
+            // other the CONCAVE (inner) — at a sharp V both sit the same
+            // distance out, so distance alone can't tell them apart. Only the
+            // convex corner is ever bevelled; the concave one is a valid sharp
+            // interior vertex and must be left alone (bevelling it produced the
+            // little triangle artefacts at acute tips).
             let mA = line_intersect(this_lo.a, dt, n_ro.a, n_ro.b - n_ro.a);
             let mB = line_intersect(this_ro.a, dt, n_lo.a, n_lo.b - n_lo.a);
 
-            // Bevel a face's node-side point if its miter runs past the limit.
-            // Returns the (possibly bevelled) point; pushes the bevel connector
-            // when it cuts.
+            // Bisector pointing INTO the interior angle (the concave side).
+            let body_this = if at_start { this.end - this.start } else { this.start - this.end };
+            let body_n    = if n_at_start { n.end - n.start } else { n.start - n.end };
+            let concave = {
+                let (la, lb) = (body_this.len(), body_n.len());
+                if la < 1e-12 || lb < 1e-12 { Vec2::new(0.0, 0.0) }
+                else { body_this / la + body_n / lb }
+            };
+
+            // Bevel a face's node-side point only if it is the CONVEX miter AND
+            // runs past the limit. Returns the (possibly bevelled) point; pushes
+            // the bevel connector when it cuts.
             let place = |m: Option<Vec2>,
                          this_face: &cad_kernel::Line, n_face: &cad_kernel::Line,
                          bevels: &mut Vec<(Vec2, Vec2)>| -> Option<Vec2> {
                 let m = m?;
                 let d = (m - node).len();
-                if d > cap && d > 1e-9 {
+                let is_convex = (m - node).dot(concave) <= 1e-9;   // away from interior
+                if is_convex && d > cap && d > 1e-9 {
                     let u = (m - node) / d;                 // outward bisector
                     let p = node + u * cap;                 // bevel line origin
                     let bdir = u.perp();                    // bevel line dir
@@ -566,6 +580,25 @@ mod tests {
         let fa = solve_faces(&a, &[a, b]).unwrap();
         assert!(fa.bevels.is_empty(), "90° must not bevel, got {:?}", fa.bevels);
         assert!(close(fa.left.0, Vec2::new(1.0, 1.0)));
+    }
+
+    #[test]
+    fn moderately_sharp_corner_stays_a_true_miter() {
+        // ~30° corner (like the reported zig-zag). It must NOT bevel — a proper
+        // sharp miter, same as a wide corner. A's end-side faces meet B's
+        // start-side faces at shared points, and no bevel connector appears.
+        let a = Wall { start: Vec2::new(0.0, 0.0), end: Vec2::new(10.0, 0.0), thickness: 2.0, style: 0, bulge: 0.0 };
+        let b = Wall { start: Vec2::new(10.0, 0.0), end: Vec2::new(-7.3, -10.0), thickness: 2.0, style: 0, bulge: 0.0 };
+        let all = vec![a, b];
+        let fa = solve_faces(&a, &all).unwrap();
+        let fb = solve_faces(&b, &all).unwrap();
+        assert!(fa.bevels.is_empty() && fb.bevels.is_empty(),
+            "30° corner must not bevel: {:?} {:?}", fa.bevels, fb.bevels);
+        let b_ends = [fb.left.0, fb.right.0];
+        for ae in [fa.left.1, fa.right.1] {
+            assert!(b_ends.iter().any(|be| close(*be, ae)),
+                "A end {:?} not shared by B {:?}", ae, b_ends);
+        }
     }
 
     #[test]
