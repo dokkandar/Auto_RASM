@@ -5389,9 +5389,8 @@ impl CadApp {
                 "c" | "cp" | "copy" => {
                     self.scale_copy = !self.scale_copy;
                     self.set_prompt(format!(
-                        "scale (pivot=({:.2},{:.2})): copy {} — click for factor, type number, R=reference",
-                        pivot.x, pivot.y,
-                        if self.scale_copy { "ON" } else { "off" }));
+                        "scale: specify scale factor   <copy {}>   [ Reference / Copy ]",
+                        if self.scale_copy { "on" } else { "off" }));
                     return;
                 }
                 _ => {
@@ -5824,7 +5823,7 @@ impl CadApp {
                 } else {
                     self.scale_state = ScaleState::WaitingForPivot;
                     self.set_prompt(format!(
-                        "scale ({} dobject(s)): click PIVOT (base point)  [Esc=cancel]",
+                        "scale ({} dobject(s)): click base point",
                         self.selection.len()));
                 }
             }
@@ -6680,7 +6679,7 @@ impl CadApp {
             QueuedOp::Scale => {
                 self.scale_state = ScaleState::WaitingForPivot;
                 self.set_prompt(format!(
-                    "scale ({} dobject(s)): click PIVOT  [Esc=cancel]",
+                    "scale ({} dobject(s)): click base point",
                     self.selection.len()));
             }
             QueuedOp::Mirror => {
@@ -32713,9 +32712,8 @@ impl eframe::App for CadApp {
                             ScaleState::WaitingForPivot => {
                                 self.scale_state = ScaleState::WaitingForFactor(click_world);
                                 self.set_prompt(format!(
-                                    "scale (pivot=({:.2},{:.2})): click for factor (= distance from pivot), type number, R=reference, C={}",
-                                    click_world.x, click_world.y,
-                                    if self.scale_copy { "copy ON" } else { "copy off" }));
+                                    "scale: specify scale factor   <copy {}>   [ Reference / Copy ]",
+                                    if self.scale_copy { "on" } else { "off" }));
                             }
                             ScaleState::WaitingForFactor(pivot) => {
                                 // Default: click distance from pivot = scale factor.
@@ -32744,7 +32742,7 @@ impl eframe::App for CadApp {
                                 } else {
                                     self.scale_state = ScaleState::WaitingForNewLength(pivot, ref_d);
                                     self.set_prompt(format!(
-                                        "scale-R: click for NEW length (= distance from pivot) OR type number  [ref={:.3}]",
+                                        "scale-R: specify new length   <ref={:.3}>",
                                         ref_d));
                                 }
                             }
