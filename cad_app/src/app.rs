@@ -4589,8 +4589,8 @@ impl CadApp {
         if let MirrorState::AwaitingKeep(a, b) = self.mirror_state {
             let t = trimmed.to_ascii_lowercase();
             let keep = match t.as_str() {
-                "" | "y" | "yes" | "keep" => Some(true),
-                "n" | "no" | "ni"         => Some(false),
+                "" | "y" | "yes" | "keep"          => Some(true),
+                "n" | "no" | "ni" | "erase" | "discard" => Some(false),
                 _ => None,
             };
             match keep {
@@ -4600,7 +4600,7 @@ impl CadApp {
                     self.clear_prompt();
                 }
                 None => self.history.push(
-                    "  ! mirror: answer Y (keep a copy) or n (erase original) — Esc cancels".into()),
+                    "  ! mirror: Keep (a copy) or Erase (the original)".into()),
             }
             return;
         }
@@ -5837,8 +5837,8 @@ impl CadApp {
                         "mirror: select dobjects");
                 } else {
                     self.mirror_state = MirrorState::WaitingForA;
-                    self.history.push(format!(
-                        "  mirror — {} dobject(s) selected. Click FIRST axis point",
+                    self.set_prompt(format!(
+                        "mirror ({} dobject(s)): click first axis point",
                         self.selection.len()));
                 }
             }
@@ -6685,7 +6685,7 @@ impl CadApp {
             QueuedOp::Mirror => {
                 self.mirror_state = MirrorState::WaitingForA;
                 self.set_prompt(format!(
-                    "mirror ({} dobject(s)): click FIRST axis point  [Esc=cancel]",
+                    "mirror ({} dobject(s)): click first axis point",
                     self.selection.len()));
             }
             QueuedOp::Join => {
@@ -21120,6 +21120,11 @@ impl CadApp {
                     d.geom = d.geom.mirrored(a, b);
                 }
             }
+            // Deselect on completion so the flipped objects read as "fixed"
+            // (no lingering grips) — matches MOVE/ROTATE/SCALE. The keep-copy
+            // branch above already clears the selection.
+            if !self.selection.is_empty() { self.selection_prev = self.selection.clone(); }
+            self.selection.clear();
         }
         self.history.push(format!(
             "  ⇄ mirror: {} dobject(s) across ({:.2},{:.2})–({:.2},{:.2}) [{}]",
@@ -33198,18 +33203,14 @@ impl eframe::App for CadApp {
                         match self.mirror_state {
                             MirrorState::WaitingForA => {
                                 self.mirror_state = MirrorState::WaitingForB(click_world);
-                                self.history.push(format!(
-                                    "    mirror: A = ({:.3}, {:.3}) — click SECOND axis point",
-                                    click_world.x, click_world.y));
+                                self.set_prompt("mirror: click second axis point");
                             }
                             MirrorState::WaitingForB(a) => {
                                 // Axis fixed — ask whether to keep the
                                 // original before committing.
                                 self.mirror_state =
                                     MirrorState::AwaitingKeep(a, click_world);
-                                self.set_prompt(
-                                    "mirror: keep original? [Y]/n  \
-                                     (Enter = keep a copy, n/no = erase original)");
+                                self.set_prompt("mirror: keep original?   [ Keep / Erase ]");
                             }
                             MirrorState::AwaitingKeep(..) => {
                                 // Answer comes from the command line, not a
@@ -36053,8 +36054,8 @@ impl eframe::App for CadApp {
                 }
                 let hint = match self.mirror_state {
                     MirrorState::WaitingForB(_) =>
-                        "MIRROR: click SECOND axis point (axis + ghost shown)",
-                    _ => "MIRROR: keep original? [Y]/n  (Enter = keep a copy)",
+                        "mirror: click second axis point",
+                    _ => "mirror: keep original?   [ Keep / Erase ]",
                 };
                 painter.text(rect.left_top() + egui::vec2(10.0, 48.0),
                     egui::Align2::LEFT_TOP, hint,
