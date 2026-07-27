@@ -2984,6 +2984,34 @@ mod fillet_chamfer_join_tests {
     }
 
     #[test]
+    fn trim_self_crossing_polyline_cuts_at_the_crossing_not_the_vertex() {
+        // Hourglass polyline (0,0)→(4,4)→(4,0)→(0,4): seg0 and seg2 cross at
+        // (2,2). Trimming it against ITSELF (no external cutter) and clicking the
+        // (0,0)→(2,2) stub must remove only up to the CROSSING, not the whole
+        // (0,0)→(4,4) vertex-to-vertex segment.
+        let pl = Polyline {
+            vertices: vec![
+                PolyVertex { pos: Vec2::new(0.0, 0.0), bulge: 0.0 },
+                PolyVertex { pos: Vec2::new(4.0, 4.0), bulge: 0.0 },
+                PolyVertex { pos: Vec2::new(4.0, 0.0), bulge: 0.0 },
+                PolyVertex { pos: Vec2::new(0.0, 4.0), bulge: 0.0 },
+            ],
+            closed: false, widths: Vec::new(),
+        };
+        // No external cutters (self-trim); click on the stub near (1,1).
+        let pieces = Geom::Polyline(pl).trim_at(&[], Vec2::new(1.0, 1.0), false).unwrap();
+        let verts: Vec<Vec2> = pieces.iter().flat_map(|g| {
+            if let Geom::Polyline(pl) = g { pl.vertices.iter().map(|v| v.pos).collect() }
+            else { Vec::new() }
+        }).collect();
+        // The (0,0) stub end is gone; the crossing (2,2) is a new endpoint.
+        assert!(!verts.iter().any(|p| approx_eq(p.x, 0.0) && approx_eq(p.y, 0.0)),
+            "stub end (0,0) should be trimmed off: {verts:?}");
+        assert!(verts.iter().any(|p| approx_eq(p.x, 2.0) && approx_eq(p.y, 2.0)),
+            "crossing (2,2) should be the new cut end: {verts:?}");
+    }
+
+    #[test]
     fn trim_polyline_middle_piece_between_two_cutters() {
         // Open polyline (0,0)→(10,0)→(10,10). Two vertical cutters at x=3 and
         // x=7 both cross the horizontal leg. Click at (5,0) — the MIDDLE piece

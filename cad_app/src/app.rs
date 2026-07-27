@@ -5422,6 +5422,26 @@ impl CadApp {
                 return;
             }
         }
+        // ---- TRIM / EXTEND edge-mode toggle (any phase) ----
+        // `EdgMod` (implied cutter extension) ON/OFF. Typing `e`/`edge` (or the
+        // [ Edge ] chip) flips it — turn OFF to trim only against REAL edges, no
+        // calculated extension. Runs before the selection/parse so `e` never
+        // starts a command mid-trim.
+        if (!matches!(self.trim_state, TrimState::Off) || !matches!(self.extend_state, ExtendState::Off))
+            && matches!(raw.trim().to_ascii_lowercase().as_str(), "e" | "edge")
+        {
+            self.env.EdgMod = !self.env.EdgMod;
+            let _ = self.env.save();
+            self.history.push(format!("  trim: edge-mode = {} (implied extension)",
+                if self.env.EdgMod { "extend (on)" } else { "real edges (off)" }));
+            if matches!(self.trim_state,
+                TrimState::PickingTargets(_) | TrimState::PickingTargetsAll)
+            {
+                let p = self.trim_target_prompt();
+                self.set_prompt(p);
+            }
+            return;
+        }
         // ---- Selection-mode shortcut intercept ----
         //
         // While a select session is active, single-letter input is a
@@ -6599,7 +6619,7 @@ impl CadApp {
                     self.history.push(
                         "  trim — every dobject is a cutter (warm orange). Click each TARGET to cut. Enter / Esc to finish.".into());
                     self.trim_state = TrimState::PickingTargetsAll;
-                    self.set_prompt("trim: click objects to trim, or Fence   [ Fence ]");
+                    { let p = self.trim_target_prompt(); self.set_prompt(p); }
                     return;
                 }
                 self.trim_dbg(format!(
@@ -6613,7 +6633,7 @@ impl CadApp {
                     "  trim — {} cutter(s) ready (warm orange). Click each TARGET to cut. Enter / Esc to finish.",
                     cutters.len()));
                 self.trim_state = TrimState::PickingTargets(cutters);
-                self.set_prompt("trim: click objects to trim, or Fence   [ Fence ]");
+                { let p = self.trim_target_prompt(); self.set_prompt(p); }
                 return;
             }
             SelectMode::ForBoundaryEdges => {
@@ -19756,6 +19776,14 @@ impl CadApp {
             }
         }
         geoms.into_iter().map(DObject::new).collect()
+    }
+
+    /// TRIM target-phase pill: the click/fence hint + edge-mode state. `EdgMod`
+    /// ON = cutters are extended to their implied intersection; OFF = only REAL
+    /// crossings trim. The `[ Edge ]` chip (or typing `e`) toggles it.
+    fn trim_target_prompt(&self) -> String {
+        format!("trim: click objects to trim, or Fence   <edge {}>   [ Fence / Edge ]",
+            if self.env.EdgMod { "extend" } else { "real" })
     }
 
     /// Trim-FENCE: trim every dobject the fence segment p→q crosses, at the
@@ -33300,7 +33328,7 @@ impl eframe::App for CadApp {
                         if let Some(first) = self.fence_first.take() {
                             if trimming {
                                 self.apply_trim_fence(first, world);
-                                self.set_prompt("trim: click objects to trim, or Fence   [ Fence ]");
+                                { let p = self.trim_target_prompt(); self.set_prompt(p); }
                             } else {
                                 self.add_fence_selection(first, world, shift, alt);
                             }

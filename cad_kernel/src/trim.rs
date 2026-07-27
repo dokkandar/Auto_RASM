@@ -65,7 +65,7 @@ fn trim_polyline_whole(
         let t = (gp - i as f64).clamp(0.0, 1.0);
         vs[i] + (vs[i + 1] - vs[i]) * t
     };
-    // Cutter crossings → global params.
+    // Cut points along the path (global params): external cutter crossings…
     let mut cut_gp: Vec<f64> = Vec::new();
     for i in 0..nseg {
         let seg = Geom::Line(Line { a: vs[i], b: vs[i + 1] });
@@ -74,6 +74,22 @@ fn trim_polyline_whole(
             for h in intersect(&seg, &c_eff) {
                 let t = t_on(i, h);
                 if t > 1e-9 && t < 1.0 - 1e-9 { cut_gp.push(i as f64 + t); }
+            }
+        }
+    }
+    // …AND the polyline's OWN self-intersections — a self-crossing polyline
+    // divides at its crossings ("read the pline to its smallest parts"), so
+    // trimming catches the real edge, not the whole vertex-to-vertex segment.
+    // Adjacent segments share a vertex → skipped; on an OPEN polyline the first
+    // and last segments are NOT adjacent, so they DO count.
+    for i in 0..nseg {
+        let si = Geom::Line(Line { a: vs[i], b: vs[i + 1] });
+        for j in (i + 2)..nseg {
+            let sj = Geom::Line(Line { a: vs[j], b: vs[j + 1] });
+            for h in intersect(&si, &sj) {
+                let (ti, tj) = (t_on(i, h), t_on(j, h));
+                if ti > 1e-9 && ti < 1.0 - 1e-9 { cut_gp.push(i as f64 + ti); }
+                if tj > 1e-9 && tj < 1.0 - 1e-9 { cut_gp.push(j as f64 + tj); }
             }
         }
     }
