@@ -12,7 +12,23 @@
 //! adjacent face pairs (= extend/trim to their intersection = the miter).
 //! Here that's done analytically: at the shared node, intersect each wall's
 //! face with the neighbour's facing face → corner vertex → trim.
-//! See `Smart_Dobjects.md` (scenarios 1b rounded and 2 T-junction are owed).
+//!
+//! **Scenario 2a (X-crossing)** — two walls cross mid-span (both centerlines
+//! interior): the slice of each face inside the other's footprint is removed
+//! (`solve_face_segments`), leaving a clear opening at the junction.
+//!
+//! **Scenario 2b (T-junction)** — one wall's endpoint (the "stem") lands on
+//! ANOTHER wall's span (the "through" wall) rather than on a shared node. Two
+//! automatic clean-ups, keyed off `tee_contact`:
+//!   • the stem's node-side faces are trimmed/extended to the through wall's
+//!     NEAR face, so the stem butts the surface (no poke-through to the
+//!     centerline) — done in [`solve_faces`];
+//!   • the through wall's near face is OPENED across the stem's width (its far
+//!     face stays whole), so the two interiors connect — done in
+//!     [`solve_face_segments`].
+//! Triggers within the through wall's thickness band, so it fires even when the
+//! stem endpoint is placed a touch short or deep — "automatic connection".
+//! See `Smart_Dobjects.md` (scenario 1b rounded corners still owed).
 
 use cad_kernel::{Vec2, Wall};
 
@@ -44,6 +60,37 @@ fn same_wall(a: &Wall, b: &Wall) -> bool {
         || (close(a.start, b.end) && close(a.end, b.start))
 }
 
+/// True when two directions are (anti)parallel — no meaningful junction.
+fn near_parallel(d1: Vec2, d2: Vec2) -> bool {
+    let (l1, l2) = (d1.len(), d2.len());
+    if l1 < 1e-12 || l2 < 1e-12 { return true; }
+    ((d1.x * d2.y - d1.y * d2.x) / (l1 * l2)).abs() < 1e-6
+}
+
+/// T-junction test: does the point `p` (a stem wall's endpoint) land on
+/// `host`'s centerline INTERIOR — not at a shared node, and within the host's
+/// thickness band? Returns the along-parameter `u ∈ (0,1)` if so.
+///
+/// `T_BAND` = how far off the exact centerline the endpoint may sit, as a
+/// multiple of the host's half-thickness. 1.0 → the endpoint must be inside
+/// the host's footprint; this makes the clean-up fire even when the stem is
+/// dropped a little short or a little deep, matching "automatic connection".
+fn tee_contact(p: Vec2, host: &Wall) -> Option<f64> {
+    const T_BAND: f64 = 1.0;
+    let a = host.start;
+    let d = host.end - a;
+    let len = d.len();
+    if len < JOIN_TOL { return None; }
+    let u = (p - a).dot(d) / (len * len);         // param along host centerline
+    let along = u * len;
+    // INTERIOR only — a shared endpoint (along ≈ 0 or len) is an L-corner,
+    // handled separately.
+    if along <= JOIN_TOL || along >= len - JOIN_TOL { return None; }
+    let foot = a + d * u;
+    if (p - foot).len() > host.thickness * 0.5 * T_BAND + JOIN_TOL { return None; }
+    Some(u)
+}
+
 /// Derive `this` wall's faces, mitring each end whose node coincides with a
 /// different wall's end. `all` is every wall in scope (may include `this`;
 /// identical walls are skipped). `None` only for a degenerate wall.
@@ -58,35 +105,68 @@ pub fn solve_faces(this: &Wall, all: &[Wall]) -> Option<WallFaces> {
     let rl = this.right_line()?;
     let mut left  = (ll.a, ll.b);
     let mut right = (rl.a, rl.b);
+    let dt = this.end - this.start;           // face direction (shared by L & R)
 
     for (node, at_start) in [(this.start, true), (this.end, false)] {
+        // ---- Scenario 1: L-corner — a neighbour shares THIS node ---------
         let neighbor = all.iter().find(|n| {
             !same_wall(this, n)
                 && !n.is_curved()   // curved corner walls meet tangentially — no miter
                 && ((n.start - node).len() < JOIN_TOL || (n.end - node).len() < JOIN_TOL)
         });
-        let Some(n) = neighbor else { continue };
-        let (Some(nl), Some(nr)) = (n.left_line(), n.right_line()) else { continue };
-        let n_at_start = (n.start - node).len() < JOIN_TOL;
+        if let Some(n) = neighbor {
+            let (Some(nl), Some(nr)) = (n.left_line(), n.right_line()) else { continue };
+            let n_at_start = (n.start - node).len() < JOIN_TOL;
 
-        // "left-out" / "right-out" = faces relative to the outgoing dir.
-        //   node == start: stored left is left-out  (node endpoint = .a)
-        //   node == end:   stored right is left-out (node endpoint = .b)
-        let this_lo = if at_start { ll } else { rl };
-        let this_ro = if at_start { rl } else { ll };
-        let n_lo    = if n_at_start { nl } else { nr };
-        let n_ro    = if n_at_start { nr } else { nl };
+            // "left-out" / "right-out" = faces relative to the outgoing dir.
+            //   node == start: stored left is left-out  (node endpoint = .a)
+            //   node == end:   stored right is left-out (node endpoint = .b)
+            let this_lo = if at_start { ll } else { rl };
+            let this_ro = if at_start { rl } else { ll };
+            let n_lo    = if n_at_start { nl } else { nr };
+            let n_ro    = if n_at_start { nr } else { nl };
 
-        let dt = this_lo.b - this_lo.a;       // both this-faces share this dir
-        let m1 = line_intersect(this_lo.a, dt, n_ro.a, n_ro.b - n_ro.a);
-        let m2 = line_intersect(this_ro.a, dt, n_lo.a, n_lo.b - n_lo.a);
+            let m1 = line_intersect(this_lo.a, dt, n_ro.a, n_ro.b - n_ro.a);
+            let m2 = line_intersect(this_ro.a, dt, n_lo.a, n_lo.b - n_lo.a);
 
-        if at_start {
-            if let Some(m) = m1 { left.0  = m; }
-            if let Some(m) = m2 { right.0 = m; }
-        } else {
-            if let Some(m) = m1 { right.1 = m; }
-            if let Some(m) = m2 { left.1  = m; }
+            if at_start {
+                if let Some(m) = m1 { left.0  = m; }
+                if let Some(m) = m2 { right.0 = m; }
+            } else {
+                if let Some(m) = m1 { right.1 = m; }
+                if let Some(m) = m2 { left.1  = m; }
+            }
+            continue;   // L handled — never also T-trim the same node
+        }
+
+        // ---- Scenario 2b: T-junction — THIS node lands on a wall's span --
+        // Trim (or extend) this wall's node-side faces to the through wall's
+        // NEAR face, so the stem butts cleanly against the surface instead of
+        // poking half-thickness into it.
+        let host = all.iter().find(|h| {
+            !same_wall(this, h) && !h.is_curved()
+                && !near_parallel(dt, h.end - h.start)
+                && tee_contact(node, h).is_some()
+        });
+        if let Some(h) = host {
+            let hlen = (h.end - h.start).len();
+            if hlen < JOIN_TOL { continue; }
+            let hn = ((h.end - h.start) / hlen).perp();        // host unit normal
+            // Body direction (from node into the rest of THIS wall) picks the
+            // host face on the stem's side = the NEAR face.
+            let body = if at_start { this.end - this.start } else { this.start - this.end };
+            let side = if body.dot(hn) >= 0.0 { 1.0 } else { -1.0 };
+            let foff = hn * side * (h.thickness * 0.5);
+            let (fa, fb) = (h.start + foff, h.end + foff);     // near-face line
+            let ml = line_intersect(ll.a, dt, fa, fb - fa);
+            let mr = line_intersect(rl.a, dt, fa, fb - fa);
+            if at_start {
+                if let Some(m) = ml { left.0  = m; }
+                if let Some(m) = mr { right.0 = m; }
+            } else {
+                if let Some(m) = ml { left.1  = m; }
+                if let Some(m) = mr { right.1 = m; }
+            }
         }
     }
     Some(WallFaces { left, right })
@@ -162,9 +242,10 @@ fn wall_quad(w: &Wall) -> Option<[Vec2; 4]> {
 /// of face pieces. Straight walls only.
 pub fn solve_face_segments(this: &Wall, all: &[Wall]) -> Option<(Vec<(Vec2, Vec2)>, Vec<(Vec2, Vec2)>)> {
     if this.is_curved() { return None; }
-    let faces = solve_faces(this, all)?; // L-corner mitered single segments
+    let faces = solve_faces(this, all)?; // L-corner / T-stem single segments
 
-    // Walls that this one CROSSES through (pure X: both params interior).
+    // Walls that this one CROSSES through (pure X: both params interior) — the
+    // slice of BOTH faces inside such a wall's footprint is removed.
     let crossers: Vec<&Wall> = all.iter().filter(|n| {
         !same_wall(this, n) && !n.is_curved()
             && centerline_cross(this.start, this.end, n.start, n.end)
@@ -172,7 +253,35 @@ pub fn solve_face_segments(this: &Wall, all: &[Wall]) -> Option<(Vec<(Vec2, Vec2
                 .unwrap_or(false)
     }).collect();
 
-    let trim = |seg: (Vec2, Vec2)| -> Vec<(Vec2, Vec2)> {
+    // Scenario 2b (through side): walls whose ENDPOINT lands on THIS wall's
+    // span (T-stems). Each opens THIS wall's NEAR face only (the face on the
+    // stem's side); the far face stays whole. `(footprint quad, near_is_left)`.
+    let this_dir = this.end - this.start;
+    let tn = {
+        let l = this_dir.len();
+        if l < JOIN_TOL { return None; }
+        (this_dir / l).perp()
+    };
+    let mut tee_stems: Vec<([Vec2; 4], bool)> = Vec::new();
+    for n in all {
+        if same_wall(this, n) || n.is_curved() || near_parallel(this_dir, n.end - n.start) {
+            continue;
+        }
+        // whichever endpoint of n (if any) lands on this wall's interior
+        let contact = if tee_contact(n.start, this).is_some() {
+            Some((n.start, n.end))
+        } else if tee_contact(n.end, this).is_some() {
+            Some((n.end, n.start))
+        } else {
+            None
+        };
+        if let (Some((ep, far)), Some(quad)) = (contact, wall_quad(n)) {
+            let near_is_left = (far - ep).dot(tn) >= 0.0;   // stem body side
+            tee_stems.push((quad, near_is_left));
+        }
+    }
+
+    let trim = |seg: (Vec2, Vec2), is_left: bool| -> Vec<(Vec2, Vec2)> {
         let (s0, s1) = seg;
         let mut removed: Vec<(f64, f64)> = Vec::new();
         for n in &crossers {
@@ -185,13 +294,21 @@ pub fn solve_face_segments(this: &Wall, all: &[Wall]) -> Option<(Vec<(Vec2, Vec2
                 }
             }
         }
+        for (quad, near_is_left) in &tee_stems {
+            if *near_is_left != is_left { continue; }   // near face only
+            if let Some((ti, to)) = clip_segment_convex(s0, s1, quad) {
+                if to - ti > 1e-9 {
+                    removed.push((ti.max(0.0), to.min(1.0)));
+                }
+            }
+        }
         let d = s1 - s0;
         subtract_intervals(removed).into_iter()
             .map(|(a, b)| (s0 + d * a, s0 + d * b))
             .collect()
     };
 
-    Some((trim(faces.left), trim(faces.right)))
+    Some((trim(faces.left, true), trim(faces.right, false)))
 }
 
 #[cfg(test)]
@@ -278,5 +395,51 @@ mod tests {
         let (l, r) = solve_face_segments(&a, &vec![a, b]).unwrap();
         assert_eq!(l.len(), 1);
         assert_eq!(r.len(), 1);
+    }
+
+    #[test]
+    fn t_junction_stem_trims_to_host_near_face() {
+        // Through wall HOST (thickness 4) along the X-axis → faces at y=±2.
+        // STEM (thickness 2) rises from the host centerline at x=5 up to y=5.
+        // The stem's start-side faces must trim back to the near face (y=+2),
+        // not run down to the centerline (y=0).
+        let host = Wall { start: Vec2::new(0.0, 0.0), end: Vec2::new(10.0, 0.0), thickness: 4.0, style: 0, bulge: 0.0 };
+        let stem = Wall { start: Vec2::new(5.0, 0.0), end: Vec2::new(5.0, 5.0), thickness: 2.0, style: 0, bulge: 0.0 };
+        let all = vec![host, stem];
+        let f = solve_faces(&stem, &all).unwrap();
+        // stem faces are the vertical lines x=4 (left) and x=6 (right).
+        assert!(close(f.left.0,  Vec2::new(4.0, 2.0)), "left start trimmed to near face, got {:?}", f.left.0);
+        assert!(close(f.right.0, Vec2::new(6.0, 2.0)), "right start trimmed to near face, got {:?}", f.right.0);
+        // far (free) end untouched
+        assert!(close(f.left.1,  Vec2::new(4.0, 5.0)));
+        assert!(close(f.right.1, Vec2::new(6.0, 5.0)));
+    }
+
+    #[test]
+    fn t_junction_opens_host_near_face_only() {
+        // Same T. The host's NEAR face (y=+2) must split in two with a gap over
+        // the stem's width (x=4..6); the FAR face (y=-2) stays a single piece.
+        let host = Wall { start: Vec2::new(0.0, 0.0), end: Vec2::new(10.0, 0.0), thickness: 4.0, style: 0, bulge: 0.0 };
+        let stem = Wall { start: Vec2::new(5.0, 0.0), end: Vec2::new(5.0, 5.0), thickness: 2.0, style: 0, bulge: 0.0 };
+        let all = vec![host, stem];
+        let (l, r) = solve_face_segments(&host, &all).unwrap();
+        // host left_line is the +normal face = y=+2 → the NEAR face → split.
+        assert_eq!(l.len(), 2, "near face should open, got {l:?}");
+        assert_eq!(r.len(), 1, "far face should stay whole, got {r:?}");
+        assert!((l[0].1.x - 4.0).abs() < 1e-6, "gap start {:?}", l[0].1);
+        assert!((l[1].0.x - 6.0).abs() < 1e-6, "gap end {:?}", l[1].0);
+    }
+
+    #[test]
+    fn t_junction_short_stem_extends_to_face() {
+        // Stem dropped a little SHORT (ends at y=0.5, still inside the band):
+        // the clean-up must EXTEND the faces down to the near face y=+2, same
+        // as the exact case — "automatic connection".
+        let host = Wall { start: Vec2::new(0.0, 0.0), end: Vec2::new(10.0, 0.0), thickness: 4.0, style: 0, bulge: 0.0 };
+        let stem = Wall { start: Vec2::new(5.0, 0.5), end: Vec2::new(5.0, 5.0), thickness: 2.0, style: 0, bulge: 0.0 };
+        let all = vec![host, stem];
+        let f = solve_faces(&stem, &all).unwrap();
+        assert!(close(f.left.0,  Vec2::new(4.0, 2.0)), "short stem left, got {:?}", f.left.0);
+        assert!(close(f.right.0, Vec2::new(6.0, 2.0)), "short stem right, got {:?}", f.right.0);
     }
 }

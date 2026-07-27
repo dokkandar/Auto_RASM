@@ -373,14 +373,13 @@ fn candidate_points(
                 }
             }
             Geom::Circle(_) | Geom::Ellipse(_) | Geom::Hatch(_) => Vec::new(),
-            // Wall — endpoints of BOTH visible side lines (the user
-            // sees them; snapping there matches expectations).
-            Geom::Wall(w) => {
-                let mut out: Vec<Vec2> = Vec::new();
-                if let Some(l) = w.left_line()  { out.push(l.a); out.push(l.b); }
-                if let Some(r) = w.right_line() { out.push(r.a); out.push(r.b); }
-                plain(out)
-            }
+            // Wall END = the two CENTERLINE endpoints (the wall's TRUE
+            // endpoints, and the exact nodes `cad_wall::solve_faces` mitres
+            // on). Snapping a new wall's endpoint here makes the two
+            // centerlines coincide, so the corner auto-cleans. The face
+            // corners are deliberately NOT offered: they drift as neighbours
+            // mitre (unstable target) and snapping there left walls unjoined.
+            Geom::Wall(w) => plain([w.start, w.end]),
             // Text — anchor point is the only snap "endpoint".
             Geom::Text(t) => plain([t.position]),
             // Dimension — its three def points act as snap endpoints.
