@@ -85,11 +85,14 @@ fn near_parallel(d1: Vec2, d2: Vec2) -> bool {
 /// thickness band? Returns the along-parameter `u ∈ (0,1)` if so.
 ///
 /// `T_BAND` = how far off the exact centerline the endpoint may sit, as a
-/// multiple of the host's half-thickness. 1.0 → the endpoint must be inside
-/// the host's footprint; this makes the clean-up fire even when the stem is
-/// dropped a little short or a little deep, matching "automatic connection".
+/// multiple of the host's half-thickness. Users connect a wall to another by
+/// snapping to its FACE (PER / NEA land on the face line, a full half-thickness
+/// off the centerline), so the band MUST reach past the face or the clean-up
+/// fires only intermittently. 1.75 covers a face-snapped endpoint (1.0·half)
+/// with margin for snap drift and stems dropped a little short or deep, while
+/// still excluding walls that merely pass nearby.
 fn tee_contact(p: Vec2, host: &Wall) -> Option<f64> {
-    const T_BAND: f64 = 1.0;
+    const T_BAND: f64 = 1.75;
     let a = host.start;
     let d = host.end - a;
     let len = d.len();
@@ -478,6 +481,43 @@ mod tests {
         assert_eq!(r.len(), 1, "far face should stay whole, got {r:?}");
         assert!((l[0].1.x - 4.0).abs() < 1e-6, "gap start {:?}", l[0].1);
         assert!((l[1].0.x - 6.0).abs() < 1e-6, "gap end {:?}", l[1].0);
+    }
+
+    #[test]
+    fn t_junction_stem_landing_on_the_face_still_fires() {
+        // Users snap the stem end to the through wall's FACE (PER/NEA), not its
+        // centerline — so the endpoint sits a full half-thickness off-centre.
+        // The clean-up must still fire (was flaky when the band == half-thk).
+        let host = Wall { start: Vec2::new(0.0, 0.0), end: Vec2::new(20.0, 0.0), thickness: 5.0, style: 0, bulge: 0.0 };
+        // near face is y = +2.5; drop the stem end right on it.
+        let stem = Wall { start: Vec2::new(10.0, 2.5), end: Vec2::new(10.0, 12.0), thickness: 3.0, style: 0, bulge: 0.0 };
+        let all = vec![host, stem];
+        let f = solve_faces(&stem, &all).unwrap();
+        // both stem faces trim onto the near face (y = 2.5)
+        assert!((f.left.0.y  - 2.5).abs() < 1e-6, "left not on face: {:?}", f.left.0);
+        assert!((f.right.0.y - 2.5).abs() < 1e-6, "right not on face: {:?}", f.right.0);
+        // near face opens, far face whole
+        let (l, r) = solve_face_segments(&host, &all).unwrap();
+        assert_eq!(l.len(), 2, "near face should open, got {l:?}");
+        assert_eq!(r.len(), 1, "far face should stay whole, got {r:?}");
+    }
+
+    #[test]
+    fn t_junction_non_right_angle_trims_both_stem_faces() {
+        // A SLANTED stem into a horizontal wall. Both of the stem's faces must
+        // trim to the near face (the "only one side trims at non-90°" report),
+        // and the through wall opens its near face only.
+        let host = Wall { start: Vec2::new(0.0, 0.0), end: Vec2::new(20.0, 0.0), thickness: 4.0, style: 0, bulge: 0.0 };
+        // near face y = +2; stem comes in at ~45° and ends on it at (10,2).
+        let stem = Wall { start: Vec2::new(2.0, 10.0), end: Vec2::new(10.0, 2.0), thickness: 2.0, style: 0, bulge: 0.0 };
+        let all = vec![host, stem];
+        let f = solve_faces(&stem, &all).unwrap();
+        // node-side endpoint of BOTH faces lands on the near-face line y = 2.
+        assert!((f.left.1.y  - 2.0).abs() < 1e-6, "left face not trimmed to face: {:?}", f.left.1);
+        assert!((f.right.1.y - 2.0).abs() < 1e-6, "right face not trimmed to face: {:?}", f.right.1);
+        let (l, r) = solve_face_segments(&host, &all).unwrap();
+        assert_eq!(l.len(), 2, "near face should open at a slanted T, got {l:?}");
+        assert_eq!(r.len(), 1, "far face should stay whole, got {r:?}");
     }
 
     #[test]

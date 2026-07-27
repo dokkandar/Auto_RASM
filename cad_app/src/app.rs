@@ -5485,7 +5485,12 @@ impl CadApp {
             | Command::SelectRemoveMode | Command::SelectAddMode
             | Command::SelectWindow | Command::SelectCrossing
             | Command::SelectFence | Command::SelectLast));
-        if !trimmed.is_empty() && parsed.is_ok() && !is_sel_sub {
+        // A snap override (END/MID/PER/NEA/…) typed DURING a draw is a transient
+        // pick modifier, not a repeatable command. It must not overwrite
+        // last_command, or idle-Enter repeats the snap instead of the real
+        // command (e.g. after `wall` + `nea` + click, Enter must repeat WALL).
+        let is_snap_override = matches!(&parsed, Ok(Command::SnapOverride(_)));
+        if !trimmed.is_empty() && parsed.is_ok() && !is_sel_sub && !is_snap_override {
             self.last_command = Some(trimmed.to_string());
         }
         // Echo the canonical command name into the history "log book"
