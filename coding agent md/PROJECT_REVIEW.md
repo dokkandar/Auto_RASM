@@ -1,5 +1,34 @@
 # PROJECT REVIEW — RUST-AutoRASM (for an incoming AI agent)
 
+> **2026-07-27 (a) — WALL junction cleanup overhaul + WALL command polish.
+> PUSHED (`1e02cbd`..`4a14c52`).** Owner-verified case-by-case. `cad_wall` crate
+> (junction solver) + `cad_kernel/snap.rs` + `cad_app` (WALL command). The
+> dokkandar wall engine (`Geom::Wall`, `WallStyle`, `solve_face_segments`, CPU+GPU
+> render) was ALREADY merged here — the reported "dokkandar is more advanced" gap
+> was actually a set of solver/UX bugs, all fixed below. **18 `cad_wall` tests.**
+> - **Endpoint snap (root-cause fix):** wall **END** osnap now returns the two
+>   CENTERLINE endpoints (`w.start`/`w.end`), not the four face corners. Face
+>   corners drift as neighbours mitre (unstable) and snapping there left walls
+>   un-joined — so hand-joined corners never cleaned up. (`snap.rs`)
+> - **WALL command:** Enter now ends the run AND exits to idle (was: stayed armed).
+>   Snap overrides (END/MID/PER/NEA) typed mid-draw no longer overwrite
+>   `last_command`, so idle-Enter repeats **WALL**, not the snap.
+> - **T-junction (NEW):** a stem whose endpoint lands on another wall's SPAN trims
+>   both its faces to the through wall's NEAR face and opens that face across the
+>   stem (far face whole). Opening = where the stem's two FACE LINES cross the near
+>   face (deterministic; independent of stem depth — a raw-quad clip was flaky when
+>   the stem was face-snapped). Fires within `1.75·half` band so PER/NEA face-snaps
+>   count. Multiple hosts (stem on an X-crossing) → butt the NEAREST.
+> - **Miter limit / bevel:** sharp corners keep a true sharp miter up to
+>   `MITER_LIMIT = 8·half`; only near-hairpin (<~7°) CONVEX corners bevel. The
+>   concave (inner) vertex is never bevelled (was causing triangle nicks at tips).
+> - **Multi-wall (Y) node:** a wall dropped on the shared node of others now miters
+>   each face against its ANGULAR neighbour (sort incident walls by outgoing angle;
+>   left-out meets CCW's right-out, right-out meets CW's left-out). 1 neighbour ⇒
+>   identical to the old pairwise L-miter; 3+ ⇒ clean Y.
+> - **Corner-on-span:** a wall corner whose shared node sits on another wall's span
+>   clips its node-side faces to that host's near face (butts it, no poke-through).
+>
 > **2026-07-24 (e) — MOVE/COPY/ROTATE live-prompt cleanup + rotate deselect.
 > PUSHED (`e099187`, `c378c53`).** Owner-verified. App-layer.
 > - **MOVE/COPY:** pill advances to "click destination point" after the base
