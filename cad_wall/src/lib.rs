@@ -35,11 +35,24 @@ use cad_kernel::{Vec2, Wall};
 /// World-unit tolerance for treating two wall endpoints as the same node.
 pub const JOIN_TOL: f64 = 1e-4;
 
-/// Derived (possibly mitred) faces of one wall — each a single segment.
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// Miter limit. A sharp corner's OUTER miter runs to a point at distance
+/// `half_thickness / sin(halfAngle)` from the node — unbounded as the angle
+/// gets acute (the "spike"). When that distance exceeds `MITER_LIMIT *
+/// half_thickness` the spike is replaced by a flat BEVEL cut, exactly like
+/// AutoCAD's MITERLIMIT. 3.0 keeps a true miter for everything down to ~40°
+/// between the walls and bevels only sharper folds. (90° tip = 1.41·half,
+/// well under the limit, so square corners are never touched.)
+pub const MITER_LIMIT: f64 = 3.0;
+
+/// Derived (possibly mitred) faces of one wall — each a single segment, plus
+/// any bevel connectors added where an over-limit acute corner was cut.
+#[derive(Clone, Debug, PartialEq)]
 pub struct WallFaces {
     pub left:  (Vec2, Vec2),
     pub right: (Vec2, Vec2),
+    /// Flat bevel cut(s) across over-limit OUTER corners (empty for normal
+    /// corners). Each replaces a runaway miter spike with a straight edge.
+    pub bevels: Vec<(Vec2, Vec2)>,
 }
 
 /// Infinite-line intersection: line through `p1` dir `d1` vs `p2` dir `d2`.
@@ -105,7 +118,9 @@ pub fn solve_faces(this: &Wall, all: &[Wall]) -> Option<WallFaces> {
     let rl = this.right_line()?;
     let mut left  = (ll.a, ll.b);
     let mut right = (rl.a, rl.b);
+    let mut bevels: Vec<(Vec2, Vec2)> = Vec::new();
     let dt = this.end - this.start;           // face direction (shared by L & R)
+    let cap = MITER_LIMIT * this.thickness * 0.5;   // max spike length from node
 
     for (node, at_start) in [(this.start, true), (this.end, false)] {
         // ---- Scenario 1: L-corner — a neighbour shares THIS node ---------
@@ -126,15 +141,43 @@ pub fn solve_faces(this: &Wall, all: &[Wall]) -> Option<WallFaces> {
             let n_lo    = if n_at_start { nl } else { nr };
             let n_ro    = if n_at_start { nr } else { nl };
 
-            let m1 = line_intersect(this_lo.a, dt, n_ro.a, n_ro.b - n_ro.a);
-            let m2 = line_intersect(this_ro.a, dt, n_lo.a, n_lo.b - n_lo.a);
+            // mA rides this_lo (paired with the neighbour's n_ro); mB rides
+            // this_ro (paired with n_lo). A face is bevelled whenever its OWN
+            // miter runs past `cap` — usually just the OUTER face, but a near
+            // hair-pin fold spikes BOTH, so each is judged independently.
+            let mA = line_intersect(this_lo.a, dt, n_ro.a, n_ro.b - n_ro.a);
+            let mB = line_intersect(this_ro.a, dt, n_lo.a, n_lo.b - n_lo.a);
+
+            // Bevel a face's node-side point if its miter runs past the limit.
+            // Returns the (possibly bevelled) point; pushes the bevel connector
+            // when it cuts.
+            let place = |m: Option<Vec2>,
+                         this_face: &cad_kernel::Line, n_face: &cad_kernel::Line,
+                         bevels: &mut Vec<(Vec2, Vec2)>| -> Option<Vec2> {
+                let m = m?;
+                let d = (m - node).len();
+                if d > cap && d > 1e-9 {
+                    let u = (m - node) / d;                 // outward bisector
+                    let p = node + u * cap;                 // bevel line origin
+                    let bdir = u.perp();                    // bevel line dir
+                    let tb = line_intersect(this_face.a, dt, p, bdir);
+                    let nb = line_intersect(n_face.a, n_face.b - n_face.a, p, bdir);
+                    if let (Some(tb), Some(nb)) = (tb, nb) {
+                        bevels.push((tb, nb));
+                        return Some(tb);
+                    }
+                }
+                Some(m)
+            };
+            let pA = place(mA, &this_lo, &n_ro, &mut bevels);
+            let pB = place(mB, &this_ro, &n_lo, &mut bevels);
 
             if at_start {
-                if let Some(m) = m1 { left.0  = m; }
-                if let Some(m) = m2 { right.0 = m; }
+                if let Some(m) = pA { left.0  = m; }
+                if let Some(m) = pB { right.0 = m; }
             } else {
-                if let Some(m) = m1 { right.1 = m; }
-                if let Some(m) = m2 { left.1  = m; }
+                if let Some(m) = pA { right.1 = m; }
+                if let Some(m) = pB { left.1  = m; }
             }
             continue;   // L handled — never also T-trim the same node
         }
@@ -169,7 +212,7 @@ pub fn solve_faces(this: &Wall, all: &[Wall]) -> Option<WallFaces> {
             }
         }
     }
-    Some(WallFaces { left, right })
+    Some(WallFaces { left, right, bevels })
 }
 
 /// Parametric crossing of two centerlines `a0→a1` and `b0→b1`. Returns
@@ -308,7 +351,14 @@ pub fn solve_face_segments(this: &Wall, all: &[Wall]) -> Option<(Vec<(Vec2, Vec2
             .collect()
     };
 
-    Some((trim(faces.left, true), trim(faces.right, false)))
+    let mut left_pieces = trim(faces.left, true);
+    let right_pieces = trim(faces.right, false);
+    // Bevel connectors are corner features (not a left/right face); append them
+    // so the renderer strokes them. They ride the left list purely for
+    // transport — both this wall and its neighbour emit an identical copy, so a
+    // tiny harmless overdraw, never a gap.
+    left_pieces.extend(faces.bevels.iter().copied());
+    Some((left_pieces, right_pieces))
 }
 
 #[cfg(test)]
@@ -428,6 +478,41 @@ mod tests {
         assert_eq!(r.len(), 1, "far face should stay whole, got {r:?}");
         assert!((l[0].1.x - 4.0).abs() < 1e-6, "gap start {:?}", l[0].1);
         assert!((l[1].0.x - 6.0).abs() < 1e-6, "gap end {:?}", l[1].0);
+    }
+
+    #[test]
+    fn right_angle_corner_is_not_bevelled() {
+        // 90° L — the miter tip (1.41·half) is well under the limit, so NO
+        // bevel and the faces meet at the sharp mitre (regression guard).
+        let a = Wall { start: Vec2::new(0.0, 0.0), end: Vec2::new(10.0, 0.0), thickness: 2.0, style: 0, bulge: 0.0 };
+        let b = Wall { start: Vec2::new(0.0, 0.0), end: Vec2::new(0.0, 10.0), thickness: 2.0, style: 0, bulge: 0.0 };
+        let fa = solve_faces(&a, &[a, b]).unwrap();
+        assert!(fa.bevels.is_empty(), "90° must not bevel, got {:?}", fa.bevels);
+        assert!(close(fa.left.0, Vec2::new(1.0, 1.0)));
+    }
+
+    #[test]
+    fn sharp_fold_bevels_instead_of_spiking() {
+        // A sharp fold (~12° between the wall lines): the outer miter would
+        // otherwise spike ~9.6·half out from the node. It must bevel instead —
+        // a connector appears and BOTH node-side face ends stay within the
+        // miter cap (MITER_LIMIT·half) of the node.
+        let a = Wall { start: Vec2::new(0.0, 0.0), end: Vec2::new(10.0, 0.0), thickness: 2.0, style: 0, bulge: 0.0 };
+        let b = Wall { start: Vec2::new(10.0, 0.0), end: Vec2::new(0.0, 2.0), thickness: 2.0, style: 0, bulge: 0.0 };
+        let node = Vec2::new(10.0, 0.0);
+        let cap = MITER_LIMIT * 1.0;   // half-thickness = 1
+        // The un-bevelled miter would spike ~10 units out; the bevel bounds the
+        // node-side ends to roughly cap (the flat cut crosses the face a little
+        // beyond cap laterally, but nothing like a spike).
+        let bound = 2.0 * cap;         // = 6, vs the ~10-unit raw spike
+        let fa = solve_faces(&a, &[a, b]).unwrap();
+        assert!(!fa.bevels.is_empty(), "sharp fold should bevel");
+        assert!((fa.left.1  - node).len() <= bound, "left end still spikes: {:?}", fa.left.1);
+        assert!((fa.right.1 - node).len() <= bound, "right end still spikes: {:?}", fa.right.1);
+        for (p, q) in &fa.bevels {
+            assert!((*p - node).len() <= bound && (*q - node).len() <= bound,
+                "bevel far from node: {:?}", (p, q));
+        }
     }
 
     #[test]
