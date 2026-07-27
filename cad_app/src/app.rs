@@ -30303,8 +30303,10 @@ impl eframe::App for CadApp {
                 self.commit_active_draw();
             } else if self.tool == Tool::Wall && !self.pending.is_empty() {
                 // Chained wall run: each segment is committed live, so Enter
-                // just ends the run. Tool stays active for a fresh run.
+                // ends the run AND exits the WALL command (like LINE) — back to
+                // idle, waiting for a fresh command. Re-run `wall` to start again.
                 self.pending.clear();
+                self.tool = Tool::None;
                 self.history.push("  wall: run ended".into());
                 self.clear_prompt();
             } else if matches!(self.offset_state, OffsetState::WaitingForObject(_)) {
