@@ -1,5 +1,37 @@
 # PROJECT REVIEW — RUST-AutoRASM (for an incoming AI agent)
 
+> **2026-07-27 (e) — STRETCH grips, TRIM overhaul (+fence, +edge toggle, kernel
+> polyline fix), DXF degenerate-arc fix, file-dialog DWG/Desktop.
+> PUSHED (`dac1bc4`..`ea88c1a`).** Owner-verified. App + `cad_kernel` + `cad_io`.
+> - **STRETCH** (`dac1bc4`): prompt cleaned ("crossing window to select" /
+>   "click destination point"; removed Shift/Esc text). Blue grip squares now
+>   mark every selected (inside-window) vertex — the def points `stretch_one`
+>   moves — and ride the base→cursor vector while dragging.
+> - **TRIM prompt/UX** (`a6772aa`): "trim: select dobjects" (the method chips
+>   auto-append once — the old `[w/c/a/b/l/n]` duplicated them); no auto
+>   trim-debug window; selection-letter map gained **f→fence, r→remove** (typing
+>   `f` for Fence no longer launched Fillet). See memo
+>   `feedback-autorasm-subcommand-not-new-command`.
+> - **TRIM target phase** (`801e299`): no-hijack (typed input never starts a new
+>   command mid-trim; undo/redo stay live) + **fence-trim** (`f`/`[ Fence ]` →
+>   two points → every crossed dobject trims at the crossing). `apply_trim_fence`
+>   reuses `apply_trim_pick` per crossing, re-remapping the cutter list each cut.
+> - **TRIM edge-mode toggle** (`fe2b2d2`): `e`/`edge`/`[ Edge ]` flips `EdgMod`
+>   (implied cutter extension) in any phase → trim REAL edges only. Target pill
+>   shows `<edge extend|real>`.
+> - **KERNEL polyline trim** (`35ac1c6` + `fe2b2d2`): an open, straight, width-less
+>   polyline now trims as ONE curve at cutter crossings (`trim_polyline_whole`,
+>   reusing `surviving_segments` hoisted to module scope) — AND at its OWN
+>   self-intersections (self-crossing polyline cuts to its smallest parts, not
+>   vertex-to-vertex). Bulge/width polylines keep the per-segment fallback. A
+>   prior test that asserted the old segment-delete behaviour was corrected.
+> - **DXF import** (`cbe00e4`): a degenerate `start==end` ARC (raw diff ≈ 0) is
+>   now DROPPED instead of imported as a full CIRCLE — the "unwanted circle on
+>   block insert" bug (sandali.dxf's radius-0.30 zero-arc). True full circles
+>   (`raw ≈ ±360`) still import as circles.
+> - **File dialog** (`ea88c1a`): DWG (*.dwg) added to the Open Type row (Open
+>   only); Desktop + Home shortcuts in the directory dropdown.
+>
 > **2026-07-27 (d) — MIRROR: Copy toggle (default ON) + prompt cleanup + deselect.
 > App-layer.** Extends the transform-command family (move/rotate/scale) to mirror.
 > - **Copy toggle replaces Keep/Erase.** New `mirror_copy` bool (**defaults ON** =
