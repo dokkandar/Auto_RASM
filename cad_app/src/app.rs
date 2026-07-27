@@ -30473,12 +30473,24 @@ impl eframe::App for CadApp {
                                 self.qat_just_opened = true;
                             }
                         }
-                        // Product title, far right.
+                        // Product title, far right — with the current file name
+                        // (incl. extension) to its LEFT, in the category-row text
+                        // size (smaller than the title). Blank for an unsaved drawing.
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             ui.add_space(12.0);
                             ui.label(egui::RichText::new("AutoRASM  2026")
                                 .size(15.0)
                                 .color(egui::Color32::from_rgb(176, 192, 208)));
+                            if let Some(name) = self.current_file.as_ref()
+                                .and_then(|p| p.file_name())
+                                .map(|n| n.to_string_lossy().into_owned())
+                                .filter(|s| !s.is_empty())
+                            {
+                                ui.add_space(10.0);
+                                ui.label(egui::RichText::new(name)
+                                    .text_style(egui::TextStyle::Button)
+                                    .color(egui::Color32::from_rgb(150, 160, 172)));
+                            }
                         });
                     });
                     // §1/§6: 1px border line between the QAT row and the category row,
