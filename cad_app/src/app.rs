@@ -1676,6 +1676,9 @@ pub struct CadApp {
     scale_copy:   bool,
     scale_state:  ScaleState,
     mirror_state: MirrorState,
+    /// MIRROR copy toggle (like `rotate_copy`/`scale_copy`): on ⇒ mirror leaves
+    /// a copy (originals kept); off ⇒ flip the originals in place.
+    mirror_copy:  bool,
     /// Snapshot-based undo stack — every editing operation pushes the
     /// pre-mutation Document. `undo` pops and restores. Bounded so a
     /// long editing session doesn't grow without bound.
@@ -2181,9 +2184,6 @@ pub enum MirrorState {
     Off,
     WaitingForA,
     WaitingForB(Vec2),
-    /// Axis fixed (a, b); waiting for the keep-original answer
-    /// (Enter/Y = keep a copy, n/no/ni = erase the original).
-    AwaitingKeep(Vec2, Vec2),
 }
 
 /// State machine for matchprop (AutoCAD MATCHPROP): click ONE source dobject;
@@ -3354,6 +3354,7 @@ impl Default for CadApp {
             scale_copy:   false,
             scale_state:  ScaleState::Off,
             mirror_state: MirrorState::Off,
+            mirror_copy:  true,   // MIRROR defaults to keeping a copy
             undo_stack:   Vec::new(),
             redo_stack:   Vec::new(),
             matchprops_state: MatchPropsState::Off,
@@ -3821,7 +3822,7 @@ impl CadApp {
         self.paste_state = PasteState::Off;
         self.rotate_state = RotateState::Off; self.rotate_copy = false;
         self.scale_state  = ScaleState::Off;  self.scale_copy  = false;
-        self.mirror_state = MirrorState::Off;
+        self.mirror_state = MirrorState::Off; self.mirror_copy = true;
         self.matchprops_state = MatchPropsState::Off;
         self.offset_state = OffsetState::Off;
         self.offset_erase = false; self.offset_layer_src = false; self.offset_applied_count = 0;
@@ -4581,27 +4582,17 @@ impl CadApp {
             // Not two numbers — fall through (user may be switching tools).
         }
 
-        // ---- Mirror keep-original answer ---------------------------
-        // After the axis is set the user answers Y (keep a copy — the
-        // default) or n/no/ni (erase the original). Must run before the
-        // main parser so "no"/"n" aren't treated as commands. The empty
-        // Enter = keep is handled in the empty-Enter cascade.
-        if let MirrorState::AwaitingKeep(a, b) = self.mirror_state {
-            let t = trimmed.to_ascii_lowercase();
-            let keep = match t.as_str() {
-                "" | "y" | "yes" | "keep"          => Some(true),
-                "n" | "no" | "ni" | "erase" | "discard" => Some(false),
-                _ => None,
-            };
-            match keep {
-                Some(k) => {
-                    self.mirror_state = MirrorState::Off;
-                    self.apply_mirror(a, b, k);
-                    self.clear_prompt();
-                }
-                None => self.history.push(
-                    "  ! mirror: Keep (a copy) or Erase (the original)".into()),
-            }
+        // ---- Mirror COPY toggle (during axis picking) --------------
+        // Like rotate/scale: `[ Copy ]` flips whether MIRROR leaves a copy
+        // (originals kept) or flips in place. Defaults ON; the second axis
+        // click commits with the current state. Must run before the main
+        // parser so "copy"/"c" isn't treated as a command.
+        if matches!(self.mirror_state, MirrorState::WaitingForA | MirrorState::WaitingForB(_))
+            && matches!(trimmed.to_ascii_lowercase().as_str(), "c" | "cp" | "copy")
+        {
+            self.mirror_copy = !self.mirror_copy;
+            let p = self.mirror_prompt();
+            self.set_prompt(p);
             return;
         }
 
@@ -5837,9 +5828,9 @@ impl CadApp {
                         "mirror: select dobjects");
                 } else {
                     self.mirror_state = MirrorState::WaitingForA;
-                    self.set_prompt(format!(
-                        "mirror ({} dobject(s)): click first axis point",
-                        self.selection.len()));
+                    self.mirror_copy  = true;   // default: keep a copy
+                    let p = self.mirror_prompt();
+                    self.set_prompt(p);
                 }
             }
             Ok(Command::DeleteSelected) => {
@@ -6684,9 +6675,9 @@ impl CadApp {
             }
             QueuedOp::Mirror => {
                 self.mirror_state = MirrorState::WaitingForA;
-                self.set_prompt(format!(
-                    "mirror ({} dobject(s)): click first axis point",
-                    self.selection.len()));
+                self.mirror_copy  = true;   // default: keep a copy
+                let p = self.mirror_prompt();
+                self.set_prompt(p);
             }
             QueuedOp::Join => {
                 self.apply_join();
@@ -21097,6 +21088,20 @@ impl CadApp {
     /// transforms, carries a selected hatch's boundary with it. The
     /// `keep_original` COPY branch deliberately does not (a hatch copied alone
     /// still references the original boundary).
+    /// Live-prompt for the MIRROR axis steps (command-pill rule): step label +
+    /// `<copy on/off>` note + `[ Copy ]` toggle chip. Copy defaults ON.
+    fn mirror_prompt(&self) -> String {
+        let cp = if self.mirror_copy { "on" } else { "off" };
+        match self.mirror_state {
+            MirrorState::WaitingForA => format!(
+                "mirror ({} dobject(s)): click first axis point   <copy {}>   [ Copy ]",
+                self.selection.len(), cp),
+            MirrorState::WaitingForB(_) => format!(
+                "mirror: click second axis point   <copy {}>   [ Copy ]", cp),
+            MirrorState::Off => String::new(),
+        }
+    }
+
     fn apply_mirror(&mut self, a: Vec2, b: Vec2, keep_original: bool) {
         if a.dist(b) < EPS { return; }
         self.snapshot_doc();
@@ -29911,6 +29916,7 @@ impl eframe::App for CadApp {
             }
             if self.mirror_state != MirrorState::Off {
                 self.mirror_state = MirrorState::Off;
+                self.mirror_copy  = true;   // back to the default (copy on)
                 self.history.push("  mirror cancelled".into());
             }
             if self.matchprops_state != MatchPropsState::Off {
@@ -30339,13 +30345,6 @@ impl eframe::App for CadApp {
                 self.history.push(format!(
                     "  offset: exit ({} offset{} applied)",
                     n, if n == 1 { "" } else { "s" }));
-            } else if let MirrorState::AwaitingKeep(a, b) = self.mirror_state {
-                // Enter at the mirror keep-original prompt = keep a copy
-                // (the default). n/no/ni (typed) erases; handled in
-                // run_command's mirror intercept.
-                self.mirror_state = MirrorState::Off;
-                self.apply_mirror(a, b, true);
-                self.clear_prompt();
             } else if self.fillet_waiting_radius {
                 // Fillet radius sub-prompt ("radius <r> (Enter = keep)").
                 // A bare Enter accepts the CURRENT radius and advances to
@@ -33203,18 +33202,17 @@ impl eframe::App for CadApp {
                         match self.mirror_state {
                             MirrorState::WaitingForA => {
                                 self.mirror_state = MirrorState::WaitingForB(click_world);
-                                self.set_prompt("mirror: click second axis point");
+                                let p = self.mirror_prompt();
+                                self.set_prompt(p);
                             }
                             MirrorState::WaitingForB(a) => {
-                                // Axis fixed — ask whether to keep the
-                                // original before committing.
-                                self.mirror_state =
-                                    MirrorState::AwaitingKeep(a, click_world);
-                                self.set_prompt("mirror: keep original?   [ Keep / Erase ]");
-                            }
-                            MirrorState::AwaitingKeep(..) => {
-                                // Answer comes from the command line, not a
-                                // click — ignore stray canvas clicks here.
+                                // Second axis point COMMITS immediately with the
+                                // current copy state (copy on ⇒ keep a copy),
+                                // then reverts to the default (copy on).
+                                self.mirror_state = MirrorState::Off;
+                                self.apply_mirror(a, click_world, self.mirror_copy);
+                                self.mirror_copy = true;
+                                self.clear_prompt();
                             }
                             MirrorState::Off => unreachable!(),
                         }
@@ -36015,18 +36013,17 @@ impl eframe::App for CadApp {
 
             // ---- mirror axis overlay (preview line + ghost result) -----
             // While picking the second axis point (WaitingForB) the axis is
-            // a→cursor; once fixed (AwaitingKeep) it's a→b. Either way we
-            // draw the dashed axis (extended past both ends so it reads as
-            // a mirror line) plus a translucent ghost of the mirrored
-            // selection, so the result is visible before committing.
-            let mirror_axis: Option<(Vec2, Option<Vec2>)> = match self.mirror_state {
-                MirrorState::WaitingForB(a)     => Some((a, None)),
-                MirrorState::AwaitingKeep(a, b) => Some((a, Some(b))),
+            // a→cursor while picking the second point; the dashed axis
+            // (extended past both ends so it reads as a mirror line) plus a
+            // translucent ghost of the mirrored selection show the result
+            // before the click commits it.
+            let mirror_axis: Option<Vec2> = match self.mirror_state {
+                MirrorState::WaitingForB(a) => Some(a),
                 _ => None,
             };
-            if let Some((a, b_fixed)) = mirror_axis {
-                let b = b_fixed.or_else(|| self.cursor_world_constrained(
-                    resp.hover_pos(), rect, snap_hit.map(|h| h.point)));
+            if let Some(a) = mirror_axis {
+                let b = self.cursor_world_constrained(
+                    resp.hover_pos(), rect, snap_hit.map(|h| h.point));
                 if let Some(b) = b {
                     let dir = b - a;
                     let len = dir.len();
@@ -36052,13 +36049,8 @@ impl eframe::App for CadApp {
                         }
                     }
                 }
-                let hint = match self.mirror_state {
-                    MirrorState::WaitingForB(_) =>
-                        "mirror: click second axis point",
-                    _ => "mirror: keep original?   [ Keep / Erase ]",
-                };
                 painter.text(rect.left_top() + egui::vec2(10.0, 48.0),
-                    egui::Align2::LEFT_TOP, hint,
+                    egui::Align2::LEFT_TOP, "mirror: click second axis point",
                     crate::theme::typ::data_code(),
                     egui::Color32::from_rgb(200, 160, 255));
             }
