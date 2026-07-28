@@ -7414,6 +7414,156 @@ impl CadApp {
         }
     }
 
+    /// The hatch's named-pattern fill LINES as world-space segments, clipped to
+    /// the boundary via even-odd — the SAME segments `render_hatch_pattern`
+    /// draws. Used so a hatch selected as a trim cutting edge cuts along its
+    /// visible pattern lines, not only its outline (owner request). Family
+    /// patterns only; tile patterns / Solid return empty (cut on the boundary).
+    fn hatch_pattern_segments(&self, h: &cad_kernel::Hatch) -> Vec<(Vec2, Vec2)> {
+        let mut out: Vec<(Vec2, Vec2)> = Vec::new();
+        let (name, user_scale, user_angle_deg) = match &h.pattern {
+            cad_kernel::HatchPattern::Pattern { name, scale, angle_deg } =>
+                (name.as_str(), *scale, *angle_deg),
+            cad_kernel::HatchPattern::Solid => return out,
+        };
+        // Family patterns → parallel-line families; Tile patterns → a repeated
+        // finite-segment cell. Both produce cutting segments below.
+        let (families, tile) = match cad_kernel::patterns::lookup(name) {
+            cad_kernel::patterns::Pattern::Families(fs) => (fs, None),
+            cad_kernel::patterns::Pattern::Tile { period_x, period_y, segments, .. } =>
+                (Vec::new(), Some((period_x, period_y, segments))),
+        };
+        let loops = self.resolve_hatch_loops(h);
+        let mut min = Vec2::new(f64::INFINITY, f64::INFINITY);
+        let mut max = Vec2::new(f64::NEG_INFINITY, f64::NEG_INFINITY);
+        for l in &loops { for v in l {
+            if v.x < min.x { min.x = v.x; }  if v.y < min.y { min.y = v.y; }
+            if v.x > max.x { max.x = v.x; }  if v.y > max.y { max.y = v.y; }
+        }}
+        if !min.x.is_finite() || !max.x.is_finite() { return out; }
+        // CUTTING over-extension: the pattern lines are clipped to the boundary
+        // POLYLINE (a tessellation of whatever smooth curve the boundary traced),
+        // whose chords sit slightly INSIDE the true curve. A tip that lands on a
+        // chord therefore falls short of a coincident smooth target (e.g. the
+        // circle a hatch was traced from), so it registers no cut. Push each cut
+        // segment a hair past the boundary — ~0.5% of the boundary bbox diagonal,
+        // enough to bridge the tessellation sagitta — so every pattern line
+        // reliably crosses the boundary curve and the arc breaks line-to-line.
+        let over = (max - min).len() * 0.005;
+        let user_angle = user_angle_deg.to_radians();
+        for fam in &families {
+            let theta = fam.angle + user_angle;
+            let spacing = fam.spacing * user_scale.abs().max(1e-9);
+            if spacing < 1e-9 { continue; }
+            let (cos, sin) = (theta.cos(), theta.sin());
+            let u = Vec2::new(cos, sin);
+            let n = Vec2::new(-sin, cos);
+            let corners = [
+                Vec2::new(min.x, min.y), Vec2::new(max.x, min.y),
+                Vec2::new(min.x, max.y), Vec2::new(max.x, max.y),
+            ];
+            let base = Vec2::new(fam.base_x, fam.base_y);
+            let (mut s_min, mut s_max) = (f64::INFINITY, f64::NEG_INFINITY);
+            for c in &corners { let s = (*c - base).dot(n); if s < s_min { s_min = s; } if s > s_max { s_max = s; } }
+            if ((s_max - s_min) / spacing).ceil() > 10_000.0 { continue; }   // runaway guard
+            let mut s = (s_min / spacing).ceil() * spacing;
+            while s <= s_max + 1e-9 {
+                let line_origin = base + n * s;
+                let mut hits: Vec<f64> = Vec::new();
+                for l in &loops {
+                    let m = l.len();
+                    if m < 2 { continue; }
+                    for i in 0..m {
+                        let a = l[i];
+                        let b = l[(i + 1) % m];
+                        if let Some(t) = line_segment_intersect_t(line_origin, u, a, b) { hits.push(t); }
+                    }
+                }
+                if hits.len() >= 2 {
+                    hits.sort_by(|x, y| x.partial_cmp(y).unwrap_or(std::cmp::Ordering::Equal));
+                    let mut i = 0;
+                    while i + 1 < hits.len() {
+                        let (t0, t1) = (hits[i], hits[i + 1]);
+                        if (t1 - t0).abs() > 1e-6 {
+                            out.push((line_origin + u * (t0 - over),
+                                      line_origin + u * (t1 + over)));
+                        }
+                        i += 2;
+                    }
+                }
+                s += spacing;
+            }
+        }
+        // TILE patterns — tile the finite-segment cell across the boundary bbox
+        // and clip each segment to the loops (even-odd), same as `render_hatch_tile`
+        // (segments only; pattern circles are not used as cutting edges in v1).
+        if let Some((period_x, period_y, segments)) = tile {
+            let sc = user_scale.abs().max(1e-9);
+            let (px, py) = (period_x * sc, period_y * sc);
+            if px >= 1e-9 && py >= 1e-9 {
+                let (cos, sin) = (user_angle.cos(), user_angle.sin());
+                let corners_world = [
+                    Vec2::new(min.x, min.y), Vec2::new(max.x, min.y),
+                    Vec2::new(max.x, max.y), Vec2::new(min.x, max.y),
+                ];
+                let mut pmin = Vec2::new(f64::INFINITY, f64::INFINITY);
+                let mut pmax = Vec2::new(f64::NEG_INFINITY, f64::NEG_INFINITY);
+                for c in &corners_world {
+                    let px_w = c.x * cos + c.y * sin;      // inverse rotation
+                    let py_w = -c.x * sin + c.y * cos;
+                    if px_w < pmin.x { pmin.x = px_w; }  if py_w < pmin.y { pmin.y = py_w; }
+                    if px_w > pmax.x { pmax.x = px_w; }  if py_w > pmax.y { pmax.y = py_w; }
+                }
+                let i0 = (pmin.x / px).floor() as i64 - 1;
+                let i1 = (pmax.x / px).ceil()  as i64 + 1;
+                let j0 = (pmin.y / py).floor() as i64 - 1;
+                let j1 = (pmax.y / py).ceil()  as i64 + 1;
+                if (i1 - i0).max(0) * (j1 - j0).max(0) <= 200_000 {
+                    for j in j0..=j1 { for i in i0..=i1 {
+                        let (ox, oy) = ((i as f64) * px, (j as f64) * py);
+                        for seg in &segments {
+                            let ax_p = ox + seg.x1 * sc;  let ay_p = oy + seg.y1 * sc;
+                            let bx_p = ox + seg.x2 * sc;  let by_p = oy + seg.y2 * sc;
+                            let a = Vec2::new(ax_p * cos - ay_p * sin, ax_p * sin + ay_p * cos);
+                            let b = Vec2::new(bx_p * cos - by_p * sin, bx_p * sin + by_p * cos);
+                            let dvec = b - a;
+                            let len2 = dvec.x * dvec.x + dvec.y * dvec.y;
+                            if len2 < 1e-18 { continue; }
+                            let mut hits: Vec<f64> = Vec::new();
+                            for l in &loops {
+                                let m = l.len();
+                                if m < 2 { continue; }
+                                for k in 0..m {
+                                    if let Some(t) = line_segment_intersect_t(a, dvec, l[k], l[(k + 1) % m]) {
+                                        if t > -1e-9 && t < 1.0 + 1e-9 { hits.push(t.clamp(0.0, 1.0)); }
+                                    }
+                                }
+                            }
+                            let a_in = loops.iter().fold(false,
+                                |acc, l| acc ^ point_in_polygon(a, l.iter().copied()));
+                            let ov = over / len2.sqrt();     // over-extension in t-units
+                            if hits.is_empty() {
+                                if a_in { out.push((a, b)); }
+                                continue;
+                            }
+                            hits.sort_by(|x, y| x.partial_cmp(y).unwrap_or(std::cmp::Ordering::Equal));
+                            let (mut inside, mut t_prev) = (a_in, 0.0_f64);
+                            let mut intervals: Vec<(f64, f64)> = Vec::new();
+                            for &t in &hits { if inside { intervals.push((t_prev, t)); } inside = !inside; t_prev = t; }
+                            if inside { intervals.push((t_prev, 1.0)); }
+                            for (t0, t1) in intervals {
+                                if t1 - t0 > 1e-6 {
+                                    out.push((a + dvec * (t0 - ov), a + dvec * (t1 + ov)));
+                                }
+                            }
+                        }
+                    }}
+                }
+            }
+        }
+        out
+    }
+
     /// Tile-pattern renderer — tiles a finite-segment cell across the
     /// boundary bbox and clips each segment against the loops using the
     /// same infinite-line + even-odd machinery as families, then clamps
@@ -20216,6 +20366,24 @@ impl CadApp {
                     }
                 }
             }
+            Geom::Hatch(h) => {
+                // A hatch has no curve of its own. Its CUTTING geometry is its
+                // boundary loop(s) — resolve each boundary handle to the boundary
+                // dobject's geom so a hatch cutting edge cuts along its outline
+                // (outer + any holes).
+                for hh in &h.boundary_handles {
+                    if let Some(bi) = self.doc.index_of_handle(*hh) {
+                        if let Some(bd) = self.doc.dobjects.get(bi) {
+                            self.expand_cutter_geoms(&bd.geom, out, depth + 1);
+                        }
+                    }
+                }
+                // …AND its visible pattern FILL-LINES also cut (owner request):
+                // each clipped ANSI31-style line becomes a cutting segment.
+                for (a, b) in self.hatch_pattern_segments(h) {
+                    out.push(Geom::Line(Line { a, b }));
+                }
+            }
             other => out.push(other.clone()),
         }
     }
@@ -20456,12 +20624,32 @@ impl CadApp {
         // target, just doesn't intersect with itself for cut math.
         // BlockRef cutters are exploded in-memory into their real contents
         // (see `expand_cutter_geoms`) so geometry INSIDE a block can cut.
-        let mut cutter_geoms: Vec<Geom> = Vec::new();
+        // Build cutter geometry, keeping HATCH-derived edges (boundary loops +
+        // pattern fill-lines) SEPARATE from the primary selected cutters. Edge
+        // mode extends the primary cutting edges to infinity so they reach the
+        // target — but a hatch's own lines are already positioned, and extending
+        // each pattern line to infinity makes it cross a CLOSED target (circle/
+        // arc) TWICE (the tip + a spurious far-side point). So hatch edges are
+        // never edge-extended: they cut exactly where they lie.
+        let mut primary_cutters: Vec<Geom> = Vec::new();
+        let mut hatch_cutters: Vec<Geom> = Vec::new();
         for &i in cutters.iter().filter(|&&i| i != target_idx) {
             if let Some(d) = self.doc.dobjects.get(i) {
-                self.expand_cutter_geoms(&d.geom, &mut cutter_geoms, 0);
+                if matches!(d.geom, Geom::Hatch(_)) {
+                    self.expand_cutter_geoms(&d.geom, &mut hatch_cutters, 0);
+                } else {
+                    self.expand_cutter_geoms(&d.geom, &mut primary_cutters, 0);
+                }
             }
         }
+        // Apply edge-mode extension to the primary cutters HERE (then call
+        // trim_at with edge_mode=false), so the hatch edges below stay finite.
+        let mut cutter_geoms: Vec<Geom> = if edge_mode {
+            primary_cutters.iter().map(|g| g.extended_for_edgemode()).collect()
+        } else {
+            primary_cutters
+        };
+        cutter_geoms.extend(hatch_cutters);
         // A POLYLINE target with no other cutters is still valid: the clicked
         // segment meets no boundary, so it should be REMOVED (the kernel splits
         // the polyline at that segment). Only non-polyline targets need a real
@@ -20482,7 +20670,7 @@ impl CadApp {
             return false;
         };
         let target_style = target.style;
-        match target.geom.trim_at(&cutter_geoms, pick, edge_mode) {
+        match target.geom.trim_at(&cutter_geoms, pick, false) {
             Ok(pieces) => {
                 // Verify + JOIN the break parts: a closed circle/ellipse is
                 // over-split at every cut point; re-merge the consecutive
@@ -28020,6 +28208,67 @@ mod hatch_trim_tests {
                 "hatch gained an even-odd hole loop: {:?}", h.boundary_handles),
             _ => panic!("hatch identity/index must be unchanged"),
         }
+    }
+
+    #[test]
+    fn hatch_boundary_acts_as_a_trim_cutting_edge() {
+        let mut app = CadApp::default();
+        // Hidden rectangle boundary (0,0)-(10,0)-(10,10)-(0,10).
+        let mut bd = DObject::new(Geom::Polyline(Polyline {
+            vertices: [(0.0,0.0),(10.0,0.0),(10.0,10.0),(0.0,10.0)].iter()
+                .map(|&(x,y)| PolyVertex { pos: Vec2::new(x,y), bulge: 0.0 }).collect(),
+            closed: true, widths: Vec::new(),
+        }));
+        bd.style.visible = false;
+        let bh = bd.handle;
+        app.doc.push(bd);
+        let hi = app.doc.push(DObject::new(Geom::Hatch(cad_kernel::Hatch {
+            boundary_handles: vec![bh],
+            pattern: cad_kernel::HatchPattern::Solid,
+        })));
+        // Horizontal line crossing the rect boundary at (0,5) and (10,5).
+        let li = app.doc.push(DObject::new(Geom::Line(Line {
+            a: Vec2::new(-5.0, 5.0), b: Vec2::new(15.0, 5.0) })));
+        // Trim the LINE using the HATCH as the only cutting edge; click the
+        // left stub (-2,5) → removed from the line's end to the (0,5) crossing.
+        let ok = app.apply_trim_pick(&[hi, li], li, Vec2::new(-2.0, 5.0));
+        assert!(ok, "a hatch selected as a cutter must cut along its boundary");
+        // A survivor line now starts at the (0,5) crossing — the -5..0 stub gone.
+        let cut_at_boundary = app.doc.dobjects.iter().any(|d| matches!(&d.geom,
+            Geom::Line(l)
+                if (l.a - Vec2::new(0.0,5.0)).len() < 1e-3
+                || (l.b - Vec2::new(0.0,5.0)).len() < 1e-3));
+        assert!(cut_at_boundary, "line should be cut at the hatch boundary (0,5)");
+    }
+
+    #[test]
+    fn hatch_pattern_lines_act_as_cutting_edges() {
+        let mut app = CadApp::default();
+        // 20×20 rectangle boundary, ANSI31 hatch (diagonal fill lines).
+        let mut bd = DObject::new(Geom::Polyline(Polyline {
+            vertices: [(0.0,0.0),(20.0,0.0),(20.0,20.0),(0.0,20.0)].iter()
+                .map(|&(x,y)| PolyVertex { pos: Vec2::new(x,y), bulge: 0.0 }).collect(),
+            closed: true, widths: Vec::new(),
+        }));
+        bd.style.visible = false;
+        let bh = bd.handle;
+        app.doc.push(bd);
+        let hi = app.doc.push(DObject::new(Geom::Hatch(cad_kernel::Hatch {
+            boundary_handles: vec![bh],
+            pattern: cad_kernel::HatchPattern::Pattern {
+                name: "ANSI31".into(), scale: 1.0, angle_deg: 0.0 },
+        })));
+        // The ANSI31 pattern must resolve to some fill-line segments.
+        if let Geom::Hatch(h) = &app.doc.dobjects[hi].geom {
+            assert!(!app.hatch_pattern_segments(h).is_empty(),
+                "ANSI31 hatch must yield fill lines");
+        } else { panic!() }
+        // A horizontal line fully INSIDE the hatch — it never touches the
+        // rectangle sides, so only the PATTERN LINES can cut it.
+        let li = app.doc.push(DObject::new(Geom::Line(Line {
+            a: Vec2::new(3.0, 10.0), b: Vec2::new(17.0, 10.0) })));
+        let ok = app.apply_trim_pick(&[hi, li], li, Vec2::new(10.0, 10.0));
+        assert!(ok, "hatch pattern lines must cut an interior line");
     }
 
     #[test]
