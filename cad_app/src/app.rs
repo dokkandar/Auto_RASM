@@ -2817,6 +2817,143 @@ fn list_drive_roots() -> Vec<std::path::PathBuf> {
     { vec![std::path::PathBuf::from("/")] }
 }
 
+fn humanize_size(bytes: u64) -> String {
+    const K: f64 = 1024.0;
+    let b = bytes as f64;
+    if bytes < 1024            { format!("{} B", bytes) }
+    else if b < K * K          { format!("{:.0} KB", b / K) }
+    else if b < K * K * K      { format!("{:.1} MB", b / (K * K)) }
+    else                       { format!("{:.1} GB", b / (K * K * K)) }
+}
+
+/// Human-readable "…ago" for the Modified column, like the system file
+/// manager. Coarse buckets — no calendar math (avoids a chrono dependency).
+fn humanize_age(t: std::time::SystemTime) -> String {
+    let Ok(dt) = std::time::SystemTime::now().duration_since(t) else {
+        return String::new();   // clock skew / future mtime
+    };
+    let s = dt.as_secs();
+    match s {
+        0..=59            => "just now".into(),
+        60..=3599         => format!("{} min ago", s / 60),
+        3600..=86_399     => format!("{} hr ago", s / 3600),
+        86_400..=172_799  => "Yesterday".into(),
+        172_800..=2_591_999 => format!("{} days ago", s / 86_400),
+        2_592_000..=31_535_999 => {
+            let mo = s / 2_592_000;
+            if mo <= 1 { "Last month".into() } else { format!("{} months ago", mo) }
+        }
+        _ => {
+            let y = s / 31_536_000;
+            if y <= 1 { "Last year".into() } else { format!("{} years ago", y) }
+        }
+    }
+}
+
+/// Type COLOUR for a file-list row's icon chip. Painted (not an emoji glyph),
+/// so it renders deterministically regardless of the bundled font's emoji
+/// coverage — folders amber, drawings blue, images green, etc.
+fn file_row_color(name: &str, is_dir: bool) -> egui::Color32 {
+    if is_dir { return egui::Color32::from_rgb(226, 178, 84); }   // folder amber
+    let l = name.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+    match l.as_str() {
+        "dxf" | "dwg" | "rsm"                  => egui::Color32::from_rgb(91, 155, 213),  // drawings blue
+        "png" | "jpg" | "jpeg" | "bmp"
+        | "tif" | "tiff" | "gif" | "webp"      => egui::Color32::from_rgb(103, 190, 122), // images green
+        "pdf"                                  => egui::Color32::from_rgb(214, 96, 96),    // red
+        "zip" | "7z" | "tar" | "gz"            => egui::Color32::from_rgb(180, 150, 90),   // archive
+        _                                      => egui::Color32::from_rgb(150, 158, 170),  // generic gray
+    }
+}
+
+/// Quick-access "Places" for the file dialog's sidebar — the standard user
+/// folders that EXIST, plus the filesystem root. Built from $HOME /
+/// %USERPROFILE% with no external crate.
+fn quick_places() -> Vec<(String, std::path::PathBuf)> {
+    let mut out: Vec<(String, std::path::PathBuf)> = Vec::new();
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(std::path::PathBuf::from);
+    if let Some(h) = &home {
+        out.push(("Home".into(), h.clone()));
+        for sub in ["Desktop", "Documents", "Downloads", "Pictures", "Music", "Videos"] {
+            let p = h.join(sub);
+            if p.is_dir() { out.push((sub.into(), p)); }
+        }
+    }
+    for r in list_drive_roots() {
+        let label = if cfg!(windows) { r.to_string_lossy().to_string() }
+                    else { "Computer".into() };
+        out.push((label, r));
+    }
+    out
+}
+
+/// One system-file-manager-style row: `[icon] name … size … modified`. A
+/// full-row click target with hover + selected highlight. Empty `size` /
+/// `modified` are skipped (folders and the ".." entry). Returns the row's
+/// click response so the caller decides navigate vs select vs confirm.
+fn file_dialog_row(
+    ui: &mut egui::Ui,
+    width: f32,
+    icon_color: egui::Color32,
+    is_folder: bool,
+    name: &str,
+    size: &str,
+    modified: &str,
+    selected: bool,
+) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(
+        egui::vec2(width, 22.0), egui::Sense::click());
+    let p = ui.painter();
+    if selected {
+        p.rect_filled(rect, 3.0, egui::Color32::from_rgb(38, 54, 72));
+    } else if resp.hovered() {
+        p.rect_filled(rect, 3.0, egui::Color32::from_rgb(32, 37, 46));
+    }
+    let mod_w  = 96.0_f32;
+    let size_w = 70.0_f32;
+    let name_c = egui::Color32::from_rgb(214, 220, 228);
+    let dim_c  = egui::Color32::from_gray(135);
+    // Painted icon chip (deterministic — no emoji-font dependency).
+    let cy = rect.center().y;
+    if is_folder {
+        // Folder: a body rect with a small tab on the top-left.
+        let body = egui::Rect::from_min_size(egui::pos2(rect.left() + 5.0, cy - 4.0),
+            egui::vec2(13.0, 9.0));
+        let tab  = egui::Rect::from_min_size(egui::pos2(rect.left() + 5.0, cy - 6.5),
+            egui::vec2(6.0, 3.0));
+        p.rect_filled(tab, 1.0, icon_color);
+        p.rect_filled(body, 1.5, icon_color);
+    } else {
+        // File: a page rect with a folded top-right corner.
+        let page = egui::Rect::from_min_size(egui::pos2(rect.left() + 6.5, cy - 6.5),
+            egui::vec2(11.0, 13.0));
+        p.rect_filled(page, 1.5, icon_color);
+        let tr = page.right_top();
+        p.add(egui::Shape::convex_polygon(
+            vec![tr + egui::vec2(-4.0, 0.0), tr + egui::vec2(0.0, 4.0), tr],
+            egui::Color32::from_rgb(20, 23, 28), egui::Stroke::NONE));
+    }
+    // name — clipped to its column so long names never overrun Size/Modified.
+    let name_right = (rect.right() - mod_w - size_w - 12.0).max(rect.left() + 24.0);
+    let name_area = egui::Rect::from_min_max(
+        egui::pos2(rect.left() + 24.0, rect.top()),
+        egui::pos2(name_right, rect.bottom()));
+    ui.painter().with_clip_rect(name_area).text(
+        egui::pos2(name_area.left(), rect.center().y),
+        egui::Align2::LEFT_CENTER, name, egui::FontId::proportional(12.5), name_c);
+    if !size.is_empty() {
+        p.text(egui::pos2(rect.right() - mod_w - 8.0, rect.center().y),
+            egui::Align2::RIGHT_CENTER, size, egui::FontId::proportional(11.5), dim_c);
+    }
+    if !modified.is_empty() {
+        p.text(egui::pos2(rect.right() - 6.0, rect.center().y),
+            egui::Align2::RIGHT_CENTER, modified, egui::FontId::proportional(11.5), dim_c);
+    }
+    resp
+}
+
 /// State machines for the Slice-L click-driven actions.
 ///
 /// AutoCAD-style multi-phase offset command. The flow:
@@ -16466,14 +16603,22 @@ impl CadApp {
         // AND preselect the file name.
         let mut pending_filename: Option<String> = None;
 
-        // List the current directory (dirs + files matching the active type).
-        let mut dirs: Vec<String> = Vec::new();
-        let mut files: Vec<String> = Vec::new();
+        // List the current directory: folders first, then files matching the
+        // active type — each carrying size + modified time for the detail
+        // columns (Name / Size / Modified), like the system file manager.
+        struct FdRow {
+            name: String,
+            is_dir: bool,
+            size: u64,
+            modified: Option<std::time::SystemTime>,
+        }
+        let mut rows: Vec<FdRow> = Vec::new();
         match std::fs::read_dir(&dlg.dir) {
             Ok(rd) => {
                 for e in rd.flatten() {
                     let name = e.file_name().to_string_lossy().to_string();
                     if name.starts_with('.') { continue; }   // hide dotfiles
+                    let md = e.metadata().ok();
                     // Hide Windows hidden/system entries ($RECYCLE.BIN, System
                     // Volume Information, …) so the list matches Explorer.
                     #[cfg(windows)]
@@ -16481,11 +16626,12 @@ impl CadApp {
                         use std::os::windows::fs::MetadataExt;
                         const HIDDEN: u32 = 0x2;
                         const SYSTEM: u32 = 0x4;
-                        if let Ok(md) = e.metadata() {
-                            if md.file_attributes() & (HIDDEN | SYSTEM) != 0 { continue; }
+                        if let Some(m) = &md {
+                            if m.file_attributes() & (HIDDEN | SYSTEM) != 0 { continue; }
                         }
                     }
-                    let is_dir = e.file_type().map(|t| t.is_dir()).unwrap_or(false);
+                    let is_dir = md.as_ref().map(|m| m.is_dir())
+                        .unwrap_or_else(|| e.file_type().map(|t| t.is_dir()).unwrap_or(false));
                     let lname = name.to_ascii_lowercase();
                     // Open shows every readable drawing type (.dxf/.rsm/.dwg);
                     // Save filters to the chosen output extension.
@@ -16498,14 +16644,18 @@ impl CadApp {
                                 .iter().any(|x| lname.ends_with(&format!(".{x}"))),
                         FileDialogMode::Save => lname.ends_with(&dlg.ext),
                     };
-                    if is_dir {
-                        dirs.push(name);
-                    } else if shows {
-                        files.push(name);
+                    if is_dir || shows {
+                        rows.push(FdRow {
+                            name,
+                            is_dir,
+                            size:     if is_dir { 0 } else { md.as_ref().map(|m| m.len()).unwrap_or(0) },
+                            modified: md.as_ref().and_then(|m| m.modified().ok()),
+                        });
                     }
                 }
-                dirs.sort_unstable();
-                files.sort_unstable();
+                // Folders first; each group alphabetical (case-insensitive).
+                rows.sort_by(|a, b| b.is_dir.cmp(&a.is_dir)
+                    .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase())));
             }
             Err(e) => dlg.error = Some(format!("cannot read directory: {}", e)),
         }
@@ -16526,7 +16676,7 @@ impl CadApp {
             .open(&mut open)
             .resizable(true)
             .collapsible(false)
-            .default_size(egui::vec2(680.0_f32.min(max_w), 480.0_f32.min(max_h)))
+            .default_size(egui::vec2(880.0_f32.min(max_w), 520.0_f32.min(max_h)))
             .max_height(max_h)
             .max_width(max_w)
             .default_pos(egui::pos2(160.0, 60.0))
@@ -16554,25 +16704,6 @@ impl CadApp {
                                 .selected_text(cur_drive)
                                 .width(52.0)
                                 .show_ui(ui, |ui| {
-                                    // Common-folder shortcuts (Desktop / Home) first,
-                                    // then the drive roots.
-                                    if let Some(home) = std::env::var_os("USERPROFILE")
-                                        .or_else(|| std::env::var_os("HOME"))
-                                    {
-                                        let desktop = std::path::PathBuf::from(&home).join("Desktop");
-                                        if desktop.is_dir()
-                                            && ui.selectable_label(false, "Desktop").clicked()
-                                        {
-                                            navigate = Some(desktop);
-                                        }
-                                        let hp = std::path::PathBuf::from(&home);
-                                        if hp.is_dir()
-                                            && ui.selectable_label(false, "Home").clicked()
-                                        {
-                                            navigate = Some(hp);
-                                        }
-                                        ui.separator();
-                                    }
                                     for root in list_drive_roots() {
                                         let label = root.to_string_lossy().to_string();
                                         if ui.selectable_label(false, &label).clicked() {
@@ -16621,11 +16752,6 @@ impl CadApp {
                             let before = dlg.ext.clone();
                             ui.selectable_value(&mut dlg.ext, ".dxf".to_string(), "DXF (*.dxf)");
                             ui.selectable_value(&mut dlg.ext, ".rsm".to_string(), "Native (*.rsm)");
-                            // DWG is OPEN-only (converted via the external converter);
-                            // Save writes .dxf / .rsm.
-                            if dlg.mode == FileDialogMode::Open {
-                                ui.selectable_value(&mut dlg.ext, ".dwg".to_string(), "DWG (*.dwg)");
-                            }
                             if dlg.mode == FileDialogMode::Open && dlg.ext != before
                                 && !dlg.filename.to_ascii_lowercase().ends_with(&dlg.ext)
                             {
@@ -16661,76 +16787,118 @@ impl CadApp {
                         ui.add_space(2.0);
                     });
 
-                // ---- CENTER: file list (left) + preview (right) -------------
+                // ---- CENTER: Places rail + columned list + preview ----------
                 egui::CentralPanel::default().show_inside(ui, |ui| {
-                    let body_h = ui.available_height().max(80.0);
-                    let list_w = 280.0_f32;
+                    let body_h  = ui.available_height().max(80.0);
+                    let avail   = ui.available_width();
+                    let places_w = 124.0_f32;
+                    let prev_w   = (avail * 0.30).clamp(150.0, 280.0);
+                    let list_w   = (avail - places_w - prev_w - 16.0).max(220.0);
                     ui.horizontal_top(|ui| {
+                        // --- PLACES sidebar (Home / Documents / … / Computer) ---
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(places_w, body_h),
+                            egui::Layout::top_down(egui::Align::Min),
+                            |ui| {
+                                ui.add_space(2.0);
+                                ui.label(egui::RichText::new("Places").weak().small());
+                                ui.add_space(2.0);
+                                for (label, path) in quick_places() {
+                                    let here = dlg.dir == path;
+                                    if ui.selectable_label(here, label).clicked() {
+                                        navigate = Some(path);
+                                    }
+                                }
+                            });
+                        ui.separator();
+                        // --- FILE LIST: Name / Size / Modified columns -------
                         ui.allocate_ui_with_layout(
                             egui::vec2(list_w, body_h),
                             egui::Layout::top_down(egui::Align::Min),
                             |ui| {
+                                // column header row
+                                let full_w = ui.available_width();
+                                let (hrect, _) = ui.allocate_exact_size(
+                                    egui::vec2(full_w, 18.0), egui::Sense::hover());
+                                let hf = egui::FontId::proportional(10.5);
+                                let hc = egui::Color32::from_gray(120);
+                                let hp = ui.painter();
+                                hp.text(egui::pos2(hrect.left() + 24.0, hrect.center().y),
+                                    egui::Align2::LEFT_CENTER, "NAME", hf.clone(), hc);
+                                hp.text(egui::pos2(hrect.right() - 96.0 - 8.0, hrect.center().y),
+                                    egui::Align2::RIGHT_CENTER, "SIZE", hf.clone(), hc);
+                                hp.text(egui::pos2(hrect.right() - 6.0, hrect.center().y),
+                                    egui::Align2::RIGHT_CENTER, "MODIFIED", hf, hc);
+                                hp.line_segment(
+                                    [egui::pos2(hrect.left(), hrect.bottom()),
+                                     egui::pos2(hrect.right(), hrect.bottom())],
+                                    egui::Stroke::new(1.0, egui::Color32::from_gray(60)));
                                 egui::ScrollArea::vertical()
                                     .auto_shrink([false, false])
                                     .show(ui, |ui| {
-                                        // Up one level.
+                                        let row_w = ui.available_width();
+                                        // ".." up one level
                                         if dlg.dir.parent().is_some()
-                                            && ui.selectable_label(false, "📁 ..").clicked()
+                                            && file_dialog_row(ui, row_w,
+                                                egui::Color32::from_rgb(226, 178, 84), true,
+                                                "..", "", "", false).clicked()
                                         {
-                                            if let Some(p) = dlg.dir.parent() {
-                                                navigate = Some(p.to_path_buf());
+                                            if let Some(pp) = dlg.dir.parent() {
+                                                navigate = Some(pp.to_path_buf());
                                             }
                                         }
-                                        for d in &dirs {
-                                            if ui.selectable_label(false, format!("📁 {}", d)).clicked() {
-                                                navigate = Some(dlg.dir.join(d));
+                                        for r in &rows {
+                                            let selected = !r.is_dir
+                                                && dlg.filename.eq_ignore_ascii_case(&r.name);
+                                            let size_s = if r.is_dir { String::new() }
+                                                         else { humanize_size(r.size) };
+                                            let mod_s  = r.modified.map(humanize_age).unwrap_or_default();
+                                            let resp = file_dialog_row(
+                                                ui, row_w, file_row_color(&r.name, r.is_dir),
+                                                r.is_dir, &r.name, &size_s, &mod_s, selected);
+                                            if r.is_dir {
+                                                if resp.clicked() || resp.double_clicked() {
+                                                    navigate = Some(dlg.dir.join(&r.name));
+                                                }
+                                            } else {
+                                                if resp.clicked() {
+                                                    dlg.filename = r.name.clone();
+                                                    let l = r.name.to_ascii_lowercase();
+                                                    if l.ends_with(".rsm") { dlg.ext = ".rsm".into(); }
+                                                    else if l.ends_with(".dxf") { dlg.ext = ".dxf".into(); }
+                                                }
+                                                if resp.double_clicked() {
+                                                    dlg.filename = r.name.clone();
+                                                    do_confirm = true;
+                                                }
                                             }
                                         }
-                                        for f in &files {
-                                            let selected = dlg.filename.eq_ignore_ascii_case(f);
-                                            let resp = ui.selectable_label(
-                                                selected, format!("📄 {}", f));
-                                            if resp.clicked() {
-                                                dlg.filename = f.clone();
-                                                let l = f.to_ascii_lowercase();
-                                                if l.ends_with(".rsm") { dlg.ext = ".rsm".into(); }
-                                                else if l.ends_with(".dxf") { dlg.ext = ".dxf".into(); }
-                                            }
-                                            if resp.double_clicked() {
-                                                dlg.filename = f.clone();
-                                                do_confirm = true;
-                                            }
-                                        }
-                                        if dirs.is_empty() && files.is_empty() {
-                                            ui.weak(format!("(no folders or *{} files here)", dlg.ext));
+                                        if rows.is_empty() {
+                                            ui.add_space(6.0);
+                                            ui.weak("(empty — no folders or matching files)");
                                         }
                                     });
                             });
                         ui.separator();
-                        // Preview pane — fills the remaining width; the preview
-                        // box is squared to the available space.
-                        let prev_w = ui.available_width().max(120.0);
+                        // --- PREVIEW -----------------------------------------
                         ui.allocate_ui_with_layout(
-                            egui::vec2(prev_w, body_h),
+                            egui::vec2(prev_w.max(100.0), body_h),
                             egui::Layout::top_down(egui::Align::Min),
                             |ui| {
                                 ui.label("Preview");
                                 let side = (prev_w - 6.0).min(body_h - 24.0).max(60.0);
                                 let (prect, _) = ui.allocate_exact_size(
                                     egui::vec2(side, side), egui::Sense::hover());
-                                let sel = if dlg.filename.trim().is_empty() {
-                                    None
-                                } else {
-                                    let p = dlg.dir.join(dlg.filename.trim());
-                                    if p.is_file() { Some(p) } else { None }
-                                };
+                                let sel = if dlg.filename.trim().is_empty() { None }
+                                    else {
+                                        let pp = dlg.dir.join(dlg.filename.trim());
+                                        if pp.is_file() { Some(pp) } else { None }
+                                    };
                                 match sel {
-                                    Some(p) => {
-                                        self.update_file_preview(&p);
+                                    Some(pp) => {
+                                        self.update_file_preview(&pp);
                                         self.render_file_preview(ui.painter(), prect);
-                                        if let Some(fp) = &self.file_preview {
-                                            ui.weak(&fp.info);
-                                        }
+                                        if let Some(fp) = &self.file_preview { ui.weak(&fp.info); }
                                     }
                                     None => {
                                         ui.painter().rect_filled(prect, 2.0,
