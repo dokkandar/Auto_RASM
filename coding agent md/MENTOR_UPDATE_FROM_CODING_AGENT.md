@@ -457,6 +457,16 @@ Tests green: `cad_wall` 18, `cad_kernel` 227+, `cad_io` 39. Release build clean.
    `degenerate_arc_is_dropped_full_circle_arc_kept`. Additive reader fix, no format
    change. **Confirm the `1e-6` raw tolerance** for the interop spec.
 
+5. **`cad_kernel::snap` — polyline END snap = EVERY vertex** (was first+last only for
+   OPEN polylines; closed already offered all). Each vertex is the end of a segment,
+   so this matches AutoCAD's ENDpoint osnap, and it fixes the reported bug: a
+   polyline-in-progress now snaps to **each already-placed vertex** during the ghost
+   preview (before, only the start vertex — the first — and the current anchor were
+   snappable, so mid-chain vertices couldn't be hit). One-line change in the
+   `SnapKind::End` arm; MID already offered every segment midpoint. Test
+   `open_polyline_end_snap_fires_on_a_middle_vertex`. **Confirm** this is the intended
+   ENDpoint contract for polylines (I believe yes — it's the AutoCAD behaviour).
+
 ### 12.2 App-layer remainder (context; UI-mentor territory)
 - **Transform-command live-prompt cleanup** — SCALE/MIRROR/STRETCH/TRIM follow the
   command-pill rule (no "Esc/Enter cancels", `[ Word ]` chips, state as `<note>`);

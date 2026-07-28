@@ -353,15 +353,14 @@ fn candidate_points(
             Geom::EllipseArc(ea)  => { let (p1, p2) = ea.endpoints(); plain([p1, p2]) }
             // Point's location IS its endpoint; useful to snap to.
             Geom::Point(pt)       => plain([pt.location]),
-            // Polyline endpoints = first and last vertex (or all vertices when
-            // closed — every vertex is an "end" of a segment).
+            // Polyline END = EVERY vertex. Each vertex is the end of a
+            // segment, so AutoCAD's ENDpoint osnap lands on all of them
+            // (open or closed) — not just the two extreme ends. This is
+            // also what makes a polyline-in-progress snap to each already
+            // placed vertex during the ghost preview, not only the start.
             Geom::Polyline(p) => {
                 if p.vertices.is_empty() { Vec::new() }
-                else if p.closed {
-                    plain(p.vertices.iter().map(|v| v.pos).collect::<Vec<_>>())
-                } else {
-                    plain([p.vertices[0].pos, p.vertices[p.vertices.len() - 1].pos])
-                }
+                else { plain(p.vertices.iter().map(|v| v.pos).collect::<Vec<_>>()) }
             }
             // Spline endpoints = first and last control point (clamped
             // curves interpolate their endpoint control points exactly).
@@ -1379,5 +1378,30 @@ mod tests {
         ).unwrap();
         assert_eq!(hit.kind, SnapKind::End);
         assert!(close(hit.point, 0.0, 0.0));
+    }
+
+    #[test]
+    fn open_polyline_end_snap_fires_on_a_middle_vertex() {
+        // An OPEN polyline's ENDpoint osnap must land on EVERY vertex, not
+        // just the first/last — so a pline-in-progress snaps to each already
+        // placed vertex during the ghost preview. Cursor near the MIDDLE
+        // vertex (10,0) of a 3-vertex open polyline.
+        use crate::geom::{Polyline, PolyVertex};
+        let ents: Vec<DObject> = vec![Polyline {
+            vertices: vec![
+                PolyVertex { pos: Vec2::new(0.0, 0.0),  bulge: 0.0 },
+                PolyVertex { pos: Vec2::new(10.0, 0.0), bulge: 0.0 },
+                PolyVertex { pos: Vec2::new(10.0, 10.0), bulge: 0.0 },
+            ],
+            closed: false,
+            widths: Vec::new(),
+        }.into()];
+        let mut set = SnapSet::default();
+        set.end = true;
+        let hit = find_snap(
+            Vec2::new(10.05, 0.05), 1.0, set, None, None, &ents, None,
+        ).expect("END snap should fire on the middle vertex");
+        assert_eq!(hit.kind, SnapKind::End);
+        assert!(close(hit.point, 10.0, 0.0));
     }
 }
