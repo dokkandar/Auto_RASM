@@ -1,5 +1,17 @@
 # PROJECT REVIEW — RUST-AutoRASM (for an incoming AI agent)
 
+> **2026-07-28 (h) — Batch `9dd0eda..a4f91de` closed; kernel-mentor report
+> refreshed.** Docs only, no code. `coding agent md/MENTOR_HANDOFF_PROMPT.md`
+> rewritten for this batch. The only KERNEL-crate touches in the range are two
+> geometry-layer behaviour refinements (no public-API signature change):
+> `snap.rs` — polyline ENDpoint osnap now fires on EVERY vertex (was first/last
+> only); `trim.rs`/`geom.rs` — self-crossing polyline trims per-node (nodes =
+> vertices AND crossings) + new `trim_polyline_whole_closed` (closed straight
+> polyline trims-not-explodes, keeps the rest as one open piece). Everything else
+> in the range — banners (b)…(g) — is `cad_app` app-layer. **Still open (owner
+> asked, not yet done): drop "or Fence" text from `trim_target_prompt`; mirror the
+> fence-preview + Window/Crossing drag-box to EXTEND.**
+>
 > **2026-07-28 (g) — TRIM target phase: fence preview + Window/Crossing drag-box.
 > COMMITTED (`2d94fb5`), owner-verified.** `cad_app` only.
 > - Fence rubber-band now draws in the target-picking phase (was gated to the
