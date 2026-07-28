@@ -1,5 +1,21 @@
 # PROJECT REVIEW — RUST-AutoRASM (for an incoming AI agent)
 
+> **2026-07-28 (a) — Polyline ENDpoint osnap fires on EVERY vertex + mentor
+> reports (kernel §12 / UI handoff). PUSHED (`011d4dd`..`75f9ff5`).** Owner-verified.
+> `cad_kernel` + docs.
+> - **Snap fix** (`75f9ff5`): an OPEN polyline exposed only its first+last vertex
+>   as END snaps, so while drawing a pline the ghost preview snapped to the start
+>   vertex (and current anchor) but not to mid-chain vertices already placed. Now
+>   every vertex is an ENDpoint snap (open or closed) — matches AutoCAD's ENDpoint
+>   osnap. One-line change in `snap.rs` `SnapKind::End`; MID already gave every
+>   midpoint. Test `open_polyline_end_snap_fires_on_a_middle_vertex`. cad_kernel 229.
+> - **Mentor reports** (`011d4dd`, `ccdbe2b`): kernel-mentor report =
+>   `MENTOR_UPDATE_FROM_CODING_AGENT.md §12` + refreshed `MENTOR_HANDOFF_PROMPT.md`
+>   (WALL solver, wall-snap semantic, `trim_at(edge_mode)` signature to log, DXF
+>   arc, polyline-snap §12.1.5); UI-mentor report = refreshed
+>   `MENTOR_HANDOFF_PROMPT_UI.md` (transform-command prompts, MIRROR one-shot Copy,
+>   STRETCH grips, TRIM fence/edge/no-hijack, title-bar, file-dialog).
+>
 > **2026-07-27 (e) — STRETCH grips, TRIM overhaul (+fence, +edge toggle, kernel
 > polyline fix), DXF degenerate-arc fix, file-dialog DWG/Desktop.
 > PUSHED (`dac1bc4`..`ea88c1a`).** Owner-verified. App + `cad_kernel` + `cad_io`.
