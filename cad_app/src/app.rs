@@ -20492,6 +20492,23 @@ impl CadApp {
         self.history.push(format!("  trim (fence): {} cut(s)", cuts));
     }
 
+    /// TRIM by a WINDOW/CROSSING drag in the target phase: the drag box acts as
+    /// a rectangular fence — every object crossing any of its FOUR edges is
+    /// trimmed at the crossing, reusing `apply_trim_fence` per edge. Window
+    /// (L→R) vs crossing (R→L) doesn't change what's removed (owner choice: the
+    /// part the box crosses); only the rubber-band colour differs.
+    fn apply_trim_window(&mut self, p1: Vec2, p2: Vec2) {
+        let (x0, x1) = (p1.x.min(p2.x), p1.x.max(p2.x));
+        let (y0, y1) = (p1.y.min(p2.y), p1.y.max(p2.y));
+        let bl = Vec2::new(x0, y0);
+        let br = Vec2::new(x1, y0);
+        let tr = Vec2::new(x1, y1);
+        let tl = Vec2::new(x0, y1);
+        for (a, b) in [(bl, br), (br, tr), (tr, tl), (tl, bl)] {
+            self.apply_trim_fence(a, b);
+        }
+    }
+
     /// TRIM a Hatch by removing the clicked SUB-REGION of its fill. The hatch
     /// boundary loops + the selected cutting edges are traced with the
     /// pick-point boundary tracer over a temp doc; the tightest loop containing
@@ -33472,9 +33489,30 @@ impl eframe::App for CadApp {
                     fence_drag_consumed_click = true;
                 }
             }
+            // TRIM/EXTEND target phase — a drag BOX (window L→R / crossing R→L)
+            // trims every object the box crosses (box edges as a rectangular
+            // fence). select_mode is Off here, so this is separate from the
+            // normal window-select handler below.
+            let mut trim_window_consumed_click = false;
+            if drag_stopped && press_release_dist > 3.0
+                && !grip_drag_consumed_click && !fence_drag_consumed_click
+                && !self.fence_armed
+                && matches!(self.trim_state,
+                    TrimState::PickingTargets(_) | TrimState::PickingTargetsAll)
+            {
+                if let (Some((_p, press_world)), Some(r)) =
+                    (press_pos_this_frame, resp.interact_pointer_pos())
+                {
+                    self.apply_trim_window(press_world, self.s2w(r, rect));
+                    { let p = self.trim_target_prompt(); self.set_prompt(p); }
+                    self.refocus_cmd = true;
+                    trim_window_consumed_click = true;
+                }
+            }
             let mut window_drag_consumed_click = false;
             if drag_stopped && drag_intent_is_window && !grip_drag_consumed_click
-                && !fence_drag_consumed_click && !self.fence_armed {
+                && !fence_drag_consumed_click && !self.fence_armed
+                && !trim_window_consumed_click {
                 // Read press from our stashed snapshot — egui's
                 // press_origin() is cleared by the time drag_stopped()
                 // fires, which is exactly now.
@@ -37309,15 +37347,52 @@ impl eframe::App for CadApp {
                     }
                 }
 
-                // FENCE rubber-band: from the first clicked point to the cursor
-                // (amber dashed line). Only while fence is armed and the first
-                // point is placed.
-                if self.fence_armed {
-                    if let (Some(first), Some(cur)) = (self.fence_first, resp.hover_pos()) {
-                        let p1 = self.w2s(first, rect);
-                        let time = ctx.input(|i| i.time) as f32;
-                        draw_dashed_line(&painter, p1, cur, 7.0, 4.0, time * 40.0,
-                            egui::Stroke::new(1.4, egui::Color32::from_rgb(255, 200, 90)));
+            }
+
+            // FENCE rubber-band: from the first clicked point to the cursor
+            // (amber dashed line). Drawn whenever a fence is armed with its first
+            // point placed — in BOTH the select-session phase AND the trim/extend
+            // TARGET-picking phase (where `select_mode` is Off, so it must live
+            // OUTSIDE the select-mode overlay block above).
+            if self.fence_armed {
+                if let (Some(first), Some(cur)) = (self.fence_first, resp.hover_pos()) {
+                    let p1 = self.w2s(first, rect);
+                    let time = ctx.input(|i| i.time) as f32;
+                    draw_dashed_line(&painter, p1, cur, 7.0, 4.0, time * 40.0,
+                        egui::Stroke::new(1.4, egui::Color32::from_rgb(255, 200, 90)));
+                }
+            }
+
+            // TRIM/EXTEND target-phase drag-box preview: a press-drag draws a
+            // window (L→R, solid blue) or crossing (R→L, dashed green) box that
+            // trims every object it crosses on release. Screen-space (press
+            // origin + cursor are already screen coords).
+            if !self.fence_armed && matches!(self.trim_state,
+                TrimState::PickingTargets(_) | TrimState::PickingTargetsAll)
+            {
+                if let (Some(origin), Some(cur)) =
+                    (ctx.input(|i| i.pointer.press_origin()), resp.hover_pos())
+                {
+                    if ctx.input(|i| i.pointer.primary_down()) && (cur - origin).length() > 3.0 {
+                        let crossing = cur.x < origin.x;
+                        let (fill, edge) = if crossing {
+                            (egui::Color32::from_rgba_unmultiplied(120, 230, 120, 50),
+                             egui::Color32::from_rgb(120, 230, 120))
+                        } else {
+                            (egui::Color32::from_rgba_unmultiplied(120, 170, 255, 50),
+                             egui::Color32::from_rgb(120, 170, 255))
+                        };
+                        let r = egui::Rect::from_two_pos(origin, cur);
+                        painter.rect_filled(r, 0.0, fill);
+                        if crossing {
+                            let ph = ctx.input(|i| i.time) as f32 * 40.0;
+                            draw_dashed_line(&painter, r.left_top(),  r.right_top(),    6.0, 4.0, ph, egui::Stroke::new(1.2, edge));
+                            draw_dashed_line(&painter, r.right_top(), r.right_bottom(), 6.0, 4.0, ph, egui::Stroke::new(1.2, edge));
+                            draw_dashed_line(&painter, r.right_bottom(), r.left_bottom(), 6.0, 4.0, ph, egui::Stroke::new(1.2, edge));
+                            draw_dashed_line(&painter, r.left_bottom(), r.left_top(),   6.0, 4.0, ph, egui::Stroke::new(1.2, edge));
+                        } else {
+                            painter.rect_stroke(r, 0.0, egui::Stroke::new(1.2, edge));
+                        }
                     }
                 }
             }
