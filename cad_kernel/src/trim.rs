@@ -35,10 +35,11 @@ fn surviving_segments(bounds: &[f64], pick_t: f64, eps: f64) -> Vec<(f64, f64)> 
 }
 
 /// Whole-curve TRIM for an OPEN, STRAIGHT (no-bulge), width-less polyline: the
-/// polyline is treated as ONE continuous path, cut at the cutter crossings
-/// bracketing the click — NOT segment-by-segment. This is the fix for "the
-/// cutting edge should cut a polyline like any other dobject" — clicking a
-/// segment that itself misses the cutter no longer deletes that whole segment.
+/// polyline is treated as ONE continuous path whose NODES are its vertices AND
+/// every crossing (external cutters + self-intersections). A click removes only
+/// the one sub-edge between the two nearest nodes; the rest survives as up to two
+/// still-connected runs. So clicking one arm of a self-touching shape removes
+/// just that arm (to the neighbouring vertex/crossing), never the neighbour arm.
 ///
 /// Global parameter `gp = i + t` (segment index `i`, fraction `t∈[0,1]`).
 /// Returns `None` (caller falls back to the per-segment path) when the polyline
@@ -93,7 +94,11 @@ fn trim_polyline_whole(
             }
         }
     }
-    if cut_gp.is_empty() { return None; }   // nothing crosses → per-segment fallback
+    // Every interior VERTEX is also a node. A click then removes ONLY the
+    // sub-edge between the two nearest nodes (vertex OR crossing) — "cut just the
+    // clicked part", never carrying a neighbour arm across a plain vertex.
+    for i in 1..nseg { cut_gp.push(i as f64); }
+    if cut_gp.is_empty() { return None; }   // single segment, no crossing → fallback
     cut_gp.sort_by(|a, b| a.partial_cmp(b).unwrap());
     cut_gp.dedup_by(|a, b| (*a - *b).abs() < 1e-9);
     // Pick's global param (nearest segment).
@@ -124,6 +129,118 @@ fn trim_polyline_whole(
         }
     }
     Some(out)
+}
+
+/// Whole-curve TRIM for a CLOSED, STRAIGHT (no-bulge), width-less polyline —
+/// the closed counterpart of `trim_polyline_whole`. The ring's NODES are its
+/// vertices AND every crossing (external cutters + self-intersections); ONLY the
+/// clicked sub-arc — the span between the two nearest nodes bracketing the click
+/// around the ring — is removed. The rest of the loop survives as ONE open
+/// polyline (the complementary arc, wrapping through the closing segment). This
+/// is what lets a self-overlapping closed polyline trim edge-by-edge instead of
+/// exploding into raw vertex-to-vertex segments on the first click.
+///
+/// Global parameter `gp = i + t` on a ring of `n` segments (segment `n-1` is the
+/// closing segment `v[n-1]→v[0]`); `gp` wraps in `[0, n)`.
+/// Returns `None` (caller falls back to the explode path) for bulge/width
+/// polylines, `< 3` vertices, or fewer than 2 distinct crossings (nothing to
+/// bracket a sub-arc on a closed loop).
+fn trim_polyline_whole_closed(
+    p: &Polyline, cutters: &[Geom], pick: Vec2, edge_mode: bool,
+) -> Option<Vec<Geom>> {
+    use crate::intersect::intersect;
+    if !p.closed || !p.widths.is_empty() { return None; }
+    if p.vertices.iter().any(|v| v.bulge.abs() > 1e-12) { return None; } // straight only
+    let vs: Vec<Vec2> = p.vertices.iter().map(|v| v.pos).collect();
+    let n = vs.len();
+    if n < 3 { return None; }
+    let nseg = n;                       // includes the closing segment (n-1 → 0)
+    let seg_a = |i: usize| vs[i];
+    let seg_b = |i: usize| vs[(i + 1) % n];
+    let t_on = |i: usize, q: Vec2| -> f64 {
+        let (a, b) = (seg_a(i), seg_b(i));
+        let d = b - a;
+        let l2 = d.len_sq();
+        if l2 < EPS { 0.0 } else { ((q - a).dot(d) / l2).clamp(0.0, 1.0) }
+    };
+    let point_at = |gp: f64| -> Vec2 {
+        let g = gp.rem_euclid(nseg as f64);
+        let i = (g.floor() as usize) % n;
+        let t = g - g.floor();
+        seg_a(i) + (seg_b(i) - seg_a(i)) * t
+    };
+    // Cut points along the ring (global params): external cutter crossings…
+    let mut cut_gp: Vec<f64> = Vec::new();
+    for i in 0..nseg {
+        let seg = Geom::Line(Line { a: seg_a(i), b: seg_b(i) });
+        for c in cutters {
+            let c_eff = if edge_mode { c.extended_for_edgemode() } else { c.clone() };
+            for h in intersect(&seg, &c_eff) {
+                let t = t_on(i, h);
+                if t > 1e-9 && t < 1.0 - 1e-9 { cut_gp.push(i as f64 + t); }
+            }
+        }
+    }
+    // …AND the loop's OWN self-intersections. Segments i and j are adjacent
+    // (share a vertex, never a real crossing) when j == i+1 OR the wrap pair
+    // {0, n-1}; those are skipped. A crossing lands on BOTH segments, so both
+    // global params are recorded (the loop passes that world point twice).
+    for i in 0..nseg {
+        let si = Geom::Line(Line { a: seg_a(i), b: seg_b(i) });
+        for j in (i + 1)..nseg {
+            if j == i + 1 || (i == 0 && j == nseg - 1) { continue; } // adjacent
+            let sj = Geom::Line(Line { a: seg_a(j), b: seg_b(j) });
+            for h in intersect(&si, &sj) {
+                let (ti, tj) = (t_on(i, h), t_on(j, h));
+                if ti > 1e-9 && ti < 1.0 - 1e-9 { cut_gp.push(i as f64 + ti); }
+                if tj > 1e-9 && tj < 1.0 - 1e-9 { cut_gp.push(j as f64 + tj); }
+            }
+        }
+    }
+    // Every VERTEX is also a node (ring params 0..nseg), so a click removes ONLY
+    // the sub-arc between the two nearest nodes (vertex OR crossing) — never a
+    // neighbour arm across a plain vertex.
+    for i in 0..nseg { cut_gp.push(i as f64); }
+    cut_gp.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    cut_gp.dedup_by(|a, b| (*a - *b).abs() < 1e-9);
+    if cut_gp.len() < 2 { return None; }    // can't bracket a sub-arc → explode path
+    // Pick's global param (nearest segment around the ring).
+    let pick_gp = {
+        let mut best = (f64::INFINITY, 0.0_f64);
+        for i in 0..nseg {
+            let seg = Geom::Line(Line { a: seg_a(i), b: seg_b(i) });
+            let d = seg.distance_to_point(pick);
+            if d < best.0 { best = (d, i as f64 + t_on(i, pick)); }
+        }
+        best.1
+    };
+    // Circular bracket: `hi` = first cut ≥ pick, `lo` = the cut just before it.
+    // Both wrap. The removed arc is (lo → hi) containing the click; the survivor
+    // is the complementary arc hi → (wrap) → lo, emitted as one open polyline.
+    let k = cut_gp.len();
+    let (lo, hi) = match cut_gp.iter().position(|&c| c >= pick_gp - 1e-9) {
+        Some(0)   => (cut_gp[k - 1], cut_gp[0]),
+        Some(idx) => (cut_gp[idx - 1], cut_gp[idx]),
+        None      => (cut_gp[k - 1], cut_gp[0]),   // pick past last cut → wrap
+    };
+    // Walk the survivor forward from `hi` around to `lo` (wrapping past the seam).
+    let end = if lo > hi { lo } else { lo + nseg as f64 };
+    let span = end - hi;
+    let mut verts: Vec<PolyVertex> = vec![PolyVertex { pos: point_at(hi), bulge: 0.0 }];
+    let mut kk = hi.floor() as usize + 1;               // next integer vertex after hi
+    while (kk as f64) - hi < span - 1e-9 {
+        let pos = vs[kk % n];
+        if verts.last().map_or(true, |v| (v.pos - pos).len() > 1e-9) {
+            verts.push(PolyVertex { pos, bulge: 0.0 });
+        }
+        kk += 1;
+    }
+    let endp = point_at(end);
+    if verts.last().map_or(true, |v| (v.pos - endp).len() > 1e-9) {
+        verts.push(PolyVertex { pos: endp, bulge: 0.0 });
+    }
+    if verts.len() < 2 { return Some(Vec::new()); }
+    Some(vec![Geom::Polyline(Polyline { vertices: verts, closed: false, widths: Vec::new() })])
 }
 
 /// Trim an OPEN, width-carrying polyline while keeping CONNECTED runs (so
@@ -458,6 +575,18 @@ impl Geom {
                         return Ok(pieces);
                     }
                     return Ok(trim_polyline_connected(p, &segs, best_i, cutters, pick, edge_mode));
+                }
+                // CLOSED polyline: straight + width-less → whole-ring trim that
+                // removes only the clicked sub-arc (bracketed by the nearest
+                // crossings — cutter OR self-intersection) and keeps the rest as
+                // one open polyline. Bulge/width closed polylines fall back to
+                // the v1 explode below.
+                if !has_w {
+                    if let Some(pieces) =
+                        trim_polyline_whole_closed(p, cutters, pick, edge_mode)
+                    {
+                        return Ok(pieces);
+                    }
                 }
                 // CLOSED polyline: EXPLODE into independent Line/Arc segments (v1).
                 let mut out = Vec::new();
@@ -927,3 +1056,4 @@ mod split_at_g3_tests {
         assert!((sa + sb - PI).abs() < 1e-6, "sweeps must sum to the original");
     }
 }
+

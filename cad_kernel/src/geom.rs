@@ -2969,18 +2969,22 @@ mod fillet_chamfer_join_tests {
             a: Vec2::new(2.0, -1.0), b: Vec2::new(2.0, 5.0),
         });
         let pieces = g.trim_at(&[cutter], Vec2::new(3.0, 0.0), false).unwrap();
-        // WHOLE-CURVE trim (a cutting edge cuts the polyline like any other
-        // dobject): the single cut at (2,0) splits it into (0,0)→(2,0) and the
-        // rest → (2,0)→(4,0)→(4,4). The click at (3,0) is in the SECOND part, so
-        // that entire part is removed (to the polyline's end) — NOT just the
-        // clicked vertex-to-vertex sub-segment. One piece survives: (0,0)→(2,0).
-        assert_eq!(pieces.len(), 1);
-        assert!(matches!(pieces[0], Geom::Polyline(_)));
-        if let Geom::Polyline(pl) = &pieces[0] {
-            assert_eq!(pl.vertices.len(), 2);
-            assert!(approx_eq(pl.vertices[0].pos.x, 0.0) && approx_eq(pl.vertices[0].pos.y, 0.0));
-            assert!(approx_eq(pl.vertices[1].pos.x, 2.0) && approx_eq(pl.vertices[1].pos.y, 0.0));
-        }
+        // Nodes are vertices AND crossings, so the click removes ONLY the sub-edge
+        // it landed on — between the crossing (2,0) and the vertex (4,0). Two pieces
+        // survive: (0,0)→(2,0) and (4,0)→(4,4). The neighbour vertical arm is NOT
+        // carried off across the (4,0) vertex.
+        assert_eq!(pieces.len(), 2, "expected two survivors: {pieces:?}");
+        let ends: Vec<(Vec2, Vec2)> = pieces.iter().map(|g| {
+            if let Geom::Polyline(pl) = g {
+                (pl.vertices.first().unwrap().pos, pl.vertices.last().unwrap().pos)
+            } else { unreachable!() }
+        }).collect();
+        assert!(ends.iter().any(|&(a, b)|
+            approx_eq(a.x, 0.0) && approx_eq(a.y, 0.0) && approx_eq(b.x, 2.0) && approx_eq(b.y, 0.0)),
+            "left piece (0,0)→(2,0): {ends:?}");
+        assert!(ends.iter().any(|&(a, b)|
+            approx_eq(a.x, 4.0) && approx_eq(a.y, 0.0) && approx_eq(b.x, 4.0) && approx_eq(b.y, 4.0)),
+            "far arm (4,0)→(4,4) survives intact: {ends:?}");
     }
 
     #[test]
@@ -3012,6 +3016,44 @@ mod fillet_chamfer_join_tests {
     }
 
     #[test]
+    fn trim_self_crossing_arm_removes_only_the_clicked_arm_not_the_neighbour() {
+        // "W" polyline: (0,0)→(4,8)→(8,0)→(12,8)→(2,4)→(10,4). The last two
+        // segments cross the earlier arms, and (4,8)/(8,0) are plain vertices (no
+        // crossing). Clicking the left arm (0,0)→(4,8) must remove ONLY up to the
+        // (4,8) vertex — its neighbour arm (4,8)→(8,0) must stay.
+        let pl = Polyline {
+            vertices: vec![
+                PolyVertex { pos: Vec2::new(0.0, 0.0),  bulge: 0.0 },
+                PolyVertex { pos: Vec2::new(4.0, 8.0),  bulge: 0.0 },
+                PolyVertex { pos: Vec2::new(8.0, 0.0),  bulge: 0.0 },
+                PolyVertex { pos: Vec2::new(12.0, 8.0), bulge: 0.0 },
+                PolyVertex { pos: Vec2::new(2.0, 4.0),  bulge: 0.0 },
+                PolyVertex { pos: Vec2::new(10.0, 4.0), bulge: 0.0 },
+            ],
+            closed: false, widths: Vec::new(),
+        };
+        // Self-trim (no external cutters); click the LEFT arm near (2,4)… use a
+        // point clearly on segment 0 below the crossing: (1,2).
+        let pieces = Geom::Polyline(pl).trim_at(&[], Vec2::new(1.0, 2.0), false).unwrap();
+        // The (4,8) vertex must still appear as an endpoint on a survivor — the
+        // neighbour arm (4,8)→(8,0) was NOT carried off with the clicked arm.
+        let keeps_neighbour_vertex = pieces.iter().any(|g| {
+            if let Geom::Polyline(pl) = g {
+                pl.vertices.iter().any(|v| approx_eq(v.pos.x, 4.0) && approx_eq(v.pos.y, 8.0))
+            } else { false }
+        });
+        assert!(keeps_neighbour_vertex,
+            "neighbour arm through vertex (4,8) must survive: {pieces:?}");
+        // And the clicked point (1,2) must be gone from every survivor.
+        let clicked_gone = !pieces.iter().any(|g| {
+            if let Geom::Polyline(pl) = g {
+                pl.vertices.iter().any(|v| approx_eq(v.pos.x, 1.0) && approx_eq(v.pos.y, 2.0))
+            } else { false }
+        });
+        assert!(clicked_gone, "clicked arm should be removed: {pieces:?}");
+    }
+
+    #[test]
     fn trim_polyline_middle_piece_between_two_cutters() {
         // Open polyline (0,0)→(10,0)→(10,10). Two vertical cutters at x=3 and
         // x=7 both cross the horizontal leg. Click at (5,0) — the MIDDLE piece
@@ -3040,6 +3082,41 @@ mod fillet_chamfer_join_tests {
         assert!(ends.iter().any(|&(a, b)|
             approx_eq(a.x, 7.0) && approx_eq(a.y, 0.0) && approx_eq(b.x, 10.0) && approx_eq(b.y, 10.0)),
             "right piece to the end: {ends:?}");
+    }
+
+    #[test]
+    fn trim_closed_polyline_removes_only_the_clicked_arc_keeps_the_rest_as_one() {
+        // Square closed polyline (0,0)→(10,0)→(10,10)→(0,10). Two short vertical
+        // cutters cross ONLY the bottom edge, at x=3 and x=7. Clicking the bottom
+        // middle (5,0) must remove just the (3,0)→(7,0) sub-arc and keep the rest
+        // as ONE open polyline wrapping through the corners — NOT explode the whole
+        // square into independent segments (the "over-crossed pline" report).
+        let pl = Polyline {
+            vertices: vec![
+                PolyVertex { pos: Vec2::new(0.0, 0.0), bulge: 0.0 },
+                PolyVertex { pos: Vec2::new(10.0, 0.0), bulge: 0.0 },
+                PolyVertex { pos: Vec2::new(10.0, 10.0), bulge: 0.0 },
+                PolyVertex { pos: Vec2::new(0.0, 10.0), bulge: 0.0 },
+            ],
+            closed: true, widths: Vec::new(),
+        };
+        let cutters = vec![
+            Geom::Line(Line { a: Vec2::new(3.0, -1.0), b: Vec2::new(3.0, 1.0) }),
+            Geom::Line(Line { a: Vec2::new(7.0, -1.0), b: Vec2::new(7.0, 1.0) }),
+        ];
+        let pieces = Geom::Polyline(pl).trim_at(&cutters, Vec2::new(5.0, 0.0), false).unwrap();
+        assert_eq!(pieces.len(), 1, "closed loop → one surviving open piece, got {pieces:?}");
+        let Geom::Polyline(surv) = &pieces[0] else { panic!("expected a polyline") };
+        assert!(!surv.closed, "survivor must be OPEN");
+        let vs: Vec<Vec2> = surv.vertices.iter().map(|v| v.pos).collect();
+        assert!(approx_eq(vs.first().unwrap().x, 7.0) && approx_eq(vs.first().unwrap().y, 0.0),
+            "survivor starts at the (7,0) cut: {vs:?}");
+        assert!(approx_eq(vs.last().unwrap().x, 3.0) && approx_eq(vs.last().unwrap().y, 0.0),
+            "survivor ends at the (3,0) cut: {vs:?}");
+        assert!(vs.iter().any(|p| approx_eq(p.x, 0.0) && approx_eq(p.y, 10.0)),
+            "survivor wraps through corner (0,10): {vs:?}");
+        assert!(!vs.iter().any(|p| approx_eq(p.x, 5.0) && approx_eq(p.y, 0.0)),
+            "the clicked span must be gone: {vs:?}");
     }
 
     #[test]
