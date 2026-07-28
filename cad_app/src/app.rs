@@ -4145,6 +4145,10 @@ impl CadApp {
         // undo-stack depth + dobject count so its own "U" can reverse only its
         // own results. Skipped for replies to an active prompt (prompt set).
         if self.current_prompt.is_empty() && !trimmed.is_empty() {
+            // Collapse the PREVIOUS command's per-result snapshots into one undo
+            // entry before starting this one, so each command is a single main-
+            // undo step (its own in-command "U" already stepped per result).
+            self.finalize_cmd_undo_group();
             self.cmd_undo_base = Some(self.undo_stack.len());
             self.cmd_base_objs = Some(self.doc.dobjects.len());
         }
@@ -16572,8 +16576,33 @@ impl CadApp {
             });
     }
 
+    /// Collapse the per-result snapshots taken during the just-finished command
+    /// into ONE undo entry, so a MAIN `undo` reverts the whole command in a
+    /// single step (in-command "U" already stepped result-by-result). Keeps the
+    /// snapshot at `cmd_undo_base` — the pre-command state — and drops the
+    /// intermediate ones. No-op when no command baseline is pending or the
+    /// command took ≤ 1 snapshot. Called when the next command begins and, for
+    /// the most-recent command, at the top of a MAIN `do_undo`.
+    fn finalize_cmd_undo_group(&mut self) {
+        if let Some(base) = self.cmd_undo_base {
+            let keep = (base + 1).min(self.undo_stack.len());
+            if self.undo_stack.len() > keep {
+                self.undo_stack.truncate(keep);
+            }
+        }
+        self.cmd_undo_base = None;
+        self.cmd_base_objs = None;
+    }
+
     #[track_caller]
     fn do_undo(&mut self) {
+        // A MAIN undo (no command in flight) reverts the WHOLE previous command
+        // as one step: collapse its per-result snapshots first, then pop once.
+        // In-command "U" calls do_undo with a command still active, so the guard
+        // keeps its result-by-result stepping intact.
+        if !self.any_command_active() {
+            self.finalize_cmd_undo_group();
+        }
         let from_depth = self.undo_stack.len();
         match self.undo_stack.pop() {
             Some(prev) => {
