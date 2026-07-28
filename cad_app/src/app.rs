@@ -20304,9 +20304,13 @@ impl CadApp {
             let Some(tgt) = self.nearest_entity_under(pick, tol) else { continue };
             let n_before = self.doc.dobjects.len();
             let tgt_was_cutter = cutters.contains(&tgt);
+            // A HATCH trim only APPENDS a hidden hole boundary (no removal /
+            // reorder), so the cutter indices stay valid — skip the patch.
+            let tgt_was_hatch = matches!(
+                self.doc.dobjects.get(tgt).map(|d| &d.geom), Some(Geom::Hatch(_)));
             let did = self.apply_trim_pick(&cutters, tgt, pick);
             let n_after = self.doc.dobjects.len();
-            if did && !all_mode {
+            if did && !all_mode && !tgt_was_hatch {
                 let n_pieces = n_after + 1 - n_before;
                 let first_new = n_after - n_pieces;
                 if let TrimState::PickingTargets(c) = &mut self.trim_state {
@@ -20320,11 +20324,131 @@ impl CadApp {
         self.history.push(format!("  trim (fence): {} cut(s)", cuts));
     }
 
+    /// TRIM a Hatch by removing the clicked SUB-REGION of its fill. The hatch
+    /// boundary loops + the selected cutting edges are traced with the
+    /// pick-point boundary tracer over a temp doc; the tightest loop containing
+    /// the click IS the clicked sub-region, and it's appended to the hatch as an
+    /// even-odd HOLE loop (a hidden closed polyline) so it drops out of the
+    /// fill. All cutter types work — the tracer tessellates arcs/circles/
+    /// ellipses/polylines. NEVER removes or reorders dobjects (only appends the
+    /// hole boundary at the end), so existing cutter indices stay valid. The
+    /// snapshot is already taken by `apply_trim_pick`. Returns whether it cut.
+    fn trim_hatch_pick(
+        &mut self, cutters: &[usize], hatch_idx: usize, pick: Vec2,
+        before_dobj_count: usize,
+    ) -> bool {
+        // Shoelace |area| of a closed loop.
+        let area = |pts: &[Vec2]| -> f64 {
+            let n = pts.len();
+            if n < 3 { return 0.0; }
+            let mut a = 0.0;
+            for i in 0..n {
+                let p = pts[i];
+                let q = pts[(i + 1) % n];
+                a += p.x * q.y - q.x * p.y;
+            }
+            (a * 0.5).abs()
+        };
+        let emit = |app: &mut Self, ok: bool, note: &str| {
+            crate::dbg_event!(app,
+                crate::dbg_recorder::DbgEvent::ApplyOp {
+                    name: "apply_trim_pick".into(),
+                    before_dobj_count,
+                    after_dobj_count: app.doc.dobjects.len(),
+                    success: ok,
+                    detail: format!(
+                        "hatch #{} pick=({:.3},{:.3}) — {}", hatch_idx, pick.x, pick.y, note),
+                });
+        };
+        let bhandles = match self.doc.dobjects.get(hatch_idx).map(|d| &d.geom) {
+            Some(Geom::Hatch(h)) => h.boundary_handles.clone(),
+            _ => { self.rollback_doc(); return false; }
+        };
+        // Temp doc = the hatch's boundary loops (outer first) + the selected
+        // cutters (never the hatch itself, never another hatch).
+        let mut temp = cad_kernel::Document::default();
+        let mut outer_area = 0.0_f64;
+        for (li, hh) in bhandles.iter().enumerate() {
+            if let Some(bi) = self.doc.index_of_handle(*hh) {
+                if let Some(bd) = self.doc.dobjects.get(bi) {
+                    if li == 0 {
+                        if let Geom::Polyline(p) = &bd.geom {
+                            outer_area = area(
+                                &p.vertices.iter().map(|v| v.pos).collect::<Vec<_>>());
+                        }
+                    }
+                    let mut cd = bd.clone();
+                    cd.style.visible = true;   // tracer skips hidden dobjects
+                    temp.push(cd);
+                }
+            }
+        }
+        for &ci in cutters {
+            if ci == hatch_idx { continue; }
+            if let Some(cd) = self.doc.dobjects.get(ci) {
+                if matches!(cd.geom, Geom::Hatch(_)) { continue; }
+                let mut c = cd.clone();
+                c.style.visible = true;
+                temp.push(c);
+            }
+        }
+        // Trace the tightest loop containing the click = the clicked sub-region.
+        let Some(tb) = crate::hatch_trace::trace_boundary_at(&temp, pick) else {
+            self.rollback_doc();
+            self.history.push(format!("  ! trim #{}: no region under the click", hatch_idx));
+            emit(self, false, "no region");
+            return false;
+        };
+        let mut pts = tb.outer;
+        if pts.len() >= 2 && (pts[0] - pts[pts.len() - 1]).len() < 1e-6 { pts.pop(); }
+        let region_area = area(&pts);
+        // A region that is ~the whole hatch means no cutting edge subdivides it
+        // here — there's no sub-region to remove, so don't hollow the whole thing.
+        if pts.len() < 3 || (outer_area > 0.0 && region_area >= outer_area * 0.98) {
+            self.rollback_doc();
+            self.history.push(format!(
+                "  ! trim #{}: no cutting edge crosses this region", hatch_idx));
+            emit(self, false, "no subdivision");
+            return false;
+        }
+        // Append the clicked region as a hidden even-odd HOLE loop.
+        let verts: Vec<PolyVertex> =
+            pts.iter().map(|p| PolyVertex { pos: *p, bulge: 0.0 }).collect();
+        let mut bd = DObject::new(Geom::Polyline(Polyline {
+            vertices: verts, closed: true, widths: Vec::new(),
+        }));
+        bd.style.visible = false;
+        let hole = bd.handle;
+        self.doc.push(bd);
+        if let Some(d) = self.doc.dobjects.get_mut(hatch_idx) {
+            if let Geom::Hatch(h) = &mut d.geom { h.boundary_handles.push(hole); }
+        }
+        self.hatch_cache.clear();     // fill changed → re-resolve
+        self.intersections.clear();
+        self.index_dirty = true;
+        self.gpu_dirty = true;
+        self.history.push(format!(
+            "  ✂ trim: hatch #{} — removed clicked sub-region", hatch_idx));
+        emit(self, true, "removed sub-region");
+        true
+    }
+
     fn apply_trim_pick(&mut self, cutters: &[usize], target_idx: usize, pick: Vec2) -> bool {
         let before_dobj_count = self.doc.dobjects.len();
         let _trim_pick_dbg = (cutters.to_vec(), target_idx, pick);
         // Snapshot ONCE per click so undo rolls back this single trim.
         self.snapshot_doc();
+        // HATCH target: not a curve, so `Geom::trim_at` can't clip it. "Trim"
+        // removes the clicked SUB-REGION of the fill — the region bounded by the
+        // hatch boundary and the selected cutting edges that contains the click —
+        // by appending it as an even-odd HOLE loop. Handled here before the
+        // curve path. Never removes/reorders dobjects (only appends), so the
+        // caller's cutter-index patch is skipped for hatch targets.
+        if matches!(self.doc.dobjects.get(target_idx).map(|d| &d.geom),
+                    Some(Geom::Hatch(_)))
+        {
+            return self.trim_hatch_pick(cutters, target_idx, pick, before_dobj_count);
+        }
         let edge_mode = self.env.EdgMod;
         // Build cutter geoms, EXCLUDING the target itself — a dobject
         // never cuts itself (self-intersection = 0). This is what allows
@@ -27860,6 +27984,76 @@ mod perf_candidate_tests {
 }
 
 #[cfg(test)]
+mod hatch_trim_tests {
+    use super::*;
+
+    #[test]
+    fn trim_hatch_removes_clicked_subregion_as_a_hole() {
+        let mut app = CadApp::default();
+        // Hidden rectangle boundary (0,0)-(10,0)-(10,10)-(0,10).
+        let mut bd = DObject::new(Geom::Polyline(Polyline {
+            vertices: [(0.0,0.0),(10.0,0.0),(10.0,10.0),(0.0,10.0)].iter()
+                .map(|&(x,y)| PolyVertex { pos: Vec2::new(x,y), bulge: 0.0 }).collect(),
+            closed: true, widths: Vec::new(),
+        }));
+        bd.style.visible = false;
+        let bh = bd.handle;
+        app.doc.push(bd);
+        let hatch = DObject::new(Geom::Hatch(cad_kernel::Hatch {
+            boundary_handles: vec![bh],
+            pattern: cad_kernel::HatchPattern::Solid,
+        }));
+        let hi = app.doc.push(hatch);
+        // Vertical cutting line at x=5 splits the fill into two halves.
+        let line = DObject::new(Geom::Line(Line {
+            a: Vec2::new(5.0, -1.0), b: Vec2::new(5.0, 11.0) }));
+        let ci = app.doc.push(line);
+        let before = app.doc.dobjects.len();
+        // Click the LEFT half (2,5) → that sub-region is removed.
+        let ok = app.apply_trim_pick(&[ci, hi], hi, Vec2::new(2.0, 5.0));
+        assert!(ok, "trimming a hatch across a cutter must succeed");
+        // A hidden hole boundary was appended (no removal → index count +1).
+        assert_eq!(app.doc.dobjects.len(), before + 1, "one hole boundary appended");
+        // The hatch now has outer + hole = 2 boundary loops.
+        match &app.doc.dobjects[hi].geom {
+            Geom::Hatch(h) => assert_eq!(h.boundary_handles.len(), 2,
+                "hatch gained an even-odd hole loop: {:?}", h.boundary_handles),
+            _ => panic!("hatch identity/index must be unchanged"),
+        }
+    }
+
+    #[test]
+    fn trim_hatch_with_no_crossing_cutter_is_a_noop() {
+        let mut app = CadApp::default();
+        let mut bd = DObject::new(Geom::Polyline(Polyline {
+            vertices: [(0.0,0.0),(10.0,0.0),(10.0,10.0),(0.0,10.0)].iter()
+                .map(|&(x,y)| PolyVertex { pos: Vec2::new(x,y), bulge: 0.0 }).collect(),
+            closed: true, widths: Vec::new(),
+        }));
+        bd.style.visible = false;
+        let bh = bd.handle;
+        app.doc.push(bd);
+        let hatch = DObject::new(Geom::Hatch(cad_kernel::Hatch {
+            boundary_handles: vec![bh],
+            pattern: cad_kernel::HatchPattern::Solid,
+        }));
+        let hi = app.doc.push(hatch);
+        // A line entirely OUTSIDE the boundary — no subdivision.
+        let line = DObject::new(Geom::Line(Line {
+            a: Vec2::new(20.0, -1.0), b: Vec2::new(20.0, 11.0) }));
+        let ci = app.doc.push(line);
+        let before = app.doc.dobjects.len();
+        let ok = app.apply_trim_pick(&[ci, hi], hi, Vec2::new(5.0, 5.0));
+        assert!(!ok, "no crossing cutter → nothing to trim");
+        assert_eq!(app.doc.dobjects.len(), before, "no hole added on a no-op");
+        match &app.doc.dobjects[hi].geom {
+            Geom::Hatch(h) => assert_eq!(h.boundary_handles.len(), 1, "hatch unchanged"),
+            _ => panic!(),
+        }
+    }
+}
+
+#[cfg(test)]
 mod hatch_move_tests {
     use super::*;
 
@@ -33448,6 +33642,12 @@ impl eframe::App for CadApp {
                             // status from a cutter parent (see memo
                             // `feedback_rust_cad_trim_pieces_inherit_cutter_status`).
                             let tgt_was_cutter = cutters.contains(&tgt);
+                            // A HATCH trim only APPENDS a hidden hole boundary
+                            // (no removal / reorder), so cutter indices stay
+                            // valid — skip the patch below for it.
+                            let tgt_was_hatch = matches!(
+                                self.doc.dobjects.get(tgt).map(|d| &d.geom),
+                                Some(Geom::Hatch(_)));
                             let did_trim = self.apply_trim_pick(&cutters, tgt, click_world);
                             let n_after = self.doc.dobjects.len();
                             let net = n_after as i64 - n_before as i64;
@@ -33478,7 +33678,7 @@ impl eframe::App for CadApp {
                             // mode and ONLY when the doc actually changed.
                             // In all-mode the next click re-derives cutters
                             // from doc, so no patch is needed.
-                            if did_trim && !all_mode {
+                            if did_trim && !all_mode && !tgt_was_hatch {
                                 // After remove(tgt) + append N pieces, the
                                 // doc has (n_before - 1 + n_pieces) entries.
                                 // n_pieces = n_after - (n_before - 1).
