@@ -1,81 +1,86 @@
-# UI-mentor handoff prompt — 2026-07-24 (glyphs + pickers + command-pill UI SHIPPED)
+# UI-mentor handoff prompt — 2026-07-27/28 (transform-command prompts + title-bar + file-dialog SHIPPED)
 
 Paste the block below into the **UI mentor** session (owner of `mentor MD/`). It
 frames this batch as **finished/shipped UI** and asks the UI mentor to reconcile
 their `mentor MD/` design docs to it — not to re-open the designs. (A separate
-`MENTOR_HANDOFF_PROMPT.md` covers the kernel/arch mentor.)
+`MENTOR_HANDOFF_PROMPT.md` covers the kernel/arch mentor; the kernel/IO touches in
+this batch are his, not yours.)
 
 ---
 
 You are the UI-design mentor for RUST-AutoRASM (you own the `mentor MD/`
-`*_MENTOR.md` docs). The coding-agent session has **shipped and owner-verified** a
-large UI batch (branch `windows-ui-session-2026-06-20`, pushed through `5e28ab7`
+`*_MENTOR.md` docs). The coding-agent session has **shipped and owner-verified** the
+UI batch below (branch `windows-ui-session-2026-06-20`, pushed `c378c53..011d4dd`
 on `HSI-Lighting/RUST-AutoRASM`). Treat it as **final/done, not a proposal** —
 reconcile your `mentor MD/` docs to the shipped reality.
 
 **Read first (coding-agent side, source of truth for what shipped):**
-- `coding agent md/MENTOR_UPDATE_FROM_CODING_AGENT.md` **§10 + §11** — batch summary
-  (§11.3 is the glyph/picker UI work).
-- `coding agent md/PROJECT_REVIEW.md` — top banners (2026-07-23 (c) → 2026-07-24 (e)).
+- `coding agent md/MENTOR_UPDATE_FROM_CODING_AGENT.md` **§12** — batch summary
+  (§12.2 = the app-layer / command-bar UI work that's yours).
+- `coding agent md/PROJECT_REVIEW.md` — top banners `2026-07-27 (a)` → `(e)`.
 
 **Shipped UI — now the ground truth:**
 
-1. **File / Quick-Access glyphs** (`FILE_GLYPHS_MENTOR.md`) — the 1.6px
-   `paint_qat_icon` is retired; New·Open·Save·Save As·Import·Undo·Redo draw in the
-   0.75 line-art family via `paint_qat_icon(painter,r,act,tone,accent)`. Menus flat
-   grey (`accent=false`); the category bar tints ONE identity element cyan; Undo/Redo
-   stay tone. NEW Import glyph; Undo/Redo = the owner's `undo copy.svg` contour as a
-   thin outline. **DEVIATION (owner):** drop the spec's `r.shrink(0.07)` inset and
-   magnify the content so a File glyph fills the SAME envelope as a Draw glyph; the
-   category-bar glyph box is 20×20 (matches the Zoom/Dim rail). → update
-   `FILE_GLYPHS_MENTOR.md` §1/§5 to "fill the Draw/Modify envelope."
+1. **Transform-command live prompts now uniform (`COMMAND_BAR_MENTOR.md`).** The
+   command-pill rule (glyph + NAME + step + `<state note>` + `[ Word ]` chips, **no
+   "Esc/Enter cancels" text**, single-word chips, live state as `<note>`) is now
+   applied to **SCALE, MIRROR, STRETCH, TRIM** — the same rule already on MOVE/COPY/
+   ROTATE/WALL/POINT. Specifics:
+   - **SCALE** — `scale: specify scale factor   <copy {}>   [ Reference / Copy ]`;
+     stray hint text removed ("esc=cancel", "pivot point coordinates", "= distance
+     from pivot", "type number").
+   - **STRETCH** — `stretch: crossing window to select` / `stretch: click destination
+     point`; removed "(shift+click excludes)" and "esc=cancels".
+   - **TRIM** — step 1 is now **"trim: select dobjects"** (pick cutters), then
+     "trim: click objects to trim, or Fence   `<edge {}>`   [ Fence / Edge ]"; the
+     selection-method line no longer prints twice; "esc=cancels"/"enter=all" removed.
 
-2. **View / Zoom glyphs** (`VIEW_GLYPHS_MENTOR.md`) — shared magnifier badge on every
-   View glyph (cyan on rail / tone in menu via a new `accent` param on
-   `paint_zoom_icon`); motifs per §2 (Extents fit-arrows, Window dashed marquee,
-   **Previous = two stacked frames** not an arc, **Reset = viewport+crosshair+dot**
-   not a house, Selected gains the badge); NEW `ZoomIcon::All`; `MenuIcon::Zoom`;
-   View menu rows all show glyphs with a **Zoom All** row added (order
-   Extents/All/Window/Previous/Reset). **DEVIATION (owner, same as File):** map the
-   24-box CONTENT WINDOW to fill the box (glyphs match the other rail/menu glyphs),
-   not the literal 86% inset. → update `VIEW_GLYPHS_MENTOR.md` §3.
+2. **A finished operation deselects (reaffirm the documented rule).** SCALE, MIRROR,
+   STRETCH now clear the selection on commit — matching MOVE/ROTATE — so the objects
+   read as "fixed" (no lingering grips / Esc). This is now uniform across the whole
+   transform family; fold it into `COMMAND_BAR_MENTOR.md` as the standing rule.
 
-3. **POINT-style picker** (`POINT_STYLE_MENTOR.md`) — all 8 PDMODE styles render at
-   every canvas site (`paint_point_style`), Size % (PDSIZE). Draw-rail ▾ on the
-   Point glyph opens the picker flyout: caption + **4×2 tile grid** (0.75 line-art,
-   hover=surface-2, current=2px cyan) + a **Size % slider/value** row; picking
-   applies to new points AND the current selection; stays open, closes on
-   click-outside. A `[ Style ]` **pill chip** opens it too, with the current style
-   shown in the live prompt. → record the shipped picker as authoritative.
+3. **MIRROR Copy toggle — new one-shot pattern.** MIRROR replaced the old Keep/Erase
+   choice with a `[ Copy ]` toggle like scale/rotate, but with a **default-ON,
+   one-shot** rule: Copy is ON by default (mirror keeps the original + adds the
+   reflection); if the user turns it OFF it applies to **that one mirror only**, and
+   the next command resets it back to ON. Please document this "default-ON, one-shot
+   reset" toggle behaviour (it may become the pattern for other keep/copy toggles).
 
-4. **Rail hover affordance (owner request, note in `CANVAS_RAIL_MENTOR.md`).** The
-   draw-rail's cyan hover bar, rotated to the horizontal canvas rail as a **2px
-   ACCENT underline** under the hovered icon — applied to BOTH the zoom and dimension
-   rails (shared `render_canvas_rail`).
+4. **STRETCH shows grips on the stretch-set.** During STRETCH, grips are drawn on the
+   vertices inside the crossing window (the ones that will move), and they ride the
+   live move vector so the user sees exactly what stretches. Record this as the
+   STRETCH affordance in the command-bar / grips section.
 
-5. **Command bar** — the history **log** above the pill is now a read-only
-   *selectable* label (drag-select + Ctrl+C; left-aligned, bottom-anchored). NOTE:
-   the pill's **live-prompt text stays non-selectable** (its clickable chips
-   conflict with drag-select) — document that only the log is selectable.
+5. **TRIM interaction additions (`COMMAND_BAR_MENTOR.md` + `TRIM` behaviour).**
+   - **Fence-trim** — during the target-picking phase, `[ Fence ]` lets the user drag
+     a fence line and trims every crossing in one gesture (a trim "method," shown as a
+     chip alongside `[ Edge ]`).
+   - **`[ Edge ]` toggle** — toggles implied-edge / EDGEMODE trimming (cutters treated
+     as infinite lines); current state shown as `<edge on/off>` in the prompt.
+   - **No-hijack rule (GENERAL — please document for the whole command bar).** While a
+     command is running, **typing a letter that matches a sub-command/method is taken
+     as that sub-command, not as launching a new command.** (Bug it fixes: typing `f`
+     for TRIM's Fence used to jump to FILLET.) All selection methods are available
+     both as clickable toggles AND by typing during the pick; only when NO command is
+     active does a typed letter start a new command.
+   - The trim **debug window no longer auto-opens** when TRIM starts.
 
-6. **Command-pill live prompts (COMMAND_BAR_MENTOR.md).** The rule from §10.3 is now
-   applied consistently to WALL, POINT, MOVE/COPY, ROTATE: glyph + NAME + step +
-   `<state note>` + `[ Word ]` chips; **no "Esc/Enter cancels" text**; sub-commands
-   are single-word chips; live state shown as `<note>`. New behaviours to fold in:
-   - **"Type a value OR pick two points"** for every scalar prompt (width/distance/
-     radius/edge-length/pen-width) — a typed value and a 2-point canvas measure feed
-     the same handler, with a live rubber-band + readout.
-   - **A finished operation deselects** (move already did; rotate now matches) — the
-     objects read as "fixed," no lingering grips.
-   - Mislabel fixed: WALL "corners" → **Centerline** (`WlCnL` draws the dashed wall
-     centerline, not corner-joins).
+6. **Title-bar current-file name (new top-bar element).** The name of the current
+   file (with extension) is now rendered **left of the "AutoRASM 2026" product
+   title**, in the category-bar text size / muted tone. If you keep a top-bar / title
+   spec, add this element (filename → product title, right-to-left in the QAT row).
 
-**Still yours to design (Text dialog, unchanged):** issues **#1 (header
-edge-to-edge), #4 (height/scroll rule), #6 (dialog stacking model)**. Issues
-#2/#3/#5 remain resolved (see §10). The only remaining text FEATURE is
-**Increment 3 = justify**.
+7. **File Open dialog (minor).** DWG (`*.dwg`) is now a selectable **Open** file-type
+   (alongside DXF/RSM), and the directory picker has **Desktop / Home** shortcuts.
+   Note in whatever file-dialog spec you hold, if any.
 
-**Do:** reconcile `FILE_GLYPHS_MENTOR.md` (item 1), `VIEW_GLYPHS_MENTOR.md`
-(item 2), `POINT_STYLE_MENTOR.md` (item 3), `CANVAS_RAIL_MENTOR.md` (item 4), and
-`COMMAND_BAR_MENTOR.md` (items 5–6) to the shipped reality. **Do not** edit code or
-`coding agent md/`. Note anything you'd design differently for the owner.
+**Still yours to design (unchanged from last handoff):** Text-dialog issues **#1
+(header edge-to-edge), #4 (height/scroll rule), #6 (dialog stacking model)**; and
+the only remaining text FEATURE, **Increment 3 = justify** (kernel enum — awaiting
+the kernel mentor's ruling).
+
+**Do:** reconcile `COMMAND_BAR_MENTOR.md` (items 1–6 — the transform-command prompt
+family, deselect rule, MIRROR one-shot-Copy, STRETCH grips, TRIM fence/edge/no-hijack,
+title-bar element). **Do not** edit code or `coding agent md/`. Note anything you'd
+design differently for the owner.
