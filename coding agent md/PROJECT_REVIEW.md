@@ -1,5 +1,19 @@
 # PROJECT REVIEW — RUST-AutoRASM (for an incoming AI agent)
 
+> **2026-07-28 (f) — Hatch acts as a TRIM cutting edge (boundary + pattern lines).
+> COMMITTED (`e625f7c`), owner-verified for LINE targets.** `cad_app` only.
+> - `expand_cutter_geoms` now expands a Hatch cutter into its boundary loops AND
+>   its pattern fill-lines (`hatch_pattern_segments`: family + TILE patterns,
+>   even-odd clipped like the renderer, over-extended ~0.5% bbox to bridge the
+>   boundary tessellation gap). Hatch-derived edges are EXCLUDED from Edge/EDGEMODE
+>   infinite extension (else a pattern line double-cuts a closed target); primary
+>   cutters still honour Edge (extended in-app, `trim_at` called with edge=false).
+> - **KNOWN LIMITATION (owner-agreed, parked):** cutting a smooth CIRCLE/ARC by
+>   pattern LINES is imprecise — finite tessellated segments vs a smooth curve, no
+>   epsilon both reaches the chord side and avoids far-side double-cuts. Needs a
+>   real curve-vs-region boolean (future). LINE targets cut cleanly line-to-line;
+>   hatch BOUNDARY-as-cutter is precise for all target types. 4 hatch_trim_tests.
+>
 > **2026-07-28 (e) — TRIM a Hatch (remove clicked sub-region). COMMITTED
 > (`b9c3470`), owner-verified.** `cad_app` only.
 > - Trimming a Hatch used to error ("no intersection with the cutting edges").
