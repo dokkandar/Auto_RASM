@@ -389,3 +389,92 @@ minimal and additive** (flagged below); everything else is app-layer UI + behavi
   first-class kernel entity (today it's a Polyline — fine).
 - UI: `FILE_GLYPHS_MENTOR.md` / `VIEW_GLYPHS_MENTOR.md` sizing deviations,
   `POINT_STYLE_MENTOR.md`, and the command-bar spec additions in §11.2.
+
+---
+
+## 12. 2026-07-27 → 07-28 — WALL solver overhaul + TRIM signature + DXF arc fix
+
+Pushed **`c378c53..9dd0eda`** on `windows-ui-session-2026-06-20`. This section is the
+report for the kernel/architecture mentor — **the kernel-crate touches are in §12.1**
+(please confirm & log); §12.2 is the app-layer remainder (context only, UI-mentor
+territory). Paste-ready framing: `coding agent md/MENTOR_HANDOFF_PROMPT.md`.
+
+`git diff --stat c378c53..HEAD` (kernel crates only):
+```
+ cad_io/src/dxf.rs      |  36 ++-     (degenerate ARC fix + 1 test)
+ cad_kernel/src/geom.rs |  73 ++-     (extended_for_edgemode + trim tests)
+ cad_kernel/src/snap.rs |  15 +-      (wall END snap semantic)
+ cad_kernel/src/trim.rs | 176 +++--   (edge_mode param + whole-curve polyline)
+ cad_wall/src/lib.rs    | 544 +++++   (junction solver overhaul, 18 tests)
+```
+Tests green: `cad_wall` 18, `cad_kernel` 227+, `cad_io` 39. Release build clean.
+
+### 12.1 KERNEL / IO edits — confirm & log
+
+1. **`cad_wall` junction solver — OVERHAUL** (544 lines, 18 tests). No new public
+   types; `Geom::Wall{start,end,thickness,style,bulge}` unchanged. Inside
+   `solve_faces` / `solve_face_segments`:
+   - **L-corners via angular neighbours** — incident walls sorted by outgoing angle;
+     `this.left_out` meets CCW-neighbour's `right_out` → true miter at any angle.
+   - **Miter limit + convex-only bevel** — `MITER_LIMIT: f64 = 8.0` (was 3.0); a
+     spike longer than `MITER_LIMIT · half-thickness` bevels, but **only convex
+     hairpins** (concave keeps the miter — fixed the triangle-nick artefact).
+   - **T-junctions** — opening cut by the **stem's face-LINES crossing the host
+     faces** (deterministic), not a grazing quad-clip. `tee_contact` band
+     `T_BAND = 1.75 · half-thickness` so face-snapped stems register.
+   - **Y / multi-wall** — each pair mitres its angular neighbour; X-crossings in
+     `solve_face_segments`. **Compound**: corner dropped mid-span butts the host
+     near-face; stem ending on a multi-wall crossing butts the *nearest* host.
+   - **Q for mentor:** is "sort incident walls by outgoing angle, mitre against
+     angular neighbour" the long-term approach, or do you want a half-edge /
+     node-graph before this grows? Test-locked either way.
+
+2. **`cad_kernel::snap` — wall END semantic changed.** Now returns the two
+   **centerline endpoints** `Geom::Wall(w) => plain([w.start, w.end])`, not the four
+   face-line corners. Face corners drift as neighbours mitre (unstable) and left
+   centerlines non-coincident so corners never auto-cleaned; centerline-to-centerline
+   is what `solve_faces` mitres on. **Confirm the wall snap contract** (face corners
+   are no longer snap targets).
+
+3. **`cad_kernel::trim` — API SIGNATURE CHANGE (LOG THIS).** `Geom::trim_at` gained
+   `edge_mode: bool`:
+   ```rust
+   pub fn trim_at(&self, cutters: &[Geom], pick: Vec2, edge_mode: bool)
+       -> Result<Vec<Geom>, &'static str>
+   ```
+   `false` = trim at real intersections; `true` = cutters lengthened to infinite
+   lines via new `Geom::extended_for_edgemode()` (AutoCAD `EDGEMODE=1`). **Only
+   public-API signature change in the batch — log in `KERNEL_EDITS.md`, confirm it's
+   within the command-line exception.** Plus **open polyline trims as ONE curve**
+   (`trim_polyline_whole`): global param `gp=seg+t`, external cutter crossings AND
+   self-intersections collected, click bracketed by `surviving_segments`, pieces
+   rebuilt (fixes vertex-to-vertex deletion). Bulge/width/no-cutter fall back to
+   per-segment. **Q:** `bool` now vs. a `TrimOptions` struct if more modifiers land?
+
+4. **`cad_io::dxf` — degenerate ARC fix** (the block-import "extra circle" bug). An
+   `ARC` with `start==end` was wrapping to 360°. Now the **raw** group-50/51 diff
+   decides: `raw.abs() < 1e-6 → drop`, else genuine full circle → keep `TAU`. Test
+   `degenerate_arc_is_dropped_full_circle_arc_kept`. Additive reader fix, no format
+   change. **Confirm the `1e-6` raw tolerance** for the interop spec.
+
+### 12.2 App-layer remainder (context; UI-mentor territory)
+- **Transform-command live-prompt cleanup** — SCALE/MIRROR/STRETCH/TRIM follow the
+  command-pill rule (no "Esc/Enter cancels", `[ Word ]` chips, state as `<note>`);
+  all deselect on commit (matches MOVE/ROTATE, §11.2).
+- **MIRROR Copy toggle** — default ON, one-shot (next command resets to ON), like
+  scale/rotate — replaced the old Keep/Erase.
+- **STRETCH** — grips drawn on the stretch-set vertices, riding the move vector.
+- **TRIM** — first step selects dobjects; fence-trim (`[ Fence ]`); `[ Edge ]`
+  toggle threads `edge_mode` to the kernel (§12.1.3); type-during-command routes to
+  sub-command/method, no command hijack; debug window no longer auto-opens.
+- **Title-bar filename** — current file name (with extension) rendered left of
+  "AutoRASM 2026", category-text size.
+- **File dialog** — DWG (`*.dwg`) selectable as an Open type; Desktop/Home dir
+  shortcuts.
+
+### 12.3 What the mentor should reconcile
+- **Kernel/arch:** the four items in §12.1 — log the `trim_at` signature change,
+  confirm the wall-snap semantic and the DXF tolerance, and rule on the `cad_wall`
+  architecture + `TrimOptions` questions.
+- **UI:** transform-command prompt/deselect rules + MIRROR one-shot-Copy pattern for
+  the command-bar spec (cross-ref `MENTOR_HANDOFF_PROMPT_UI.md` if a UI pass follows).
