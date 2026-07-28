@@ -1,5 +1,17 @@
 # PROJECT REVIEW — RUST-AutoRASM (for an incoming AI agent)
 
+> **2026-07-28 (g) — TRIM target phase: fence preview + Window/Crossing drag-box.
+> COMMITTED (`2d94fb5`), owner-verified.** `cad_app` only.
+> - Fence rubber-band now draws in the target-picking phase (was gated to the
+>   cutter phase's `select_mode != Off` overlay; moved out so it shows whenever
+>   `fence_armed`).
+> - Drag a box in the target phase → trims every object it crosses
+>   (`apply_trim_window` = `apply_trim_fence` on the 4 box edges); live blue
+>   (window L→R) / green (crossing R→L) preview.
+> - **TODO next:** drop "or Fence" text from `trim_target_prompt`; mirror both to
+>   EXTEND (fence preview already covered by `fence_armed`; need extend drag-box +
+>   `apply_extend_window`, and the drag-box preview gated on `extend_state`).
+>
 > **2026-07-28 (f) — Hatch acts as a TRIM cutting edge (boundary + pattern lines).
 > COMMITTED (`e625f7c`), owner-verified for LINE targets.** `cad_app` only.
 > - `expand_cutter_geoms` now expands a Hatch cutter into its boundary loops AND
