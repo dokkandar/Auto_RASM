@@ -1,5 +1,19 @@
 # PROJECT REVIEW — RUST-AutoRASM (for an incoming AI agent)
 
+> **2026-07-28 (e) — TRIM a Hatch (remove clicked sub-region). COMMITTED
+> (`b9c3470`), owner-verified.** `cad_app` only.
+> - Trimming a Hatch used to error ("no intersection with the cutting edges").
+>   Now `trim_hatch_pick` traces the clicked sub-region against (hatch boundary +
+>   selected cutters) via the pick-point `hatch_trace` engine on a temp doc, and
+>   appends it as an even-odd HOLE loop → that region drops from the fill, the
+>   rest stays hatched. All cutter types (tracer tessellates). Only APPENDS a
+>   hidden hole boundary (no removal/reorder) → cutter indices stay valid; both
+>   trim cutter-patch sites gated on `tgt_was_hatch`. No-op + message when no
+>   cutter crosses the region. Owner-chosen semantics (AskUserQuestion): remove
+>   clicked sub-region, all cutter types. 2 tests; hatch boundary/pick-point
+>   engine (`hatch_trace.rs`, `designate_pick_point`) already byte-identical to
+>   dokkandar — nothing to port there.
+>
 > **2026-07-28 (d) — dokkandar sync F: file-dialog system-browser. COMMITTED
 > (`4bd66f2`), owner-verified.** `cad_app` only.
 > - `render_file_dialog` → 3-pane browser: Places sidebar (Home/Desktop/Docs/
