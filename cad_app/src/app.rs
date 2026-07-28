@@ -820,6 +820,35 @@ impl TrackAnchor {
         }
     }
 
+    /// True iff `p` lies on the VALID extension REGION (the imaginary part),
+    /// ignoring perpendicular distance — used to filter extension∩geometry
+    /// crossings. Linear → outward of the origin; Circular → inside the gap
+    /// (not on the arc body).
+    fn on_extension(&self, p: Vec2) -> bool {
+        match *self {
+            TrackAnchor::Linear { origin, dir } => (p - origin).dot(dir) > EPS,
+            TrackAnchor::Circular { center, origin_angle, ccw, gap, .. } => {
+                let ac = (p - center).angle();
+                let delta = if ccw { (ac - origin_angle).rem_euclid(std::f64::consts::TAU) }
+                            else    { (origin_angle - ac).rem_euclid(std::f64::consts::TAU) };
+                delta > 1e-9 && delta <= gap
+            }
+        }
+    }
+
+    /// The extension path as a `Geom`, for intersecting with real geometry
+    /// (the "imaginary extension" snap). Linear → a long ray-segment from the
+    /// origin outward; Circular → the arc's full underlying circle. Points on
+    /// the arc BODY / behind the ray are rejected later by [`on_extension`].
+    fn path_geom(&self) -> Geom {
+        match *self {
+            TrackAnchor::Linear { origin, dir } =>
+                Geom::Line(Line { a: origin, b: origin + dir * 1.0e7 }),
+            TrackAnchor::Circular { center, radius, .. } =>
+                Geom::Circle(Circle { center, radius }),
+        }
+    }
+
     /// Signed sweep (radians) from the anchor to `foot` along a Circular
     /// extension — what the dashed guide arc should draw. None for Linear.
     fn sweep_to(&self, foot: Vec2) -> Option<f64> {
@@ -911,6 +940,45 @@ mod track_anchor_tests {
         let a = arc(0.0, TAU);
         let (_s, e) = a.endpoints();
         assert!(TrackAnchor::from_arc_end(e, &a).is_none(), "no gap to extend into");
+    }
+
+    /// The imaginary-extension∩geometry snap: an arc's extension circle
+    /// crosses a line; the crossing that lies in the GAP must be accepted and
+    /// the crossing on the arc BODY rejected (that's the shape, not the
+    /// extension). Mirrors what `track_extension_intersection` filters.
+    #[test]
+    fn arc_extension_crossing_a_line_is_accepted_only_in_the_gap() {
+        // Arc 0°→90°, r=10, acquire END (90°) → gap runs CCW from 90° to 360°.
+        let a = arc(0.0, PI / 2.0);
+        let (_s, e) = a.endpoints();
+        let t = TrackAnchor::from_arc_end(e, &a).unwrap();
+        // Vertical line x = -10 crosses the circle at (-10, 0) [angle 180°, in
+        // the gap] — the imaginary extension. A horizontal line y = 5 crosses
+        // at ~(8.66, 5) [angle 30°, ON the arc body].
+        let path = t.path_geom();
+        let line_in_gap = Geom::Line(Line { a: Vec2::new(-10.0, -5.0), b: Vec2::new(-10.0, 5.0) });
+        let hits: Vec<Vec2> = cad_kernel::intersect(&path, &line_in_gap)
+            .into_iter().filter(|p| t.on_extension(*p)).collect();
+        assert!(hits.iter().any(|p| (*p - Vec2::new(-10.0, 0.0)).len() < 1e-6),
+            "the (-10,0) crossing is on the imaginary extension; got {hits:?}");
+        // A crossing on the arc body must be filtered OUT.
+        let body_pt = Vec2::new(10.0 * (PI/6.0).cos(), 10.0 * (PI/6.0).sin()); // 30° on the arc
+        assert!(!t.on_extension(body_pt), "arc-body point must not count as extension");
+    }
+
+    /// A line's ray-extension crosses another line only on the OUTWARD side.
+    #[test]
+    fn line_extension_crossing_accepted_outward_only() {
+        // Line (0,0)->(10,0); acquire (10,0) → ray continues +X.
+        let t = TrackAnchor::from_line_end(
+            Vec2::new(10.0, 0.0), Vec2::new(0.0, 0.0), Vec2::new(10.0, 0.0)).unwrap();
+        let path = t.path_geom();
+        // Vertical cutter at x=20 (outward) and x=-5 (behind).
+        let out = cad_kernel::intersect(&path, &Geom::Line(Line { a: Vec2::new(20.0,-3.0), b: Vec2::new(20.0,3.0) }));
+        assert!(out.iter().any(|p| t.on_extension(*p) && (*p - Vec2::new(20.0,0.0)).len() < 1e-6));
+        // x=-5 is behind the origin — the long ray-segment starts at (10,0) so
+        // it never reaches x=-5, and on_extension would reject it anyway.
+        assert!(!t.on_extension(Vec2::new(-5.0, 0.0)), "behind the origin is not the extension");
     }
 
     #[test]
@@ -17904,9 +17972,16 @@ impl CadApp {
             OffsetMode::Distance(d) => (d, click),
             OffsetMode::Through => {
                 let d = distance_world_to_geom(&src_clone.geom, click);
-                if !d.is_finite() || d.abs() < 1e-9 {
+                if !d.is_finite() {
+                    // No perpendicular distance for this entity type (Spline /
+                    // Point / Hatch / BlockRef). Honest message — NOT "on source".
                     self.history.push(
-                        "  ! offset (through): point is on the source dobject — skipped".into());
+                        "  ! offset (through): unsupported entity type — try Distance mode, or offset a Line/Arc/Circle/Polyline/Ellipse".into());
+                    return;
+                }
+                if d.abs() < 1e-9 {
+                    self.history.push(
+                        "  ! offset (through): point is on the source dobject — pick a point off it".into());
                     return;
                 }
                 (d, click)
@@ -20351,7 +20426,43 @@ impl CadApp {
     fn track_project(&self, raw: Vec2) -> Option<Vec2> {
         let t = self.track_anchor?;
         let tol = self.env.SpTGSZ as f64 / (self.scale as f64).max(1e-6);
+        // Prefer the "imaginary extension ∩ real geometry" crossing when the
+        // cursor is near one — snapping STOPS on the intersection (AutoCAD
+        // extended/apparent intersection). Falls back to the plain projection.
+        if let Some(ix) = self.track_extension_intersection(raw, tol) {
+            return Some(ix);
+        }
         t.project(raw, tol)
+    }
+
+    /// Where the acquired extension path (arc's circle / line's ray) crosses
+    /// REAL document geometry, if such a crossing lies on the valid extension
+    /// region AND within `tol` of the cursor. This is the snap the user wants
+    /// when an arc's imaginary extension meets a line. Nearest-to-cursor wins.
+    fn track_extension_intersection(&self, raw: Vec2, tol: f64) -> Option<Vec2> {
+        let t = self.track_anchor?;
+        let path = t.path_geom();
+        // Candidate dobjects near the cursor (a crossing within `tol` of the
+        // cursor means the crossing geometry passes near it too).
+        let r = tol * 2.0;
+        let cands: Vec<usize> = if let (Some(g), false) = (self.index.as_ref(), self.index_dirty) {
+            g.query_near(raw, r).into_iter().map(|u| u as usize).collect()
+        } else {
+            (0..self.doc.dobjects.len()).collect()
+        };
+        let mut best: Option<(Vec2, f64)> = None;
+        for &i in &cands {
+            let Some(d) = self.doc.dobjects.get(i) else { continue };
+            if !d.style.visible { continue; }
+            for p in cad_kernel::intersect(&path, &d.geom) {
+                if !t.on_extension(p) { continue; }     // must be the imaginary part
+                let dd = raw.dist(p);
+                if dd <= tol && best.map_or(true, |(_, bd)| dd < bd) {
+                    best = Some((p, dd));
+                }
+            }
+        }
+        best.map(|(p, _)| p)
     }
 
     /// World position of the cursor with all current constraints applied
@@ -30145,12 +30256,18 @@ impl eframe::App for CadApp {
                 let time  = ctx.input(|i| i.time) as f32;
                 let phase = time * 60.0;
                 let os    = self.w2s(t.origin(), rect);
-                // Is tracking live this frame?
-                let engaged: Option<Vec2> = if snap_hit.is_some() { None } else {
-                    resp.hover_pos().and_then(|cur| t.project(
-                        self.s2w(cur, rect),
-                        self.env.SpTGSZ as f64 / (self.scale as f64).max(1e-6)))
-                };
+                // Is tracking live this frame? Use the SAME resolver as the
+                // commit (track_project) so the guide reaches an imaginary-
+                // extension∩geometry crossing when one is snapped, not just the
+                // plain projection. `ext_ix` = the crossing (for the × marker).
+                let tol = self.env.SpTGSZ as f64 / (self.scale as f64).max(1e-6);
+                let (engaged, ext_ix): (Option<Vec2>, Option<Vec2>) = if snap_hit.is_some() {
+                    (None, None)
+                } else if let Some(cur) = resp.hover_pos() {
+                    let raw = self.s2w(cur, rect);
+                    let ix = self.track_extension_intersection(raw, tol);
+                    (ix.or_else(|| t.project(raw, tol)), ix)
+                } else { (None, None) };
                 // ---- layer 1: the acquired "✛" (always) --------------------
                 let mk = if engaged.is_some() {
                     egui::Color32::from_rgb(120, 235, 140)              // bright — live
@@ -30183,6 +30300,16 @@ impl eframe::App for CadApp {
                     painter.rect_stroke(
                         egui::Rect::from_center_size(fs, egui::vec2(9.0, 9.0)),
                         0.0, egui::Stroke::new(1.4, mk));
+                    // When the foot IS an extension∩geometry crossing, mark it
+                    // with an INT-style "×" so the user sees the snap landed on
+                    // the intersection (not just anywhere on the extension).
+                    if ext_ix.is_some() {
+                        let ic = egui::Color32::from_rgb(255, 210, 90);
+                        painter.line_segment([fs + egui::vec2(-6.0,-6.0), fs + egui::vec2(6.0,6.0)],
+                            egui::Stroke::new(1.6, ic));
+                        painter.line_segment([fs + egui::vec2(-6.0,6.0), fs + egui::vec2(6.0,-6.0)],
+                            egui::Stroke::new(1.6, ic));
+                    }
                 }
             }
 
@@ -32298,11 +32425,45 @@ fn distance_world_to_geom(g: &Geom, p: Vec2) -> f64 {
         }
         Geom::Circle(c)  => ((p - c.center).len() - c.radius).abs(),
         Geom::Arc(a)     => ((p - a.center).len() - a.radius).abs(),
-        // For Polyline/Spline/Ellipse: pick the closest segment of the
-        // bbox/centerline as a rough proxy. Better than NAN; user can
-        // refine later. (Real perpendicular-to-curve distance is a
-        // separate kernel job.)
-        _ => f64::NAN,
+        // Polyline / Ellipse / EllipseArc / Wall / … — the kernel's own
+        // nearest-point distance (perpendicular to the closest segment for a
+        // polyline), which is exactly what `Geom::offset` needs for THROUGH
+        // mode. The old `NaN` here made through-offset silently skip EVERY
+        // non-Line/Circle/Arc entity — e.g. every imported polyline — with a
+        // misleading "point is on the source" message, even though
+        // `Geom::offset` fully supports those types (offset_polyline, …).
+        other => other.distance_to_point(p),
+    }
+}
+
+#[cfg(test)]
+mod offset_through_dist_tests {
+    use super::*;
+
+    #[test]
+    fn polyline_through_distance_is_finite() {
+        // The regression: a POLYLINE used to return NaN here, so THROUGH-offset
+        // silently skipped every imported polyline. Now it's the perpendicular
+        // distance to the nearest segment.
+        let poly = Geom::Polyline(Polyline {
+            vertices: vec![
+                PolyVertex { pos: Vec2::new(0.0, 0.0),  bulge: 0.0 },
+                PolyVertex { pos: Vec2::new(10.0, 0.0), bulge: 0.0 }],
+            closed: false, widths: Vec::new(),
+        });
+        let d = distance_world_to_geom(&poly, Vec2::new(5.0, 3.0));
+        assert!(d.is_finite(), "polyline through-distance must be finite (was NaN)");
+        assert!((d - 3.0).abs() < 1e-9, "perpendicular distance should be 3.0, got {d}");
+    }
+
+    #[test]
+    fn line_through_distance_uses_the_infinite_line() {
+        // A point BEYOND the segment end: the through-distance is the
+        // perpendicular to the INFINITE line (4.0), not the distance to the
+        // endpoint — because offset shifts the whole line.
+        let line = Geom::Line(Line { a: Vec2::new(0.0, 0.0), b: Vec2::new(10.0, 0.0) });
+        let d = distance_world_to_geom(&line, Vec2::new(20.0, 4.0));
+        assert!((d - 4.0).abs() < 1e-9, "infinite-line distance should be 4.0, got {d}");
     }
 }
 
