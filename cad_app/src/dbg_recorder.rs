@@ -840,6 +840,11 @@ pub struct WatchedState {
     /// Persisted SYSVARs we want to see flip live. Cherry-picked —
     /// not every byte of `env` (would flood the timeline).
     pub sysvar_summary:      String,
+    /// UI scale factors — egui `zoom_factor` / `pixels_per_point` / the native
+    /// (OS) pixels-per-point. Watched so "OS text size does nothing" is
+    /// observable: the desktop text-scaling factor is invisible to winit, so
+    /// only Ctrl +/- (egui zoom) moves these. Formatted string, cheap to diff.
+    pub ui_scale:            String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
@@ -985,6 +990,7 @@ pub fn diff_watched(
     window_diff!("text_style",    text_style_dialog);
     window_diff!("dbg_recorder",  dbg_window);
     diff_field!("sysvar_summary", sysvar_summary);
+    diff_field!("ui_scale", ui_scale);
     n
 }
 
