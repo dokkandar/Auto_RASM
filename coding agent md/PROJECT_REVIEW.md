@@ -1,5 +1,20 @@
 # PROJECT REVIEW — RUST-AutoRASM (for an incoming AI agent)
 
+> **2026-07-28 (c) — dokkandar sync: arc extension tracking + extension∩geometry
+> snap + through-offset on polylines + recorder ui_scale. COMMITTED (`0de9528`),
+> owner-verified A.** `cad_app` only (no kernel API change).
+> - **A — extension tracking (OTRACK) completed** (was line-only): `TrackAnchor`
+>   struct→enum `{Linear, Circular}`. Arc extends along its own circle through the
+>   uncovered gap (END→CCW / START→CW); arc endpoints now acquire. Adds
+>   extension∩real-geometry snap (`path_geom`/`on_extension`/
+>   `track_extension_intersection`, yellow ×) + persistent green ✛ marker with
+>   arc/line dashed guide. 11 `track_anchor_tests`. Ported from dokkandar, adapted.
+> - **E — through-offset** (`distance_world_to_geom`): real perpendicular distance
+>   for Polyline/Ellipse/EllipseArc/Wall (was NaN → silent no-op on polylines).
+> - **G — recorder** `ui_scale` watched field (egui zoom/ppp/native ppp).
+> - Source: dokkandar handoff `MERGE_HANDOFF_FOR_ORIGIN`. Already had A(line)/B/C/
+>   D(superset)/§4(DWG). **Remaining: F** (file-dialog system-browser).
+>
 > **2026-07-28 (b) — Self-crossing polyline TRIM (vertex+crossing nodes, closed
 > ring) + command-granular main Undo. PUSHED (`6a38bb1`..`87bf725`).**
 > Owner-verified trim scope; undo awaiting owner GUI check. `cad_kernel` + `cad_app`.
