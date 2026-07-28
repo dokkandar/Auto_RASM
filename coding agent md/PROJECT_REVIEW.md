@@ -1,5 +1,15 @@
 # PROJECT REVIEW — RUST-AutoRASM (for an incoming AI agent)
 
+> **2026-07-28 (d) — dokkandar sync F: file-dialog system-browser. COMMITTED
+> (`4bd66f2`), owner-verified.** `cad_app` only.
+> - `render_file_dialog` → 3-pane browser: Places sidebar (Home/Desktop/Docs/
+>   Downloads/… + drives), Name/Size/Modified columns + row hover/selected, preview.
+>   Painted icon chips (no emoji dep). FileDialog struct byte-identical → clean
+>   superset: .dxf/.rsm/.dwg Open (DWG preserved), DXF/Native toggle, Import
+>   Image/Raster kept. Helpers humanize_size/humanize_age/quick_places/file_dialog_row.
+> - **dokkandar sync now: A ✓ E ✓ F ✓ G ✓; B (hatch) = only boundary-detection +
+>   pick-point next; C ignored, D superset, §4 already had.**
+>
 > **2026-07-28 (c) — dokkandar sync: arc extension tracking + extension∩geometry
 > snap + through-offset on polylines + recorder ui_scale. COMMITTED (`0de9528`),
 > owner-verified A.** `cad_app` only (no kernel API change).
