@@ -1,5 +1,22 @@
 # PROJECT REVIEW — RUST-AutoRASM (for an incoming AI agent)
 
+> **2026-07-28 (b) — Self-crossing polyline TRIM (vertex+crossing nodes, closed
+> ring) + command-granular main Undo. PUSHED (`6a38bb1`..`87bf725`).**
+> Owner-verified trim scope; undo awaiting owner GUI check. `cad_kernel` + `cad_app`.
+> - **Trim scope** (`6a38bb1`): a self-crossing polyline now trims edge-by-edge —
+>   nodes = its vertices AND every crossing (external cutters + self-intersections),
+>   so a click removes ONLY the sub-edge between the two nearest nodes (never a
+>   neighbour arm across a plain vertex). New closed-polyline whole-ring trimmer
+>   removes just the clicked sub-arc, keeps the rest as one open piece (replaces the
+>   v1 explode). Root cause of the earlier "removed too much": crossing-to-crossing
+>   spanned vertices; owner chose per-node granularity (AskUserQuestion). cad_kernel 231.
+> - **Undo grouping** (`87bf725`, KERNEL_EDITS #053): a MAIN `undo` now reverts the
+>   WHOLE previous command in one step (was one-per-pick). `finalize_cmd_undo_group`
+>   collapses a finished command's per-result snapshots; in-command `U` still steps
+>   result-by-result (guarded by `!any_command_active`). Covers the keyboard path.
+> - **Known follow-up:** stale trim cutter-index list after an in-run Undo (duplicate
+>   indices) — mostly moot for the main-undo path now; harden if hit.
+>
 > **2026-07-28 (a) — Polyline ENDpoint osnap fires on EVERY vertex + mentor
 > reports (kernel §12 / UI handoff). PUSHED (`011d4dd`..`75f9ff5`).** Owner-verified.
 > `cad_kernel` + docs.

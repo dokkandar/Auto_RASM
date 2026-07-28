@@ -14,6 +14,35 @@
 
 ---
 
+## Entry 053 — a main Undo reverts the WHOLE previous command in one step
+
+- **Date:** 2026-07-28. **Area:** `cad_app/src/app.rs` — undo-stack grouping
+  (`do_undo`, `run_command` command-start, new `finalize_cmd_undo_group`).
+  Owner-reported.
+- **Bug:** commands that snapshot per result (TRIM/EXTEND/OFFSET/FILLET/CHAMFER
+  and any multi-pick run) pushed one undo snapshot per pick. After the command
+  ended, a MAIN `undo` popped them one at a time — so undoing a 5-cut TRIM took
+  five Undos. Owner: a main Undo should revert the *whole* previous command in
+  one shot (step-by-step is only for the in-command "U" sub-command).
+- **Fix.** New `finalize_cmd_undo_group()` truncates the undo stack back to the
+  command's `cmd_undo_base + 1` — keeping the single pre-command snapshot and
+  dropping the intermediate per-result ones, so the command becomes one undo
+  entry. Called (a) in `run_command` when a fresh top-level command begins
+  (collapse the PREVIOUS command), and (b) at the top of `do_undo` **guarded by
+  `!any_command_active()`** (collapse the most-recent command right before a
+  main undo). The guard preserves in-command "U": `command_internal_undo` calls
+  `do_undo` with the command still active, so the collapse is skipped and
+  stepping stays result-by-result. Also fixes the keyboard `Command::Undo` path
+  since the collapse lives inside `do_undo`.
+- **Risk.** Low. Truncation clamps to `undo_stack.len()` (safe if the
+  UNDO_STACK_CAP front-eviction shifted indices). Redo is unaffected — the
+  collapsed result is stashed on the redo stack by the subsequent pop.
+- **Verified.** `cargo test -p cad_app draw_undo` (4 pass — default apps have no
+  `cmd_undo_base`, so `finalize` is a no-op and per-object undo is unchanged);
+  release build clean; owner to verify TRIM multi-cut → one Undo in the GUI.
+
+---
+
 ## Entry 052 — command line must not run while a modal file dialog is open
 
 - **Date:** 2026-07-21. **Area:** `cad_app/src/app.rs` — command-line pill
