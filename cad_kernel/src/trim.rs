@@ -107,6 +107,19 @@ fn trim_polyline_connected(
     out
 }
 
+/// Two points coincide within join tolerance (shared polyline vertex).
+fn seg_near(a: Vec2, b: Vec2) -> bool { (a - b).len() < JOIN_EPS }
+
+/// Endpoints of a polyline sub-segment (Line or Arc). Non-segment geoms
+/// return a degenerate pair — callers only pass `polyline_segments` output.
+fn seg_endpoints(g: &Geom) -> (Vec2, Vec2) {
+    match g {
+        Geom::Line(l) => (l.a, l.b),
+        Geom::Arc(a)  => a.endpoints(),
+        _ => (Vec2::new(0.0, 0.0), Vec2::new(0.0, 0.0)),
+    }
+}
+
 /// Wrap a single trimmed Line/Arc segment back into a 1-segment Polyline that
 /// carries the segment's `(start,end)` width — so trimming a WIDE polyline
 /// keeps its width (bare Line/Arc have no width field). Other geoms pass
@@ -383,19 +396,41 @@ impl Geom {
                     if d < best_d { best_d = d; best_i = i; }
                 }
                 let has_w = !p.widths.is_empty();
+                // SELF-INTERSECTION cutters: a self-crossing polyline can trim
+                // against its OWN other segments (AutoCAD). The clicked segment
+                // is cut wherever a NON-ADJACENT own segment crosses it.
+                // Adjacent segments merely share a vertex — a false intersection
+                // at the shared endpoint — so exclude any own segment that
+                // shares an endpoint with the clicked one. External `cutters`
+                // still apply; this only ADDS the polyline's own reach, so a
+                // non-self-intersecting polyline is unaffected (its own segments
+                // produce no interior crossing on the clicked segment).
+                let all_cutters: Vec<Geom> = {
+                    let (ca, cb) = seg_endpoints(&segs[best_i]);
+                    let mut v = cutters.to_vec();
+                    for (j, s) in segs.iter().enumerate() {
+                        if j == best_i { continue; }
+                        let (sa, sb) = seg_endpoints(s);
+                        let shares = seg_near(sa, ca) || seg_near(sb, ca)
+                                  || seg_near(sa, cb) || seg_near(sb, cb);
+                        if shares { continue; }   // adjacent — shared vertex, not a crossing
+                        v.push(s.clone());
+                    }
+                    v
+                };
                 // OPEN polyline: keep CONNECTED runs so the rest stays a single
                 // polyline (mitred corners + widths preserved). Trimming the
                 // clicked segment splits it into a "before" run and an "after"
                 // run at the cut; a segment that meets no cutter is removed.
                 if !p.closed {
-                    return Ok(trim_polyline_connected(p, &segs, best_i, cutters, pick, edge_mode));
+                    return Ok(trim_polyline_connected(p, &segs, best_i, &all_cutters, pick, edge_mode));
                 }
                 // CLOSED polyline: EXPLODE into independent Line/Arc segments (v1).
                 let mut out = Vec::new();
                 for (i, s) in segs.into_iter().enumerate() {
                     let w = p.widths.get(i).copied().unwrap_or((0.0, 0.0));
                     if i == best_i {
-                        match s.trim_at(cutters, pick, edge_mode) {
+                        match s.trim_at(&all_cutters, pick, edge_mode) {
                             // Intersects a cutter → normal trim (keep the pieces).
                             Ok(pieces) => {
                                 for piece in pieces {
@@ -800,4 +835,78 @@ fn circular_union(intervals: &[(f64, f64)]) -> (Vec<(f64, f64)>, bool) {
     let abs: Vec<(f64, f64)> = merged.into_iter()
         .map(|(rs, l)| ((origin + rs).rem_euclid(tau), l)).collect();
     (abs, false)
+}
+
+#[cfg(test)]
+mod self_trim_tests {
+    use super::*;
+
+    fn pv(x: f64, y: f64) -> PolyVertex { PolyVertex { pos: Vec2::new(x, y), bulge: 0.0 } }
+    fn pl(verts: Vec<PolyVertex>, closed: bool) -> Geom {
+        Geom::Polyline(Polyline { vertices: verts, closed, widths: Vec::new() })
+    }
+    fn all_verts(pieces: &[Geom]) -> Vec<Vec2> {
+        let mut v = Vec::new();
+        for g in pieces {
+            if let Geom::Polyline(p) = g { for pvx in &p.vertices { v.push(pvx.pos); } }
+        }
+        v
+    }
+    fn near(a: Vec2, b: Vec2) -> bool { (a - b).len() < 1e-6 }
+
+    /// Self-intersecting OPEN polyline, trimmed against ITSELF (no external
+    /// cutter). seg0 (0,0)->(10,10) and seg2 (10,0)->(0,10) cross at (5,5).
+    /// Clicking seg0 past the crossing must CUT it at (5,5), not delete it whole.
+    #[test]
+    fn self_intersecting_open_pline_cuts_at_the_crossing() {
+        let poly = pl(vec![pv(0.0,0.0), pv(10.0,10.0), pv(10.0,0.0), pv(0.0,10.0)], false);
+        // pick on seg0 between the crossing (5,5) and v1 (10,10):
+        let pieces = poly.trim_at(&[], Vec2::new(7.0, 7.0), false).expect("polyline trims");
+        let vs = all_verts(&pieces);
+        // The crossing point (5,5) must appear as a NEW vertex — proof it cut
+        // at the self-intersection, not at an existing vertex.
+        assert!(vs.iter().any(|p| near(*p, Vec2::new(5.0, 5.0))),
+            "expected a new vertex at the self-crossing (5,5); got {vs:?}");
+        // And the far end of seg0 (v1) survives in the OTHER run.
+        assert!(vs.iter().any(|p| near(*p, Vec2::new(10.0, 10.0))));
+    }
+
+    /// The other side of the same crossing: clicking seg0 BEFORE the crossing
+    /// removes the (0,0)->(5,5) stub, keeping (5,5)->(10,10) attached onward.
+    #[test]
+    fn self_crossing_removes_only_the_clicked_side() {
+        let poly = pl(vec![pv(0.0,0.0), pv(10.0,10.0), pv(10.0,0.0), pv(0.0,10.0)], false);
+        let pieces = poly.trim_at(&[], Vec2::new(2.0, 2.0), false).expect("polyline trims");
+        let vs = all_verts(&pieces);
+        assert!(vs.iter().any(|p| near(*p, Vec2::new(5.0, 5.0))), "cut at (5,5); got {vs:?}");
+        // the clicked stub start (0,0) must be GONE.
+        assert!(!vs.iter().any(|p| near(*p, Vec2::new(0.0, 0.0))),
+            "clicked (0,0)->(5,5) stub should be removed; got {vs:?}");
+    }
+
+    /// NON-self-intersecting open polyline, no external cutter: the clicked
+    /// segment is removed whole (the documented fallback) — NO new vertex,
+    /// proving the self-cutter path does not perturb the common case.
+    #[test]
+    fn straight_pline_no_cutter_removes_whole_segment_unchanged() {
+        let poly = pl(vec![pv(0.0,0.0), pv(10.0,0.0), pv(20.0,0.0)], false);
+        let pieces = poly.trim_at(&[], Vec2::new(5.0, 0.0), false).expect("polyline trims");
+        // Clicked seg0 removed; the surviving run is exactly [(10,0),(20,0)].
+        let vs = all_verts(&pieces);
+        assert_eq!(vs.len(), 2, "one 2-vertex run survives; got {vs:?}");
+        assert!(near(vs[0], Vec2::new(10.0, 0.0)) && near(vs[1], Vec2::new(20.0, 0.0)));
+    }
+
+    /// Adjacent segments (sharing a vertex) must NOT act as self-cutters — a
+    /// simple L-shape has no interior crossing, so clicking a leg removes it
+    /// whole rather than "cutting" at the shared corner.
+    #[test]
+    fn adjacent_segments_do_not_false_cut_at_shared_vertex() {
+        let poly = pl(vec![pv(0.0,0.0), pv(10.0,0.0), pv(10.0,10.0)], false);
+        let pieces = poly.trim_at(&[], Vec2::new(5.0, 0.0), false).expect("polyline trims");
+        let vs = all_verts(&pieces);
+        // Only the far leg survives, intact — corner (10,0) kept, no spurious cut.
+        assert_eq!(vs.len(), 2, "got {vs:?}");
+        assert!(near(vs[0], Vec2::new(10.0, 0.0)) && near(vs[1], Vec2::new(10.0, 10.0)));
+    }
 }
