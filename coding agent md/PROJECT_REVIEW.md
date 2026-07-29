@@ -14,19 +14,21 @@
 > (was skipped by the `i2 != i1` guard — owner: "ghost not showing for polygon
 > edge-to-edge").
 >
-> **2026-07-29 (e/g) — KERNEL: a fillet KEEPS BOTH CLICKED SIDES (equal-weight
-> corner selection). LOCAL, awaiting owner verify.** `cad_kernel/src/fillet.rs`
-> (geometry — kernel mentor). Final rule after several owner dumps: `solve_fillet`
-> scores candidates by `tp1.dist(keep1) + tp2.dist(keep2)` with **equal weight**,
-> so the fillet lands at the corner nearest BOTH picks — which keeps the clicked
-> side of EACH object. Clicking the arc's RIGHT rounds a SHORT arc on the right
-> (no ballooning); the line keeps its clicked side too. This SUPERSEDES the brief
-> "segment weighted 3× / the line decides" rule (commit `1c78ab5`) — the owner
-> found that backwards: it let the line pick drag the fillet across and balloon the
-> arc to ~214°. (The `extent_penalty` from an even earlier pass stays removed.)
-> Test renamed `fillet_keeps_the_clicked_side_of_the_arc_no_ballooning` (arc stays
-> <90° when clicked on its right); `fillet_short_arc_tangent_lands_on_the_arc_extent`
-> kept; full suite green (236).
+> **2026-07-29 (e/g/h) — KERNEL: the LINE pick decides a line↔arc fillet's corner
+> (segment weighted 3×) — SETTLED via a 3-image owner report. LOCAL, awaiting owner
+> verify.** `cad_kernel/src/fillet.rs` (geometry — kernel mentor). Definitive rule:
+> `solve_fillet` weights a SEGMENT's tangent→pick distance 3× vs an arc's, so the
+> LINE pick chooses which corner the fillet lands at, and the arc follows (extends
+> its near end to reach it, keeping the arc nearly whole). Owner's image 3 = click
+> line-left + arc-right → fillet at the LEFT corner, arc kept ~214° (nearly whole);
+> the wrong image 2 = fillet at the arc-pick (right) corner trimming the arc to a
+> 19° stub. NOTE: this REINSTATES the `1c78ab5` line-weighting after a brief
+> equal-weight detour (`e8d740a`) that produced the stub (image 2) — reverted. The
+> owner's earlier "clicked the arc right but its left extends" was confusion about
+> the *mechanism* (the arc-pick side is kept; the far end extends to the fillet),
+> not a rejection of the result. Test
+> `fillet_line_left_arc_right_fillets_at_the_line_corner_keeping_the_arc`
+> (fillet at LEFT corner, arc kept >180°); full suite green (236).
 >
 > **2026-07-29 (d) — KERNEL: fillet no longer returns a COPY of the arc; pick-
 > distance is the primary selector. LOCAL, awaiting owner verify.**
