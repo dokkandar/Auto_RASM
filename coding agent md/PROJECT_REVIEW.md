@@ -1,5 +1,19 @@
 # PROJECT REVIEW — RUST-AutoRASM (for an incoming AI agent)
 
+> **2026-07-29 (j) — FILLET/CHAMFER pill: chips encode Trim + Poly STATE by
+> colour. LOCAL, awaiting owner verify.** `cad_app` render-layer only.
+> (1) The `Trim` chip is **greyed (muted) when trim is OFF**, normal when ON — via
+> a new `trim_on: Option<bool>` arg to `render_prompt_inline`, passed
+> `Some(env.TrmMd)` for the command-chip prompt (owner request; both fillet +
+> chamfer share the path). (2) The `Poly` chip lights **accent while poly mode is
+> armed** (reuses `active_method = Some("poly")`) so its ON/OFF state is obvious —
+> fixes the owner's "after changing the distance, the poly toggle looked off so I
+> re-clicked it 2–3 times" (the toggle was invisible). NOTE on the same report:
+> the poly fillet/chamfer is **all-or-nothing** (`polyline_all` errors if the
+> distance overlaps ANY edge — test-locked), so a distance too big for the
+> shortest edge still fails + re-prompts; the visible Poly state removes the
+> mode-confusion, but reducing the distance to fit the shortest edge is inherent.
+>
 > **2026-07-29 (i) — CHAMFER mirrors all the FILLET rules. LOCAL, awaiting owner
 > verify.** `cad_app` + one kernel touch (KERNEL_EDITS **#056**). Chamfer now has
 > the same treatment as fillet: minimal pill `chamfer <d=2>: click first dobject

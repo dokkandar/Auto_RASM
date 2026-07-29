@@ -14647,6 +14647,20 @@ impl CadApp {
             if self.hatch_select_armed { active_method = Some("select".to_string()); }
             else if self.hatch_pick_point_armed { active_method = Some("pick".to_string()); }
         }
+        // FILLET / CHAMFER poly mode: highlight the `Poly` chip in accent while
+        // poly mode is armed, so its ON/OFF state reads at a glance. Owner issue:
+        // the toggle was invisible, so after changing the distance it got
+        // re-clicked (turning it OFF then ON) — "needs 2-3 times". With the chip
+        // lit when active, the state is obvious.
+        if (matches!(self.fillet_state,
+                FilletState::WaitingForFirst(_) | FilletState::WaitingForSecond(..))
+                && self.fillet_poly_all)
+            || (matches!(self.chamfer_state,
+                ChamferState::WaitingForFirst(..) | ChamferState::WaitingForSecond(..))
+                && self.chamfer_poly_all)
+        {
+            active_method = Some("poly".to_string());
+        }
         // Remembered method of the running TOOL (arc), for the pill glyph (§ owner).
         let tool_method_key: Option<String> =
             tool_chip(self.tool).and_then(|(gk, _)| self.command_method.get(gk).cloned());
@@ -14718,7 +14732,7 @@ impl CadApp {
             painter.galley(egui::pos2(x, cy - gs.y * 0.5), g, tc::TEXT_PRIMARY);
             x += gs.x;
             x = render_prompt_inline(ui, &painter, &mono, rest, x, cy, text_right,
-                &mut clicked_kw, active_method.as_deref());
+                &mut clicked_kw, active_method.as_deref(), Some(self.env.TrmMd));
         } else if self.select_mode != SelectMode::Off {
             // Active selection with no explicit prompt set (select/list/copy/
             // rotate/scale/mirror/erase/align/join) — show the sub-command
@@ -14730,7 +14744,7 @@ impl CadApp {
                 None => self.select_choices_prompt(self.select_mode),
             };
             x = render_prompt_inline(ui, &painter, &mono, &disp, x, cy, text_right,
-                &mut clicked_kw, active_method.as_deref());
+                &mut clicked_kw, active_method.as_deref(), None);
         } else {
             let g = ui.fonts(|f| f.layout_no_wrap(">".to_owned(), mono.clone(), tc::TEXT_MUTED));
             let gs = g.size();
@@ -27971,7 +27985,7 @@ fn command_icon(token: &str) -> MenuIcon<'static> {
 /// new `x`. Uses `p` (clipped to the pill) to paint and `ui` to sense keyword hits.
 fn render_prompt_inline(ui: &mut egui::Ui, p: &egui::Painter, mono: &egui::FontId,
     text: &str, mut x: f32, cy: f32, max_x: f32, clicked: &mut Option<String>,
-    active_kw: Option<&str>) -> f32 {
+    active_kw: Option<&str>, trim_on: Option<bool>) -> f32 {
     use crate::theme::color as tc;
     let key_col = egui::Color32::from_rgb(0xC5, 0xCD, 0xD5);
     // Split into segments: kind 0 = plain (muted), 1 = bracket/slash (muted),
@@ -28027,9 +28041,15 @@ fn render_prompt_inline(ui: &mut egui::Ui, p: &egui::Painter, mono: &egui::FontI
             // still reacts to hover/press. Non-active chips keep the default.
             let is_active = active_kw
                 .is_some_and(|a| a.eq_ignore_ascii_case(label.trim()));
+            // The `Trim` chip encodes its own STATUS via colour: greyed (muted)
+            // when trim is OFF, normal when ON — so the state reads at a glance
+            // without a separate status word (owner request; used by fillet +
+            // chamfer, the only prompts with a Trim chip).
+            let trim_off = label.eq_ignore_ascii_case("trim") && trim_on == Some(false);
             let bg = if down { CHIP_PRESS } else if resp.hovered() { CHIP_HOVER } else { CHIP_IDLE };
             let txt = if is_active { tc::ACCENT }
                 else if down || resp.hovered() { tc::TEXT_PRIMARY }
+                else if trim_off { tc::TEXT_MUTED }
                 else { key_col };
             p.rect_filled(rect, egui::Rounding::same(CHIP_ROUND), bg);
             p.rect_stroke(rect, egui::Rounding::same(CHIP_ROUND),
