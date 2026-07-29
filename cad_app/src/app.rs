@@ -36446,15 +36446,16 @@ impl eframe::App for CadApp {
                     if let Some(cur_s) = resp.hover_pos() {
                         let cur_w = self.s2w(cur_s, rect);
                         let tol = 10.0 / self.scale as f64;
+                        let base = egui::Color32::from_rgb(120, 220, 255);
+                        let col = egui::Color32::from_rgba_unmultiplied(
+                            base.r(), base.g(), base.b(), pulse_alpha);
                         if let Some(i2) = self.nearest_entity_under(cur_w, tol) {
                             let g1 = self.doc.dobjects.get(i1).map(|d| d.geom.clone());
                             let g2 = self.doc.dobjects.get(i2).map(|d| d.geom.clone());
                             if i2 != i1 {
+                                // Two SEPARATE objects.
                                 if let (Some(g1), Some(g2)) = (g1, g2) {
                                     if let Ok(out) = cad_kernel::fillet_geoms(&g1, p1, &g2, cur_w, r) {
-                                        let base = egui::Color32::from_rgb(120, 220, 255);
-                                        let col = egui::Color32::from_rgba_unmultiplied(
-                                            base.r(), base.g(), base.b(), pulse_alpha);
                                         // Trimmed / EXTENDED objects — only when trim
                                         // is on (else the originals stay); this is
                                         // what visualises the extension.
@@ -36465,6 +36466,19 @@ impl eframe::App for CadApp {
                                         // The fillet arc itself — brighter, finer dash.
                                         if let Some(arc) = &out.arc {
                                             draw_dobject_dashed(&painter, rect, self, arc, base, 4.0, 3.0);
+                                        }
+                                    }
+                                }
+                            } else if let Some(Geom::Polyline(pl)) = g1 {
+                                // SAME polyline (polygon/polyline corner, edge-to-edge):
+                                // preview the rounded polyline. `fillet_polyline_corner`
+                                // rebuilds the whole polyline with a bulge at the corner.
+                                let sa = cad_kernel::nearest_polyline_segment(&pl, p1);
+                                let sb = cad_kernel::nearest_polyline_segment(&pl, cur_w);
+                                if let (Some(sa), Some(sb)) = (sa, sb) {
+                                    if sa != sb {
+                                        if let Ok(np) = cad_kernel::fillet_polyline_corner(&pl, sa, sb, r) {
+                                            draw_dobject_dashed(&painter, rect, self, &Geom::Polyline(np), base, 4.0, 3.0);
                                         }
                                     }
                                 }

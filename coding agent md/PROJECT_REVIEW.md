@@ -1,14 +1,18 @@
 # PROJECT REVIEW — RUST-AutoRASM (for an incoming AI agent)
 
-> **2026-07-29 (f) — FILLET live GHOST PREVIEW. LOCAL, awaiting owner verify.**
-> `cad_app` only (render-layer). In `FilletState::WaitingForSecond`, hovering a
-> second filletable dobject now previews — recomputed each frame from the hover
+> **2026-07-29 (f) — FILLET live GHOST PREVIEW (incl. polyline/polygon corner).
+> LOCAL, awaiting owner verify.** `cad_app` only (render-layer). In
+> `FilletState::WaitingForSecond`, hovering a second filletable dobject now previews — recomputed each frame from the hover
 > point (= the 2nd pick) via `cad_kernel::fillet_geoms` — the fillet ARC plus the
 > trimmed/EXTENDED objects as a cyan dashed ghost, so the owner sees the side and
 > any arc extension BEFORE clicking; the click applies the same result. Mirrors
 > the existing OFFSET ghost-preview pattern (`draw_dobject_dashed`, `pulse_alpha`).
 > Trimmed/extended g1/g2 ghosts show only when `TrmMd` (trim) is on; the arc
 > always shows. This makes the line↔arc side choice self-evident and interactive.
+> **Now also covers the SAME-polyline case** (i2==i1, a polygon/polyline corner,
+> edge-to-edge): previews the rounded polyline via `fillet_polyline_corner`
+> (was skipped by the `i2 != i1` guard — owner: "ghost not showing for polygon
+> edge-to-edge").
 >
 > **2026-07-29 (e) — KERNEL: the LINE pick decides a line↔arc fillet's side (and
 > the arc extends to it). LOCAL, awaiting owner verify.** `cad_kernel/src/fillet.rs`
