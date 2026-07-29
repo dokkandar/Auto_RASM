@@ -28041,15 +28041,15 @@ fn render_prompt_inline(ui: &mut egui::Ui, p: &egui::Painter, mono: &egui::FontI
             // still reacts to hover/press. Non-active chips keep the default.
             let is_active = active_kw
                 .is_some_and(|a| a.eq_ignore_ascii_case(label.trim()));
-            // The `Trim` chip encodes its own STATUS via colour: greyed (muted)
-            // when trim is OFF, normal when ON — so the state reads at a glance
-            // without a separate status word (owner request; used by fillet +
-            // chamfer, the only prompts with a Trim chip).
-            let trim_off = label.eq_ignore_ascii_case("trim") && trim_on == Some(false);
+            // The `Trim` chip encodes its own STATUS via colour: ACCENT when trim
+            // is ON, normal when OFF — so the state reads at a glance without a
+            // separate status word (owner: greyed-when-off was too subtle; accent-
+            // when-on is notable + consistent with the lit `Poly` chip). Used by
+            // fillet + chamfer, the only prompts with a Trim chip.
+            let trim_on_hl = label.eq_ignore_ascii_case("trim") && trim_on == Some(true);
             let bg = if down { CHIP_PRESS } else if resp.hovered() { CHIP_HOVER } else { CHIP_IDLE };
-            let txt = if is_active { tc::ACCENT }
+            let txt = if is_active || trim_on_hl { tc::ACCENT }
                 else if down || resp.hovered() { tc::TEXT_PRIMARY }
-                else if trim_off { tc::TEXT_MUTED }
                 else { key_col };
             p.rect_filled(rect, egui::Rounding::same(CHIP_ROUND), bg);
             p.rect_stroke(rect, egui::Rounding::same(CHIP_ROUND),

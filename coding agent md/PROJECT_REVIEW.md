@@ -2,10 +2,11 @@
 
 > **2026-07-29 (j) — FILLET/CHAMFER pill: chips encode Trim + Poly STATE by
 > colour. LOCAL, awaiting owner verify.** `cad_app` render-layer only.
-> (1) The `Trim` chip is **greyed (muted) when trim is OFF**, normal when ON — via
-> a new `trim_on: Option<bool>` arg to `render_prompt_inline`, passed
-> `Some(env.TrmMd)` for the command-chip prompt (owner request; both fillet +
-> chamfer share the path). (2) The `Poly` chip lights **accent while poly mode is
+> (1) The `Trim` chip lights **ACCENT when trim is ON**, normal when OFF — via a
+> new `trim_on: Option<bool>` arg to `render_prompt_inline`, passed
+> `Some(env.TrmMd)` for the command-chip prompt (owner: greyed-when-off was too
+> subtle → switched to accent-when-on, consistent with the lit Poly chip; both
+> fillet + chamfer share the path). (2) The `Poly` chip lights **accent while poly mode is
 > armed** (reuses `active_method = Some("poly")`) so its ON/OFF state is obvious —
 > fixes the owner's "after changing the distance, the poly toggle looked off so I
 > re-clicked it 2–3 times" (the toggle was invisible). NOTE on the same report:
