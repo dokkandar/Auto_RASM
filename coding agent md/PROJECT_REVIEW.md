@@ -1,5 +1,16 @@
 # PROJECT REVIEW — RUST-AutoRASM (for an incoming AI agent)
 
+> **2026-07-29 (b) — FILLET live-prompt cleanup. LOCAL, awaiting owner verify.**
+> `cad_app` only (KERNEL_EDITS **#055**). Pill is now minimal —
+> `fillet: click first dobject   [ Radius / Trim / Poly ]` (and "click second
+> dobject" / "pick a polyline to round ALL its corners"). No trim/multi/poly
+> STATUS; Radius/Trim/Poly are the only chips (added `poly` word). FILLET now
+> **always loops** — corner after corner — and ends only on **Enter / Space /
+> Esc** (the `multiple` mode/toggle is gone; `m` is a no-op guard). "object" →
+> "dobject" throughout; current radius echoed to history (pill drops `r=`).
+> Trim default already = 1. Scope: fillet only (chamfer still has its own
+> single/multiple pill — mirror later if wanted).
+>
 > **2026-07-29 (a) — EXTEND target phase mirrors TRIM (Fence / Edge / Window /
 > Crossing) + "or Fence" dropped from trim prompt. LOCAL, awaiting owner verify.**
 > `cad_app` only (KERNEL_EDITS **#054**). EXTEND now shows a command-line prompt

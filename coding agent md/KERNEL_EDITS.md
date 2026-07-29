@@ -14,6 +14,55 @@
 
 ---
 
+## Entry 055 — FILLET live-prompt cleanup: always-loop, minimal pill, dobject wording
+
+- **Date:** 2026-07-29
+- **Area:** `cad_app/src/app.rs` — `refresh_fillet_prompt`, the fillet sub-command
+  intercept in `run_command`, the fillet completion loop (canvas click handler),
+  the empty-Enter/Space cascade, and the `Command::Fillet` start arm.
+- **Problem (owner spec):** the fillet pill was cluttered —
+  `fillet (r=0.5, trim, multi, POLY): click FIRST object (or two segments of a
+  polyline)  [t=trim, m=multi, p=poly, r=radius, Esc]` — showing trim/multi/poly
+  STATUS, a "multiple" mode that shouldn't exist (fillet should just keep
+  running), coordinate-pick verbiage, and the word "object" (AutoRASM has only
+  **dobjects**).
+- **Fix:**
+  1. **Always loops.** Completing a fillet (corner, line-pair, or Poly) always
+     re-arms `WaitingForFirst(r)` — the `fillet_multiple` gate is gone. The user
+     ends the command with **Enter / Space / Esc** (Esc already cancelled;
+     Enter/Space at the main prompt now END instead of re-issuing). The `m` /
+     `multiple` sub-command is a harmless no-op (kept only so `m` can't fall
+     through and start MOVE/MIRROR mid-fillet).
+  2. **Minimal pill.** New prompt: `fillet: click first dobject   [ Radius /
+     Trim / Poly ]` (and `click second dobject` / `pick a polyline to round ALL
+     its corners`). No trim/multi/poly status. Radius/Trim/Poly are the only
+     chips; current radius is echoed to history on start + on change (pill no
+     longer carries `r=`).
+  3. **Sub-command chips.** `Poly` chip added (`Some("poly")` now matches
+     alongside `polyline`); `Radius`/`Trim` already matched. Clicking a chip
+     routes through the existing `run_command` intercept (case-insensitive).
+  4. **dobject wording.** "click FIRST object" → "click first dobject", "Click
+     SECOND object" → "Click second dobject", per the standing dobject-terminology
+     rule (now explicitly covering command-line text).
+  5. **Trim default** is already `TrmMd = true` (settings.rs) — matches the
+     owner's "default trim = 1"; no change needed.
+- **Scope:** FILLET only. CHAMFER still has its own `chamfer_multiple` single/
+  multiple mode + status pill (unchanged) — mirror later if the owner wants
+  parity.
+- **Risk:** low, app-layer command-line only. No geometry/kernel change; the
+  fillet apply paths (`apply_fillet*`) are untouched. Enter/Space end-of-command
+  reuses the existing empty-cmd cascade; there's no double-handling (the cmd-box
+  Enter only fires on non-empty text).
+- **Verification:** `cargo build --release -p cad_app` green (2m19s, warnings
+  only). Owner to verify in-app: run `fillet` → pill reads "fillet: click first
+  dobject  [ Radius / Trim / Poly ]"; pick two dobjects → corner rounds and it
+  immediately asks for the next; keeps going corner after corner; Enter, Space,
+  OR Esc ends it; `[ Radius ]`, `[ Trim ]`, `[ Poly ]` chips work; no
+  "object"/"multi"/"trim status" text in the pill.
+- **Status:** implemented, local — awaiting owner in-app verification.
+
+---
+
 ## Entry 054 — EXTEND gains TRIM's target-phase sub-commands (Fence / Edge / Window / Crossing)
 
 - **Date:** 2026-07-29

@@ -5516,16 +5516,15 @@ impl CadApp {
                     self.refresh_fillet_prompt();
                     return;
                 }
+                // Multiple is now ALWAYS on — fillet loops on every click and
+                // ends only on Enter/Space/Esc. `m` is kept as a harmless no-op
+                // so it can never fall through and start MOVE/MIRROR mid-fillet.
                 Some("m") | Some("multiple") => {
-                    self.fillet_multiple = !self.fillet_multiple;
-                    self.history.push(format!(
-                        "  fillet: multiple mode → {}",
-                        if self.fillet_multiple { "ON (loops after each fillet, Esc to exit)" }
-                        else { "OFF (one fillet then exit)" }));
-                    self.refresh_fillet_prompt();
+                    self.history.push(
+                        "  fillet repeats on every click — press Enter, Space, or Esc to end.".into());
                     return;
                 }
-                Some("p") | Some("polyline") => {
+                Some("p") | Some("poly") | Some("polyline") => {
                     self.fillet_poly_all = !self.fillet_poly_all;
                     self.history.push(format!(
                         "  fillet: polyline mode → {}",
@@ -6837,12 +6836,15 @@ impl CadApp {
                 self.pending.clear();
                 let r = self.env.FltRad;
                 self.fillet_state = FilletState::WaitingForFirst(r);
-                // Continuous by default: keep filleting pair after pair until
-                // Esc. `R` changes the radius mid-command (persists as the new
-                // default); `M` toggles back to single-shot; `P` = polyline
-                // (round every corner of one picked polyline).
+                // FILLET always loops: it keeps filleting pair after pair until
+                // the user ends it with Enter / Space / Esc. `Radius` changes the
+                // radius mid-command (persists as the new default); `Trim` toggles
+                // trim mode; `Poly` = round every corner of one picked polyline.
                 self.fillet_multiple = true;
                 self.fillet_poly_all = false;
+                self.history.push(format!(
+                    "  fillet — radius {}. Click dobjects to round corner after corner; Enter / Space / Esc to end.",
+                    r));
                 self.refresh_fillet_prompt();
             }
             Ok(Command::Chamfer(opt)) => {
@@ -21408,25 +21410,22 @@ impl CadApp {
         }
     }
 
-    /// Re-issue the fillet prompt with the current radius, trim mode,
-    /// and multiple-mode badges. Called after any sub-option toggle.
+    /// Re-issue the fillet prompt. FILLET loops on every click (there is no
+    /// "single" vs "multiple" mode — it keeps asking to pick until the user
+    /// ends it with Enter / Space / Esc), so the pill shows no trim/multi/poly
+    /// STATUS — only the current step + the clickable sub-commands. Radius/Trim/
+    /// Poly are chips (see the command-pill rule); values are echoed to history.
     fn refresh_fillet_prompt(&mut self) {
-        let r = self.env.FltRad;
-        let tm = if self.env.TrmMd { "trim" } else { "no-trim" };
-        let mm = if self.fillet_multiple { ", multi" } else { "" };
-        let pm = if self.fillet_poly_all { ", POLY" } else { "" };
         let phase = if self.fillet_poly_all {
-            "pick a POLYLINE to round ALL corners"
+            "pick a polyline to round ALL its corners"
         } else {
             match self.fillet_state {
-                FilletState::WaitingForFirst(_)  => "click FIRST object (or two segments of a polyline)",
-                FilletState::WaitingForSecond(..) => "click SECOND object",
+                FilletState::WaitingForFirst(_)  => "click first dobject",
+                FilletState::WaitingForSecond(..) => "click second dobject",
                 FilletState::Off => return,
             }
         };
-        self.set_prompt(format!(
-            "fillet (r={}, {}{}{}): {}  [t=trim, m=multi, p=poly, r=radius, Esc]",
-            r, tm, mm, pm, phase));
+        self.set_prompt(format!("fillet: {}   [ Radius / Trim / Poly ]", phase));
     }
 
     /// A fillet failed because the radius was too large. Stay IN the fillet
@@ -31514,13 +31513,15 @@ impl eframe::App for CadApp {
                 self.refresh_fillet_prompt();
             } else if matches!(self.fillet_state,
                 FilletState::WaitingForFirst(_) | FilletState::WaitingForSecond(..)) {
-                // Enter at the MAIN fillet prompt ("fillet (r=0.5, …): click
-                // FIRST line"): the user pressed Enter without typing a new
-                // radius — treat it as "keep the current value and carry on".
-                // Just re-issue the prompt; do NOT fall through to repeat-last
-                // (which would restart the command). Lines are picked with
-                // the mouse, not Enter.
-                self.refresh_fillet_prompt();
+                // FILLET loops on every click; the user ENDS it with Enter /
+                // Space / Esc. This branch is that terminator for Enter/Space
+                // (Esc is handled by the global command-cancel). A half-done
+                // pick (first picked, waiting for second) is simply abandoned.
+                self.fillet_state = FilletState::Off;
+                self.fillet_poly_all = false;
+                self.fillet_waiting_radius = false;
+                self.clear_prompt();
+                self.history.push("  fillet — ended".into());
             } else if self.chamfer_dist_wait != ChamferDistWait::Off {
                 // Mirror of the fillet radius-keep, for chamfer's two
                 // distance sub-prompts. Same unreachable-empty-cmd reason.
@@ -34318,11 +34319,11 @@ impl eframe::App for CadApp {
                                 if self.fillet_waiting_radius {
                                     // Radius too large — stay put; the apply
                                     // armed a "type a smaller radius" prompt.
-                                } else if self.fillet_multiple {
+                                } else {
+                                    // FILLET always loops — re-arm for the next
+                                    // pick. Enter / Space / Esc ends the command.
                                     self.fillet_state = FilletState::WaitingForFirst(r);
                                     self.refresh_fillet_prompt();
-                                } else {
-                                    self.fillet_state = FilletState::Off;
                                 }
                             }
                             (FilletState::WaitingForFirst(r), Some(i)) => {
@@ -34335,7 +34336,7 @@ impl eframe::App for CadApp {
                                 {
                                     self.fillet_state = FilletState::WaitingForSecond(r, i, click_world);
                                     self.history.push(format!(
-                                        "  fillet — first = #{}. Click SECOND object (or another segment of the same polyline).", i));
+                                        "  fillet — first = #{}. Click second dobject (or another segment of the same polyline).", i));
                                 } else {
                                     let kind = self.doc.dobjects.get(i)
                                         .map(|d| dobject_kind_name(&d.geom)).unwrap_or("?");
@@ -34345,17 +34346,14 @@ impl eframe::App for CadApp {
                             }
                             (FilletState::WaitingForSecond(r, i1, p1), Some(i2)) => {
                                 self.apply_fillet(r, i1, p1, i2, click_world);
-                                // Multiple-mode loop: re-enter the
-                                // first-pick state with the same radius
-                                // instead of returning to Off. Esc
-                                // exits. Single-mode (default) → Off.
+                                // FILLET always loops: re-enter the first-pick
+                                // state with the same radius instead of ending.
+                                // The user ends it with Enter / Space / Esc.
                                 if self.fillet_waiting_radius {
                                     // Radius too large — stay; re-prompt armed.
-                                } else if self.fillet_multiple {
+                                } else {
                                     self.fillet_state = FilletState::WaitingForFirst(r);
                                     self.refresh_fillet_prompt();
-                                } else {
-                                    self.fillet_state = FilletState::Off;
                                 }
                             }
                             _ => self.history.push(
