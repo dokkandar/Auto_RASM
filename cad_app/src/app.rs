@@ -5850,6 +5850,11 @@ impl CadApp {
             {
                 let p = self.trim_target_prompt();
                 self.set_prompt(p);
+            } else if matches!(self.extend_state,
+                ExtendState::PickingTargets(_) | ExtendState::PickingTargetsAll)
+            {
+                let p = self.extend_target_prompt();
+                self.set_prompt(p);
             }
             return;
         }
@@ -5884,17 +5889,24 @@ impl CadApp {
             ExtendState::PickingTargets(_) | ExtendState::PickingTargetsAll);
         if in_trim_target || in_ext_target {
             match raw.trim().to_ascii_lowercase().as_str() {
-                "f" | "fence" if in_trim_target => {   // arm a trim-fence
+                "f" | "fence" => {   // arm a trim / extend fence
                     self.fence_armed = true;
                     self.fence_first = None;
-                    self.set_prompt("trim: fence — click first point");
+                    self.set_prompt(if in_ext_target {
+                        "extend: fence — click first point"
+                    } else {
+                        "trim: fence — click first point"
+                    });
                     return;
                 }
                 // undo/redo stay live so a bad cut can be fixed without leaving.
                 "u" | "undo" | "redo" | "" => {}
-                _ => {   // swallow — never launch a new command mid-trim
-                    self.history.push(
-                        "  (still trimming — click a target, Fence, or Enter/Esc to finish)".into());
+                _ => {   // swallow — never launch a new command mid-trim/extend
+                    self.history.push(if in_ext_target {
+                        "  (still extending — click a target, Fence, or Enter/Esc to finish)".into()
+                    } else {
+                        "  (still trimming — click a target, Fence, or Enter/Esc to finish)".into()
+                    });
                     return;
                 }
             }
@@ -7068,6 +7080,7 @@ impl CadApp {
                     self.history.push(
                         "  extend — every dobject is a boundary (warm amber). Click each TARGET END. Enter / Esc to finish.".into());
                     self.extend_state = ExtendState::PickingTargetsAll;
+                    { let p = self.extend_target_prompt(); self.set_prompt(p); }
                     return;
                 }
                 self.trim_dbg(format!(
@@ -7076,6 +7089,7 @@ impl CadApp {
                     "  extend — {} boundary edge(s) ready (warm amber). Click each TARGET END to extend. Enter / Esc to finish.",
                     bounds.len()));
                 self.extend_state = ExtendState::PickingTargets(bounds);
+                { let p = self.extend_target_prompt(); self.set_prompt(p); }
                 return;
             }
         }
@@ -20442,7 +20456,15 @@ impl CadApp {
     /// ON = cutters are extended to their implied intersection; OFF = only REAL
     /// crossings trim. The `[ Edge ]` chip (or typing `e`) toggles it.
     fn trim_target_prompt(&self) -> String {
-        format!("trim: click objects to trim, or Fence   <edge {}>   [ Fence / Edge ]",
+        format!("trim: click objects to trim   <edge {}>   [ Fence / Edge ]",
+            if self.env.EdgMod { "extend" } else { "real" })
+    }
+
+    /// EXTEND target-phase prompt — mirrors `trim_target_prompt`. Shown once the
+    /// boundary edges are chosen; the user clicks the END of each object to grow
+    /// (or uses Fence / a Window·Crossing drag box, exactly like trim).
+    fn extend_target_prompt(&self) -> String {
+        format!("extend: select dobjects to extend   <edge {}>   [ Fence / Edge ]",
             if self.env.EdgMod { "extend" } else { "real" })
     }
 
@@ -20506,6 +20528,51 @@ impl CadApp {
         let tl = Vec2::new(x0, y1);
         for (a, b) in [(bl, br), (br, tr), (tr, tl), (tl, bl)] {
             self.apply_trim_fence(a, b);
+        }
+    }
+
+    /// EXTEND-FENCE: extend every dobject the fence segment p→q crosses, growing
+    /// the end nearest the crossing toward the boundary edges. Mirrors
+    /// `apply_trim_fence`, but extend mutates dobjects IN PLACE (no
+    /// removal/append), so there's no cutter-index bookkeeping — the boundary
+    /// list stays valid across every extend.
+    fn apply_extend_fence(&mut self, p: Vec2, q: Vec2) {
+        let all_mode = matches!(self.extend_state, ExtendState::PickingTargetsAll);
+        let fence = Geom::Line(cad_kernel::Line { a: p, b: q });
+        // Crossing points of the fence segment with the CURRENT geometry.
+        let mut picks: Vec<Vec2> = Vec::new();
+        for i in 0..self.doc.dobjects.len() {
+            for ip in intersect(&self.doc.dobjects[i].geom, &fence) { picks.push(ip); }
+        }
+        let tol = 8.0 / self.scale as f64;
+        let mut n = 0usize;
+        for pick in picks {
+            let bounds: Vec<usize> = if all_mode {
+                (0..self.doc.dobjects.len()).collect()
+            } else if let ExtendState::PickingTargets(b) = &self.extend_state {
+                b.clone()
+            } else { break; };
+            // Re-resolve by position (extend never shifts indices, but a target
+            // may fall out of tolerance after growing — keep it defensive).
+            let Some(tgt) = self.nearest_entity_under(pick, tol) else { continue };
+            if self.apply_extend_pick(&bounds, tgt, pick) { n += 1; }
+        }
+        self.history.push(format!("  extend (fence): {} extended", n));
+    }
+
+    /// EXTEND by a WINDOW/CROSSING drag box in the target phase: the box edges
+    /// act as a rectangular fence, extending every object the box crosses.
+    /// Mirrors `apply_trim_window`; window (L→R) vs crossing (R→L) only changes
+    /// the rubber-band colour, not what gets extended.
+    fn apply_extend_window(&mut self, p1: Vec2, p2: Vec2) {
+        let (x0, x1) = (p1.x.min(p2.x), p1.x.max(p2.x));
+        let (y0, y1) = (p1.y.min(p2.y), p1.y.max(p2.y));
+        let bl = Vec2::new(x0, y0);
+        let br = Vec2::new(x1, y0);
+        let tr = Vec2::new(x1, y1);
+        let tl = Vec2::new(x0, y1);
+        for (a, b) in [(bl, br), (br, tr), (tr, tl), (tl, bl)] {
+            self.apply_extend_fence(a, b);
         }
     }
 
@@ -33479,10 +33546,25 @@ impl eframe::App for CadApp {
                 && !grip_drag_consumed_click {
                 if let (Some((_p, press_world_stashed)), Some(r)) =
                     (press_pos_this_frame, resp.interact_pointer_pos()) {
-                    let shift = ctx.input(|i| i.modifiers.shift);
-                    let alt   = ctx.input(|i| i.modifiers.alt);
-                    self.add_fence_selection(
-                        press_world_stashed, self.s2w(r, rect), shift, alt);
+                    let end = self.s2w(r, rect);
+                    // In a TRIM / EXTEND target phase the armed fence trims /
+                    // extends every crossed object (not a selection). Otherwise
+                    // it's the normal selection fence.
+                    if matches!(self.trim_state,
+                        TrimState::PickingTargets(_) | TrimState::PickingTargetsAll)
+                    {
+                        self.apply_trim_fence(press_world_stashed, end);
+                        { let p = self.trim_target_prompt(); self.set_prompt(p); }
+                    } else if matches!(self.extend_state,
+                        ExtendState::PickingTargets(_) | ExtendState::PickingTargetsAll)
+                    {
+                        self.apply_extend_fence(press_world_stashed, end);
+                        { let p = self.extend_target_prompt(); self.set_prompt(p); }
+                    } else {
+                        let shift = ctx.input(|i| i.modifiers.shift);
+                        let alt   = ctx.input(|i| i.modifiers.alt);
+                        self.add_fence_selection(press_world_stashed, end, shift, alt);
+                    }
                     self.fence_armed = false;
                     self.fence_first = None;
                     self.refocus_cmd = true;
@@ -33497,16 +33579,26 @@ impl eframe::App for CadApp {
             if drag_stopped && press_release_dist > 3.0
                 && !grip_drag_consumed_click && !fence_drag_consumed_click
                 && !self.fence_armed
-                && matches!(self.trim_state,
-                    TrimState::PickingTargets(_) | TrimState::PickingTargetsAll)
             {
                 if let (Some((_p, press_world)), Some(r)) =
                     (press_pos_this_frame, resp.interact_pointer_pos())
                 {
-                    self.apply_trim_window(press_world, self.s2w(r, rect));
-                    { let p = self.trim_target_prompt(); self.set_prompt(p); }
-                    self.refocus_cmd = true;
-                    trim_window_consumed_click = true;
+                    let end = self.s2w(r, rect);
+                    if matches!(self.trim_state,
+                        TrimState::PickingTargets(_) | TrimState::PickingTargetsAll)
+                    {
+                        self.apply_trim_window(press_world, end);
+                        { let p = self.trim_target_prompt(); self.set_prompt(p); }
+                        self.refocus_cmd = true;
+                        trim_window_consumed_click = true;
+                    } else if matches!(self.extend_state,
+                        ExtendState::PickingTargets(_) | ExtendState::PickingTargetsAll)
+                    {
+                        self.apply_extend_window(press_world, end);
+                        { let p = self.extend_target_prompt(); self.set_prompt(p); }
+                        self.refocus_cmd = true;
+                        trim_window_consumed_click = true;
+                    }
                 }
             }
             let mut window_drag_consumed_click = false;
@@ -34004,7 +34096,7 @@ impl eframe::App for CadApp {
                                 "  trim — void click (no dobject) — session continues, click another target or press Enter".into());
                         }
                         self.refocus_cmd = true;
-                    } else if matches!(
+                    } else if !self.fence_armed && matches!(
                         self.extend_state,
                         ExtendState::PickingTargets(_) | ExtendState::PickingTargetsAll)
                     {
@@ -34340,20 +34432,28 @@ impl eframe::App for CadApp {
                         self.refocus_cmd = true;
                     } else if self.fence_armed && (self.select_mode != SelectMode::Off
                         || matches!(self.trim_state,
-                            TrimState::PickingTargets(_) | TrimState::PickingTargetsAll))
+                            TrimState::PickingTargets(_) | TrimState::PickingTargetsAll)
+                        || matches!(self.extend_state,
+                            ExtendState::PickingTargets(_) | ExtendState::PickingTargetsAll))
                     {
                         // FENCE: two clicks define a crossing line. First click
                         // parks in `fence_first`; the second runs it and disarms.
                         // In a TRIM target phase it trims every crossed object;
-                        // otherwise it adds the crossed dobjects to the selection.
+                        // in an EXTEND target phase it extends them; otherwise it
+                        // adds the crossed dobjects to the selection.
                         let shift = ctx.input(|i| i.modifiers.shift);
                         let alt   = ctx.input(|i| i.modifiers.alt);
                         let trimming = matches!(self.trim_state,
                             TrimState::PickingTargets(_) | TrimState::PickingTargetsAll);
+                        let extending = matches!(self.extend_state,
+                            ExtendState::PickingTargets(_) | ExtendState::PickingTargetsAll);
                         if let Some(first) = self.fence_first.take() {
                             if trimming {
                                 self.apply_trim_fence(first, world);
                                 { let p = self.trim_target_prompt(); self.set_prompt(p); }
+                            } else if extending {
+                                self.apply_extend_fence(first, world);
+                                { let p = self.extend_target_prompt(); self.set_prompt(p); }
                             } else {
                                 self.add_fence_selection(first, world, shift, alt);
                             }
@@ -34363,6 +34463,7 @@ impl eframe::App for CadApp {
                             self.history.push(
                                 "    fence: click SECOND point (the line's other end)".into());
                             if trimming { self.set_prompt("trim: fence — click second point"); }
+                            else if extending { self.set_prompt("extend: fence — click second point"); }
                         }
                         self.refocus_cmd = true;
                     } else if self.select_mode != SelectMode::Off {
@@ -37367,8 +37468,10 @@ impl eframe::App for CadApp {
             // window (L→R, solid blue) or crossing (R→L, dashed green) box that
             // trims every object it crosses on release. Screen-space (press
             // origin + cursor are already screen coords).
-            if !self.fence_armed && matches!(self.trim_state,
+            if !self.fence_armed && (matches!(self.trim_state,
                 TrimState::PickingTargets(_) | TrimState::PickingTargetsAll)
+                || matches!(self.extend_state,
+                    ExtendState::PickingTargets(_) | ExtendState::PickingTargetsAll))
             {
                 if let (Some(origin), Some(cur)) =
                     (ctx.input(|i| i.pointer.press_origin()), resp.hover_pos())

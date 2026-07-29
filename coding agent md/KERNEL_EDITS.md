@@ -14,6 +14,60 @@
 
 ---
 
+## Entry 054 — EXTEND gains TRIM's target-phase sub-commands (Fence / Edge / Window / Crossing)
+
+- **Date:** 2026-07-29
+- **Area:** `cad_app/src/app.rs` — `run_command` (trim/extend edge-mode toggle +
+  target-phase sub-command intercept), `finalise_selection` (ForBoundaryEdges),
+  the canvas input handler (fence-drag, drag-box, two-click fence, extend
+  target-click guard), and the drag-box preview. New helpers `extend_target_prompt`,
+  `apply_extend_fence`, `apply_extend_window`. Also drops the stale "or Fence"
+  text from `trim_target_prompt`.
+- **Problem (owner-requested):** TRIM's target phase had Fence + a Window/Crossing
+  drag-box + an `[ Edge ]` toggle + a live `[ Fence / Edge ]` chip row; EXTEND's
+  target phase had none of it (click-a-target-end only) and showed no command-line
+  prompt at all once boundaries were chosen.
+- **Fix — EXTEND target phase now mirrors TRIM exactly:**
+  1. **Prompt.** New `extend_target_prompt()` → `"extend: select dobjects to
+     extend   <edge …>   [ Fence / Edge ]"`, set from `finalise_selection` on both
+     the explicit-boundary and empty-Enter-all paths (was silent).
+  2. **`f` / `fence` sub-command** (typed or the `[ Fence ]` chip): the existing
+     `in_trim_target || in_ext_target` intercept now arms the fence for extend too
+     (was `if in_trim_target` only); prompt reads "extend: fence — click first
+     point". The mid-command swallow message reads "still extending…" in extend.
+  3. **`e` / `edge` toggle** already flipped `EdgMod` for either state; it now also
+     refreshes the **extend** prompt (was trim-only).
+  4. **Fence execution** (two-click AND press-drag): both dispatch sites route to
+     the new `apply_extend_fence` when `extend_state` is a target phase, extending
+     every object the fence crosses (grows the end nearest the crossing). Mirrors
+     `apply_trim_fence`, minus the cutter-index bookkeeping — extend mutates in
+     place, so boundary indices never shift.
+  5. **Window/Crossing drag-box:** the target-phase drag-box handler + its live
+     blue/green preview now fire for `extend_state` too, calling new
+     `apply_extend_window` (= `apply_extend_fence` over the 4 box edges).
+  6. **Fence-click routing:** the extend target-click branch is now guarded by
+     `!self.fence_armed` (as trim already was) so a click with the fence armed
+     falls through to the fence handler instead of extending a single target.
+- **Behaviour parity note:** `apply_trim_fence`/`apply_trim_window` were unchanged;
+  the fence-drag path (previously always `add_fence_selection`) now correctly
+  routes to trim/extend fence inside those target phases — a latent no-op fix for
+  trim, and the intended behaviour for extend.
+- **Risk:** low–moderate, app-layer only. No kernel/geometry change; reuses the
+  verified `apply_extend_pick` and the same `fence_armed`/`press_pos` gesture
+  plumbing trim already ships. The one broadened outer `if` (drag-box) now enters
+  for any qualifying drag but no-ops unless trim/extend is active, so the normal
+  window-select handler below is unaffected (`trim_window_consumed_click` stays
+  false).
+- **Verification:** `cargo build --release -p cad_app` green (2m30s, warnings
+  only). Owner to verify in-app: run `extend`, pick boundaries (or Enter=all) →
+  pill shows "select dobjects to extend  [ Fence / Edge ]"; click a target end
+  extends; `[ Fence ]` then two clicks / a drag extends every crossed object; a
+  drag-box (L→R blue window / R→L green crossing) extends everything it crosses;
+  `[ Edge ]` toggles implied-boundary extension and the pill reflects it.
+- **Status:** implemented, local — awaiting owner in-app verification.
+
+---
+
 ## Entry 053 — a main Undo reverts the WHOLE previous command in one step
 
 - **Date:** 2026-07-28. **Area:** `cad_app/src/app.rs` — undo-stack grouping

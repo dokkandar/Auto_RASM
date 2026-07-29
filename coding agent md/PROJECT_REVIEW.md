@@ -1,5 +1,19 @@
 # PROJECT REVIEW — RUST-AutoRASM (for an incoming AI agent)
 
+> **2026-07-29 (a) — EXTEND target phase mirrors TRIM (Fence / Edge / Window /
+> Crossing) + "or Fence" dropped from trim prompt. LOCAL, awaiting owner verify.**
+> `cad_app` only (KERNEL_EDITS **#054**). EXTEND now shows a command-line prompt
+> once boundaries are chosen — `"extend: select dobjects to extend  <edge …>
+> [ Fence / Edge ]"` — and its target phase gained everything trim's has:
+> `[ Fence ]` (typed `f`/chip → two-click OR drag line, extends every crossed
+> object via new `apply_extend_fence`), a Window/Crossing drag-box (blue L→R /
+> green R→L, live preview, new `apply_extend_window`), and the `[ Edge ]` EdgMod
+> toggle (now refreshes the extend prompt). Fence execution reuses the verified
+> `apply_extend_pick` (grows the end nearest the crossing); extend mutates
+> in-place so there's no cutter-index bookkeeping. Also removed the stale "or
+> Fence" text from `trim_target_prompt` (the `[ Fence / Edge ]` chips stay).
+> **This closes the two owner TODOs left under (g).**
+>
 > **2026-07-28 (h) — Batch `9dd0eda..a4f91de` closed; kernel-mentor report
 > refreshed.** Docs only, no code. `coding agent md/MENTOR_HANDOFF_PROMPT.md`
 > rewritten for this batch. The only KERNEL-crate touches in the range are two
