@@ -5554,8 +5554,19 @@ impl CadApp {
                     // above and sets the radius.
                     self.fillet_waiting_radius = true;
                     self.set_prompt(format!(
-                        "fillet: type radius, or click two points <{}> (Enter = keep)  [Esc=cancel]",
-                        self.env.FltRad));
+                        "fillet: type radius <{}>", Self::fmt_r(self.env.FltRad)));
+                    return;
+                }
+                // A bare NUMBER typed at the main fillet prompt sets the radius
+                // DIRECTLY — no need to click Radius / type `r` first. Accepts
+                // on the single Enter that submits the number.
+                _ if parse_dist_lenient(trimmed).is_some() => {
+                    let v = parse_dist_lenient(trimmed).unwrap();
+                    self.env.FltRad = v;
+                    let _ = self.env.save();
+                    self.fillet_state = FilletState::WaitingForFirst(v);
+                    self.history.push(format!("  fillet: radius → {}", Self::fmt_r(v)));
+                    self.refresh_fillet_prompt();
                     return;
                 }
                 _ => {}
@@ -21410,14 +21421,25 @@ impl CadApp {
         }
     }
 
+    /// Compact number display for a live prompt: up to 4 decimals, trailing
+    /// zeros trimmed (so `10.3669` not `10.366879810378665`, `5` not `5.0000`).
+    fn fmt_r(v: f64) -> String {
+        let s = format!("{:.4}", v);
+        let s = s.trim_end_matches('0').trim_end_matches('.');
+        if s.is_empty() || s == "-0" { "0".into() } else { s.to_string() }
+    }
+
     /// Re-issue the fillet prompt. FILLET loops on every click (there is no
     /// "single" vs "multiple" mode — it keeps asking to pick until the user
     /// ends it with Enter / Space / Esc), so the pill shows no trim/multi/poly
-    /// STATUS — only the current step + the clickable sub-commands. Radius/Trim/
-    /// Poly are chips (see the command-pill rule); values are echoed to history.
+    /// STATUS — only the current radius, the step, + the clickable sub-commands.
+    /// Radius/Trim/Poly are chips (see the command-pill rule). Any "radius too
+    /// large / smaller" message is pushed to HISTORY (above the pill), never
+    /// into the pill itself.
     fn refresh_fillet_prompt(&mut self) {
+        let r = Self::fmt_r(self.env.FltRad);
         let phase = if self.fillet_poly_all {
-            "pick a polyline to round ALL its corners"
+            "pick pline"
         } else {
             match self.fillet_state {
                 FilletState::WaitingForFirst(_)  => "click first dobject",
@@ -21425,7 +21447,7 @@ impl CadApp {
                 FilletState::Off => return,
             }
         };
-        self.set_prompt(format!("fillet: {}   [ Radius / Trim / Poly ]", phase));
+        self.set_prompt(format!("fillet <r={}>: {}   [ Radius / Trim / Poly ]", r, phase));
     }
 
     /// A fillet failed because the radius was too large. Stay IN the fillet
@@ -21435,9 +21457,10 @@ impl CadApp {
     fn fillet_radius_too_big(&mut self, msg: &str) -> bool {
         if !msg.contains("too large") { return false; }
         self.fillet_waiting_radius = true;
+        // The full reason was already pushed to HISTORY (above the pill) by the
+        // caller. Keep the PILL short — a long message must never fill it.
         self.set_prompt(format!(
-            "fillet: {} — type a SMALLER radius <{}> then re-pick  [Esc=cancel]",
-            msg, self.env.FltRad));
+            "fillet: type a smaller radius <{}>", Self::fmt_r(self.env.FltRad)));
         true
     }
 

@@ -61,6 +61,28 @@
   "object"/"multi"/"trim status" text in the pill.
 - **Status:** implemented, local — awaiting owner in-app verification.
 
+### Revision (same day) — owner test feedback on the fillet pill
+
+After the first cut the owner tested and asked for:
+- **Radius shown in the pill.** Prompt is now `fillet <r=10.3669>: click first
+  dobject   [ Radius / Trim / Poly ]`. New `Self::fmt_r` gives a compact number
+  (≤4 decimals, trailing zeros trimmed) so a pick-distance radius like
+  `10.366879810378665` reads `10.3669`.
+- **"Radius too large/smaller" messages go ABOVE the pill, not inside it.** The
+  full reason was already `history.push`ed at every call site; `fillet_radius_too_big`
+  no longer copies it into the pill — the pill just reads `fillet: type a smaller
+  radius <r>`. (Fixes the giant one-line message filling the command pill.)
+- **Radius accepts directly.** A bare NUMBER typed at the main fillet prompt now
+  sets the radius immediately (new guard arm in the sub-command intercept) — no
+  need to click Radius / type `r` first. Applies on the single Enter that submits
+  the number.
+- **Cleaner radius-entry prompt.** Dropped `(Enter = keep)` and `[Esc=cancel]`
+  (and the "or click two points" clause) → just `fillet: type radius <r>`. The
+  keep-on-empty-Enter and Esc-cancel behaviours are unchanged, just not spelled
+  out.
+- **Poly phase text** shortened to `pick pline` (was "pick a polyline to round
+  ALL its corners").
+
 ---
 
 ## Entry 054 — EXTEND gains TRIM's target-phase sub-commands (Fence / Edge / Window / Crossing)
