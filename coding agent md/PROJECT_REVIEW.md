@@ -14,21 +14,19 @@
 > (was skipped by the `i2 != i1` guard — owner: "ghost not showing for polygon
 > edge-to-edge").
 >
-> **2026-07-29 (e) — KERNEL: the LINE pick decides a line↔arc fillet's side (and
-> the arc extends to it). LOCAL, awaiting owner verify.** `cad_kernel/src/fillet.rs`
-> (geometry — kernel mentor). Owner: clicking the ARC on the right but the LINE on
-> its LEFT half filleted on the RIGHT — the arc pick was dragging the side. A line
-> spans BOTH candidate corners, so its pick is the reliable side indicator; the arc
-> is the follower that extends. Fix: in `solve_fillet` the score weights a SEGMENT's
-> tangent→pick distance 3× vs an arc's, so the line pick wins the corner and the arc
-> extends to reach it. Also REMOVED the short-lived `extent_penalty` from the prior
-> pass — it blocked exactly the extension the owner now wants, and the short-arc
-> case it targeted is already handled by pick-distance (the real 17.5° arc fillets
-> at its own endpoint; only an artificial tiny arc showed off-arc, and that one
-> legitimately extends). Tests `fillet_line_pick_decides_the_side_and_extends_the_arc`
-> + `fillet_short_arc_tangent_lands_on_the_arc_extent`; full suite green (236).
-> **TODO next (owner asked): a live GHOST PREVIEW of the fillet arc + extended parts
-> while hovering the 2nd dobject, applied on click.**
+> **2026-07-29 (e/g) — KERNEL: a fillet KEEPS BOTH CLICKED SIDES (equal-weight
+> corner selection). LOCAL, awaiting owner verify.** `cad_kernel/src/fillet.rs`
+> (geometry — kernel mentor). Final rule after several owner dumps: `solve_fillet`
+> scores candidates by `tp1.dist(keep1) + tp2.dist(keep2)` with **equal weight**,
+> so the fillet lands at the corner nearest BOTH picks — which keeps the clicked
+> side of EACH object. Clicking the arc's RIGHT rounds a SHORT arc on the right
+> (no ballooning); the line keeps its clicked side too. This SUPERSEDES the brief
+> "segment weighted 3× / the line decides" rule (commit `1c78ab5`) — the owner
+> found that backwards: it let the line pick drag the fillet across and balloon the
+> arc to ~214°. (The `extent_penalty` from an even earlier pass stays removed.)
+> Test renamed `fillet_keeps_the_clicked_side_of_the_arc_no_ballooning` (arc stays
+> <90° when clicked on its right); `fillet_short_arc_tangent_lands_on_the_arc_extent`
+> kept; full suite green (236).
 >
 > **2026-07-29 (d) — KERNEL: fillet no longer returns a COPY of the arc; pick-
 > distance is the primary selector. LOCAL, awaiting owner verify.**

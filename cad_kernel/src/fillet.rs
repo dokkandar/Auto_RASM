@@ -249,14 +249,16 @@ fn solve_fillet(
                 // the clicked-side and far-side centres are near-equidistant from
                 // the corner). `corner` still drives the bisector fallback below.
                 //
-                // A LINE spans both potential corners, so its pick is the reliable
-                // indicator of WHICH corner the user wants; an ARC (which the fillet
-                // may extend to reach) is the follower. So a segment's pick is
-                // weighted heavier — clicking the line's far half fillets on that
-                // side and extends the arc to it (owner report), rather than letting
-                // the arc pick drag the fillet to the arc's own side.
-                let w = |pc: &Piece| if matches!(pc, Piece::Seg { .. }) { 3.0 } else { 1.0 };
-                let score = w(p1) * tp1.dist(keep1) + w(p2) * tp2.dist(keep2);
+                // KEEP BOTH CLICKED SIDES: the fillet lands at the corner nearest
+                // BOTH picks (equal weight). Because a tangent point sits where the
+                // fillet TOUCHES, a candidate whose arc-tangent is near the ARC pick
+                // keeps a SHORT arc on the clicked side (no ballooning); likewise the
+                // line keeps the clicked side. Owner: clicking the arc's right must
+                // keep/round the arc's right, not extend its far (left) end. (An
+                // earlier pass weighted the segment 3× so "the line decides" — that
+                // let the line pick drag the fillet across and balloon the arc; the
+                // owner found that backwards, so both picks now count equally.)
+                let score = tp1.dist(keep1) + tp2.dist(keep2);
                 if best_any.map_or(true, |x| score < x.0) {
                     best_any = Some((score, center, tp1, tp2));
                 }
@@ -976,25 +978,25 @@ mod tests {
     }
 
     #[test]
-    fn fillet_line_pick_decides_the_side_and_extends_the_arc() {
-        // Owner report 2026-07-29: line (-40,-20)→(40,20) sits inside a 180° arc
-        // (c=0, r=45). Clicking the ARC on the right but the LINE on its LEFT half
-        // must fillet at the LEFT corner (~206°) — extending the arc to reach it —
-        // because the line pick decides the side, not the arc pick.
-        let line = Geom::Line(Line { a: Vec2::new(-40.0, -20.0), b: Vec2::new(40.0, 20.0) });
-        let arc = Geom::Arc(Arc { center: Vec2::new(0.0, 0.0), radius: 45.0,
+    fn fillet_keeps_the_clicked_side_of_the_arc_no_ballooning() {
+        // Owner report 2026-07-29 (dump): clicking the ARC on its RIGHT (angle 5°)
+        // must ROUND the arc's right — keeping a SHORT arc — not extend the far
+        // (left) end into a near-full arc. Geometry from the dump (line through the
+        // arc centre, so it crosses the circle at ±corner). First pick = LINE (left
+        // half), second = ARC (right, 5°).
+        let line = Geom::Line(Line { a: Vec2::new(-159.680, 51.472), b: Vec2::new(-79.680, 91.472) });
+        let arc = Geom::Arc(Arc { center: Vec2::new(-119.680, 71.472), radius: 45.0,
             start_angle: 0.0, sweep_angle: std::f64::consts::PI });
-        let out = fillet_geoms(&arc, Vec2::new(45.167, 2.457),      // arc pick: right
-                               &line, Vec2::new(-16.5, -8.377),      // line pick: LEFT half
-                               7.854580734225891).unwrap();
-        let Geom::Arc(fa) = out.arc.expect("fillet arc") else { panic!("not an arc") };
-        assert!(fa.center.x < 0.0 && fa.center.y < 0.0,
-            "fillet went to the wrong corner (line was clicked on the left): center {:?}", fa.center);
-        // The arc must be EXTENDED past its original 180° to reach the left corner.
-        if let Geom::Arc(kept) = out.g1_new {
-            assert!(kept.sweep_angle.to_degrees() > 180.0,
-                "arc should extend past 180° to the left corner, got {:.1}°", kept.sweep_angle.to_degrees());
-        }
+        let out = fillet_geoms(&line, Vec2::new(-136.723, 62.541),   // line pick: left half
+                               &arc, Vec2::new(-74.771, 75.599),      // arc pick: RIGHT (5°)
+                               5.0).unwrap();
+        // The arc (g2_new) must stay SHORT — rounded on the clicked (right) side,
+        // NOT ballooned past 180°.
+        if let Geom::Arc(kept) = out.g2_new {
+            assert!(kept.sweep_angle.to_degrees() < 90.0,
+                "arc ballooned instead of rounding the clicked right side: {:.1}°",
+                kept.sweep_angle.to_degrees());
+        } else { panic!("g2 should stay an arc"); }
     }
 
     #[test]
