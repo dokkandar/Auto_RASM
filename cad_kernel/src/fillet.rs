@@ -228,7 +228,16 @@ fn solve_fillet(
                 // 1e-6 rejected valid fillets at large radius.
                 if ((tp1 - center).len() - r).abs() > scaled_tol(r) { continue; }
                 if ((tp2 - center).len() - r).abs() > scaled_tol(r) { continue; }
-                let score = center.dist(corner);
+                // Score = how close each TANGENT POINT lands to the point the
+                // user wants to keep (`keep1`/`keep2` — the pick clicks for two
+                // separate objects, the far segment ends for a polyline corner).
+                // This is what makes the fillet land on the CLICKED side.
+                // `center.dist(corner)` alone was degenerate for a line↔arc pair:
+                // the correct-side and wrong-side centres are near-equidistant
+                // from the corner, so the arc could pop to the far side of the
+                // arc even though a same-radius fillet fits on the clicked side.
+                // `corner` is still used below for the inside-of-corner bisector.
+                let score = tp1.dist(keep1) + tp2.dist(keep2);
                 if best_any.map_or(true, |x| score < x.0) {
                     best_any = Some((score, center, tp1, tp2));
                 }
@@ -914,6 +923,32 @@ mod tests {
         if let Geom::Line(l) = out.g1_new {
             assert!(l.a.dist(Vec2::new(2.0, 0.0)).min(l.b.dist(Vec2::new(2.0, 0.0))) < 1e-6);
         } else { panic!(); }
+    }
+
+    #[test]
+    fn fillet_line_arc_lands_on_the_clicked_side_not_the_far_side() {
+        // Regression (owner dump 2026-07-29): a line crossing a big arc has TWO
+        // valid same-radius fillet solutions — one on each side of the arc. The
+        // fillet must land where the user CLICKED, not flip to the far side.
+        // Line a=(-40,-20)→(40,20); Arc = upper half of circle c=(0,0) r=45.
+        let l = Geom::Line(Line { a: Vec2::new(-40.0, -20.0), b: Vec2::new(40.0, 20.0) });
+        let arc = Geom::Arc(Arc {
+            center: Vec2::new(0.0, 0.0), radius: 45.0,
+            start_angle: 0.0, sweep_angle: std::f64::consts::PI,
+        });
+        // Picks (from the dump) sit on the lower-right pocket.
+        let p_line = Vec2::new(33.657, 16.849);
+        let p_arc  = Vec2::new(43.053, 12.152);
+        let out = fillet_geoms(&l, p_line, &arc, p_arc, 8.498).unwrap();
+        let Geom::Arc(a) = out.arc.expect("expected a fillet arc") else { panic!("not an arc") };
+        assert!((a.radius - 8.498).abs() < 1e-3, "radius {}", a.radius);
+        // The CLICKED-side solution (a same-radius circle tangent to both near the
+        // picks) is centred ~(35.56, 8.29); the WRONG far side is ~(27.95, 23.48).
+        let clicked = Vec2::new(35.557, 8.286);
+        let far     = Vec2::new(27.950, 23.477);
+        assert!(a.center.dist(clicked) < a.center.dist(far),
+            "fillet flipped to the far side of the arc: center {:?}", a.center);
+        assert!(a.center.dist(clicked) < 3.0, "center {:?} not near the clicked pocket", a.center);
     }
 
     #[test]

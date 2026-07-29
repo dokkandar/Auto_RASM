@@ -1,5 +1,19 @@
 # PROJECT REVIEW — RUST-AutoRASM (for an incoming AI agent)
 
+> **2026-07-29 (c) — KERNEL: fillet lands on the CLICKED side of an arc.
+> LOCAL, awaiting owner verify.** `cad_kernel/src/fillet.rs` (geometry — for the
+> kernel mentor). Filleting a line to an arc could flip the fillet arc to the FAR
+> side of the arc even though a same-radius fillet fits where the user clicked
+> (owner dump). Root cause: `solve_fillet` scored candidate centres by
+> `center.dist(corner)`, which is **degenerate for a line↔arc pair** — the
+> clicked-side and far-side centres are near-equidistant from the corner, so the
+> tie-break was eff­ectively arbitrary. Fix: score by `tp1.dist(keep1) +
+> tp2.dist(keep2)` — the tangent points closest to the points the user wants to
+> keep (the pick clicks for two separate objects; the far segment ends for a
+> polyline corner). `corner` is still used for the inside-of-corner bisector
+> filter. New test `fillet_line_arc_lands_on_the_clicked_side_not_the_far_side`;
+> full `cad_kernel` suite green (232). No public-API change.
+>
 > **2026-07-29 (b) — FILLET live-prompt cleanup (+ owner-feedback revision).
 > LOCAL, awaiting owner verify.** `cad_app` only (KERNEL_EDITS **#055**). Pill:
 > `fillet <r=10.3669>: click first dobject   [ Radius / Trim / Poly ]` (and
