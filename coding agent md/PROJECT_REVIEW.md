@@ -11,8 +11,11 @@
 > tp2.dist(keep2)` — the tangent points closest to the points the user wants to
 > keep (the pick clicks for two separate objects; the far segment ends for a
 > polyline corner). `corner` is still used for the inside-of-corner bisector
-> filter. New test `fillet_line_arc_lands_on_the_clicked_side_not_the_far_side`;
-> full `cad_kernel` suite green (232). No public-API change.
+> filter. Two regression tests: `fillet_line_arc_lands_on_the_clicked_side_not_the_far_side`
+> and `fillet_line_inside_arc_circle_stays_on_clicked_side` (owner's 2nd dump —
+> line entirely inside the arc's circle, partial 193° arc; the fixed code already
+> produces the correct Q1 result, so that dump was from a stale pre-fix binary).
+> Full `cad_kernel` suite green (233). No public-API change.
 >
 > **2026-07-29 (b) — FILLET live-prompt cleanup (+ owner-feedback revision).
 > LOCAL, awaiting owner verify.** `cad_app` only (KERNEL_EDITS **#055**). Pill:

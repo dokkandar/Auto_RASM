@@ -952,6 +952,27 @@ mod tests {
     }
 
     #[test]
+    fn fillet_line_inside_arc_circle_stays_on_clicked_side() {
+        // Owner dump 2026-07-29 #2: the whole LINE sits INSIDE the arc's circle
+        // (both ends radius < 45) and the arc is a partial 193° sweep. Fillet
+        // still flipped to the far side (result centre ~(-35.54,-8.25)).
+        let l = Geom::Line(Line { a: Vec2::new(40.0, 20.0), b: Vec2::new(-31.734, -15.867) });
+        let arc = Geom::Arc(Arc {
+            center: Vec2::new(0.0, 0.0), radius: 45.0,
+            start_angle: 0.0, sweep_angle: 193.07_f64.to_radians(),
+        });
+        let out = fillet_geoms(&l, Vec2::new(33.167, 16.457),
+                               &arc, Vec2::new(43.667, 11.623), 8.513).unwrap();
+        let Geom::Arc(a) = out.arc.expect("expected a fillet arc") else { panic!("not an arc") };
+        // Clicked pocket is Q1 near ~(35.55, 8.26); the flipped far side is
+        // ~(-35.54, -8.25).
+        assert!(a.center.x > 0.0 && a.center.y > 0.0,
+            "fillet flipped off the clicked (Q1) side: center {:?}", a.center);
+        assert!(a.center.dist(Vec2::new(35.55, 8.26)) < 3.0,
+            "center {:?} not in the clicked pocket", a.center);
+    }
+
+    #[test]
     fn fillet_line_to_polyline_end_segment_moves_free_tip() {
         // Open polyline: free tip (10,0) → interior (0,0) → free (0,10).
         // Vertical line at x=20. Fillet the horizontal end segment (whose free
