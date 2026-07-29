@@ -1,5 +1,17 @@
 # PROJECT REVIEW — RUST-AutoRASM (for an incoming AI agent)
 
+> **2026-07-29 (e) — KERNEL: fillet respects an arc's EXTENT (short-arc fix).
+> LOCAL, awaiting owner verify.** `cad_kernel/src/fillet.rs` (geometry — kernel
+> mentor). Owner report "the short arc doesn't fillet with the line": the solver
+> ignored an arc's swept extent and placed the fillet tangent to the arc's full
+> CIRCLE at a point the actual short arc doesn't cover (confirmed by reconstruction
+> — a 0..5° arc got its tangent at 17.5°, off the arc). Fix: `solve_fillet` now
+> adds a large `extent_penalty` to any candidate whose tangent lands OFF an arc's
+> swept extent (`Piece::contains`), so an on-arc solution is strongly preferred;
+> off-arc is kept only as a last resort (so a genuinely-needed extension still
+> works). Segments exempt (a line legitimately extends to the fillet). New test
+> `fillet_short_arc_tangent_lands_on_the_arc_extent`; full suite green (235).
+>
 > **2026-07-29 (d) — KERNEL: fillet no longer returns a COPY of the arc; pick-
 > distance is the primary selector. LOCAL, awaiting owner verify.**
 > `cad_kernel/src/fillet.rs` (geometry — kernel mentor). Two follow-ups from an

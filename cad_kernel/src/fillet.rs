@@ -241,6 +241,18 @@ fn solve_fillet(
                     } else { false }
                 };
                 if coincides_with_arc(p1) || coincides_with_arc(p2) { continue; }
+                // Strongly PREFER solutions whose tangent point lies ON an arc's
+                // actual swept extent, not tangent to empty space elsewhere on its
+                // circle. A SHORT arc must fillet where it really is (owner report:
+                // "the short arc doesn't fillet with the line" — the solver had
+                // placed the tangent 17° away, off the arc). Segments are exempt —
+                // a line legitimately extends to the fillet. Off-arc solutions are
+                // kept only as a last resort (penalty, not `continue`), so an arc
+                // is still extended when that's the only tangency available.
+                let arc_off = |pc: &Piece, tp: Vec2|
+                    matches!(pc, Piece::Arc { .. }) && !pc.contains(tp);
+                let extent_penalty =
+                    (arc_off(p1, tp1) as u8 as f64 + arc_off(p2, tp2) as u8 as f64) * 1e6;
                 // Score = how close each TANGENT POINT lands to the point the
                 // user wants to keep (`keep1`/`keep2` — the pick clicks for two
                 // separate objects, the far segment ends for a polyline corner).
@@ -250,7 +262,7 @@ fn solve_fillet(
                 // from the corner, so the arc could pop to the far side of the
                 // arc even though a same-radius fillet fits on the clicked side.
                 // `corner` is still used below for the inside-of-corner bisector.
-                let score = tp1.dist(keep1) + tp2.dist(keep2);
+                let score = tp1.dist(keep1) + tp2.dist(keep2) + extent_penalty;
                 if best_any.map_or(true, |x| score < x.0) {
                     best_any = Some((score, center, tp1, tp2));
                 }
@@ -967,6 +979,34 @@ mod tests {
         assert!(a.center.dist(clicked) < a.center.dist(far),
             "fillet flipped to the far side of the arc: center {:?}", a.center);
         assert!(a.center.dist(clicked) < 3.0, "center {:?} not near the clicked pocket", a.center);
+    }
+
+    #[test]
+    fn fillet_short_arc_tangent_lands_on_the_arc_extent() {
+        // Owner report 2026-07-29: "the short arc doesn't fillet with the line".
+        // A short arc must fillet where it ACTUALLY is. Two arcs of the same
+        // circle (c=0, r=45): a LONG one (0..180°) and a SHORT one (190..220°,
+        // the lower-left corner where the line y=0.5x re-crosses the circle at
+        // ~206.6°). Filleting the line to the SHORT arc must place the arc-side
+        // tangent within/near the short arc's extent, not up at ~26° (the OTHER,
+        // upper-right crossing) which the short arc doesn't cover.
+        let line = Geom::Line(Line { a: Vec2::new(-60.0, -30.0), b: Vec2::new(60.0, 30.0) });
+        let short = Geom::Arc(Arc { center: Vec2::new(0.0, 0.0), radius: 45.0,
+            start_angle: 190.0_f64.to_radians(), sweep_angle: 30.0_f64.to_radians() });
+        // Pick the arc in the lower-left (~206°) and the line just outside there.
+        let arc_pick = Vec2::new(45.0 * 206f64.to_radians().cos(), 45.0 * 206f64.to_radians().sin());
+        let line_pick = Vec2::new(-42.0, -21.0);
+        let out = fillet_geoms(&line, line_pick, &short, arc_pick, 6.0).unwrap();
+        let Geom::Arc(fa) = out.arc.expect("fillet arc") else { panic!("not an arc") };
+        // The fillet arc's endpoint that sits on the r=45 circle = the arc-side
+        // tangent. Its angle must be in the lower-left (near 190..220°), NOT ~26°.
+        let e1 = fa.center + Vec2::new(fa.radius * fa.start_angle.cos(), fa.radius * fa.start_angle.sin());
+        let e2 = fa.center + Vec2::new(fa.radius * (fa.start_angle + fa.sweep_angle).cos(),
+                                       fa.radius * (fa.start_angle + fa.sweep_angle).sin());
+        let tp = if (e1.len() - 45.0).abs() < (e2.len() - 45.0).abs() { e1 } else { e2 };
+        let ang = tp.angle().to_degrees().rem_euclid(360.0);
+        assert!((150.0..=260.0).contains(&ang),
+            "short-arc fillet tangent landed at {ang:.1}°, off the 190..220° arc");
     }
 
     #[test]
