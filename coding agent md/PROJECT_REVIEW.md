@@ -1,5 +1,21 @@
 # PROJECT REVIEW — RUST-AutoRASM (for an incoming AI agent)
 
+> **2026-07-29 (d) — KERNEL: fillet no longer returns a COPY of the arc; pick-
+> distance is the primary selector. LOCAL, awaiting owner verify.**
+> `cad_kernel/src/fillet.rs` (geometry — kernel mentor). Two follow-ups from an
+> owner arc-arc dump: (1) filleting an arc with a fillet radius ≈ that arc's own
+> radius returned a "fillet" arc IDENTICAL to the input arc — its inner offset
+> locus `|rr−r|≈0` collapsed onto the arc centre. Added a guard in `solve_fillet`
+> that rejects any candidate centre coincident with an input arc (centre+radius
+> within tol). (2) selection now takes the global-minimum pick-distance score
+> (`best_any`) rather than letting the inside-of-corner bisector VETO a better
+> pick-honouring solution (the bisector remains only as a fallback). New test
+> `fillet_radius_equal_to_arc_radius_does_not_return_the_arc_itself`; full
+> `cad_kernel` suite green (234). NOTE for owner: filleting two arcs that run
+> nearly PARALLEL where you click (or picks far apart) may still place the arc
+> away from the clicks or fail — that's genuine geometry (no radius-r fillet fits
+> there), not the duplicate-arc bug.
+>
 > **2026-07-29 (c) — KERNEL: fillet lands on the CLICKED side of an arc.
 > LOCAL, awaiting owner verify.** `cad_kernel/src/fillet.rs` (geometry — for the
 > kernel mentor). Filleting a line to an arc could flip the fillet arc to the FAR

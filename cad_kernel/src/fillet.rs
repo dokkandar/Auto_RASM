@@ -228,6 +228,19 @@ fn solve_fillet(
                 // 1e-6 rejected valid fillets at large radius.
                 if ((tp1 - center).len() - r).abs() > scaled_tol(r) { continue; }
                 if ((tp2 - center).len() - r).abs() > scaled_tol(r) { continue; }
+                // Reject a DEGENERATE fillet whose circle coincides with one of
+                // the input ARCS. When the fillet radius ≈ an arc's radius, that
+                // arc's inner offset locus |rr−r| collapses onto the arc's own
+                // centre, so a candidate centre lands on the arc centre and the
+                // "fillet" is just the arc itself (owner dump: filleting an arc
+                // of r=6.841 with fillet r=6.8415 returned the arc unchanged).
+                let coincides_with_arc = |pc: &Piece| -> bool {
+                    if let Piece::Arc { c, r: rr, .. } = *pc {
+                        let tol = 1e-3 * r.max(1.0);
+                        (center - c).len() < tol && (r - rr).abs() < tol
+                    } else { false }
+                };
+                if coincides_with_arc(p1) || coincides_with_arc(p2) { continue; }
                 // Score = how close each TANGENT POINT lands to the point the
                 // user wants to keep (`keep1`/`keep2` — the pick clicks for two
                 // separate objects, the far segment ends for a polyline corner).
@@ -241,7 +254,12 @@ fn solve_fillet(
                 if best_any.map_or(true, |x| score < x.0) {
                     best_any = Some((score, center, tp1, tp2));
                 }
-                // Prefer centres on the inside-of-corner (bisector) side.
+                // `best` additionally requires the centre to sit on the inside-
+                // of-corner (bisector) side. Kept only as a FALLBACK — the pick-
+                // distance `score` above is now the primary selector, so `best_any`
+                // (global min score) wins. The bisector must NOT veto a better
+                // pick-honouring solution (that veto was what let a fillet flip to
+                // the wrong side of an arc).
                 if bis.len() > EPS && (center - corner).dot(bis) <= 1e-9 { continue; }
                 if best.map_or(true, |x| score < x.0) {
                     best = Some((score, center, tp1, tp2));
@@ -249,7 +267,7 @@ fn solve_fillet(
             }
         }
     }
-    best.or(best_any).map(|(_, c, t1, t2)| (c, t1, t2))
+    best_any.or(best).map(|(_, c, t1, t2)| (c, t1, t2))
 }
 
 /// The minor fillet arc between two tangent points about `center`, as a
@@ -949,6 +967,29 @@ mod tests {
         assert!(a.center.dist(clicked) < a.center.dist(far),
             "fillet flipped to the far side of the arc: center {:?}", a.center);
         assert!(a.center.dist(clicked) < 3.0, "center {:?} not near the clicked pocket", a.center);
+    }
+
+    #[test]
+    fn fillet_radius_equal_to_arc_radius_does_not_return_the_arc_itself() {
+        // Owner dump 2026-07-29 #3: filleting an arc of r≈6.841 to another arc
+        // with fillet radius 6.8415 (≈ the arc's own radius) returned a "fillet"
+        // arc IDENTICAL to the input arc (its inner offset locus |rr−r|≈0 collapsed
+        // onto the arc centre). The result must NOT coincide with either input arc.
+        let arc7 = Geom::Arc(Arc { center: Vec2::new(10.813, 1.262), radius: 14.368,
+            start_angle: 253.92_f64.to_radians(), sweep_angle: 108.04_f64.to_radians() });
+        let arc8 = Geom::Arc(Arc { center: Vec2::new(18.335, 1.519), radius: 6.841,
+            start_angle: 1.95_f64.to_radians(), sweep_angle: 114.61_f64.to_radians() });
+        let r = 6.841459993376525;   // ≈ arc8.radius
+        if let Ok(out) = fillet_geoms(&arc8, Vec2::new(19.333, 7.79),
+                                      &arc7, Vec2::new(24.5, -2.71), r) {
+            if let Some(Geom::Arc(a)) = out.arc {
+                // Not coincident with arc8 (the degenerate result).
+                let same_as_arc8 = a.center.dist(Vec2::new(18.335, 1.519)) < 0.1
+                    && (a.radius - 6.841).abs() < 0.1;
+                assert!(!same_as_arc8,
+                    "fillet returned a copy of the input arc: center {:?} r {}", a.center, a.radius);
+            }
+        }
     }
 
     #[test]
