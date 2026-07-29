@@ -36435,6 +36435,45 @@ impl eframe::App for CadApp {
                 }
             }
 
+            // ---- Fillet live ghost preview --------------------------------
+            // In WaitingForSecond, hovering a second filletable dobject previews
+            // the fillet arc + the trimmed/extended objects (cyan ghost) so the
+            // user SEES the side and any extension BEFORE clicking. Recomputed
+            // each frame from the hover point (which is the 2nd pick). Click
+            // applies (the click handler runs the same `fillet_geoms`).
+            if let FilletState::WaitingForSecond(r, i1, p1) = self.fillet_state {
+                if r > 0.0 {
+                    if let Some(cur_s) = resp.hover_pos() {
+                        let cur_w = self.s2w(cur_s, rect);
+                        let tol = 10.0 / self.scale as f64;
+                        if let Some(i2) = self.nearest_entity_under(cur_w, tol) {
+                            let g1 = self.doc.dobjects.get(i1).map(|d| d.geom.clone());
+                            let g2 = self.doc.dobjects.get(i2).map(|d| d.geom.clone());
+                            if i2 != i1 {
+                                if let (Some(g1), Some(g2)) = (g1, g2) {
+                                    if let Ok(out) = cad_kernel::fillet_geoms(&g1, p1, &g2, cur_w, r) {
+                                        let base = egui::Color32::from_rgb(120, 220, 255);
+                                        let col = egui::Color32::from_rgba_unmultiplied(
+                                            base.r(), base.g(), base.b(), pulse_alpha);
+                                        // Trimmed / EXTENDED objects — only when trim
+                                        // is on (else the originals stay); this is
+                                        // what visualises the extension.
+                                        if self.env.TrmMd {
+                                            draw_dobject_dashed(&painter, rect, self, &out.g1_new, col, 8.0, 5.0);
+                                            draw_dobject_dashed(&painter, rect, self, &out.g2_new, col, 8.0, 5.0);
+                                        }
+                                        // The fillet arc itself — brighter, finer dash.
+                                        if let Some(arc) = &out.arc {
+                                            draw_dobject_dashed(&painter, rect, self, arc, base, 4.0, 3.0);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
             // ---- Rotate live preview --------------------------------------
             // WaitingForAngle: ghost-render the selection rotated to the
             // current cursor angle (atan2(cursor − pivot)) so the user
