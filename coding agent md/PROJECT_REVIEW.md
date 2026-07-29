@@ -1,5 +1,18 @@
 # PROJECT REVIEW — RUST-AutoRASM (for an incoming AI agent)
 
+> **2026-07-29 (i) — CHAMFER mirrors all the FILLET rules. LOCAL, awaiting owner
+> verify.** `cad_app` + one kernel touch (KERNEL_EDITS **#056**). Chamfer now has
+> the same treatment as fillet: minimal pill `chamfer <d=2>: click first dobject
+> [ Dist / Trim / Poly ]` (no status; `<d=2,3>` when d1≠d2; `pick pline` in poly),
+> **always loops** (Enter/Space/Esc ends; `m` = no-op), `Dist`/`Trim`/`Poly` chips
+> (+ bare-number sets both distances), "too large" messages to history not pill,
+> **dobject** wording, **LINE-pick-decides-the-corner** in `chamfer_geoms` (shared
+> `corner_ref` helper), and a **live ghost preview** (bridge + trimmed/extended,
+> incl. polyline corner). Caveat: chamfer's `walk_from_corner` doesn't EXTEND an
+> arc, so a line-pick corner off the arc's extent still can't be chamfered (unlike
+> fillet, which extends). Test `chamfer_line_pick_decides_the_corner_like_fillet`;
+> suite green (237).
+>
 > **2026-07-29 — PUSHED `a4f91de..7078fe0`** to `HSI-Lighting/RUST-AutoRASM`
 > (branch `windows-ui-session-2026-06-20`). Batch = EXTEND target-phase parity,
 > FILLET prompt cleanup, the full FILLET geometry saga (clicked-side, no

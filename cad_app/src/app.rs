@@ -5232,9 +5232,9 @@ impl CadApp {
                     return;
                 }
                 self.chamfer_dist_wait = ChamferDistWait::WaitingD2(d1);
-                self.history.push(format!("  chamfer: first distance → {}", d1));
+                self.history.push(format!("  chamfer: first distance → {}", Self::fmt_r(d1)));
                 self.set_prompt(format!(
-                    "chamfer: type second distance, or click two points <{}> (Enter = same as first)  [Esc=cancel]", d1));
+                    "chamfer: type second distance <{}>", Self::fmt_r(d1)));
                 return;
             }
             ChamferDistWait::WaitingD2(d1) => {
@@ -5593,15 +5593,15 @@ impl CadApp {
                     self.refresh_chamfer_prompt();
                     return;
                 }
+                // Multiple is ALWAYS on — chamfer loops on every click, ends on
+                // Enter/Space/Esc. `m` is a harmless no-op so it can't fall through
+                // and start MOVE/MIRROR mid-chamfer.
                 Some("m") | Some("multiple") => {
-                    self.chamfer_multiple = !self.chamfer_multiple;
-                    self.history.push(format!(
-                        "  chamfer: multiple mode → {}",
-                        if self.chamfer_multiple { "ON" } else { "OFF" }));
-                    self.refresh_chamfer_prompt();
+                    self.history.push(
+                        "  chamfer repeats on every click — press Enter, Space, or Esc to end.".into());
                     return;
                 }
-                Some("p") | Some("polyline") => {
+                Some("p") | Some("poly") | Some("polyline") => {
                     self.chamfer_poly_all = !self.chamfer_poly_all;
                     self.history.push(format!(
                         "  chamfer: polyline mode → {}",
@@ -5610,7 +5610,7 @@ impl CadApp {
                     self.refresh_chamfer_prompt();
                     return;
                 }
-                Some("d") | Some("distance") => {
+                Some("d") | Some("dist") | Some("distance") => {
                     // Inline form, lenient about separators:
                     //   d 2 3        → (2, 3)
                     //   d 2,3        → (2, 3)
@@ -5636,8 +5636,19 @@ impl CadApp {
                     // each step keeps the current default.
                     self.chamfer_dist_wait = ChamferDistWait::WaitingD1;
                     self.set_prompt(format!(
-                        "chamfer: type first distance, or click two points <{}> (Enter = keep)  [Esc=cancel]",
-                        self.env.ChmDs1));
+                        "chamfer: type first distance <{}>", Self::fmt_r(self.env.ChmDs1)));
+                    return;
+                }
+                // A bare NUMBER at the main chamfer prompt sets BOTH distances
+                // directly (equal), no need to type `d` first — mirrors fillet.
+                _ if parse_dist_lenient(trimmed).is_some() => {
+                    let v = parse_dist_lenient(trimmed).unwrap();
+                    self.env.ChmDs1 = v;
+                    self.env.ChmDs2 = v;
+                    let _ = self.env.save();
+                    self.chamfer_state = ChamferState::WaitingForFirst(v, v);
+                    self.history.push(format!("  chamfer: distances → ({}, {})", Self::fmt_r(v), Self::fmt_r(v)));
+                    self.refresh_chamfer_prompt();
                     return;
                 }
                 _ => {}
@@ -6870,11 +6881,15 @@ impl CadApp {
                 let d1 = self.env.ChmDs1;
                 let d2 = self.env.ChmDs2;
                 self.chamfer_state = ChamferState::WaitingForFirst(d1, d2);
-                // Continuous by default (like fillet): chamfer pair after pair
-                // until Esc. `D` changes distances mid-command; `M` toggles
-                // back to single-shot; `P` = polyline (bevel every corner).
+                // CHAMFER always loops: it keeps bevelling pair after pair until the
+                // user ends it with Enter / Space / Esc. `Dist` changes distances
+                // mid-command; `Trim` toggles trim mode; `Poly` = bevel every corner
+                // of one picked polyline.
                 self.chamfer_multiple = true;
                 self.chamfer_poly_all = false;
+                self.history.push(format!(
+                    "  chamfer — distances {},{}. Click dobjects to bevel corner after corner; Enter / Space / Esc to end.",
+                    Self::fmt_r(d1), Self::fmt_r(d2)));
                 self.refresh_chamfer_prompt();
             }
             Ok(Command::Join) => {
@@ -21465,34 +21480,38 @@ impl CadApp {
     }
 
     /// Mirror of `fillet_radius_too_big` for Chamfer — re-prompt for distances.
+    /// The full reason is already in HISTORY (caller); keep the PILL short.
     fn chamfer_dist_too_big(&mut self, msg: &str) -> bool {
         if !(msg.contains("too large") || msg.contains("exceeds")) { return false; }
         self.chamfer_dist_wait = ChamferDistWait::WaitingD1;
         self.set_prompt(format!(
-            "chamfer: {} — type a SMALLER first distance <{}> then re-pick  [Esc=cancel]",
-            msg, self.env.ChmDs1));
+            "chamfer: type a smaller first distance <{}>", Self::fmt_r(self.env.ChmDs1)));
         true
     }
 
-    /// Re-issue the chamfer prompt — mirror of `refresh_fillet_prompt`.
+    /// Re-issue the chamfer prompt — mirror of `refresh_fillet_prompt`. CHAMFER
+    /// loops on every click (ends on Enter / Space / Esc); the pill shows only the
+    /// current distances + step + the clickable sub-commands (no trim/multi/poly
+    /// STATUS). Distances echoed to history; long "too large" messages go to
+    /// history, not the pill.
     fn refresh_chamfer_prompt(&mut self) {
-        let d1 = self.env.ChmDs1;
-        let d2 = self.env.ChmDs2;
-        let tm = if self.env.TrmMd { "trim" } else { "no-trim" };
-        let mm = if self.chamfer_multiple { ", multi" } else { "" };
-        let pm = if self.chamfer_poly_all { ", POLY" } else { "" };
+        let d1 = Self::fmt_r(self.env.ChmDs1);
+        let d2 = Self::fmt_r(self.env.ChmDs2);
+        let d = if (self.env.ChmDs1 - self.env.ChmDs2).abs() < 1e-9 {
+            d1.clone()
+        } else {
+            format!("{},{}", d1, d2)
+        };
         let phase = if self.chamfer_poly_all {
-            "pick a POLYLINE to bevel ALL corners"
+            "pick pline"
         } else {
             match self.chamfer_state {
-                ChamferState::WaitingForFirst(..)  => "click FIRST object (or two segments of a polyline)",
-                ChamferState::WaitingForSecond(..) => "click SECOND object",
+                ChamferState::WaitingForFirst(..)  => "click first dobject",
+                ChamferState::WaitingForSecond(..) => "click second dobject",
                 ChamferState::Off => return,
             }
         };
-        self.set_prompt(format!(
-            "chamfer (d1={}, d2={}, {}{}{}): {}  [t=trim, m=multi, p=poly, d=distance, Esc]",
-            d1, d2, tm, mm, pm, phase));
+        self.set_prompt(format!("chamfer <d={}>: {}   [ Dist / Trim / Poly ]", d, phase));
     }
 
     // ---------------------------------------------------------------------
@@ -31562,9 +31581,9 @@ impl eframe::App for CadApp {
                         } else {
                             self.chamfer_dist_wait = ChamferDistWait::WaitingD2(d1);
                             self.history.push(format!(
-                                "  chamfer: first distance kept at {}", d1));
+                                "  chamfer: first distance kept at {}", Self::fmt_r(d1)));
                             self.set_prompt(format!(
-                                "chamfer: type second distance, or click two points <{}> (Enter = same as first)  [Esc=cancel]", d1));
+                                "chamfer: type second distance <{}>", Self::fmt_r(d1)));
                         }
                     }
                     ChamferDistWait::WaitingD2(d1) => {
@@ -31581,9 +31600,13 @@ impl eframe::App for CadApp {
                 }
             } else if matches!(self.chamfer_state,
                 ChamferState::WaitingForFirst(..) | ChamferState::WaitingForSecond(..)) {
-                // Enter at the main chamfer prompt — keep current distances,
-                // stay in the command (see fillet rationale above).
-                self.refresh_chamfer_prompt();
+                // CHAMFER loops on every click; Enter / Space / Esc ENDS it
+                // (mirror of fillet). A half-done pick is abandoned.
+                self.chamfer_state = ChamferState::Off;
+                self.chamfer_poly_all = false;
+                self.chamfer_dist_wait = ChamferDistWait::Off;
+                self.clear_prompt();
+                self.history.push("  chamfer — ended".into());
             } else if self.hatch_dialog_open {
                 // The Hatch panel owns the command line — empty Enter was already
                 // handled above (commit if a boundary exists). Never repeat-last.
@@ -34392,11 +34415,10 @@ impl eframe::App for CadApp {
                                 self.apply_chamfer_poly_all(d1, d2, i);
                                 if self.chamfer_dist_wait != ChamferDistWait::Off {
                                     // Distance too large — stay; re-prompt armed.
-                                } else if self.chamfer_multiple {
+                                } else {
+                                    // CHAMFER always loops — Enter / Space / Esc ends.
                                     self.chamfer_state = ChamferState::WaitingForFirst(d1, d2);
                                     self.refresh_chamfer_prompt();
-                                } else {
-                                    self.chamfer_state = ChamferState::Off;
                                 }
                             }
                             (ChamferState::WaitingForFirst(d1, d2), Some(i)) => {
@@ -34408,7 +34430,7 @@ impl eframe::App for CadApp {
                                     self.chamfer_state =
                                         ChamferState::WaitingForSecond(d1, d2, i, click_world);
                                     self.history.push(format!(
-                                        "  chamfer — first = #{}. Click SECOND object (or another segment of the same polyline).", i));
+                                        "  chamfer — first = #{}. Click second dobject (or another segment of the same polyline).", i));
                                 } else {
                                     let kind = self.doc.dobjects.get(i)
                                         .map(|d| dobject_kind_name(&d.geom)).unwrap_or("?");
@@ -34420,12 +34442,11 @@ impl eframe::App for CadApp {
                                 self.apply_chamfer(d1, d2, i1, p1, i2, click_world);
                                 if self.chamfer_dist_wait != ChamferDistWait::Off {
                                     // Distance too large — stay; re-prompt armed.
-                                } else if self.chamfer_multiple {
+                                } else {
+                                    // CHAMFER always loops — Enter / Space / Esc ends.
                                     self.chamfer_state =
                                         ChamferState::WaitingForFirst(d1, d2);
                                     self.refresh_chamfer_prompt();
-                                } else {
-                                    self.chamfer_state = ChamferState::Off;
                                 }
                             }
                             _ => self.history.push(
@@ -36480,6 +36501,47 @@ impl eframe::App for CadApp {
                                         if let Ok(np) = cad_kernel::fillet_polyline_corner(&pl, sa, sb, r) {
                                             draw_dobject_dashed(&painter, rect, self, &Geom::Polyline(np), base, 4.0, 3.0);
                                         }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // ---- Chamfer live ghost preview (mirror of the fillet preview) --
+            // In WaitingForSecond, hovering a second dobject previews the chamfer
+            // BRIDGE line + the trimmed/extended objects; the click applies the
+            // same `chamfer_geoms`. Also covers the same-polyline corner case.
+            if let ChamferState::WaitingForSecond(d1, d2, i1, p1) = self.chamfer_state {
+                if let Some(cur_s) = resp.hover_pos() {
+                    let cur_w = self.s2w(cur_s, rect);
+                    let tol = 10.0 / self.scale as f64;
+                    let base = egui::Color32::from_rgb(120, 220, 255);
+                    let col = egui::Color32::from_rgba_unmultiplied(
+                        base.r(), base.g(), base.b(), pulse_alpha);
+                    if let Some(i2) = self.nearest_entity_under(cur_w, tol) {
+                        let g1 = self.doc.dobjects.get(i1).map(|d| d.geom.clone());
+                        let g2 = self.doc.dobjects.get(i2).map(|d| d.geom.clone());
+                        if i2 != i1 {
+                            if let (Some(g1), Some(g2)) = (g1, g2) {
+                                if let Ok(out) = cad_kernel::chamfer_geoms(&g1, p1, &g2, cur_w, d1, d2) {
+                                    if self.env.TrmMd {
+                                        draw_dobject_dashed(&painter, rect, self, &out.g1_new, col, 8.0, 5.0);
+                                        draw_dobject_dashed(&painter, rect, self, &out.g2_new, col, 8.0, 5.0);
+                                    }
+                                    if let Some(bridge) = &out.bridge {
+                                        draw_dobject_dashed(&painter, rect, self, bridge, base, 4.0, 3.0);
+                                    }
+                                }
+                            }
+                        } else if let Some(Geom::Polyline(pl)) = g1 {
+                            let sa = cad_kernel::nearest_polyline_segment(&pl, p1);
+                            let sb = cad_kernel::nearest_polyline_segment(&pl, cur_w);
+                            if let (Some(sa), Some(sb)) = (sa, sb) {
+                                if sa != sb {
+                                    if let Ok(np) = cad_kernel::chamfer_polyline_corner(&pl, sa, sb, d1, d2) {
+                                        draw_dobject_dashed(&painter, rect, self, &Geom::Polyline(np), base, 4.0, 3.0);
                                     }
                                 }
                             }

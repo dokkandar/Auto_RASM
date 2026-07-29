@@ -14,6 +14,44 @@
 
 ---
 
+## Entry 056 — CHAMFER mirrors the FILLET rules (prompt, always-loop, dobject, line-decides-corner)
+
+- **Date:** 2026-07-29
+- **Area:** `cad_app/src/app.rs` — `refresh_chamfer_prompt`, `chamfer_dist_too_big`,
+  the chamfer sub-command intercept + two-step distance entry in `run_command`,
+  the chamfer completion loop (canvas click handler), the empty-Enter/Space
+  cascade, the `Command::Chamfer` start arm, and a new chamfer ghost preview.
+  Plus `cad_kernel/src/fillet.rs` — `chamfer_geoms` corner selection.
+- **Change (mirror of Entry #055 for chamfer):**
+  1. **Minimal pill.** `chamfer <d=2>: click first dobject   [ Dist / Trim / Poly ]`
+     (or `<d=2,3>` when d1≠d2, and `pick pline` in poly mode). No trim/multi/poly
+     STATUS. Distances echoed to history on start/change; "distance too large"
+     messages go to HISTORY, not the pill.
+  2. **Always loops** — ends only on Enter / Space / Esc (the `m`/`multiple`
+     sub-command is a no-op guard; `chamfer_multiple` gate removed from both
+     completion sites).
+  3. **Chips:** `Dist` / `Trim` / `Poly` (added `dist` + `poly` words). A bare
+     NUMBER at the main prompt sets both distances directly. Distance-entry
+     prompts trimmed to `chamfer: type first/second distance <d>` (dropped the
+     "(Enter=…)/[Esc=cancel]/two-points" text).
+  4. **dobject** wording ("Click second dobject").
+  5. **LINE pick decides the corner** (kernel): `chamfer_geoms` now picks the
+     corner nearest the SEGMENT's pick via the new shared `corner_ref` helper (a
+     line spans both corners, so its pick is the reliable side signal) — same
+     principle as fillet's segment-weighted `solve_fillet`. NOTE: chamfer's
+     `walk_from_corner` does NOT extend an arc, so a line-pick corner that lands
+     OFF the arc's extent still can't be chamfered (pre-existing trait; fillet
+     extends, chamfer doesn't).
+  6. **Live ghost preview** — `ChamferState::WaitingForSecond` previews the
+     chamfer bridge line + trimmed/extended objects (and the same-polyline corner
+     via `chamfer_polyline_corner`), mirroring the fillet preview.
+- **Risk:** low–moderate, mostly app-layer; the one kernel touch (`corner_ref`)
+  is additive and covered by a new test. `cargo test -p cad_kernel` green (237).
+- **Verification:** release build clean (2m27s). Owner to verify in-app.
+- **Status:** implemented, local — awaiting owner in-app verification.
+
+---
+
 ## Entry 055 — FILLET live-prompt cleanup: always-loop, minimal pill, dobject wording
 
 - **Date:** 2026-07-29

@@ -520,8 +520,12 @@ pub fn chamfer_geoms(
     if !poly_move_ok(&ctx1, p1) || !poly_move_ok(&ctx2, p2) {
         return Err("chamfer: can't chamfer that polyline segment to a separate object in place — its corner-side end isn't free. Explode the polyline first.".into());
     }
-    let mid = (p1 + p2) * 0.5;
-    let corner = nearest_point(&piece_intersect(&pc1, &pc2), mid)
+    // THE LINE PICK DECIDES WHICH CORNER (mirror of the fillet rule): for a line↔
+    // arc chamfer the line crosses the arc's circle at two corners; choose the one
+    // nearest the LINE (segment) pick, since the line spans both and its pick is
+    // the reliable "which corner" signal. (Fillet does this via solve_fillet's
+    // segment-weighted score; chamfer walks from the corner, so it's decided here.)
+    let corner = nearest_point(&piece_intersect(&pc1, &pc2), corner_ref(&pc1, p1, &pc2, p2))
         .or_else(|| infinite_corner(&pc1, &pc2))
         .ok_or_else(|| "chamfer: objects do not meet".to_string())?;
 
@@ -571,6 +575,18 @@ fn walk_from_corner(piece: &Piece, corner: Vec2, keep: Vec2, d: f64) -> Option<V
             let p = c + Vec2::new(r * ang.cos(), r * ang.sin());
             if piece.contains(p) { Some(p) } else { None }
         }
+    }
+}
+
+/// Reference point for choosing WHICH corner (crossing) a line↔arc fillet/chamfer
+/// lands at: the LINE (segment) pick when exactly one side is a segment — a line
+/// spans both candidate corners, so its pick is the reliable "which side" signal —
+/// otherwise the midpoint of the two picks.
+fn corner_ref(pc1: &Piece, p1: Vec2, pc2: &Piece, p2: Vec2) -> Vec2 {
+    match (matches!(pc1, Piece::Seg { .. }), matches!(pc2, Piece::Seg { .. })) {
+        (true, false) => p1,
+        (false, true) => p2,
+        _ => (p1 + p2) * 0.5,
     }
 }
 
@@ -975,6 +991,26 @@ mod tests {
         assert!(a.center.dist(clicked) < a.center.dist(far),
             "fillet flipped to the far side of the arc: center {:?}", a.center);
         assert!(a.center.dist(clicked) < 3.0, "center {:?} not near the clicked pocket", a.center);
+    }
+
+    #[test]
+    fn chamfer_line_pick_decides_the_corner_like_fillet() {
+        // Same rule as fillet: the LINE pick chooses which corner. Horizontal line
+        // y=30 crosses the upper 180° arc (c=0, r=45) at ±33.54 (both ON the arc).
+        // Clicking the line's RIGHT half must chamfer at the RIGHT crossing; the
+        // LEFT half at the LEFT crossing — regardless of the arc pick.
+        let arc = Geom::Arc(Arc { center: Vec2::new(0.0, 0.0), radius: 45.0,
+            start_angle: 0.0, sweep_angle: std::f64::consts::PI });
+        let line = Geom::Line(Line { a: Vec2::new(-50.0, 30.0), b: Vec2::new(50.0, 30.0) });
+        let arc_pick = Vec2::new(0.0, 45.0);   // top of the arc — neutral
+        let right = chamfer_geoms(&line, Vec2::new(40.0, 30.0), &arc, arc_pick, 5.0, 5.0).unwrap();
+        if let Some(Geom::Line(b)) = right.bridge {
+            assert!((b.a + b.b).x * 0.5 > 0.0, "line clicked right → bridge on the right, got {:?}", b);
+        } else { panic!("expected a bridge (right)"); }
+        let left = chamfer_geoms(&line, Vec2::new(-40.0, 30.0), &arc, arc_pick, 5.0, 5.0).unwrap();
+        if let Some(Geom::Line(b)) = left.bridge {
+            assert!((b.a + b.b).x * 0.5 < 0.0, "line clicked left → bridge on the left, got {:?}", b);
+        } else { panic!("expected a bridge (left)"); }
     }
 
     #[test]
