@@ -1,5 +1,14 @@
 # PROJECT REVIEW — RUST-AutoRASM (for an incoming AI agent)
 
+> **2026-07-29 — PUSHED `a4f91de..7078fe0`** to `HSI-Lighting/RUST-AutoRASM`
+> (branch `windows-ui-session-2026-06-20`). Batch = EXTEND target-phase parity,
+> FILLET prompt cleanup, the full FILLET geometry saga (clicked-side, no
+> duplicate-arc, short-arc, **line-pick-decides-the-corner = image 3**), and the
+> FILLET live ghost preview (incl. polyline/polygon corners). Banners below.
+> **NEXT (owner): apply the same rules + ghost preview to CHAMFER** — mirror
+> `chamfer_geoms`' corner selection to the segment-weighted `solve_fillet` model,
+> and add the `ChamferState::WaitingForSecond` ghost preview.
+>
 > **2026-07-29 (f) — FILLET live GHOST PREVIEW (incl. polyline/polygon corner).
 > LOCAL, awaiting owner verify.** `cad_app` only (render-layer). In
 > `FilletState::WaitingForSecond`, hovering a second filletable dobject now previews — recomputed each frame from the hover
