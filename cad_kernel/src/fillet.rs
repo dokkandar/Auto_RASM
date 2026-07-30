@@ -249,13 +249,13 @@ fn solve_fillet(
                 // the clicked-side and far-side centres are near-equidistant from
                 // the corner). `corner` still drives the bisector fallback below.
                 //
-                // THE ARC (CURVE) PICK DECIDES THE CORNER — weight the NON-segment
-                // side 3×. The arc is the object that gets extended, so where you
-                // click the ARC controls which END grows toward the line: click near
-                // the arc's right end → right corner, right end extends; near the
-                // left end → left. Independent of pick order. (A line spans both
-                // corners, so its own pick is the weak signal here.)
-                let w = |pc: &Piece| if matches!(pc, Piece::Seg { .. }) { 1.0 } else { 3.0 };
+                // THE LINE PICK DECIDES WHICH CORNER — weight the SEGMENT 3×. Owner:
+                // "I pick the line's LEFT end, so the fillet happens at that end."
+                // A line spans both candidate corners, so its pick is the reliable
+                // "which corner" signal. (WHICH END of the arc grows to reach that
+                // corner is a SEPARATE decision, made from the ARC pick in
+                // `arc_keep` / `rebuild_side`.)
+                let w = |pc: &Piece| if matches!(pc, Piece::Seg { .. }) { 3.0 } else { 1.0 };
                 let score = w(p1) * tp1.dist(keep1) + w(p2) * tp2.dist(keep2);
                 if best_any.map_or(true, |x| score < x.0) {
                     best_any = Some((score, center, tp1, tp2));
@@ -319,13 +319,19 @@ fn arc_keep(center: Vec2, r: f64, a0: f64, sweep: f64, tp: Vec2, pick: Vec2) -> 
             (ta, sweep - tp_delta)                   // keep [tp .. end]
         }
     } else {
-        // EXTEND — tangent is beyond an end. Grow the NEAR end to `tp`, short way.
-        let gap_after  = tp_delta - sweep;           // past the CCW (end) side
-        let gap_before = TAU - tp_delta;             // before a0 (CW) side
-        if gap_before <= gap_after {
-            (ta, sweep + gap_before)                 // extend the a0 end back to tp
+        // EXTEND — tangent is beyond an end. Grow the end nearest the CLICK (`pick`)
+        // to reach `tp`, keeping the whole arc. Owner rule: the arc's clicked end is
+        // the one that grows toward the line — click the arc's right end → the right
+        // (a0) end grows; click the left → the far end grows. (This can wrap most of
+        // the way round when the corner is on the far side from the clicked end —
+        // that IS the intended "grow the clicked end all the way to the line".)
+        let pick_delta = ((pick - center).angle() - a0).rem_euclid(TAU);  // ∈ [0, sweep]
+        if pick_delta <= sweep * 0.5 {
+            let gap_before = TAU - tp_delta;         // CW from a0 to tp
+            (ta, sweep + gap_before)                 // grow the a0 (start) end to tp
         } else {
-            (a0, sweep + gap_after)                  // extend the far end up to tp
+            let gap_after = tp_delta - sweep;        // CCW past the far end to tp
+            (a0, sweep + gap_after)                  // grow the far end to tp
         }
     };
     Geom::Arc(Arc {
@@ -536,16 +542,16 @@ pub fn chamfer_geoms(
     if !poly_move_ok(&ctx1, p1) || !poly_move_ok(&ctx2, p2) {
         return Err("chamfer: can't chamfer that polyline segment to a separate object in place — its corner-side end isn't free. Explode the polyline first.".into());
     }
-    // THE ARC (CURVE) PICK DECIDES WHICH CORNER (mirror of the fillet rule): choose
-    // the crossing nearest the NON-segment pick — the arc is the object that gets
-    // extended, so where you click the arc is the side the bevel lands on. Left/
-    // right of the arc → left/right corner. (Both-segment → midpoint.)
-    let curve_pick = match (matches!(pc1, Piece::Seg { .. }), matches!(pc2, Piece::Seg { .. })) {
-        (false, true) => p1,   // pc1 is the curve (arc)
-        (true, false) => p2,   // pc2 is the curve (arc)
+    // THE LINE PICK DECIDES WHICH CORNER (mirror of the fillet rule): choose the
+    // crossing nearest the SEGMENT (line) pick — a line spans both corners, so its
+    // pick is the reliable "which corner" signal. (Chamfer walks a fixed distance
+    // from the corner, so unlike fillet there's no separate "grow the arc end".)
+    let seg_pick = match (matches!(pc1, Piece::Seg { .. }), matches!(pc2, Piece::Seg { .. })) {
+        (true, false) => p1,   // pc1 is the segment (line)
+        (false, true) => p2,   // pc2 is the segment (line)
         _ => (p1 + p2) * 0.5,
     };
-    let corner = nearest_point(&piece_intersect(&pc1, &pc2), curve_pick)
+    let corner = nearest_point(&piece_intersect(&pc1, &pc2), seg_pick)
         .or_else(|| infinite_corner(&pc1, &pc2))
         .ok_or_else(|| "chamfer: objects do not meet".to_string())?;
 
@@ -1002,22 +1008,21 @@ mod tests {
     }
 
     #[test]
-    fn chamfer_arc_pick_decides_the_corner_like_fillet() {
-        // Same rule as fillet: the ARC pick chooses which corner. Horizontal line
-        // y=30 crosses the upper 180° arc (c=0, r=45) at ±33.54 (both ON the arc).
-        // Line neutral; ARC picked on the right → bevel at the RIGHT crossing; arc
-        // on the left → LEFT crossing.
+    fn chamfer_line_pick_decides_the_corner() {
+        // Chamfer corner follows the LINE pick (same as the fillet CORNER rule).
+        // Horizontal line y=30 crosses the 180° arc at ±33.54. Click the LINE's
+        // right half → bevel at the RIGHT crossing; left half → LEFT.
         let arc = Geom::Arc(Arc { center: Vec2::new(0.0, 0.0), radius: 45.0,
             start_angle: 0.0, sweep_angle: std::f64::consts::PI });
         let line = Geom::Line(Line { a: Vec2::new(-50.0, 30.0), b: Vec2::new(50.0, 30.0) });
-        let line_pick = Vec2::new(0.0, 30.0);   // neutral centre
-        let right = chamfer_geoms(&line, line_pick, &arc, Vec2::new(33.5, 30.0), 5.0, 5.0).unwrap();
+        let arc_pick = Vec2::new(0.0, 45.0);   // arc top — neutral
+        let right = chamfer_geoms(&arc, arc_pick, &line, Vec2::new(40.0, 30.0), 5.0, 5.0).unwrap();
         if let Some(Geom::Line(b)) = right.bridge {
-            assert!((b.a + b.b).x * 0.5 > 0.0, "arc picked right → bridge on the right, got {:?}", b);
+            assert!((b.a + b.b).x * 0.5 > 0.0, "line clicked right → bridge on the right, got {:?}", b);
         } else { panic!("expected a bridge (right)"); }
-        let left = chamfer_geoms(&line, line_pick, &arc, Vec2::new(-33.5, 30.0), 5.0, 5.0).unwrap();
+        let left = chamfer_geoms(&arc, arc_pick, &line, Vec2::new(-40.0, 30.0), 5.0, 5.0).unwrap();
         if let Some(Geom::Line(b)) = left.bridge {
-            assert!((b.a + b.b).x * 0.5 < 0.0, "arc picked left → bridge on the left, got {:?}", b);
+            assert!((b.a + b.b).x * 0.5 < 0.0, "line clicked left → bridge on the left, got {:?}", b);
         } else { panic!("expected a bridge (left)"); }
     }
 
@@ -1057,21 +1062,27 @@ mod tests {
     }
 
     #[test]
-    fn fillet_arc_pick_side_decides_regardless_of_order() {
-        // Owner 2026-07-29 (two dumps): line through the arc's centre, 180° arc.
-        // The ARC's OWN pick decides the corner — where you click the arc is the
-        // side that gets kept/extended, independent of pick order. Click the arc's
-        // RIGHT → right corner; LEFT → left corner.
+    fn fillet_line_sets_corner_arc_pick_sets_which_end_grows() {
+        // Owner 2026-07-29 (detailed): TWO separate decisions. The LINE pick sets
+        // WHICH CORNER (line clicked LEFT → left corner). The ARC pick sets WHICH
+        // END of the arc grows to reach it: arc clicked RIGHT → the right end grows
+        // all the way round (big arc); arc clicked LEFT → the near end grows a
+        // little. Both cases fillet at the SAME (line-left) corner.
+        let line = Geom::Line(Line { a: Vec2::new(-40.0, -20.0), b: Vec2::new(40.0, 20.0) });
         let arc = Geom::Arc(Arc { center: Vec2::new(0.0, 0.0), radius: 45.0,
             start_angle: 0.0, sweep_angle: std::f64::consts::PI });
-        let line = Geom::Line(Line { a: Vec2::new(-40.0, -20.0), b: Vec2::new(40.0, 20.0) });
-        // arc FIRST, line SECOND (as in the dumps).
-        let right = fillet_geoms(&arc, Vec2::new(44.5, 5.123), &line, Vec2::new(-30.167, -14.043), 5.0).unwrap();
-        let Geom::Arc(cr) = right.arc.unwrap() else { panic!() };
-        assert!(cr.center.x > 0.0, "arc clicked RIGHT → fillet on the right, got {:?}", cr.center);
-        let left = fillet_geoms(&arc, Vec2::new(-43.5, 10.79), &line, Vec2::new(-21.0, -11.543), 5.0).unwrap();
-        let Geom::Arc(cl) = left.arc.unwrap() else { panic!() };
-        assert!(cl.center.x < 0.0, "arc clicked LEFT → fillet on the left, got {:?}", cl.center);
+        let line_left = Vec2::new(-31.167, -15.21);
+        let ar = fillet_geoms(&line, line_left, &arc, Vec2::new(44.167, 3.79), 5.0).unwrap();   // arc RIGHT
+        let al = fillet_geoms(&line, line_left, &arc, Vec2::new(-43.5, 10.79), 5.0).unwrap();    // arc LEFT
+        // Both fillets land at the LEFT (line-pick) corner.
+        let cr = if let Some(Geom::Arc(a)) = ar.arc { a.center } else { panic!() };
+        let cl = if let Some(Geom::Arc(a)) = al.arc { a.center } else { panic!() };
+        assert!(cr.x < 0.0 && cl.x < 0.0, "both should be the LEFT corner: {cr:?} {cl:?}");
+        // Arc-RIGHT click grows the far (right) end round → big arc; arc-LEFT → small.
+        let sw_r = if let Geom::Arc(a) = ar.g2_new { a.sweep_angle.to_degrees() } else { panic!() };
+        let sw_l = if let Geom::Arc(a) = al.g2_new { a.sweep_angle.to_degrees() } else { panic!() };
+        assert!(sw_r > 300.0, "arc clicked RIGHT → right end grows round (big), got {sw_r:.0}°");
+        assert!(sw_l < 220.0, "arc clicked LEFT → near end grows a little, got {sw_l:.0}°");
     }
 
     #[test]

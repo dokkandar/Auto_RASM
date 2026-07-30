@@ -1,5 +1,20 @@
 # PROJECT REVIEW — RUST-AutoRASM (for an incoming AI agent)
 
+> **2026-07-29 (n) — KERNEL: line↔arc fillet = TWO separate decisions (SETTLED,
+> verified vs 3 owner dumps). LOCAL, awaiting owner verify.**
+> `cad_kernel/src/fillet.rs` (geometry — kernel mentor). The owner's detailed
+> explanation split what I'd been conflating into two independent choices:
+> **(1) WHICH CORNER** = the LINE pick (click the line's left end → fillet at that
+> end) → `solve_fillet` weights the SEGMENT 3× (chamfer: corner nearest the line
+> pick). **(2) WHICH END OF THE ARC GROWS** to reach that corner = the ARC pick →
+> `arc_keep`'s EXTEND branch now grows the end nearest the ARC CLICK (was: nearest
+> the tangent). So: click the arc's RIGHT end → the right end grows all the way
+> round to the line-left corner (big ~326° arc); click the LEFT end → the near end
+> grows a little (~199°). Verified against all three same-geometry dumps
+> (this-dump / prev-1 / prev-2). Supersedes (m) "arc decides the corner". Tests
+> `fillet_line_sets_corner_arc_pick_sets_which_end_grows` +
+> `chamfer_line_pick_decides_the_corner`; suite 239.
+>
 > **2026-07-29 (m) — KERNEL: the ARC's OWN pick decides a line↔arc fillet/chamfer
 > corner (final rule). LOCAL, awaiting owner verify.** `cad_kernel/src/fillet.rs`
 > (geometry — kernel mentor). Two same-geometry owner dumps settled it: with the
