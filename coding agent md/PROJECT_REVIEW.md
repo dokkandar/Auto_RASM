@@ -1,5 +1,18 @@
 # PROJECT REVIEW — RUST-AutoRASM (for an incoming AI agent)
 
+> **2026-07-29 (l) — KERNEL: `arc_keep` extends the NEAR end (short way), not the
+> long way. LOCAL, awaiting owner verify.** `cad_kernel/src/fillet.rs` (geometry —
+> kernel mentor). Owner: "the fillet is right, but the arc extends the wrong end."
+> Root cause: when the fillet tangent sits just PAST an arc end, `arc_keep` kept
+> the arc the LONG way round (a ~350° near-full arc) instead of growing the near
+> end a few degrees. Rewrote it: if `tp` is on the arc → TRIM to the pick side
+> (unchanged); if `tp` is OFF the arc → EXTEND the NEAR end (min of the CW/CCW gap)
+> to `tp`, keeping the whole arc. So clicking near the arc's right end extends the
+> RIGHT end to the line; near the left end extends the LEFT. Test
+> `fillet_arc_extends_the_near_end_not_the_long_way` (sweep stays ~194°, not 350°);
+> full suite 239. (Pairs with (k) second-pick-decides: (k) picks the corner, (l)
+> extends the correct end to it.)
+>
 > **2026-07-29 (k) — KERNEL: the SECOND pick decides a line↔arc fillet/chamfer
 > corner (supersedes "line decides"). LOCAL, awaiting owner verify.**
 > `cad_kernel/src/fillet.rs` (geometry — kernel mentor). Owner image 1/2: with the

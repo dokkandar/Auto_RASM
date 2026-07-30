@@ -302,21 +302,39 @@ fn fillet_arc_bulge(center: Vec2, tp1: Vec2, tp2: Vec2) -> f64 {
     (signed / 4.0).tan()
 }
 
-/// Sub-arc of a bare (CCW, positive-sweep) arc, keeping the portion on the
-/// side of tangent point `tp` that contains `pick`.
+/// Rebuild an arc after a fillet/chamfer trims OR extends it to tangent point
+/// `tp`. If `tp` lies ON the arc → TRIM to `tp`, keeping the side that contains
+/// `pick`. If `tp` lies OFF the arc (the fillet is beyond one end) → EXTEND the
+/// arc, growing the NEAR end to `tp` the SHORT way and keeping the whole arc.
+/// Owner rule: the end nearest the click extends toward the line; the old code
+/// wrapped the long way round (a near-full arc) when the tangent sat just past
+/// an end.
 fn arc_keep(center: Vec2, r: f64, a0: f64, sweep: f64, tp: Vec2, pick: Vec2) -> Geom {
-    let tp_delta = ((tp - center).angle() - a0).rem_euclid(TAU);
-    let pick_delta = ((pick - center).angle() - a0).rem_euclid(TAU);
-    let (start, sw) = if pick_delta <= tp_delta {
-        (a0, tp_delta)                       // keep [a0 .. tp]
+    let ta = (tp - center).angle();
+    let tp_delta = (ta - a0).rem_euclid(TAU);        // CCW from a0, 0..TAU
+    let (start, sw) = if tp_delta <= sweep + 1e-9 {
+        // TRIM — tangent is on the arc; keep the pick side.
+        let pick_delta = ((pick - center).angle() - a0).rem_euclid(TAU);
+        if pick_delta <= tp_delta {
+            (a0, tp_delta)                           // keep [a0 .. tp]
+        } else {
+            (ta, sweep - tp_delta)                   // keep [tp .. end]
+        }
     } else {
-        ((tp - center).angle(), sweep - tp_delta) // keep [tp .. end]
+        // EXTEND — tangent is beyond an end. Grow the NEAR end to `tp`, short way.
+        let gap_after  = tp_delta - sweep;           // past the CCW (end) side
+        let gap_before = TAU - tp_delta;             // before a0 (CW) side
+        if gap_before <= gap_after {
+            (ta, sweep + gap_before)                 // extend the a0 end back to tp
+        } else {
+            (a0, sweep + gap_after)                  // extend the far end up to tp
+        }
     };
     Geom::Arc(Arc {
         center,
         radius: r,
         start_angle: start.rem_euclid(TAU),
-        sweep_angle: sw.max(0.0),
+        sweep_angle: sw.max(0.0).min(TAU),
     })
 }
 
@@ -998,6 +1016,22 @@ mod tests {
         if let Some(Geom::Line(b)) = left.bridge {
             assert!((b.a + b.b).x * 0.5 < 0.0, "arc picked left → bridge on the left, got {:?}", b);
         } else { panic!("expected a bridge (left)"); }
+    }
+
+    #[test]
+    fn fillet_arc_extends_the_near_end_not_the_long_way() {
+        // Owner: hovering the arc's RIGHT end must extend the RIGHT end a few
+        // degrees toward the line — NOT wrap the arc the long way into a near-full
+        // circle. Line y=-5 crosses the circle just below both ends; arc=upper 180°.
+        let line = Geom::Line(Line { a: Vec2::new(-50.0, -15.0), b: Vec2::new(50.0, -15.0) });
+        let arc = Geom::Arc(Arc { center: Vec2::new(0.0, 0.0), radius: 45.0,
+            start_angle: 0.0, sweep_angle: std::f64::consts::PI });
+        // First pick = line (neutral); SECOND = arc on the RIGHT (~19°).
+        let out = fillet_geoms(&line, Vec2::new(0.0, -15.0), &arc, Vec2::new(42.4, 15.0), 5.0).unwrap();
+        let Geom::Arc(kept) = out.g2_new else { panic!("g2 should stay an arc") };
+        let sw = kept.sweep_angle.to_degrees();
+        assert!(sw > 180.0 && sw < 220.0,
+            "arc should extend the near end a little (>180°, ≪360°), got {sw:.0}° (long-way wrap = bug)");
     }
 
     #[test]
