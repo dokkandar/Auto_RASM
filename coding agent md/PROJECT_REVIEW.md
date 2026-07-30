@@ -1,5 +1,13 @@
 # PROJECT REVIEW — RUST-AutoRASM (for an incoming AI agent)
 
+> **2026-07-29 — PUSHED `edf31c0..2bb27e0`** to `HSI-Lighting/RUST-AutoRASM`
+> (branch `windows-ui-session-2026-06-20`). Batch = full CHAMFER parity (prompt,
+> always-loop, ghost preview), Trim/Poly chip state-colours, and the line↔arc
+> fillet/chamfer geometry rules — final model: the **LINE pick sets the corner**,
+> the **ARC pick sets which end grows**, `arc_keep` grows the near end the short
+> way, and the bulged-polyline path keeps the PICKED side (banners (i)…(o)).
+> cad_kernel suite 240.
+>
 > **2026-07-29 (o) — KERNEL: bulged-polyline fillet keeps the PICKED side.
 > LOCAL, awaiting owner verify.** `cad_kernel/src/fillet.rs` (geometry — kernel
 > mentor). Owner dump: a 2-vertex BULGED polyline (an arc stored as a polyline)
