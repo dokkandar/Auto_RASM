@@ -475,10 +475,16 @@ fn rebuild_side(ctx: &Ctx, piece: &Piece, tp: Vec2, pick: Vec2) -> Geom {
         }
         Ctx::Arc { center, r, a0, sweep } => arc_keep(*center, *r, *a0, *sweep, tp, pick),
         Ctx::Poly { pl, seg } => {
-            // Move the corner-side vertex (farther from the pick) to tp; keep
-            // the rest of the polyline. Recompute the clicked segment's bulge
-            // so an arc segment stays on its circle.
-            let (move_i, _) = poly_moved_vertex(pl, *seg, pick);
+            // Keep the vertex on the SAME side of the tangent point as the PICK,
+            // measured ALONG the segment (so a bulged/arc segment is handled
+            // right), and move the OTHER vertex to tp. Recompute the clicked
+            // segment's bulge so an arc segment stays on its circle.
+            // (The old rule moved the vertex farther from the pick by straight-line
+            // distance, which kept the WRONG side when the pick sat PAST tp along a
+            // curved segment — owner report: it trimmed the picked side.)
+            let t_tp = along_param(piece, tp);
+            let t_pick = along_param(piece, pick);
+            let move_i = if t_pick <= t_tp { *seg + 1 } else { *seg };
             let va = pl.vertices[*seg].pos;
             let vb = pl.vertices[*seg + 1].pos;
             let mut np = pl.clone();
@@ -1181,6 +1187,30 @@ mod tests {
             "tip moved to {:?}", np.vertices[0].pos);
         assert!(np.vertices[1].pos.dist(Vec2::new(0.0, 0.0)) < 1e-9, "interior moved!");
         assert!(np.vertices[2].pos.dist(Vec2::new(0.0, 10.0)) < 1e-9, "far end moved!");
+    }
+
+    #[test]
+    fn fillet_bulged_polyline_keeps_the_picked_side_when_pick_is_past_tp() {
+        // Owner dump 2026-07-29: a 2-vertex BULGED polyline (an arc stored as a
+        // polyline) filleted with a line. The pick is nearest v00 by straight line,
+        // but ALONG the arc it sits PAST the tangent point (on the v01 side). The
+        // fillet must keep the v01 (picked) side — i.e. move v00 to tp, leave v01.
+        let pl = Polyline {
+            vertices: vec![
+                PolyVertex { pos: Vec2::new(185.174, -92.434), bulge: -0.3655 },
+                PolyVertex { pos: Vec2::new(408.011, 95.594), bulge: 0.0 },
+            ],
+            closed: false, widths: Vec::new(),
+        };
+        let line = Geom::Line(Line { a: Vec2::new(160.359, -102.118), b: Vec2::new(236.160, -72.537) });
+        let out = fillet_geoms(&Geom::Polyline(pl), Vec2::new(205.938, -26.606),
+                               &line, Vec2::new(216.361, -78.719), 5.0).unwrap();
+        let Geom::Polyline(np) = out.g1_new else { panic!("poly side stays a polyline") };
+        // v01 (the PICKED side) is untouched; v00 moved to the tangent point.
+        assert!(np.vertices[1].pos.dist(Vec2::new(408.011, 95.594)) < 1e-6,
+            "picked-side vertex v01 was moved: {:?}", np.vertices[1].pos);
+        assert!(np.vertices[0].pos.dist(Vec2::new(185.174, -92.434)) > 1e-3,
+            "v00 should have moved to tp (kept the picked v01 side)");
     }
 
     #[test]

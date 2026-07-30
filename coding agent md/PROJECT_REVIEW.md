@@ -1,5 +1,19 @@
 # PROJECT REVIEW — RUST-AutoRASM (for an incoming AI agent)
 
+> **2026-07-29 (o) — KERNEL: bulged-polyline fillet keeps the PICKED side.
+> LOCAL, awaiting owner verify.** `cad_kernel/src/fillet.rs` (geometry — kernel
+> mentor). Owner dump: a 2-vertex BULGED polyline (an arc stored as a polyline)
+> filleted to a line trimmed the CLICKED side and kept the other. Root cause:
+> `rebuild_side`'s `Ctx::Poly` arm chose which vertex to move by straight-line
+> distance from the pick (`poly_moved_vertex`) — wrong when the pick sits PAST the
+> tangent point ALONG a curved segment (nearest v00 by line, but on the v01 side
+> along the arc). Fixed: pick the moved vertex by `along_param(tp)` vs
+> `along_param(pick)` — keep the vertex on the SAME side of tp as the pick, move
+> the other. Straight segments + end-segment fillets unchanged (existing tests
+> still green). New test
+> `fillet_bulged_polyline_keeps_the_picked_side_when_pick_is_past_tp`; suite 240.
+> (Bare `Geom::Arc` already did this via `arc_keep`; this was the polyline path.)
+>
 > **2026-07-29 (n) — KERNEL: line↔arc fillet = TWO separate decisions (SETTLED,
 > verified vs 3 owner dumps). LOCAL, awaiting owner verify.**
 > `cad_kernel/src/fillet.rs` (geometry — kernel mentor). The owner's detailed
