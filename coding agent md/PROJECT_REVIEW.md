@@ -1,5 +1,20 @@
 # PROJECT REVIEW — RUST-AutoRASM (for an incoming AI agent)
 
+> **2026-07-29 (m) — KERNEL: the ARC's OWN pick decides a line↔arc fillet/chamfer
+> corner (final rule). LOCAL, awaiting owner verify.** `cad_kernel/src/fillet.rs`
+> (geometry — kernel mentor). Two same-geometry owner dumps settled it: with the
+> arc picked FIRST, clicking its right vs left must move the fillet to that side —
+> the arc is the object that gets kept/extended, so where you click the ARC is the
+> side. Rule: weight the NON-segment (arc/curve) pick 3× in `solve_fillet`; chamfer
+> chooses the crossing nearest the arc pick (`curve_pick`). Independent of pick
+> order. This SUPERSEDES (k) "second pick decides" and the even earlier "line
+> decides"/image-3 result (owner changed intent across sessions — latest wins).
+> Tests `fillet_arc_pick_side_decides_regardless_of_order`,
+> `chamfer_arc_pick_decides_the_corner_like_fillet`, plus (l)'s near-end-extension
+> and the arc-hover test still green; suite 239. Geometry caveat: when the
+> arc-pick corner sits ON the arc, the arc is TRIMMED to that side (a true
+> "grow the end" isn't available there — the line and that arc end diverge).
+>
 > **2026-07-29 (l) — KERNEL: `arc_keep` extends the NEAR end (short way), not the
 > long way. LOCAL, awaiting owner verify.** `cad_kernel/src/fillet.rs` (geometry —
 > kernel mentor). Owner: "the fillet is right, but the arc extends the wrong end."
