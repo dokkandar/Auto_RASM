@@ -1,5 +1,27 @@
 # PROJECT REVIEW — RUST-AutoRASM (for an incoming AI agent)
 
+> **2026-07-30 — PUSHED `84507e3..5a5cbbf`** to `HSI-Lighting/RUST-AutoRASM`
+> (branch `windows-ui-session-2026-06-20`). Batch = OFFSET live-prompt + flow
+> overhaul and three **cross-command live-prompt rules**, plus two kernel offset
+> features. Details logged in `coding agent md/KERNEL_EDITS.md` #057–#060.
+> - **OFFSET pill** — minimal `offset <d=..>: <phase>  [ Dist / Through / Erase /
+>   Layer ]`; clickable chips; `select dobject` wording; `u`/Esc unadvertised but
+>   still work. **Distance two ways** — type a value OR pick two points (live
+>   rubber-band). **Combined first step** — click a dobject to offset (current d)
+>   or two empty points to set d; mid-command distance goes via `[ Dist ]`.
+>   **Layer** toggle: ON = adopt CURRENT layer specs (`Style::on_layer`), OFF
+>   (new default) = preserve the ORIGINAL dobject's specs.
+> - **Cross-command rules (ALL commands):** (1) `!`-prefixed rejection lines
+>   render DANGER-red (`is_reject_line`); (2) toggle / active sub-command chips
+>   light ACCENT when ON — Trim/Edge/Copy/Erase/Layer/Through via the
+>   `accent_chips` list (`render_prompt_inline`'s `trim_on` → `accent:&[&str]`);
+>   (3) select-an-object phase shows a pickbox cursor, point placement keeps the
+>   crosshair (`in_object_pick_phase`).
+> - **KERNEL (offset):** reject a self-crossing / inverted closed offset with
+>   "edges cross — reduce the offset value" (edge-reversal + bow-tie tests);
+>   **SPLINE offset implemented** — sample + normal-shift into a smooth parallel
+>   Polyline (refit-to-Spline deferred). cad_kernel suite **243**, cad_app 121.
+>
 > **2026-07-29 — PUSHED `edf31c0..2bb27e0`** to `HSI-Lighting/RUST-AutoRASM`
 > (branch `windows-ui-session-2026-06-20`). Batch = full CHAMFER parity (prompt,
 > always-loop, ghost preview), Trim/Poly chip state-colours, and the line↔arc
