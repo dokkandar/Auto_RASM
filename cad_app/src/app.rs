@@ -2161,13 +2161,23 @@ pub struct CadApp {
     /// When true, the source dobject is deleted right after the offset
     /// completes. Toggle with `e`.
     offset_erase: bool,
-    /// AutoCAD offset Layer mode: false = Current layer (default),
-    /// true = Source layer. Toggle with `l` cycling.
-    offset_layer_src: bool,
+    /// Offset `[ Layer ]` toggle. `true` (ON, chip lit accent) = the offset
+    /// result ADOPTS the CURRENT layer's specs (fresh style on the active
+    /// layer, everything ByLayer). `false` (OFF, default) = PRESERVE the
+    /// original dobject's specs (keep its layer/colour/linetype). Toggle `l`.
+    offset_layer_current: bool,
     /// Count of successful offsets since the last `Off`. Used by the
     /// in-command `u` undo to know whether anything is on the
     /// per-offset stack to pop (prevents popping prior unrelated state).
     offset_applied_count: u32,
+    /// Offset distance-by-two-points pick state (the `[ Dist ]` chip flow).
+    offset_dist_pick: OffsetDistPick,
+    /// True for the FIRST interaction of an offset command: the distance pick
+    /// is auto-armed but a click that HITS a dobject offsets it instead (using
+    /// the current distance). Turns off after the first object pick / distance
+    /// set / explicit `[Dist]`. Mid-command the distance changes only via the
+    /// `[Dist]` toggle (owner flow).
+    offset_dist_combined: bool,
     lengthen_state: LengthenState,
     break_state:    BreakState,
     align_state:    AlignState,
@@ -2972,6 +2982,13 @@ pub enum OffsetState {
     WaitingForObject(OffsetMode),
     WaitingForSide(OffsetMode, usize),
 }
+/// Offset DISTANCE entry by picking two points on the canvas. Armed when the
+/// user clicks the `[ Dist ]` chip (or types `d`/`dist` with no inline value):
+/// the offset distance = |P2 − P1|. Runs alongside the always-active typed
+/// path — a typed number sets the distance directly and disarms this. `Off`
+/// = not picking (offset uses its stored / typed distance).
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum OffsetDistPick { Off, WaitingP1, WaitingP2(Vec2) }
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum LengthenState { Off, WaitingForSide(f64) }
 
@@ -3835,8 +3852,10 @@ impl Default for CadApp {
             dbg_press_sel:       Vec::new(),
             dbg_pending_gesture: None,
             offset_erase:        false,
-            offset_layer_src:    false,
+            offset_layer_current:    false,
             offset_applied_count: 0,
+            offset_dist_pick:    OffsetDistPick::Off,
+            offset_dist_combined: false,
             lengthen_state: LengthenState::Off,
             break_state:    BreakState::Off,
             align_state:    AlignState::Off,
@@ -4232,7 +4251,8 @@ impl CadApp {
         self.mirror_state = MirrorState::Off; self.mirror_copy = true;
         self.matchprops_state = MatchPropsState::Off;
         self.offset_state = OffsetState::Off;
-        self.offset_erase = false; self.offset_layer_src = false; self.offset_applied_count = 0;
+        self.offset_erase = false; self.offset_layer_current = false; self.offset_applied_count = 0;
+        self.offset_dist_pick = OffsetDistPick::Off; self.offset_dist_combined = false;
         self.dist_state = DistState::Off;
         self.lengthen_state = LengthenState::Off;
         self.break_state = BreakState::Off;
@@ -5669,6 +5689,9 @@ impl CadApp {
             match toks.next() {
                 Some("t") | Some("through") => {
                     self.offset_state = OffsetState::WaitingForObject(OffsetMode::Through);
+                    // Through has no distance — cancel any armed 2-point pick.
+                    self.offset_dist_pick = OffsetDistPick::Off;
+                    self.offset_dist_combined = false;
                     self.history.push("  offset: mode → THROUGH (next click after object = through-point)".into());
                     self.refresh_offset_prompt();
                     return;
@@ -5682,10 +5705,14 @@ impl CadApp {
                     return;
                 }
                 Some("l") | Some("layer") => {
-                    self.offset_layer_src = !self.offset_layer_src;
+                    self.offset_layer_current = !self.offset_layer_current;
                     self.history.push(format!(
-                        "  offset: result layer → {}",
-                        if self.offset_layer_src {"SOURCE"} else {"CURRENT"}));
+                        "  offset: result specs → {}",
+                        if self.offset_layer_current {
+                            "CURRENT layer (adopt)"
+                        } else {
+                            "ORIGINAL dobject (preserve)"
+                        }));
                     self.refresh_offset_prompt();
                     return;
                 }
@@ -5722,10 +5749,12 @@ impl CadApp {
                     }
                     return;
                 }
-                Some("d") | Some("distance") => {
-                    // AutoCAD "D" = Distance option. Accept an inline value
-                    // ("d 5") or, with none, switch to Distance mode and ask
-                    // for the number (the Some(num) arm below consumes it).
+                Some("d") | Some("dist") | Some("distance") => {
+                    // `[ Dist ]` = set the offset distance TWO ways: type a value
+                    // (inline "dist 5" or the next typed number) OR click two
+                    // points on the canvas. An inline value applies immediately;
+                    // otherwise we switch to Distance mode and ARM the 2-point
+                    // pick (a subsequent typed number still works and disarms it).
                     if let Some(v) = toks.next().and_then(|s| s.parse::<f64>().ok()) {
                         if v.abs() < 1e-12 {
                             self.history.push(
@@ -5733,15 +5762,22 @@ impl CadApp {
                         } else {
                             self.env.OfsDis = v;
                             let _ = self.env.save();
+                            self.offset_dist_pick = OffsetDistPick::Off;
+                            self.offset_dist_combined = false;
                             self.offset_state =
                                 OffsetState::WaitingForObject(OffsetMode::Distance(v));
                             self.history.push(format!("  offset: distance → {}", v));
                         }
                     } else {
+                        // Explicit [Dist] mid-command: PURE 2-point measure
+                        // (combined = false → clicks are always points, never a
+                        // dobject offset).
                         self.offset_state = OffsetState::WaitingForObject(
                             OffsetMode::Distance(self.env.OfsDis));
-                        self.history.push(format!(
-                            "  offset: type the offset distance  <{}>", self.env.OfsDis));
+                        self.offset_dist_pick = OffsetDistPick::WaitingP1;
+                        self.offset_dist_combined = false;
+                        self.history.push(
+                            "  offset: distance — type a value or click two points".into());
                     }
                     self.refresh_offset_prompt();
                     return;
@@ -5754,6 +5790,8 @@ impl CadApp {
                     }
                     self.env.OfsDis = v;
                     let _ = self.env.save();
+                    self.offset_dist_pick = OffsetDistPick::Off;
+                    self.offset_dist_combined = false;
                     self.offset_state = OffsetState::WaitingForObject(OffsetMode::Distance(v));
                     self.history.push(format!("  offset: distance → {}", v));
                     self.refresh_offset_prompt();
@@ -6691,8 +6729,13 @@ impl CadApp {
                 let d = self.env.OfsDis;
                 // Transient command-scoped flags start clean each invocation.
                 self.offset_erase        = false;
-                self.offset_layer_src    = false;
+                self.offset_layer_current    = false;
                 self.offset_applied_count = 0;
+                // Combined first step: pick a dobject to offset (current
+                // distance) OR click two empty points to set a new distance
+                // OR type a value. The pick is auto-armed but hit-test aware.
+                self.offset_dist_pick    = OffsetDistPick::WaitingP1;
+                self.offset_dist_combined = true;
                 self.offset_state = OffsetState::WaitingForObject(OffsetMode::Distance(d));
                 self.refresh_offset_prompt();
             }
@@ -14603,16 +14646,29 @@ impl CadApp {
         let start = self.history.len().saturating_sub(CMD_HIST_LINES);
         let lines = &self.history[start..];
         if !lines.is_empty() {
-            let text = lines.join("\n");
             let block_h = (lines.len() as f32 * line_h).min(hist_bottom - full.top());
             let block_rect = egui::Rect::from_min_max(
                 egui::pos2(full.left() + inset, hist_bottom - block_h),
                 egui::pos2(full.right() - inset, hist_bottom));
+            // Build a per-line coloured job so REJECTION / ERROR lines paint in
+            // DANGER red while normal output stays muted — the log is still one
+            // selectable block (drag-select + Ctrl+C intact). Rule for ALL
+            // commands: a line whose first non-space char is `!` (the shared
+            // error marker, e.g. "  ! offset: edges cross …") is a rejection.
+            let mut job = egui::text::LayoutJob::default();
+            for (i, line) in lines.iter().enumerate() {
+                let col = if is_reject_line(line) { tc::DANGER } else { tc::TEXT_MUTED };
+                job.append(line, 0.0, egui::TextFormat {
+                    font_id: mono_id.clone(), color: col, ..Default::default() });
+                if i + 1 < lines.len() {
+                    job.append("\n", 0.0, egui::TextFormat {
+                        font_id: mono_id.clone(), color: tc::TEXT_MUTED, ..Default::default() });
+                }
+            }
             // Left-top aligned child ui (ui.put centers — we want left align, as
             // the old direct-paint did).
             ui.allocate_ui_at_rect(block_rect, |ui| {
-                ui.add(egui::Label::new(
-                    egui::RichText::new(text).font(mono_id.clone()).color(tc::TEXT_MUTED))
+                ui.add(egui::Label::new(job)
                     .selectable(true)
                     .wrap_mode(egui::TextWrapMode::Extend));
             });
@@ -14660,6 +14716,36 @@ impl CadApp {
                 && self.chamfer_poly_all)
         {
             active_method = Some("poly".to_string());
+        }
+        // ── TOGGLE / active sub-command chips light ACCENT when ON — the rule
+        //    for EVERY command: a chip whose on/off (active/inactive) state is
+        //    currently ON shows its label in accent, so the state reads at a
+        //    glance without a status word. Only one command runs at a time, so
+        //    collecting every command's live toggles here is safe — a label only
+        //    matches a chip that the active prompt actually renders. (Exclusive
+        //    "current method" chips — circle CR/3P/2P/TTR, hatch, fillet/chamfer
+        //    Poly — go through `active_method` above, same accent colour.)
+        let mut accent_chips: Vec<&str> = Vec::new();
+        // Trim (fillet / chamfer).
+        if self.env.TrmMd { accent_chips.push("trim"); }
+        // Edge mode (trim / extend `[ Edge ]`).
+        if self.env.EdgMod
+            && (!matches!(self.trim_state, TrimState::Off)
+                || !matches!(self.extend_state, ExtendState::Off))
+        { accent_chips.push("edge"); }
+        // Copy (mirror / rotate / scale `[ Copy ]`).
+        if (self.mirror_state != MirrorState::Off && self.mirror_copy)
+            || (self.rotate_state != RotateState::Off && self.rotate_copy)
+            || (self.scale_state  != ScaleState::Off  && self.scale_copy)
+        { accent_chips.push("copy"); }
+        // Offset toggles + Through mode.
+        if self.offset_state != OffsetState::Off {
+            if self.offset_erase         { accent_chips.push("erase"); }
+            if self.offset_layer_current { accent_chips.push("layer"); }
+            if matches!(self.offset_state,
+                OffsetState::WaitingForObject(OffsetMode::Through)
+                | OffsetState::WaitingForSide(OffsetMode::Through, _))
+            { accent_chips.push("through"); }
         }
         // Remembered method of the running TOOL (arc), for the pill glyph (§ owner).
         let tool_method_key: Option<String> =
@@ -14732,7 +14818,7 @@ impl CadApp {
             painter.galley(egui::pos2(x, cy - gs.y * 0.5), g, tc::TEXT_PRIMARY);
             x += gs.x;
             x = render_prompt_inline(ui, &painter, &mono, rest, x, cy, text_right,
-                &mut clicked_kw, active_method.as_deref(), Some(self.env.TrmMd));
+                &mut clicked_kw, active_method.as_deref(), &accent_chips);
         } else if self.select_mode != SelectMode::Off {
             // Active selection with no explicit prompt set (select/list/copy/
             // rotate/scale/mirror/erase/align/join) — show the sub-command
@@ -14744,7 +14830,7 @@ impl CadApp {
                 None => self.select_choices_prompt(self.select_mode),
             };
             x = render_prompt_inline(ui, &painter, &mono, &disp, x, cy, text_right,
-                &mut clicked_kw, active_method.as_deref(), None);
+                &mut clicked_kw, active_method.as_deref(), &accent_chips);
         } else {
             let g = ui.fonts(|f| f.layout_no_wrap(">".to_owned(), mono.clone(), tc::TEXT_MUTED));
             let gs = g.size();
@@ -19928,28 +20014,64 @@ impl CadApp {
     /// sub-option toggle or phase transition so the visible prompt is
     /// always current.
     fn refresh_offset_prompt(&mut self) {
-        let mode_str = match self.offset_state {
+        // Header badge = the current mode only: Distance shows its value,
+        // Through shows the mode word. Erase/Layer STATE lives on their chips
+        // (Erase lights ACCENT when on), not in the badge — owner declutter.
+        let badge = match self.offset_state {
             OffsetState::Off => return,
             OffsetState::WaitingForObject(m) | OffsetState::WaitingForSide(m, _) => match m {
-                OffsetMode::Distance(d) => format!("d={}", d),
-                OffsetMode::Through => "THROUGH".to_string(),
+                OffsetMode::Distance(d) => format!("d={}", Self::fmt_r(d)),
+                OffsetMode::Through     => "through".to_string(),
             },
         };
-        let phase = match self.offset_state {
-            OffsetState::WaitingForObject(_) => "select object to offset",
-            OffsetState::WaitingForSide(OffsetMode::Through, _) => "click THROUGH-point",
-            OffsetState::WaitingForSide(_, _) => "click SIDE",
-            OffsetState::Off => return,
+        // A live distance-by-two-points pick (the `[ Dist ]` chip) overrides
+        // the phase text while it's armed — no verbose "type or pick" note. The
+        // combined FIRST step shows both options (pick a dobject OR 2 points).
+        let phase = match self.offset_dist_pick {
+            OffsetDistPick::WaitingP1 if self.offset_dist_combined
+                                         => "select dobject, or 2 points to set distance",
+            OffsetDistPick::WaitingP1    => "click first point",
+            OffsetDistPick::WaitingP2(_) => "click second point",
+            OffsetDistPick::Off => match self.offset_state {
+                OffsetState::WaitingForObject(_)                    => "select dobject",
+                OffsetState::WaitingForSide(OffsetMode::Through, _) => "click through-point",
+                OffsetState::WaitingForSide(_, _)                   => "click side",
+                OffsetState::Off => return,
+            },
         };
-        let badges = format!(
-            "{}{}{}",
-            mode_str,
-            if self.offset_erase     { ", erase" } else { "" },
-            if self.offset_layer_src { ", lyr=src" } else { "" },
-        );
+        // Clickable sub-commands. `u` (undo last in-command offset) still works
+        // when typed — it's just no longer advertised in the pill. Esc always
+        // cancels globally, so it isn't advertised either.
         self.set_prompt(format!(
-            "offset ({}): {}  [t=through, e=erase, l=layer, u=undo, Esc]",
-            badges, phase));
+            "offset <{}>: {}   [ Dist / Through / Erase / Layer ]", badge, phase));
+    }
+
+    /// True when the active phase is a SELECT-AN-OBJECT prompt — the next
+    /// click picks an existing dobject rather than placing a coordinate.
+    /// Drives the pickbox-vs-crosshair cursor rule across EVERY command
+    /// (owner: "when [a command] needs to select, the cursor changes to a
+    /// pickbox"). Point-placement steps (drawing, move/copy dest, offset
+    /// side, distance picks, zoom points, …) return false → full crosshair.
+    fn in_object_pick_phase(&self) -> bool {
+        // An explicit selection session (the `select` command / a transform
+        // that gathers a basket) or any modify step that picks an object.
+        self.select_mode != SelectMode::Off
+            || matches!(self.trim_state,
+                TrimState::PickingTargets(_) | TrimState::PickingTargetsAll)
+            || matches!(self.extend_state,
+                ExtendState::PickingTargets(_) | ExtendState::PickingTargetsAll)
+            || self.fillet_state     != FilletState::Off
+            || self.chamfer_state    != ChamferState::Off
+            || self.matchprops_state != MatchPropsState::Off
+            || self.lengthen_state   != LengthenState::Off
+            || self.picking_source
+            || self.blockdiff_pick   != BlockDiffPick::Off
+            // Offset: choosing the SOURCE is an object pick — including the
+            // combined FIRST step (a click may hit a dobject). An explicit
+            // 2-point distance pick or clicking the side places a coordinate.
+            || (matches!(self.offset_state, OffsetState::WaitingForObject(_))
+                && (self.offset_dist_pick == OffsetDistPick::Off
+                    || self.offset_dist_combined))
     }
 
     /// Apply a single offset of one source dobject by one side/through
@@ -19976,16 +20098,14 @@ impl CadApp {
         self.snapshot_doc();
         match src_clone.offset(dist, side_hint) {
             Ok(mut new_d) => {
-                // Layer flag: Current (default) — keep new_d's layer
-                // as whatever the kernel set (which is typically
-                // src_clone's). Source — explicitly copy src style
-                // (layer + color + linetype). When the kernel preserves
-                // source style by default we just override layer for
-                // "Current" mode.
-                if self.offset_layer_src {
-                    new_d.style.layer = src_clone.style.layer;
-                } else {
-                    new_d.style.layer = self.doc.layers.active;
+                // Layer toggle. The kernel already copied the SOURCE style onto
+                // new_d, so OFF (preserve original) needs nothing. ON (adopt
+                // current) replaces it with a fresh style on the active layer,
+                // everything ByLayer — so the result takes the current layer's
+                // colour/linetype/lineweight (owner: "adopt specs of the current
+                // layer" vs "preserve spec of the original dobject").
+                if self.offset_layer_current {
+                    new_d.style = Style::on_layer(self.doc.layers.active);
                 }
                 let new_idx = self.doc.push(new_d);
                 self.offset_applied_count += 1;
@@ -27983,9 +28103,17 @@ fn command_icon(token: &str) -> MenuIcon<'static> {
 /// brackets are CLICKABLE inline toggles (`#C5CDD5`, cyan on hover) — a click sets
 /// `*clicked` to the lowercased keyword so the caller can inject it. Returns the
 /// new `x`. Uses `p` (clipped to the pill) to paint and `ui` to sense keyword hits.
+/// A command-log line is a REJECTION / error when its first non-space glyph is
+/// the shared `!` marker (e.g. "  ! offset: edges cross — reduce the value").
+/// Used to paint such lines in DANGER red across every command's output.
+fn is_reject_line(s: &str) -> bool {
+    let t = s.trim_start();
+    t.starts_with('!') || t.starts_with("⚠")
+}
+
 fn render_prompt_inline(ui: &mut egui::Ui, p: &egui::Painter, mono: &egui::FontId,
     text: &str, mut x: f32, cy: f32, max_x: f32, clicked: &mut Option<String>,
-    active_kw: Option<&str>, trim_on: Option<bool>) -> f32 {
+    active_kw: Option<&str>, accent: &[&str]) -> f32 {
     use crate::theme::color as tc;
     let key_col = egui::Color32::from_rgb(0xC5, 0xCD, 0xD5);
     // Split into segments: kind 0 = plain (muted), 1 = bracket/slash (muted),
@@ -28041,14 +28169,15 @@ fn render_prompt_inline(ui: &mut egui::Ui, p: &egui::Painter, mono: &egui::FontI
             // still reacts to hover/press. Non-active chips keep the default.
             let is_active = active_kw
                 .is_some_and(|a| a.eq_ignore_ascii_case(label.trim()));
-            // The `Trim` chip encodes its own STATUS via colour: ACCENT when trim
-            // is ON, normal when OFF — so the state reads at a glance without a
-            // separate status word (owner: greyed-when-off was too subtle; accent-
-            // when-on is notable + consistent with the lit `Poly` chip). Used by
-            // fillet + chamfer, the only prompts with a Trim chip.
-            let trim_on_hl = label.eq_ignore_ascii_case("trim") && trim_on == Some(true);
+            // A toggle chip encodes its own STATUS via colour: ACCENT when ON,
+            // normal when OFF — so the state reads at a glance without a separate
+            // status word (owner: greyed-when-off was too subtle; accent-when-on
+            // is notable + consistent with the lit `Poly` chip). `accent` lists
+            // the currently-ON toggle labels — e.g. Trim (fillet/chamfer), Erase
+            // and Layer (offset).
+            let toggle_on = accent.iter().any(|a| a.eq_ignore_ascii_case(label.trim()));
             let bg = if down { CHIP_PRESS } else if resp.hovered() { CHIP_HOVER } else { CHIP_IDLE };
-            let txt = if is_active || trim_on_hl { tc::ACCENT }
+            let txt = if is_active || toggle_on { tc::ACCENT }
                 else if down || resp.hovered() { tc::TEXT_PRIMARY }
                 else { key_col };
             p.rect_filled(rect, egui::Rounding::same(CHIP_ROUND), bg);
@@ -31138,11 +31267,23 @@ impl eframe::App for CadApp {
                 self.history.push("  matchprop cancelled".into());
             }
             if self.offset_state != OffsetState::Off {
-                self.offset_state = OffsetState::Off;
-                self.offset_erase = false;
-                self.offset_layer_src = false;
-                self.offset_applied_count = 0;
-                self.history.push("  offset cancelled".into());
+                if self.offset_dist_pick != OffsetDistPick::Off && !self.offset_dist_combined {
+                    // Esc during an EXPLICIT distance pick cancels ONLY the pick;
+                    // the offset command keeps running (back to selecting a
+                    // dobject). The combined FIRST step falls through to a full
+                    // cancel — there's nothing to "back out" to.
+                    self.offset_dist_pick = OffsetDistPick::Off;
+                    self.refresh_offset_prompt();
+                    self.history.push("  offset: distance pick cancelled".into());
+                } else {
+                    self.offset_state = OffsetState::Off;
+                    self.offset_erase = false;
+                    self.offset_layer_current = false;
+                    self.offset_applied_count = 0;
+                    self.offset_dist_pick = OffsetDistPick::Off;
+                    self.offset_dist_combined = false;
+                    self.history.push("  offset cancelled".into());
+                }
             }
             if self.dist_state != DistState::Off {
                 self.dist_state = DistState::Off;
@@ -31546,15 +31687,24 @@ impl eframe::App for CadApp {
                 self.tool = Tool::None;
                 self.history.push("  wall: run ended".into());
                 self.clear_prompt();
+            } else if self.offset_dist_pick != OffsetDistPick::Off && !self.offset_dist_combined {
+                // Enter during an EXPLICIT distance pick abandons it; offset keeps
+                // running (back to selecting a dobject with the stored distance).
+                // The combined FIRST step falls through to the exit below.
+                self.offset_dist_pick = OffsetDistPick::Off;
+                self.refresh_offset_prompt();
+                self.history.push("  offset: distance pick cancelled".into());
             } else if matches!(self.offset_state, OffsetState::WaitingForObject(_)) {
                 // Offset's loop exit: Enter at "Select object" returns
                 // to Off. Matches AutoCAD's `Select object to offset
                 // or [Exit/Undo] <Exit>:` default-Enter-is-Exit.
                 self.offset_state = OffsetState::Off;
                 self.offset_erase = false;
-                self.offset_layer_src = false;
+                self.offset_layer_current = false;
                 let n = self.offset_applied_count;
                 self.offset_applied_count = 0;
+                self.offset_dist_pick = OffsetDistPick::Off;
+                self.offset_dist_combined = false;
                 self.clear_prompt();
                 self.history.push(format!(
                     "  offset: exit ({} offset{} applied)",
@@ -34191,6 +34341,62 @@ impl eframe::App for CadApp {
                                 "  extend — void click — session continues, click another target or press Enter".into());
                         }
                         self.refocus_cmd = true;
+                    } else if self.offset_state != OffsetState::Off
+                        && self.offset_dist_pick != OffsetDistPick::Off
+                    {
+                        // Distance-by-two-points pick: the click sets P1 then P2;
+                        // distance = |P2 − P1|. Runs before object-picking.
+                        match self.offset_dist_pick {
+                            OffsetDistPick::WaitingP1 => {
+                                // Combined FIRST step: a click that HITS a dobject
+                                // offsets it (current distance); an empty click
+                                // begins the 2-point distance measure. The explicit
+                                // [Dist] pick (combined = false) always measures.
+                                let tol_world = 10.0 / self.scale as f64;
+                                let hit = if self.offset_dist_combined {
+                                    self.nearest_entity_under(world, tol_world)
+                                } else { None };
+                                if let Some(idx) = hit {
+                                    self.offset_dist_pick     = OffsetDistPick::Off;
+                                    self.offset_dist_combined = false;
+                                    if let OffsetState::WaitingForObject(mode) = self.offset_state {
+                                        self.offset_state = OffsetState::WaitingForSide(mode, idx);
+                                        let msg = match mode {
+                                            OffsetMode::Distance(d) => format!(
+                                                "  offset: source = #{} — click SIDE to offset toward (d={})", idx, d),
+                                            OffsetMode::Through => format!(
+                                                "  offset: source = #{} — click THROUGH-point", idx),
+                                        };
+                                        self.history.push(msg);
+                                    }
+                                } else {
+                                    self.offset_dist_combined = false;
+                                    self.offset_dist_pick =
+                                        OffsetDistPick::WaitingP2(click_world);
+                                    self.history.push(format!(
+                                        "  offset: distance P1 = ({:.4}, {:.4}) — click second point",
+                                        click_world.x, click_world.y));
+                                }
+                            }
+                            OffsetDistPick::WaitingP2(p1) => {
+                                let d = (click_world - p1).len();
+                                if d.abs() < 1e-9 {
+                                    self.history.push(
+                                        "  ! offset: points coincide — distance unchanged".into());
+                                } else {
+                                    self.env.OfsDis = d;
+                                    let _ = self.env.save();
+                                    self.offset_state = OffsetState::WaitingForObject(
+                                        OffsetMode::Distance(d));
+                                    self.history.push(format!(
+                                        "  offset: distance → {:.4} (two points)", d));
+                                }
+                                self.offset_dist_pick = OffsetDistPick::Off;
+                            }
+                            OffsetDistPick::Off => {}
+                        }
+                        self.refresh_offset_prompt();
+                        self.refocus_cmd = true;
                     } else if self.offset_state != OffsetState::Off {
                         let tol_world = 10.0 / self.scale as f64;
                         let hit = self.nearest_entity_under(world, tol_world);
@@ -36476,6 +36682,28 @@ impl eframe::App for CadApp {
                 }
             }
 
+            // ---- Offset distance two-point pick preview -------------------
+            // While setting the distance by two points, rubber-band P1→cursor
+            // and show the live d= readout (mirrors rectangle Width's picker).
+            if let OffsetDistPick::WaitingP2(p1) = self.offset_dist_pick {
+                if let Some(cur_s) = resp.hover_pos() {
+                    let cur_w = self.s2w(cur_s, rect);
+                    let p1_s  = self.w2s(p1, rect);
+                    let base  = egui::Color32::from_rgb(255, 200, 100);
+                    let pen   = egui::Stroke::new(1.4,
+                        egui::Color32::from_rgba_unmultiplied(
+                            base.r(), base.g(), base.b(), pulse_alpha));
+                    painter.line_segment([p1_s, cur_s], pen);
+                    painter.circle_filled(p1_s, 3.0, base);
+                    let d = (cur_w - p1).len();
+                    painter.text(cur_s + egui::vec2(10.0, -10.0),
+                        egui::Align2::LEFT_BOTTOM,
+                        format!("d={}", Self::fmt_r(d)),
+                        egui::FontId::monospace(12.0),
+                        egui::Color32::from_rgb(255, 220, 150));
+                }
+            }
+
             // ---- Fillet live ghost preview --------------------------------
             // In WaitingForSecond, hovering a second filletable dobject previews
             // the fillet arc + the trimmed/extended objects (cyan ghost) so the
@@ -37669,21 +37897,35 @@ impl eframe::App for CadApp {
             // ortho / grid-snap) so the user sees exactly where the
             // click will land, not where their raw cursor is. Drawn
             // last so it sits on top of dobjects and previews.
-            if in_click_only_phase {
+            // Rule for ALL commands: a SELECT-object phase shows the PICKBOX
+            // ALONE (just the square, following the raw cursor); a POINT-placement
+            // phase shows the pickbox + full crosshair at the CONSTRAINED (snapped)
+            // position. `in_object_pick_phase` also covers `select` sessions, which
+            // aren't in `in_click_only_phase`, so it's OR'd into the trigger.
+            let is_pick_phase = self.in_object_pick_phase();
+            if in_click_only_phase || is_pick_phase {
                 if let Some(raw_p) = resp.hover_pos() {
-                    let constrained_world = snap_hit.map(|h| h.point)
-                        .unwrap_or_else(|| self.apply_constraints(self.s2w(raw_p, rect)));
-                    let p = self.w2s(constrained_world, rect);
                     let half  = 7.0_f32;     // pickbox half-edge in px
                     let arm   = 14.0_f32;    // crosshair arm half-length
                     let col   = egui::Color32::from_rgb(235, 235, 245);
                     let stroke= egui::Stroke::new(1.0, col);
+                    // Selection follows the raw cursor; a point-pick snaps.
+                    let p = if is_pick_phase {
+                        raw_p
+                    } else {
+                        let constrained_world = snap_hit.map(|h| h.point)
+                            .unwrap_or_else(|| self.apply_constraints(self.s2w(raw_p, rect)));
+                        self.w2s(constrained_world, rect)
+                    };
                     let sq = egui::Rect::from_center_size(p, egui::vec2(half*2.0, half*2.0));
                     painter.rect_stroke(sq, 0.0, stroke);
-                    painter.line_segment(
-                        [egui::pos2(p.x - arm, p.y), egui::pos2(p.x + arm, p.y)], stroke);
-                    painter.line_segment(
-                        [egui::pos2(p.x, p.y - arm), egui::pos2(p.x, p.y + arm)], stroke);
+                    // Crosshair arms only when PLACING a point — selection = box only.
+                    if !is_pick_phase {
+                        painter.line_segment(
+                            [egui::pos2(p.x - arm, p.y), egui::pos2(p.x + arm, p.y)], stroke);
+                        painter.line_segment(
+                            [egui::pos2(p.x, p.y - arm), egui::pos2(p.x, p.y + arm)], stroke);
+                    }
                 }
             }
 
