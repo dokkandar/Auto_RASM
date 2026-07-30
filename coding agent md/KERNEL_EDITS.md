@@ -14,6 +14,158 @@
 
 ---
 
+## Entry 060 — Toggle-accent generalized to ALL commands + SPLINE offset
+
+- **Date:** 2026-07-30
+- **Area:** `cad_app/src/app.rs` — the pill's `accent_chips` builder. Plus
+  `cad_kernel/src/modify.rs` — `Geom::offset` Spline arm + new
+  `offset_spline_samples`.
+- **(1) Toggle accent = rule for EVERY command.** The `accent_chips` list (chips
+  rendered in accent while their on/off state is ON) previously covered only
+  Trim (fillet/chamfer) + Erase/Layer (offset). It now collects every live
+  toggle: **Edge** (`env.EdgMod`, trim/extend), **Copy** (mirror/rotate/scale,
+  each guarded by its own `*_copy` + active state), and **Through** (offset
+  Through mode), alongside Trim/Erase/Layer. Only one command runs at a time so
+  the labels can't collide. Exclusive "current method" chips (circle CR/3P/2P/TTR,
+  hatch, fillet/chamfer Poly) keep going through `active_method` (same accent).
+  Companion rules from #058 (pickbox-on-select, red rejection lines) already
+  span all commands.
+- **(2) SPLINE offset implemented.** Was `Err("… not implemented")`. The true
+  parallel of a NURBS isn't a NURBS, so — mirroring the ellipse path —
+  `offset_spline_samples` tessellates the curve (96–512 samples by span), shifts
+  each sample along its finite-difference normal (sign from the first sample via
+  `side`), and returns a smooth open **Polyline**. A refit back to a Spline is a
+  future refinement. Kernel test `offset_spline_returns_a_parallel_polyline`
+  checks every vertex sits ~dist from the source curve.
+- **Risk:** low. (1) is display-only (accent colour). (2) is an additive kernel
+  arm reusing the existing tessellate + normal-offset pattern; other Geom offsets
+  untouched.
+- **Verification:** `cargo build --release -p cad_app` green (2m25s);
+  `cargo test -p cad_app` 121 pass; `cargo test -p cad_kernel` 243 pass (+1).
+  Owner to verify in-app: Copy/Edge/Through chips light accent when on; offset a
+  spline → a parallel curve appears on the clicked side.
+- **Status:** implemented, local — awaiting owner in-app verification.
+
+## Entry 059 — OFFSET Layer toggle: adopt-current vs preserve-original + accent, multi-toggle chip accent
+
+- **Date:** 2026-07-30
+- **Area:** `cad_app/src/app.rs` — `offset_layer_src` renamed to
+  `offset_layer_current` (semantics + default flipped), `apply_offset_single`
+  layer logic, the `l`/`layer` toggle message, the pill accent setup, and
+  `render_prompt_inline`'s last param `trim_on: Option<bool>` → `accent: &[&str]`
+  (+ its two callers).
+- **Owner request:** "when layer is ON the offset adopts specs of the CURRENT
+  layer; when OFF preserve specs of the ORIGINAL dobject. Layer active = chip
+  text accent."
+- **Change:**
+  1. **Semantics + default.** `offset_layer_current`: `true` (ON) = result adopts
+     the CURRENT layer — `new_d.style = Style::on_layer(active)` (fresh style,
+     everything ByLayer, so it takes the layer's colour/linetype/lineweight);
+     `false` (OFF, **new default**) = preserve the original dobject's full style
+     (the kernel already copies source style, so OFF is a no-op). NOTE this flips
+     the old default, which put results on the CURRENT layer — offsets now
+     preserve the source's specs unless Layer is toggled on.
+  2. **Accent.** The `Layer` chip lights ACCENT when ON, like `Erase`/`Trim`.
+     Because Erase and Layer can be on together, the single `active_method`
+     couldn't carry both — so `render_prompt_inline`'s Trim-only `trim_on:
+     Option<bool>` became a general `accent: &[&str]` (list of currently-ON
+     toggle labels). The pill builds `accent_chips` = ["trim" if TrmMd] +
+     ["erase"/"layer" if offset & on]. `active_method` still carries the single
+     exclusive method (circle CR/3P/2P/TTR, hatch, fillet/chamfer poly).
+- **Risk:** low–moderate. The chip-accent refactor is mechanical (2 callers). The
+  default-behavior flip is intentional and owner-requested; the toggle + apply
+  paths are otherwise unchanged.
+- **Verification:** `cargo build --release -p cad_app` green (2m20s);
+  `cargo test -p cad_app offset` pass. Owner to verify in-app: Layer chip lit
+  accent when on; ON → result on current layer w/ its specs; OFF (default) →
+  keeps original dobject's layer/colour/linetype; Erase + Layer both lit together.
+- **Status:** implemented, local — awaiting owner in-app verification.
+
+## Entry 058 — Three cross-command rules: red rejections, offset combined-start, pickbox-on-select
+
+- **Date:** 2026-07-30
+- **Area:** `cad_app/src/app.rs` — the command-log painter (`dispatch`-side
+  history block), new free fn `is_reject_line`, `refresh_offset_prompt`, the
+  offset sub-command intercept + `Command::Offset` start + canvas click handler,
+  the Esc/Enter cascades + `reset_*`, new method `in_object_pick_phase`, and the
+  drafting-cursor overlay. New field `offset_dist_combined: bool`. Plus
+  `cad_kernel/src/modify.rs` — self-crossing offset rejection (Entry 057 pairs).
+- **(1) Rejection lines render RED (rule for ALL commands).** The command log
+  was one uniformly-muted selectable block. It now builds a per-line
+  `LayoutJob`: a line whose first non-space char is the shared `!` marker (any
+  command's error, e.g. `! offset: edges cross …`) paints in `tc::DANGER`; other
+  lines stay muted. Still one selectable block (drag-select + Ctrl+C intact).
+- **(2) OFFSET combined first step.** On command start the distance pick is
+  auto-armed (`offset_dist_combined = true`): the FIRST canvas click **hit-tests**
+  — hits a dobject → offset it with the current distance; misses → begins the
+  2-point distance measure. Typing a value still works. After the first
+  interaction `combined` clears; mid-command the distance changes only via the
+  explicit `[ Dist ]` chip (a PURE 2-point measure, `combined = false`, so its
+  clicks never offset a dobject). Prompt at start: `select dobject, or 2 points
+  to set distance`. Esc/Enter during the combined step exit offset (nothing to
+  back out to); during an explicit pick they cancel only the pick.
+- **(3) Pickbox on SELECT (rule for ALL commands).** New `in_object_pick_phase()`
+  classifies the current step as select-an-object vs place-a-point (covers
+  `select`, trim/extend target picks, fillet/chamfer, matchprops, lengthen,
+  picking_source, blockdiff, and offset's source pick incl. combined start —
+  but NOT offset side / explicit distance picks). The drafting-cursor overlay
+  now draws the **pickbox alone** (following the raw cursor) in a select phase
+  and the **pickbox + full crosshair** (at the snapped point) when placing a
+  coordinate. `select` sessions aren't in `in_click_only_phase`, so the trigger
+  is `in_click_only_phase || in_object_pick_phase()`.
+- **Risk:** low–moderate. (1) is pure paint. (3) is pure paint keyed off a new
+  read-only classifier. (2) reshapes offset's first-step input but is additive
+  around the existing object/side flow; all offset reset paths clear the new
+  field.
+- **Verification:** `cargo build --release -p cad_app` green (2m42s, pre-existing
+  warnings only); `cargo test -p cad_app` 121 pass / 3 ignored; kernel suite 242.
+  Owner to verify in-app: red error text; offset start (pick object vs 2-point vs
+  type; `[Dist]` mid-command); pickbox during any select phase, crosshair when
+  placing points.
+- **Status:** implemented, local — awaiting owner in-app verification.
+
+## Entry 057 — OFFSET live-prompt cleanup + distance-by-two-points pick
+
+- **Date:** 2026-07-30
+- **Area:** `cad_app/src/app.rs` — `refresh_offset_prompt`, the offset
+  sub-command intercept in `run_command_inner`, the `Command::Offset` start
+  arm, the offset canvas-click handler, the Esc + Enter cascades, `reset_*`,
+  the pill builder's `active_method`, and a new offset-distance pick preview.
+  New state: `enum OffsetDistPick { Off, WaitingP1, WaitingP2(Vec2) }` + field
+  `offset_dist_pick`.
+- **Owner request:** give OFFSET the fillet/chamfer treatment —
+  1. Phase text `select object to offset` → **`select dobject`** (no "object").
+  2. **Through / Erase / Layer** become clickable **chips**
+     (`[ Dist / Through / Erase / Layer ]`); typed `t`/`e`/`l` still work.
+  3. **Erase** is a toggle — its chip lights **ACCENT when ON** (via
+     `active_method = Some("erase")`), mirroring the lit Trim chip. Through
+     mode shows in the header badge (`<through>` vs `<d=…>`); Layer stays a
+     plain cycle chip.
+  4. Drop **`u=undo`** from the pill text (the typed `u` undo still works) and
+     drop the advertised **`Esc`** (Esc always cancels globally).
+  5. **Distance** has TWO input paths: type a value **or** click two points on
+     the canvas (d = |P2−P1|). The `[ Dist ]` chip (word `dist`, also `d`/
+     `distance`) with no inline value arms `OffsetDistPick::WaitingP1`; a typed
+     number still sets it and disarms the pick. No verbose "type or pick" note
+     in the pill — just `click first point` / `click second point`.
+- **Behaviour details:**
+  - New prompt: `offset <d=5>: select dobject   [ Dist / Through / Erase / Layer ]`.
+  - Two-point pick intercepts the canvas click **before** object-picking; a
+    live amber rubber-band P1→cursor with a `d=…` readout mirrors rectangle
+    Width's picker. Coincident points leave the distance unchanged.
+  - Esc / Enter while a pick is armed cancel **only the pick** (offset keeps
+    running); a second Esc/Enter exits offset as before.
+  - `offset_dist_pick` is reset on command start, full cancel, exit, and the
+    global `reset_*`.
+- **Risk:** low — additive sub-state; the object-pick and side/through flows,
+  the in-command `u` undo, and the ghost preview are untouched. The typed
+  distance path is unchanged apart from also disarming the pick.
+- **Verification:** `cargo build --release -p cad_app` green (2m31s, 9 pre-
+  existing warnings). Owner to verify in-app: chips clickable, Erase lights
+  accent when on, `[Dist]` → type or two-point both set the distance with the
+  live readout, `select dobject` wording.
+- **Status:** implemented, local — awaiting owner in-app verification.
+
 ## Entry 056 — CHAMFER mirrors the FILLET rules (prompt, always-loop, dobject, line-decides-corner)
 
 - **Date:** 2026-07-29
