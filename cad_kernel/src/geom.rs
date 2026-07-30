@@ -1621,6 +1621,75 @@ mod transform_tests {
     }
 
     #[test]
+    fn offset_closed_polygon_inward_past_collapse_is_rejected() {
+        // 10×6 rectangle. Offsetting inward by 4 would make the short (height
+        // = 6) axis go negative (6 − 2·4 = −2) — the top/bottom edges cross.
+        // The offset must be REFUSED with an "edges cross" message rather than
+        // returning an inverted rectangle (owner: "edges cross, reduce value").
+        let g = Geom::Polyline(Polyline {
+            vertices: vec![
+                PolyVertex { pos: Vec2::new(0.0, 0.0), bulge: 0.0 },
+                PolyVertex { pos: Vec2::new(10.0, 0.0), bulge: 0.0 },
+                PolyVertex { pos: Vec2::new(10.0, 6.0), bulge: 0.0 },
+                PolyVertex { pos: Vec2::new(0.0, 6.0), bulge: 0.0 },
+            ],
+            closed: true,
+            widths: Vec::new(),
+        });
+        let err = g.offset(4.0, Vec2::new(5.0, 3.0)).unwrap_err();
+        assert!(err.contains("edges cross"), "unexpected error: {}", err);
+        // Just under the limit (3 → height 0? use 2.9) still succeeds.
+        assert!(g.offset(2.9, Vec2::new(5.0, 3.0)).is_ok(),
+            "a valid inward offset must not be rejected");
+    }
+
+    #[test]
+    fn offset_convex_pentagon_inward_still_works_until_it_collapses() {
+        // Regular-ish pentagon (the owner's spiral case). A modest inward
+        // offset is fine; a large one that inverts it is rejected.
+        let g = Geom::Polyline(Polyline {
+            vertices: vec![
+                PolyVertex { pos: Vec2::new(47.712, 40.540), bulge: 0.0 },
+                PolyVertex { pos: Vec2::new(70.000, 62.828), bulge: 0.0 },
+                PolyVertex { pos: Vec2::new(92.434, 40.395), bulge: 0.0 },
+                PolyVertex { pos: Vec2::new(81.106, 17.739), bulge: 0.0 },
+                PolyVertex { pos: Vec2::new(53.470, 23.266), bulge: 0.0 },
+            ],
+            closed: true,
+            widths: Vec::new(),
+        });
+        let inside = Vec2::new(70.0, 38.0);
+        assert!(g.offset(5.0, inside).is_ok(), "small inward offset should work");
+        // Way past the inradius → collapses/crosses → rejected.
+        assert!(g.offset(40.0, inside).unwrap_err().contains("edges cross"));
+    }
+
+    #[test]
+    fn offset_spline_returns_a_parallel_polyline() {
+        // A degree-3 B-spline. Offsetting samples the curve and shifts each
+        // point along its normal → a Polyline whose every vertex sits ~dist
+        // from the original curve, on the clicked side.
+        let sp = Spline::new_bspline(3, vec![
+            Vec2::new(0.0, 0.0), Vec2::new(10.0, 20.0), Vec2::new(30.0, -10.0),
+            Vec2::new(50.0, 15.0), Vec2::new(70.0, 0.0),
+        ]);
+        let g = Geom::Spline(sp.clone());
+        let dist = 2.0;
+        // Pick a side well below the curve's start tangent region.
+        let out = g.offset(dist, Vec2::new(0.0, -50.0)).expect("spline offset ok");
+        let Geom::Polyline(pl) = out else { panic!("spline offset must be a polyline") };
+        assert!(!pl.closed, "an open spline offsets to an open polyline");
+        assert!(pl.vertices.len() >= 96, "expected a dense sampling");
+        // Every offset vertex should be ~dist from the source curve (allow a
+        // little slack for discrete sampling + curvature).
+        for v in &pl.vertices {
+            let d = sp.distance_to_point(v.pos);
+            assert!((d - dist).abs() < 0.5,
+                "vertex {:?} is {:.3} from the curve, expected ~{}", v.pos, d, dist);
+        }
+    }
+
+    #[test]
     fn offset_polyline_arc_segment_concentric() {
         // Single arc segment: quarter circle (1,0)→(0,1), centre origin,
         // CCW (bulge = tan(22.5°)). Offset OUTWARD → concentric radius 2,
