@@ -249,16 +249,16 @@ fn solve_fillet(
                 // the clicked-side and far-side centres are near-equidistant from
                 // the corner). `corner` still drives the bisector fallback below.
                 //
-                // THE LINE PICK DECIDES THE CORNER (segment weighted 3×). Owner's
-                // image-3 result: clicking the LINE on its left + the ARC on its
-                // right must fillet at the LINE-pick (left) corner, keeping the arc
-                // nearly whole (it extends its near end to reach the fillet) — NOT
-                // trim the arc to a stub at the arc-pick side. A line spans BOTH
-                // corners, so its pick is the reliable "which corner" signal; the
-                // arc follows and extends. (Equal weight sent it to the arc-pick
-                // corner and trimmed the arc to a stub = the wrong image-2 result.)
-                let w = |pc: &Piece| if matches!(pc, Piece::Seg { .. }) { 3.0 } else { 1.0 };
-                let score = w(p1) * tp1.dist(keep1) + w(p2) * tp2.dist(keep2);
+                // THE SECOND PICK DECIDES THE CORNER — weight `keep2` (the 2nd pick)
+                // 3×. The 2nd object is the one the user actively hovers/clicks last
+                // (the ghost preview follows it), so its pick is the reliable "which
+                // side" signal. Consistent across the owner's cases:
+                //   • pick arc then LINE  → the line (2nd) decides (image 3: left
+                //     corner, arc extends its near end, stays nearly whole);
+                //   • pick line then ARC  → the arc (2nd) decides — hovering the
+                //     arc's right vs left now moves the fillet and extends THAT side.
+                // (Weighting the SEGMENT instead made hovering the arc do nothing.)
+                let score = tp1.dist(keep1) + 3.0 * tp2.dist(keep2);
                 if best_any.map_or(true, |x| score < x.0) {
                     best_any = Some((score, center, tp1, tp2));
                 }
@@ -520,12 +520,11 @@ pub fn chamfer_geoms(
     if !poly_move_ok(&ctx1, p1) || !poly_move_ok(&ctx2, p2) {
         return Err("chamfer: can't chamfer that polyline segment to a separate object in place — its corner-side end isn't free. Explode the polyline first.".into());
     }
-    // THE LINE PICK DECIDES WHICH CORNER (mirror of the fillet rule): for a line↔
+    // THE SECOND PICK DECIDES WHICH CORNER (mirror of the fillet rule): for a line↔
     // arc chamfer the line crosses the arc's circle at two corners; choose the one
-    // nearest the LINE (segment) pick, since the line spans both and its pick is
-    // the reliable "which corner" signal. (Fillet does this via solve_fillet's
-    // segment-weighted score; chamfer walks from the corner, so it's decided here.)
-    let corner = nearest_point(&piece_intersect(&pc1, &pc2), corner_ref(&pc1, p1, &pc2, p2))
+    // nearest the SECOND pick `p2` (the object the user hovers/clicks last), so
+    // hovering the arc's right vs left moves the bevel to that side.
+    let corner = nearest_point(&piece_intersect(&pc1, &pc2), p2)
         .or_else(|| infinite_corner(&pc1, &pc2))
         .ok_or_else(|| "chamfer: objects do not meet".to_string())?;
 
@@ -575,18 +574,6 @@ fn walk_from_corner(piece: &Piece, corner: Vec2, keep: Vec2, d: f64) -> Option<V
             let p = c + Vec2::new(r * ang.cos(), r * ang.sin());
             if piece.contains(p) { Some(p) } else { None }
         }
-    }
-}
-
-/// Reference point for choosing WHICH corner (crossing) a line↔arc fillet/chamfer
-/// lands at: the LINE (segment) pick when exactly one side is a segment — a line
-/// spans both candidate corners, so its pick is the reliable "which side" signal —
-/// otherwise the midpoint of the two picks.
-fn corner_ref(pc1: &Piece, p1: Vec2, pc2: &Piece, p2: Vec2) -> Vec2 {
-    match (matches!(pc1, Piece::Seg { .. }), matches!(pc2, Piece::Seg { .. })) {
-        (true, false) => p1,
-        (false, true) => p2,
-        _ => (p1 + p2) * 0.5,
     }
 }
 
@@ -994,23 +981,42 @@ mod tests {
     }
 
     #[test]
-    fn chamfer_line_pick_decides_the_corner_like_fillet() {
-        // Same rule as fillet: the LINE pick chooses which corner. Horizontal line
-        // y=30 crosses the upper 180° arc (c=0, r=45) at ±33.54 (both ON the arc).
-        // Clicking the line's RIGHT half must chamfer at the RIGHT crossing; the
-        // LEFT half at the LEFT crossing — regardless of the arc pick.
+    fn chamfer_second_pick_decides_the_corner_like_fillet() {
+        // Same rule as fillet: the SECOND pick chooses which corner. Horizontal
+        // line y=30 crosses the upper 180° arc (c=0, r=45) at ±33.54 (both ON the
+        // arc). First pick = line (neutral centre); SECOND pick = arc on the right
+        // → bevel at the RIGHT crossing; arc on the left → LEFT crossing.
         let arc = Geom::Arc(Arc { center: Vec2::new(0.0, 0.0), radius: 45.0,
             start_angle: 0.0, sweep_angle: std::f64::consts::PI });
         let line = Geom::Line(Line { a: Vec2::new(-50.0, 30.0), b: Vec2::new(50.0, 30.0) });
-        let arc_pick = Vec2::new(0.0, 45.0);   // top of the arc — neutral
-        let right = chamfer_geoms(&line, Vec2::new(40.0, 30.0), &arc, arc_pick, 5.0, 5.0).unwrap();
+        let line_pick = Vec2::new(0.0, 30.0);   // neutral centre
+        let right = chamfer_geoms(&line, line_pick, &arc, Vec2::new(33.5, 30.0), 5.0, 5.0).unwrap();
         if let Some(Geom::Line(b)) = right.bridge {
-            assert!((b.a + b.b).x * 0.5 > 0.0, "line clicked right → bridge on the right, got {:?}", b);
+            assert!((b.a + b.b).x * 0.5 > 0.0, "arc picked right → bridge on the right, got {:?}", b);
         } else { panic!("expected a bridge (right)"); }
-        let left = chamfer_geoms(&line, Vec2::new(-40.0, 30.0), &arc, arc_pick, 5.0, 5.0).unwrap();
+        let left = chamfer_geoms(&line, line_pick, &arc, Vec2::new(-33.5, 30.0), 5.0, 5.0).unwrap();
         if let Some(Geom::Line(b)) = left.bridge {
-            assert!((b.a + b.b).x * 0.5 < 0.0, "line clicked left → bridge on the left, got {:?}", b);
+            assert!((b.a + b.b).x * 0.5 < 0.0, "arc picked left → bridge on the left, got {:?}", b);
         } else { panic!("expected a bridge (left)"); }
+    }
+
+    #[test]
+    fn fillet_arc_hover_side_decides_the_corner() {
+        // Owner image 1/2: line through the arc's centre, ARC picked SECOND. Hover
+        // the arc's LEFT → fillet at the left corner; the RIGHT → right corner. The
+        // 2nd pick (the arc) must decide, so the two sides differ.
+        let line = Geom::Line(Line { a: Vec2::new(-40.0, -20.0), b: Vec2::new(40.0, 20.0) });
+        let arc = Geom::Arc(Arc { center: Vec2::new(0.0, 0.0), radius: 45.0,
+            start_angle: 0.0, sweep_angle: std::f64::consts::PI });
+        let line_pick = Vec2::new(0.0, 0.0);   // neutral centre of the line
+        // Arc points: LEFT ~170° and RIGHT ~10° (both on the 0..180° arc).
+        let l = 170f64.to_radians(); let r = 10f64.to_radians();
+        let left = fillet_geoms(&line, line_pick, &arc, Vec2::new(45.0*l.cos(), 45.0*l.sin()), 5.0).unwrap();
+        let right = fillet_geoms(&line, line_pick, &arc, Vec2::new(45.0*r.cos(), 45.0*r.sin()), 5.0).unwrap();
+        let cl = if let Some(Geom::Arc(a)) = left.arc { a.center } else { panic!() };
+        let cr = if let Some(Geom::Arc(a)) = right.arc { a.center } else { panic!() };
+        assert!(cl.x < 0.0, "arc hovered LEFT → fillet on the left, got {:?}", cl);
+        assert!(cr.x > 0.0, "arc hovered RIGHT → fillet on the right, got {:?}", cr);
     }
 
     #[test]

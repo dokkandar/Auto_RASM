@@ -1,5 +1,18 @@
 # PROJECT REVIEW — RUST-AutoRASM (for an incoming AI agent)
 
+> **2026-07-29 (k) — KERNEL: the SECOND pick decides a line↔arc fillet/chamfer
+> corner (supersedes "line decides"). LOCAL, awaiting owner verify.**
+> `cad_kernel/src/fillet.rs` (geometry — kernel mentor). Owner image 1/2: with the
+> line picked FIRST and the ARC hovered SECOND, hovering the arc's right vs left
+> didn't move the fillet — because the rule weighted the SEGMENT (line). Fix:
+> weight `keep2` (the 2nd pick) 3× in `solve_fillet`; chamfer uses `p2` as the
+> corner reference (removed the `corner_ref` segment helper). Now the object you
+> hover/click LAST decides the side — which is ALSO what image 3 wanted (there the
+> line was 2nd), so both are consistent: the 2nd pick steers, and the ghost
+> preview follows it. Tests `fillet_arc_hover_side_decides_the_corner` +
+> `chamfer_second_pick_decides_the_corner_like_fillet` (renamed); image-3 test
+> still green; full suite 238.
+>
 > **2026-07-29 (j) — FILLET/CHAMFER pill: chips encode Trim + Poly STATE by
 > colour. LOCAL, awaiting owner verify.** `cad_app` render-layer only.
 > (1) The `Trim` chip lights **ACCENT when trim is ON**, normal when OFF — via a
