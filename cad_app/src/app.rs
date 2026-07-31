@@ -1730,6 +1730,34 @@ pub struct CadApp {
     array_rows: usize,
     array_dx:   f64,
     array_dy:   f64,
+    /// Array METHOD — Linear (grid), Polar (circular), or Path (along a curve).
+    array_method: ArrayMethod,
+    /// Path-array: the picked path dobject (index) to distribute copies along,
+    /// and whether the copy is rotated to follow the path tangent.
+    array_path_idx: Option<usize>,
+    array_pick_path: bool,
+    array_path_align: bool,
+    /// Path-array spacing: `measure` off = divide the path into `count` equal
+    /// gaps; on = step by a fixed `array_path_dist` (as many as fit).
+    array_path_measure: bool,
+    array_path_dist: f64,
+    /// Where the items sit on the path when they don't fill it (measure mode).
+    array_path_anchor: PathAnchor,
+    /// Keep the source dobject(s) after Apply (`true`, default) or remove them so
+    /// only the arrayed copies remain (`false`).
+    array_copy: bool,
+    /// Group the produced copies (+ the sources) into one group after Apply.
+    array_group: bool,
+    /// Inspector-panel dock state for the array dialog (Float/Dock L/R).
+    array_dock_state: crate::dock::DockState,
+    /// Polar-array params: centre point, item count, total fill angle (deg),
+    /// and whether each copy is rotated to face the pole. `array_pick_center`
+    /// arms a canvas click to set the centre (like hatch pick-point).
+    array_center: Vec2,
+    array_count: usize,
+    array_fill_deg: f64,
+    array_rotate_items: bool,
+    array_pick_center: bool,
 
     // intersection modes (no more global O(N²) auto-recompute)
     intersect_pending_click: bool,           // one-shot "intersect near next click"
@@ -2334,6 +2362,15 @@ pub enum MoveState {
 ///   `move` → auto-enter select mode → user picks → Enter → base/dest clicks.
 ///
 /// Extend this enum when adding copy / rotate / scale / mirror / trim …
+/// Array creation method — the Array dialog's three modes.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ArrayMethod { Linear, Polar, Path }
+
+/// Where PATH-array items anchor when they don't fill the whole path (measure
+/// mode): from the START (left), END (right), or centred (middle).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PathAnchor { Start, Middle, End }
+
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum QueuedOp {
     None,
@@ -2360,6 +2397,9 @@ pub enum QueuedOp {
     /// and the command proceeds to the 4-point capture (src1 → src2 →
     /// tgt1 → tgt2). Same select-first flow as Move/Copy/Rotate.
     Align,
+    /// Break — on Enter the finalised selection becomes the break basket and
+    /// the command proceeds to the cut-point click. Same select-first flow.
+    Break,
     /// Block definition — on Enter the finalised selection becomes the
     /// block contents; the command proceeds to the base-point click.
     BlockDef(String),
@@ -3620,7 +3660,7 @@ impl Default for CadApp {
             pens_window_open:    false,
             info_window_open:    false,
             inspector_dock_state: crate::dock::DockState::Docked(crate::dock::DockRegion::Right),
-            dock_order: vec!["inspector", "hatch", "text"],
+            dock_order: vec!["inspector", "hatch", "text", "array"],
             props_layout_capture: false,
             ui_inspect:          false,
             ui_inspect_log:      Vec::new(),
@@ -3695,6 +3735,22 @@ impl Default for CadApp {
             array_rows:     10,
             array_dx:       50.0,
             array_dy:       50.0,
+            array_method:   ArrayMethod::Linear,
+            array_path_idx: None,
+            array_pick_path: false,
+            array_path_align: true,
+            array_path_measure: false,
+            array_path_dist: 50.0,
+            array_path_anchor: PathAnchor::Start,
+            array_copy:     true,
+            array_group:    false,
+            array_dock_state:
+                crate::dock::DockState::Floating(egui::pos2(720.0, 96.0)),
+            array_center:   Vec2::new(0.0, 0.0),
+            array_count:    6,
+            array_fill_deg: 360.0,
+            array_rotate_items: true,
+            array_pick_center: false,
             intersect_pending_click: false,
             intersect_view_pending:  false,
             last_visible:            None,
@@ -6003,6 +6059,14 @@ impl CadApp {
                 }
             }
         }
+        // `array` opens the Array dialog — it's a UI special, not a parser
+        // command, so typing it (and the rail's `run_command("array")`) must be
+        // intercepted here or it hits the parser and fails "unknown command".
+        // The menu path goes through `dispatch_base` which already does this.
+        if effective.eq_ignore_ascii_case("array") {
+            self.array_open = true;
+            return;
+        }
         let parsed = parse(&effective);
         // Commit-on-interrupt: starting a real command while a PLINE/SPLINE draw
         // is in progress FINISHES it — placed vertices are never discarded.
@@ -6783,13 +6847,17 @@ impl CadApp {
                 }
             }
             Ok(Command::Break) => {
+                // Universal selection model: empty basket → open a select
+                // session and queue the op (like Move/Copy/Align); a pre-
+                // selected basket skips straight to the cut-point click.
                 if self.selection.is_empty() {
-                    self.history.push("  ! break: empty basket — `select` first".into());
+                    self.begin_selection(SelectMode::ForSelect);
+                    self.queued_op = QueuedOp::Break;
+                    self.set_prompt("break: select dobjects");
                 } else {
                     self.break_state = BreakState::WaitingForPoint;
-                    self.history.push(format!(
-                        "  break — {} in basket. Click CUT point (Esc cancels)",
-                        self.selection.len()));
+                    self.set_prompt(format!(
+                        "break ({} dobject(s)): click cut point", self.selection.len()));
                 }
             }
             Ok(Command::Align) => {
@@ -7290,6 +7358,11 @@ impl CadApp {
                 self.set_prompt(format!(
                     "align ({} dobject(s)): click SOURCE point 1  [Esc=cancel]",
                     self.selection.len()));
+            }
+            QueuedOp::Break => {
+                self.break_state = BreakState::WaitingForPoint;
+                self.set_prompt(format!(
+                    "break ({} dobject(s)): click cut point", self.selection.len()));
             }
             QueuedOp::BlockDef(name) => {
                 self.set_prompt(format!(
@@ -10197,6 +10270,292 @@ impl CadApp {
             egui::vec2(ui.available_width(), 14.0), egui::Sense::hover());
         ui.painter().text(hr.center(), egui::Align2::CENTER_CENTER,
             "Enter = Apply · Esc = cancel", crate::theme::typ::hint(), tc::TEXT_MUTED);
+    }
+
+    /// ARRAY dialog — Inspector panel on the DIALOG_STANDARD shell (mirrors
+    /// `render_hatch_dialog`). Two method glyphs (Linear / Polar) pick the mode;
+    /// the parameter section swaps between the grid params and the polar params.
+    /// Hidden while a source-pick selection session is running.
+    fn render_array_dialog(&mut self, ctx: &egui::Context) {
+        if !self.array_open { return; }
+        // Hide the panel during the "Select sources" pick session; it re-shows
+        // when QueuedOp::Array finalises (same flow as before).
+        let in_pick = self.queued_op == QueuedOp::Array
+            && self.select_mode != SelectMode::Off;
+        if in_pick { return; }
+
+        let cfg = crate::dock::DockConfig {
+            id: "array", title: "Array", badge: None,
+            dock_region: crate::dock::DockRegion::Right,
+            alt_region: Some(crate::dock::DockRegion::Left),
+            rail_header: true,
+            collapsible: true,
+            size: 264.0, min: 264.0, max: 340.0,
+            resizable: false, flush_body: true, float_w: 264.0, float_max_h_frac: 0.9,
+        };
+        let mut state = self.array_dock_state;
+        let mut open = true;
+        if matches!(state, crate::dock::DockState::Floating(_)) {
+            crate::dock::HOST.show(ctx, &cfg, &mut state, &mut open, |ui, _cap| {
+                egui::Frame::none()
+                    .inner_margin(egui::Margin { left: 16.0, right: 16.0, top: 12.0, bottom: 14.0 })
+                    .show(ui, |ui| { self.array_panel_body(ui); });
+            });
+        }
+        self.array_dock_state = state;
+        if !open { self.array_open = false; }
+    }
+
+    /// The Array panel body — method glyphs, a SOURCES section, the mode's
+    /// PARAMETER section, a count preview, and the Apply button.
+    fn array_panel_body(&mut self, ui: &mut egui::Ui) {
+        use crate::theme::color as tc;
+        let cyan = tc::ACCENT;
+        let grey = tc::TEXT_MUTED;
+        let cw = ui.available_width();
+        // Small caption label (Geist 11) — the field captions above each box.
+        let cap = |s: &str, c: egui::Color32| egui::RichText::new(s.to_string())
+            .font(crate::theme::typ::caption()).color(c);
+
+        // ── method row — Linear (grid) / Polar (ring) / Path (curve), name
+        //    beneath, hover backfill, active = accent (like hatch §2). ────────
+        let btn_w = cw / 3.0;
+        let mut set_method: Option<ArrayMethod> = None;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            for (m, name) in [(ArrayMethod::Linear, "Linear"),
+                              (ArrayMethod::Polar,  "Polar"),
+                              (ArrayMethod::Path,   "Path")] {
+                let (rect, resp) = ui.allocate_exact_size(
+                    egui::vec2(btn_w, 46.0), egui::Sense::click());
+                let active = self.array_method == m;
+                let col = if active { cyan } else { grey };
+                let p = ui.painter_at(rect);
+                let gc = egui::pos2(rect.center().x, rect.top() + 15.0);
+                if resp.hovered() {
+                    p.rect_filled(egui::Rect::from_center_size(gc, egui::vec2(20.0, 20.0)),
+                        4.0, tc::SURFACE_3);
+                }
+                // Use the SAME glyph fn + scale (1.3) as the modify rail so the
+                // dialog method icons are pixel-identical in shape AND size.
+                let key = match m {
+                    ArrayMethod::Linear => "rect",
+                    ArrayMethod::Polar  => "polar",
+                    ArrayMethod::Path   => "path",
+                };
+                draw_method_glyph(&p, gc, "array", key,
+                    egui::Stroke::new(1.4, col), col, col, 1.3);
+                p.text(egui::pos2(rect.center().x, rect.top() + 34.0),
+                    egui::Align2::CENTER_CENTER, name, crate::theme::typ::caption(), col);
+                if resp.clicked() { set_method = Some(m); }
+            }
+        });
+        if let Some(m) = set_method {
+            self.array_method = m;
+            self.array_pick_center = false;
+            self.array_pick_path = false;
+        }
+
+        ui.add_space(8.0);
+
+        // ── SOURCES — pick the dobjects to array. ──────────────────────────
+        let n_src = self.selection.len();
+        let mut start_pick = false;
+        pp_section(ui, "array_src_sec", "SOURCES", true, true, |ui| {
+            ui.horizontal(|ui| {
+                if ui.button("Select sources ↓")
+                    .on_hover_text("Click dobjects, Enter to finish")
+                    .clicked() { start_pick = true; }
+                if n_src == 0 {
+                    ui.colored_label(tc::DANGER, "none");
+                } else {
+                    ui.label(format!("{} source(s)", n_src));
+                }
+            });
+        });
+
+        // ── PARAMETER — per-method params. ─────────────────────────────────
+        let method = self.array_method;
+        let mut arm_pick_center = false;
+        let mut arm_pick_path = false;
+        pp_section(ui, "array_param_sec", "PARAMETER", true, true, |ui| {
+            let bw = (ui.available_width() - 8.0) * 0.5;
+            match method {
+                ArrayMethod::Linear => {
+                    ui.horizontal(|ui| {
+                        ui.vertical(|ui| {
+                            ui.label(cap("columns", grey));
+                            let mut c = self.array_cols as f64;
+                            hatch_num_box(ui, bw, &mut c, 1.0, 1.0..=3000.0, "");
+                            self.array_cols = c.round().max(1.0) as usize;
+                        });
+                        ui.add_space(8.0);
+                        ui.vertical(|ui| {
+                            ui.label(cap("rows", grey));
+                            let mut r = self.array_rows as f64;
+                            hatch_num_box(ui, bw, &mut r, 1.0, 1.0..=3000.0, "");
+                            self.array_rows = r.round().max(1.0) as usize;
+                        });
+                    });
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        ui.vertical(|ui| {
+                            ui.label(cap("dx (col spacing)", grey));
+                            hatch_num_box(ui, bw, &mut self.array_dx, 1.0, -1e6..=1e6, "");
+                        });
+                        ui.add_space(8.0);
+                        ui.vertical(|ui| {
+                            ui.label(cap("dy (row spacing)", grey));
+                            hatch_num_box(ui, bw, &mut self.array_dy, 1.0, -1e6..=1e6, "");
+                        });
+                    });
+                }
+                ArrayMethod::Polar => {
+                    // Centre is PICKED (no coordinate boxes, per owner).
+                    let pick_label = if self.array_pick_center { "Picking… click centre" }
+                                     else { "Pick centre ⌖" };
+                    if ui.button(pick_label).clicked() { arm_pick_center = true; }
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        ui.vertical(|ui| {
+                            ui.label(cap("item count", grey));
+                            let mut n = self.array_count as f64;
+                            hatch_num_box(ui, bw, &mut n, 1.0, 2.0..=4096.0, "");
+                            self.array_count = n.round().max(2.0) as usize;
+                            ui.add_space(6.0);
+                            ui.label(cap("fill angle", grey));
+                            hatch_num_box(ui, bw, &mut self.array_fill_deg, 1.0, -360.0..=360.0, "°");
+                        });
+                        ui.add_space(8.0);
+                        hatch_angle_dial(ui, &mut self.array_fill_deg, 88.0);
+                    });
+                    ui.add_space(6.0);
+                    ui.checkbox(&mut self.array_rotate_items, "rotate items");
+                }
+                ArrayMethod::Path => {
+                    let path_label = if self.array_pick_path { "Picking… click the path" }
+                        else if self.array_path_idx.is_some() { "Path ✓ — re-pick" }
+                        else { "Pick path ⌖" };
+                    if ui.button(path_label).clicked() { arm_pick_path = true; }
+                    ui.add_space(8.0);
+                    // Spacing: Divide (count fills the path) vs Measure (fixed
+                    // distance, as many as fit).
+                    ui.checkbox(&mut self.array_path_measure, "measure (fixed distance)");
+                    ui.add_space(6.0);
+                    if self.array_path_measure {
+                        ui.label(cap("distance", grey));
+                        hatch_num_box(ui, bw, &mut self.array_path_dist, 1.0, 0.001..=1e6, "");
+                    } else {
+                        ui.label(cap("item count", grey));
+                        let mut n = self.array_count as f64;
+                        hatch_num_box(ui, bw, &mut n, 1.0, 2.0..=4096.0, "");
+                        self.array_count = n.round().max(2.0) as usize;
+                    }
+                    ui.add_space(6.0);
+                    ui.checkbox(&mut self.array_path_align, "align to path");
+
+                    // Arrange-on-path — three glyph buttons (Left / Middle /
+                    // Right), each the M-path with that node lit accent. ONLY in
+                    // measure mode: in divide mode the items fill the whole path,
+                    // so there is nothing to anchor (owner).
+                    if self.array_path_measure {
+                        ui.add_space(8.0);
+                        ui.label(cap("arrange on path", grey));
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            for (a, tip) in [(PathAnchor::Start, "Left"),
+                                             (PathAnchor::Middle, "Middle"),
+                                             (PathAnchor::End, "Right")] {
+                                let (r, resp) = ui.allocate_exact_size(
+                                    egui::vec2(40.0, 28.0), egui::Sense::click());
+                                let active = self.array_path_anchor == a;
+                                let pp = ui.painter_at(r);
+                                if active {
+                                    pp.rect(r, crate::theme::radius::SM,
+                                        tc::SURFACE_3, egui::Stroke::new(1.0, cyan));
+                                } else if resp.hovered() {
+                                    pp.rect_filled(r, crate::theme::radius::SM,
+                                        tc::SURFACE_3.gamma_multiply(0.5));
+                                }
+                                array_arrange_glyph(&pp, r.center(), a, grey, cyan);
+                                if resp.hovered() { resp.clone().on_hover_text(tip); }
+                                if resp.clicked() { self.array_path_anchor = a; }
+                            }
+                        });
+                    }
+                }
+            }
+        });
+        if arm_pick_center {
+            self.array_pick_center = !self.array_pick_center;
+            self.array_pick_path = false;
+            if self.array_pick_center {
+                self.set_prompt("array (polar): click the centre point");
+            } else if self.current_prompt.starts_with("array (") { self.clear_prompt(); }
+        }
+        if arm_pick_path {
+            self.array_pick_path = !self.array_pick_path;
+            self.array_pick_center = false;
+            if self.array_pick_path {
+                self.set_prompt("array (path): click the path dobject");
+            } else if self.current_prompt.starts_with("array (") { self.clear_prompt(); }
+        }
+
+        // ── shared toggles — keep source (copy) + group the result. ─────────
+        ui.add_space(4.0);
+        ui.checkbox(&mut self.array_copy, "keep source (copy)");
+        ui.checkbox(&mut self.array_group, "group the result");
+
+        // ── count preview ──────────────────────────────────────────────────
+        let path_items = if method == ArrayMethod::Path {
+            self.array_path_idx
+                .and_then(|pi| self.doc.dobjects.get(pi).map(|d| d.geom.clone()))
+                .map(|g| self.path_array_placements(&g).len())
+                .unwrap_or(0)
+        } else { 0 };
+        let new_dobjects = match method {
+            ArrayMethod::Linear =>
+                (self.array_cols * self.array_rows).saturating_sub(1) * n_src.max(1),
+            ArrayMethod::Polar =>
+                self.array_count.saturating_sub(1) * n_src.max(1),
+            ArrayMethod::Path =>
+                path_items * n_src.max(1),
+        };
+        let total_after = self.doc.dobjects.len() + new_dobjects;
+        // Array-centric count (NOT the whole-document total, which confused the
+        // owner): copies produced + the resulting item count in the array.
+        let items_in_array = if self.array_copy { new_dobjects + n_src } else { new_dobjects };
+        ui.add_space(6.0);
+        ui.label(cap(
+            &format!("{} new · {} item(s) in array", new_dobjects, items_in_array), grey));
+        if total_after > 50_000 {
+            ui.colored_label(tc::WARNING, "• >50k may lag the painter");
+        }
+
+        // ── Apply — greyed when no source selected (copy of hatch §5). ─────
+        ui.add_space(14.0);
+        let has_src = n_src > 0;
+        let (rect, resp) = ui.allocate_exact_size(
+            egui::vec2(ui.available_width(), 24.0), egui::Sense::click());
+        let p = ui.painter_at(rect);
+        let (fill, txt) = if has_src {
+            let f = if resp.hovered() { tc::ACCENT } else { tc::ACCENT.gamma_multiply(0.88) };
+            (f, tc::ON_ACCENT)
+        } else { (tc::SURFACE_2, tc::TEXT_DISABLED) };
+        p.rect_filled(rect, 12.0, fill);
+        p.text(rect.center(), egui::Align2::CENTER_CENTER, "Apply",
+            crate::theme::typ::body_strong(), txt);
+        let mut do_generate = false;
+        if has_src && resp.clicked() { do_generate = true; }
+        if has_src && resp.hovered() { ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
+
+        // ── deferred actions (outside the closures) ────────────────────────
+        if start_pick {
+            self.queued_op = QueuedOp::Array;
+            self.begin_selection(SelectMode::ForSelect);
+            self.set_prompt("array: pick source dobject(s), Enter to finish");
+        }
+        if do_generate { self.apply_array(); }
     }
 
     /// The Hatch panel's live command-bar prompt (COMMAND_BAR live-prompt rule):
@@ -13668,6 +14027,7 @@ impl CadApp {
             "inspector" => self.info_window_open && self.inspector_dock_state == Docked(region),
             "hatch"     => self.hatch_dialog_open && self.hatch_dialog_dock_state == Docked(region),
             "text"      => self.text_input_dialog_open && self.text_dialog_dock_state == Docked(region),
+            "array"     => self.array_open && self.array_dock_state == Docked(region),
             _ => false,
         }
     }
@@ -13685,6 +14045,7 @@ impl CadApp {
         match id {
             "inspector" => base("inspector", "Inspector", false, 264.0, 520.0),
             "hatch"     => base("hatch", "Hatch", true, 264.0, 340.0),
+            "array"     => base("array", "Array", true, 264.0, 360.0),
             _           => base("text", "Text", true, 276.0, 340.0),
         }
     }
@@ -13696,6 +14057,7 @@ impl CadApp {
                              self.inspector_body(ui, None, pill.as_deref()); }
             "hatch"     => self.hatch_panel_body(ui),
             "text"      => self.text_dialog_body(ui),
+            "array"     => self.array_panel_body(ui),
             _ => {}
         }
     }
@@ -13706,6 +14068,7 @@ impl CadApp {
             "inspector" => self.info_window_open = false,
             "hatch"     => self.close_hatch_dialog(),
             "text"      => self.close_text_dialog(true),
+            "array"     => self.array_open = false,
             _ => {}
         }
     }
@@ -14315,10 +14678,15 @@ impl CadApp {
                 }
                 self.rail_active = "fillet".into();
             }
-            // Array — method remembered above; Polar geometry is a separate
-            // tool-layer task, so both methods run the base array command for now.
+            // Array — the rail sub-method selects Linear vs Polar; both open the
+            // dialog, which shows that mode's parameters.
             "array" => {
                 self.run_command("array");
+                self.array_method = match key {
+                    "polar" => ArrayMethod::Polar,
+                    "path"  => ArrayMethod::Path,
+                    _        => ArrayMethod::Linear,
+                };
                 self.rail_active = "array".into();
             }
             _ => self.dispatch_base(cmd),
@@ -20110,6 +20478,7 @@ impl CadApp {
             || self.matchprops_state != MatchPropsState::Off
             || self.lengthen_state   != LengthenState::Off
             || self.picking_source
+            || self.array_pick_path       // array PATH pick = an object pick
             || self.blockdiff_pick   != BlockDiffPick::Off
             // Offset: choosing the SOURCE is an object pick — including the
             // combined FIRST step (a click may hit a dobject). An explicit
@@ -24367,6 +24736,233 @@ impl CadApp {
         self.ensure_index();
     }
 
+    /// POLAR array — `count` copies of every source stepped evenly around
+    /// `array_center`, spanning `array_fill_deg` total. The first copy is the
+    /// source itself (skipped). When `array_rotate_items` is on each copy is
+    /// rotated about the pole (so it faces around the ring); when off the copies
+    /// are only revolved into position without spinning (kernel `rotated` about
+    /// the pole handles both — "no spin" would need a translate, so we always
+    /// rotate here, matching AutoCAD's default "rotate items = yes").
+    fn generate_polar_array(&mut self) {
+        let sources: Vec<DObject> = self.selection.iter()
+            .filter_map(|&i| self.doc.dobjects.get(i).cloned())
+            .collect();
+        if sources.is_empty() {
+            self.history.push("  ! array: no sources selected".into());
+            return;
+        }
+        let count = self.array_count.max(1);
+        let center = self.array_center;
+        let new_dobjects = count.saturating_sub(1) * sources.len();
+        if new_dobjects == 0 {
+            self.history.push("  ! array (polar): count must be ≥ 2".into());
+            return;
+        }
+        // A full 360° fill must NOT double up item 0 and item `count` on the
+        // same spot, so the step divides the fill by `count` for a full circle
+        // and by `count-1` for a partial fan (AutoCAD convention).
+        let full = (self.array_fill_deg.abs() - 360.0).abs() < 1e-6;
+        let divisor = if full { count } else { (count - 1).max(1) };
+        let step = (self.array_fill_deg / divisor as f64).to_radians();
+
+        let per = std::mem::size_of::<DObject>().max(1);
+        if new_dobjects > ARRAY_MEM_BUDGET_BYTES / per {
+            self.history.push(format!(
+                "  ! array (polar) DROPPED — {} × {} src = {} new dobjects exceeds the {} MB memory budget.",
+                count, sources.len(), new_dobjects,
+                ARRAY_MEM_BUDGET_BYTES / (1024 * 1024)));
+            return;
+        }
+        if new_dobjects > ARRAY_APX_THRESHOLD && self.render_mode != RenderMode::Apx {
+            self.set_render_mode(RenderMode::Apx);
+            self.history.push(format!(
+                "  ⚡ large array ({} new dobjects) — render switched to APX for speed",
+                new_dobjects));
+        }
+
+        self.doc.dobjects.reserve(new_dobjects);
+        for k in 1..count {
+            let ang = step * k as f64;
+            let rotate = self.array_rotate_items;
+            let (sn, cs) = ang.sin_cos();
+            for d in duplicate_dobjects(&sources, |g| {
+                if rotate {
+                    // Spin each copy about the pole (AutoCAD "rotate items = yes").
+                    g.rotated(center, ang)
+                } else {
+                    // Revolve the copy's anchor (bbox centre) around the pole
+                    // WITHOUT spinning it — keep the original orientation.
+                    let (mn, mx) = g.bbox();
+                    let anchor = (mn + mx) * 0.5;
+                    let rel = anchor - center;
+                    let moved = center + Vec2::new(rel.x * cs - rel.y * sn,
+                                                   rel.x * sn + rel.y * cs);
+                    g.translated(moved - anchor)
+                }
+            }) {
+                self.doc.dobjects.push(d);
+            }
+        }
+        let new_total = self.doc.dobjects.len();
+        self.intersections.clear();
+        self.index_dirty = true;
+        self.gpu_dirty   = true;
+        self.history.push(format!(
+            "  + array (polar): {} items × {} source(s) over {}° = {} new → {} total",
+            count, sources.len(), self.array_fill_deg, new_dobjects, new_total,
+        ));
+        self.ensure_index();
+    }
+
+    /// The (point, tangent-angle) placements for a PATH array along `path_geom`,
+    /// honouring divide/measure spacing + the left/middle/right anchor. Empty if
+    /// the path can't be sampled. Shared by `generate_path_array` + the ghost.
+    fn path_array_placements(&self, path_geom: &Geom) -> Vec<(Vec2, f64)> {
+        let pts = sample_path_points(path_geom, 600);
+        if pts.len() < 2 { return Vec::new(); }
+        let mut cum = vec![0.0_f64; pts.len()];
+        for i in 1..pts.len() { cum[i] = cum[i - 1] + pts[i].dist(pts[i - 1]); }
+        let total = cum[pts.len() - 1];
+        if total < 1e-9 { return Vec::new(); }
+        let at = |s: f64| -> (Vec2, f64) {
+            let s = s.clamp(0.0, total);
+            let mut i = 1;
+            while i < pts.len() && cum[i] < s { i += 1; }
+            let i = i.min(pts.len() - 1);
+            let seg = cum[i] - cum[i - 1];
+            let f = if seg > 1e-12 { (s - cum[i - 1]) / seg } else { 0.0 };
+            let p = pts[i - 1] + (pts[i] - pts[i - 1]) * f;
+            let dir = pts[i] - pts[i - 1];
+            (p, dir.y.atan2(dir.x))
+        };
+        let ss: Vec<f64> = if self.array_path_measure {
+            // Measure: fixed step; as many as fit, anchored L/M/R.
+            let dist = self.array_path_dist.abs().max(1e-6);
+            let count = ((total / dist).floor() as usize + 1).max(1);
+            let span = count.saturating_sub(1) as f64 * dist;
+            let base = match self.array_path_anchor {
+                PathAnchor::Start  => 0.0,
+                PathAnchor::End    => total - span,
+                PathAnchor::Middle => (total - span) * 0.5,
+            };
+            (0..count).map(|k| base + k as f64 * dist).collect()
+        } else {
+            // Divide: `count` items filling the whole path (equal gaps).
+            let count = self.array_count.max(2);
+            (0..count).map(|k| total * k as f64 / (count - 1) as f64).collect()
+        };
+        ss.into_iter().map(at).collect()
+    }
+
+    /// PATH array — copies of every source placed at `path_array_placements`
+    /// along the picked path curve; `array_path_align` rotates each to follow the
+    /// tangent. Sources are kept unless `array_copy` is off (removed by the
+    /// caller `apply_array`).
+    fn generate_path_array(&mut self) {
+        let sources: Vec<DObject> = self.selection.iter()
+            .filter_map(|&i| self.doc.dobjects.get(i).cloned())
+            .collect();
+        if sources.is_empty() {
+            self.history.push("  ! array: no sources selected".into());
+            return;
+        }
+        let Some(pi) = self.array_path_idx else {
+            self.history.push("  ! array (path): pick a path curve first".into());
+            return;
+        };
+        let Some(path_geom) = self.doc.dobjects.get(pi).map(|d| d.geom.clone()) else {
+            self.history.push("  ! array (path): the path dobject is gone — re-pick".into());
+            return;
+        };
+        let placements = self.path_array_placements(&path_geom);
+        if placements.len() < 2 {
+            self.history.push("  ! array (path): that dobject isn't a usable path curve".into());
+            return;
+        }
+        let new_dobjects = placements.len() * sources.len();
+        let per = std::mem::size_of::<DObject>().max(1);
+        if new_dobjects > ARRAY_MEM_BUDGET_BYTES / per {
+            self.history.push(format!(
+                "  ! array (path) DROPPED — {} × {} src exceeds the {} MB budget.",
+                placements.len(), sources.len(), ARRAY_MEM_BUDGET_BYTES / (1024 * 1024)));
+            return;
+        }
+        if new_dobjects > ARRAY_APX_THRESHOLD && self.render_mode != RenderMode::Apx {
+            self.set_render_mode(RenderMode::Apx);
+        }
+        let base_ang = placements[0].1;
+        let align = self.array_path_align;
+        self.doc.dobjects.reserve(new_dobjects);
+        for (pt, ang) in &placements {
+            let (pt, ang) = (*pt, *ang);
+            let rot = if align { ang - base_ang } else { 0.0 };
+            for d in duplicate_dobjects(&sources, |g| {
+                let (mn, mx) = g.bbox();
+                let anchor = (mn + mx) * 0.5;
+                let g = g.translated(pt - anchor);
+                if align { g.rotated(pt, rot) } else { g }
+            }) {
+                self.doc.dobjects.push(d);
+            }
+        }
+        let new_total = self.doc.dobjects.len();
+        self.intersections.clear();
+        self.index_dirty = true;
+        self.gpu_dirty   = true;
+        self.history.push(format!(
+            "  + array (path): {} items × {} source(s) along #{} = {} new → {} total",
+            placements.len(), sources.len(), pi, new_dobjects, new_total,
+        ));
+        self.ensure_index();
+    }
+
+    /// Commit the array (the Apply button AND a canvas click both call this):
+    /// run the active method, optionally GROUP the result, optionally REMOVE the
+    /// sources (copy off), then close the dialog. Non-destructive when copy on.
+    fn apply_array(&mut self) {
+        if self.selection.is_empty() { return; }
+        let src_handles: Vec<u64> = self.selection.iter()
+            .filter_map(|&i| self.doc.dobjects.get(i).map(|d| d.handle)).collect();
+        let before = self.doc.dobjects.len();
+        match self.array_method {
+            ArrayMethod::Linear => self.generate_array(),
+            ArrayMethod::Polar  => self.generate_polar_array(),
+            ArrayMethod::Path   => self.generate_path_array(),
+        }
+        if self.doc.dobjects.len() <= before {
+            return;   // nothing produced (error already logged) — leave panel open
+        }
+        let new_handles: Vec<u64> =
+            self.doc.dobjects[before..].iter().map(|d| d.handle).collect();
+        // Group toggle — sources (if kept) + the new copies into one group.
+        if self.array_group {
+            let mut members: Vec<u64> =
+                if self.array_copy { src_handles.clone() } else { Vec::new() };
+            members.extend(new_handles.iter().copied());
+            if members.len() >= 2 {
+                let set: std::collections::HashSet<u64> = members.iter().copied().collect();
+                self.groups.retain(|g| !g.iter().any(|h| set.contains(h)));
+                let n = members.len();
+                self.groups.push(members);
+                self.history.push(format!("  ⊞ array: grouped {} dobjects", n));
+            }
+        }
+        // Copy off → remove the source dobjects (only the copies remain).
+        if !self.array_copy {
+            let set: std::collections::HashSet<u64> = src_handles.iter().copied().collect();
+            self.doc.dobjects.retain(|d| !set.contains(&d.handle));
+            self.groups.iter_mut().for_each(|g| g.retain(|h| !set.contains(h)));
+            self.groups.retain(|g| g.len() >= 2);
+            self.history.push(format!("  – array: removed {} source(s)", src_handles.len()));
+            self.index_dirty = true;
+            self.gpu_dirty = true;
+            self.ensure_index();
+        }
+        self.selection.clear();
+        self.selected = None;
+        self.array_open = false;   // Apply = place & done
+    }
+
     // ===================================================================
     //  P-TEST — built-in performance benchmark (Tools ▸ Run P-Test)
     //  One trigger builds the canonical 1.5M scene and runs a scripted zoom
@@ -25207,6 +25803,65 @@ fn hatch_pick_glyph(p: &egui::Painter, c: egui::Pos2,
     p.line_segment([egui::pos2(c.x - a, c.y), egui::pos2(c.x + a, c.y)], st);
     p.line_segment([egui::pos2(c.x, c.y - a), egui::pos2(c.x, c.y + a)], st);
     p.circle_filled(c, 2.0, dot_col);
+}
+
+/// Sample a curve dobject into a dense polyline of world points for the PATH
+/// array's arc-length distribution. Returns empty for non-curve geoms.
+fn sample_path_points(g: &Geom, n: usize) -> Vec<Vec2> {
+    use std::f64::consts::TAU;
+    let n = n.max(2);
+    match g {
+        Geom::Line(l) => (0..n).map(|i| {
+            let t = i as f64 / (n - 1) as f64;
+            l.a + (l.b - l.a) * t
+        }).collect(),
+        Geom::Circle(c) => (0..=n).map(|i| {
+            let a = i as f64 / n as f64 * TAU;
+            c.center + Vec2::new(a.cos(), a.sin()) * c.radius
+        }).collect(),
+        Geom::Arc(a) => (0..n).map(|i| {
+            let t = i as f64 / (n - 1) as f64;
+            let ang = a.start_angle + a.sweep_angle * t;
+            a.center + Vec2::new(ang.cos(), ang.sin()) * a.radius
+        }).collect(),
+        Geom::Ellipse(e) => (0..=n).map(|i| {
+            e.point_at(i as f64 / n as f64 * TAU)
+        }).collect(),
+        Geom::EllipseArc(ea) => (0..n).map(|i| {
+            let t = i as f64 / (n - 1) as f64;
+            ea.ellipse.point_at(ea.start_param + ea.sweep_param * t)
+        }).collect(),
+        Geom::Spline(s) => s.tessellate(n),
+        Geom::Polyline(p) => {
+            let mut out: Vec<Vec2> = p.vertices.iter().map(|v| v.pos).collect();
+            if p.closed { if let Some(f) = p.vertices.first() { out.push(f.pos); } }
+            out
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// Array PATH-arrange glyph — the M-path with CIRCLE nodes, one node filled in
+/// `accent` at the LEFT / MIDDLE / RIGHT to show where items anchor. Matches the
+/// owner's attachment (same M shape as the Path method glyph); 30% larger.
+fn array_arrange_glyph(p: &egui::Painter, gc: egui::Pos2, anchor: PathAnchor,
+                       line_col: egui::Color32, accent: egui::Color32) {
+    let k = 1.3_f32;   // 30% bigger than the base M-path
+    let pen = egui::Stroke::new(1.0, line_col);
+    let pts = [
+        gc + egui::vec2(-8.0 * k,  4.0 * k),
+        gc + egui::vec2(-4.0 * k, -3.0 * k),
+        gc + egui::vec2( 0.0,      2.0 * k),
+        gc + egui::vec2( 4.0 * k, -3.0 * k),
+        gc + egui::vec2( 8.0 * k,  4.0 * k),
+    ];
+    for w in pts.windows(2) { p.line_segment([w[0], w[1]], pen); }
+    let active = match anchor { PathAnchor::Start => 0, PathAnchor::Middle => 2, PathAnchor::End => 4 };
+    let rad = 2.2_f32;
+    for (i, q) in pts.iter().enumerate() {
+        if i == active { p.circle_filled(*q, rad, accent); }
+        else { p.circle_stroke(*q, rad, egui::Stroke::new(1.0, line_col)); }
+    }
 }
 
 // (hatch_checkbox_row + hatch_section_header removed — Maintain-boundary dropped,
@@ -28351,11 +29006,12 @@ fn rail_flyout_items(cmd: &str) -> Vec<(String, String, String)> {
             ("PL".into(),  "Polyline (whole)".into(),  "poly".into()),
             ("×N".into(),  "Multiple".into(),          "multi".into()),
         ],
-        // MODIFY_RAIL §2: Array gets Rectangular + Polar (Polar geometry is a
-        // separate tool-layer task; both dispatch the array command for now).
+        // MODIFY_RAIL §2: Array gets Rectangular (Linear) + Polar + Path — each
+        // opens the dialog with that method selected.
         "array" => vec![
             ("R".into(),  "Rectangular".into(), "rect".into()),
             ("P".into(),  "Polar".into(),       "polar".into()),
+            ("Pa".into(), "Path".into(),        "path".into()),
         ],
         _ => Vec::new(),
     }
@@ -30074,6 +30730,16 @@ fn draw_method_glyph(p: &egui::Painter, c: egui::Pos2, cmd: &str, key: &str,
                 for i in 0..6 { let a = i as f32 / 6.0 * std::f32::consts::TAU;
                     p.circle_filled(v(8.0 * a.cos(), 8.0 * a.sin()), 1.3 * scale.max(0.8), pen.color); }
                 d(c);   // centre node = accent
+            }
+            "path" => {
+                // Dots strung along a gentle S-curve — matches the dialog's
+                // Path method glyph (`array_path_glyph`).
+                let pts = [v(-7.0, 4.0), v(-3.5, -3.0), v(0.0, 2.0), v(3.5, -3.0), v(7.0, 4.0)];
+                for w in pts.windows(2) { p.line_segment([w[0], w[1]], pen); }
+                for (i, q) in pts.iter().enumerate() {
+                    // first node = accent (matches the source-cell convention).
+                    p.circle_filled(*q, 1.3 * scale.max(0.8), if i == 0 { accent } else { pen.color });
+                }
             }
             _ => {
                 for (i, (gx, gy)) in [(-7.0, -7.0), (1.0, -7.0), (-7.0, 1.0), (1.0, 1.0)].iter().enumerate() {
@@ -32534,122 +33200,8 @@ impl eframe::App for CadApp {
             if !keep { self.arc_picker_open = false; }
         }
 
-        // ---- array dialog --------------------------------------------------
-        // The dialog uses the STANDARD selection-basket flow for picking
-        // sources: "Select sources ↓" begins a SelectMode::ForSelect
-        // session with QueuedOp::Array. The array dialog HIDES during
-        // that session (`self.select_mode != SelectMode::Off` is the
-        // gate); user clicks dobjects (basket grows, dashed-gray
-        // rendering), presses Enter; QueuedOp::Array's finalise handler
-        // re-shows this dialog. Multi-source: every source goes into
-        // every grid cell.
-        let in_array_pick = self.array_open
-            && self.queued_op == QueuedOp::Array
-            && self.select_mode != SelectMode::Off;
-        if self.array_open && !in_array_pick {
-            {
-                let mut do_generate = false;
-                let mut close_it    = false;
-                let mut start_pick  = false;
-                let sources: Vec<(usize, String)> = self.selection.iter()
-                    .filter_map(|&i| self.doc.dobjects.get(i)
-                        .map(|d| (i, describe(&d.geom))))
-                    .collect();
-                egui::Window::new("Rectangular Array")
-                    .resizable(false)
-                    .collapsible(false)
-                    .show(ctx, |ui| {
-                        ui.set_min_width(360.0);
-                        ui.label("Duplicates the selected dobject(s) into a grid.");
-                        ui.separator();
-
-                        // Source row: "Select sources" button + count + first-source preview
-                        ui.horizontal(|ui| {
-                            if ui.button("Select sources ↓")
-                                .on_hover_text("Begin a selection session — click dobjects, Enter to finish")
-                                .clicked()
-                            {
-                                start_pick = true;
-                            }
-                            if sources.is_empty() {
-                                ui.colored_label(
-                                    egui::Color32::from_rgb(255, 140, 140),
-                                    "no sources selected");
-                            } else {
-                                ui.label(format!("{} source(s):", sources.len()));
-                            }
-                        });
-                        if !sources.is_empty() {
-                            egui::ScrollArea::vertical()
-                                .id_salt("array_sources")
-                                .max_height(80.0)
-                                .show(ui, |ui| {
-                                    for (i, d) in &sources {
-                                        ui.monospace(format!("  #{} {}", i, d));
-                                    }
-                                });
-                        }
-                        ui.separator();
-
-                        ui.horizontal(|ui| {
-                            ui.label("columns");
-                            ui.add(egui::DragValue::new(&mut self.array_cols)
-                                .range(1..=3000_usize).speed(1));
-                            ui.label("× rows");
-                            ui.add(egui::DragValue::new(&mut self.array_rows)
-                                .range(1..=3000_usize).speed(1));
-                        });
-                        ui.horizontal(|ui| {
-                            ui.label("dx");
-                            ui.add(egui::DragValue::new(&mut self.array_dx).speed(1.0));
-                            ui.label("    dy");
-                            ui.add(egui::DragValue::new(&mut self.array_dy).speed(1.0));
-                        });
-                        let cells = self.array_cols * self.array_rows;
-                        let new_dobjects = cells.saturating_sub(1) * sources.len().max(1);
-                        let total_after = self.doc.dobjects.len() + new_dobjects;
-                        ui.label(format!(
-                            "{} cell(s) × {} source(s) = {} new dobjects → {} total",
-                            cells, sources.len(), new_dobjects, total_after
-                        ));
-                        if total_after > 1500 {
-                            ui.colored_label(
-                                egui::Color32::from_rgb(255, 200, 80),
-                                "• intersection recompute will be skipped above ~1500 (O(N²))",
-                            );
-                        }
-                        if total_after > 50_000 {
-                            ui.colored_label(
-                                egui::Color32::from_rgb(255, 140, 140),
-                                "• rendering above ~50k dobjects may lag (CPU painter)",
-                            );
-                        }
-                        ui.separator();
-                        ui.horizontal(|ui| {
-                            if ui.add_enabled(!sources.is_empty(),
-                                              egui::Button::new("Generate")).clicked() {
-                                do_generate = true;
-                            }
-                            if ui.button("Close").clicked() {
-                                close_it = true;
-                            }
-                        });
-                    });
-                if start_pick {
-                    // Begin a fresh selection session for picking
-                    // sources. The basket may already hold whatever
-                    // the user selected before opening the dialog —
-                    // we DON'T clear it, so prior selections carry
-                    // over (user can shift-click to remove).
-                    self.queued_op = QueuedOp::Array;
-                    self.begin_selection(SelectMode::ForSelect);
-                    self.set_prompt(
-                        "array: pick source dobject(s), Enter to finish  [Esc=cancel]".to_string());
-                }
-                if do_generate { self.generate_array(); }
-                if close_it    { self.array_open = false; }
-            }
-        }
+        // ---- array dialog (Inspector-panel; DIALOG_STANDARD shell) ---------
+        self.render_array_dialog(ctx);
 
         // ---- floating: Screen Stats (renderer's view of the doc) -------
         // Always called — it checks `screen_stats_open` and bails if
@@ -33317,6 +33869,8 @@ impl eframe::App for CadApp {
                 || self.grip_drag.is_some()
                 // …and so does a HOT grip's relocation click (click-click edit).
                 || self.hot_grip.is_some()
+                // …and the polar-array centre pick.
+                || self.array_pick_center
                 || self.block_def_state  != BlockDefState::Off;
             // Phantom dobject for the in-progress polyline so snap kinds
             // (END / MID / CEN / …) work against vertices the user has
@@ -33673,7 +34227,10 @@ impl eframe::App for CadApp {
                 // (ObjectSel and RealTime are excluded — they want the normal
                 // selection handler / a drag, respectively.)
                 || self.zoom_state.wants_point()
-                || self.intersect_pending_click;
+                || self.intersect_pending_click
+                // Array polar CENTRE pick is a point placement → show the
+                // pickbox+crosshair drafting cursor (owner: aperture, not arrow).
+                || self.array_pick_center;
             // Pointer mode (Tool::None, no edit phase, no active select
             // session) is the always-on selection tool per
             // feedback_rust_cad_pointer_is_selector — a drag on the bare
@@ -33698,11 +34255,29 @@ impl eframe::App for CadApp {
             // Shift-drag is exempt from the time gate — when the user
             // is explicitly holding Shift to force a window-drag,
             // they don't need to also hold the button to "prove" it.
+            // Did THIS press land on a grip of a selected dobject? If so a
+            // subsequent drag is a GRIP MOVE, not a window marquee — suppress the
+            // window intent (and its preview) and let the grip-drag path arm even
+            // when `pending_release_swallow` would otherwise block it (a slow
+            // press→pause→drag). Uses the stashed press world pos so it holds for
+            // the whole gesture (press_pos clears on release).
+            let press_on_grip = self.env.GrpEnb && pointer_mode_idle
+                && press_pos_this_frame.map(|(_, pw)| {
+                    let tol = self.env.GrpHvR as f64 / self.scale as f64;
+                    let mut targets: Vec<usize> = self.selection.clone();
+                    if let Some(s) = self.selected { targets.push(s); }
+                    targets.sort_unstable(); targets.dedup();
+                    targets.iter().any(|&idx| self.doc.dobjects.get(idx)
+                        .map(|d| d.geom.grip_points().iter()
+                            .any(|(gp, _)| pw.dist(*gp) < tol))
+                        .unwrap_or(false))
+                }).unwrap_or(false);
             let drag_intent_is_window =
                 ((in_select && hold_threshold_passed)
                  || (pointer_mode_idle && hold_threshold_passed)
                  || (shift_held && !in_click_only_phase))
-                && press_release_dist > 1.0;     // any real motion at all
+                && press_release_dist > 1.0     // any real motion at all
+                && !press_on_grip;              // a grip drag is not a window
             let drag_was_a_click = drag_stopped && !drag_intent_is_window;
 
             // ---- Drafting-mode PRESS-fires-click override ---------------
@@ -33744,7 +34319,10 @@ impl eframe::App for CadApp {
                 // the release tail of a press-fires-click gesture (a point-pick
                 // phase captures on PRESS; without this the release frame could
                 // spuriously start a grip).
-                let try_grab = !self.pending_release_swallow && drag_started;
+                // A press that landed ON a grip is an unambiguous grip grab —
+                // arm even if `pending_release_swallow` is set (a slow drag), so
+                // dragging a grip reliably moves it instead of window-selecting.
+                let try_grab = (!self.pending_release_swallow || press_on_grip) && drag_started;
                 if try_grab && self.grip_drag.is_none() {
                     if let Some(pos) = resp.interact_pointer_pos() {
                         let cur_world = self.s2w(pos, rect);
@@ -34095,6 +34673,47 @@ impl eframe::App for CadApp {
 
                     // Compare: picking the two blocks on screen.
                     if self.block_diff_pick_click(world) {
+                        self.refocus_cmd = true;
+                        return;
+                    }
+
+                    // ARRAY polar centre pick — a click sets the pole (snapped).
+                    if self.array_pick_center {
+                        self.array_center = click_world;
+                        self.array_pick_center = false;
+                        if self.current_prompt.starts_with("array (") {
+                            self.clear_prompt();
+                        }
+                        self.history.push(format!(
+                            "  array: centre = ({:.3}, {:.3})",
+                            click_world.x, click_world.y));
+                        self.refocus_cmd = true;
+                        return;
+                    }
+                    // ARRAY path pick — a click on a dobject picks the path curve.
+                    if self.array_pick_path {
+                        let tol = 10.0 / self.scale as f64;
+                        match self.nearest_entity_under(world, tol) {
+                            Some(i) => {
+                                self.array_path_idx = Some(i);
+                                self.history.push(format!("  array: path = #{}", i));
+                            }
+                            None => self.history.push(
+                                "  ! array: click ON a curve for the path".into()),
+                        }
+                        self.array_pick_path = false;
+                        if self.current_prompt.starts_with("array (") { self.clear_prompt(); }
+                        self.refocus_cmd = true;
+                        return;
+                    }
+                    // ARRAY: with the dialog configured (sources picked, not
+                    // sub-picking), a canvas click COMMITS the array — owner:
+                    // "clicking should apply, not cancel/deselect".
+                    if self.array_open
+                        && self.select_mode == SelectMode::Off
+                        && !self.selection.is_empty()
+                    {
+                        self.apply_array();
                         self.refocus_cmd = true;
                         return;
                     }
@@ -34569,6 +35188,7 @@ impl eframe::App for CadApp {
                     } else if self.break_state != BreakState::Off {
                         self.apply_break(click_world);
                         self.break_state = BreakState::Off;
+                        self.clear_prompt();
                         self.refocus_cmd = true;
                     } else if self.align_state != AlignState::Off {
                         match self.align_state {
@@ -34874,20 +35494,21 @@ impl eframe::App for CadApp {
                         self.intersect_near(world, world_r);
                         self.intersect_pending_click = false;
                     } else if self.tool == Tool::None {
-                        // Pointer-mode click — the always-on selector. Click
-                        // on a dobject adds it to the basket; Shift removes.
-                        // Click on EMPTY space deselects everything (AutoCAD
-                        // convention — gives the user a clean slate without
-                        // typing anything). Shift-click on empty preserves
-                        // the basket so missing the dobject by a few pixels
-                        // mid-shift-multi-select doesn't wipe it.
-                        // See `feedback_rust_cad_pointer_is_selector` memo.
+                        // Pointer-mode click — the always-on selector. Each click
+                        // on a dobject ADDS it to the basket (AutoCAD grip-select:
+                        // click several dobjects in a row → all keep grips, no
+                        // Shift needed); Alt-click removes one. Click on EMPTY
+                        // space deselects everything (clean slate). Shift/Alt on
+                        // empty preserves the basket so a near-miss mid-multi-
+                        // select doesn't wipe it. See
+                        // `feedback_rust_cad_pointer_is_selector` memo.
                         let shift = ctx.input(|i| i.modifiers.shift);
                         let alt   = ctx.input(|i| i.modifiers.alt);
                         let tol_world = 10.0 / self.scale as f64;
                         if let Some(i) = self.nearest_entity_under(world, tol_world) {
-                            // Pointer-mode pick: plain = fresh selection.
-                            self.click_select(i, shift, alt, true);
+                            // Accumulate (fresh = false) so multiple dobjects can
+                            // be selected + grip-edited without holding Shift.
+                            self.click_select(i, shift, alt, false);
                             // Picking a group member selects the whole group.
                             if !alt { self.expand_selection_to_groups(); }
                         } else if !shift && !alt {
@@ -36526,6 +37147,8 @@ impl eframe::App for CadApp {
             let preview_pointer_mode_idle = !in_click_only_phase && !in_select;
             if resp.dragged()
                 && !rt_zoom    // a real-time-zoom drag is not a selection marquee
+                && !press_on_grip   // a grip drag is not a window marquee
+                && self.grip_drag.is_none()
                 && ((in_select && hold_threshold_passed)
                     || (preview_pointer_mode_idle && hold_threshold_passed)
                     || (shift_held && !in_click_only_phase))
@@ -36751,6 +37374,92 @@ impl eframe::App for CadApp {
                         }
                         _ => {}
                     }
+                }
+            }
+
+            // ---- Array live ghost preview ---------------------------------
+            // While the Array dialog is open with sources selected, ghost the
+            // would-be copies so every parameter change previews live (mirrors
+            // the offset ghost). Capped so a huge count stays cheap.
+            if self.array_open && !self.selection.is_empty()
+                && !(self.queued_op == QueuedOp::Array && self.select_mode != SelectMode::Off)
+            {
+                let sources: Vec<Geom> = self.selection.iter()
+                    .filter_map(|&i| self.doc.dobjects.get(i).map(|d| d.geom.clone()))
+                    .collect();
+                let mut ghosts: Vec<Geom> = Vec::new();
+                const CAP: usize = 400;
+                match self.array_method {
+                    ArrayMethod::Linear => {
+                        let (cols, rows) = (self.array_cols.max(1), self.array_rows.max(1));
+                        'lin: for r in 0..rows { for c in 0..cols {
+                            if r == 0 && c == 0 { continue; }
+                            let off = Vec2::new(c as f64 * self.array_dx, r as f64 * self.array_dy);
+                            for g in &sources {
+                                ghosts.push(g.translated(off));
+                                if ghosts.len() >= CAP { break 'lin; }
+                            }
+                        }}
+                    }
+                    ArrayMethod::Polar => {
+                        let count = self.array_count.max(2);
+                        let full = (self.array_fill_deg.abs() - 360.0).abs() < 1e-6;
+                        let divisor = if full { count } else { (count - 1).max(1) };
+                        let step = (self.array_fill_deg / divisor as f64).to_radians();
+                        let center = self.array_center;
+                        'pol: for k in 1..count {
+                            let ang = step * k as f64;
+                            let (sn, cs) = ang.sin_cos();
+                            for g in &sources {
+                                let gg = if self.array_rotate_items {
+                                    g.rotated(center, ang)
+                                } else {
+                                    let (mn, mx) = g.bbox();
+                                    let anchor = (mn + mx) * 0.5;
+                                    let rel = anchor - center;
+                                    let moved = center + Vec2::new(rel.x * cs - rel.y * sn,
+                                                                   rel.x * sn + rel.y * cs);
+                                    g.translated(moved - anchor)
+                                };
+                                ghosts.push(gg);
+                                if ghosts.len() >= CAP { break 'pol; }
+                            }
+                        }
+                    }
+                    ArrayMethod::Path => {
+                        if let Some(pg) = self.array_path_idx
+                            .and_then(|pi| self.doc.dobjects.get(pi).map(|d| d.geom.clone()))
+                        {
+                            let placements = self.path_array_placements(&pg);
+                            if !placements.is_empty() {
+                                let align = self.array_path_align;
+                                let base = placements[0].1;
+                                'pa: for (pt, ang) in &placements {
+                                    let (pt, ang) = (*pt, *ang);
+                                    let rot = if align { ang - base } else { 0.0 };
+                                    for g in &sources {
+                                        let (mn, mx) = g.bbox();
+                                        let anchor = (mn + mx) * 0.5;
+                                        let gg = g.translated(pt - anchor);
+                                        let gg = if align { gg.rotated(pt, rot) } else { gg };
+                                        ghosts.push(gg);
+                                        if ghosts.len() >= CAP { break 'pa; }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                let col = egui::Color32::from_rgba_unmultiplied(120, 220, 160, pulse_alpha);
+                for g in &ghosts {
+                    draw_dobject_dashed(&painter, rect, self, g, col, 6.0, 4.0);
+                }
+                // Polar: mark the centre with a small ✛.
+                if self.array_method == ArrayMethod::Polar {
+                    let c = self.w2s(self.array_center, rect);
+                    let pen = egui::Stroke::new(1.2, egui::Color32::from_rgb(120, 220, 160));
+                    painter.line_segment([c + egui::vec2(-6.0, 0.0), c + egui::vec2(6.0, 0.0)], pen);
+                    painter.line_segment([c + egui::vec2(0.0, -6.0), c + egui::vec2(0.0, 6.0)], pen);
                 }
             }
 
