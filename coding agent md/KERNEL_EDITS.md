@@ -14,6 +14,80 @@
 
 ---
 
+## Entry 062 — Hot-grip editing: click a grip → red + rubber band → click to relocate
+
+- **Date:** 2026-07-30
+- **Area:** `cad_app/src/app.rs` — new field `hot_grip: Option<GripDrag>`, the
+  canvas click_fired handler, the grip-render block, the Esc cascade, and a
+  clear at the top of `run_command_inner`.
+- **Owner request:** with a dobject selected (no command), CLICKING a grip should
+  turn it RED (persisting), show a rubber band, and a SECOND click relocates it —
+  instead of today's drag-only path (no persistent colour, no rubber band).
+- **Change (AutoCAD hot-grip flow, added ALONGSIDE the existing drag path):**
+  - **Arm:** in pointer-mode idle with `GrpEnb`, a plain click within `GrpHvR` of
+    a selected dobject's grip sets `hot_grip = Some(GripDrag{idx, role, origin})`
+    and consumes the click (no select). (Raw cursor used for the hit-test so
+    snapping can't shift the pick.)
+    - **Relocate:** the next click commits `with_grip_moved(role, click_world)`
+    (osnap/CARD/grid honoured), snapshots for undo, clears `hot_grip`.
+  - **Render:** the hot grip's anchor draws RED (`tc::DANGER`) and a red rubber
+    band tracks the cursor; the moved-geometry ghost reuses the existing
+    `with_grip_moved` preview (now driven by `active_grip = grip_drag OR
+    hot_grip`). Hover-highlight suppressed while any grip edit is active.
+  - **Cancel:** Esc clears `hot_grip`; a typed/chip command clears it too.
+  - The one-gesture **drag** path is unchanged (still works).
+- **Risk:** low–moderate. New state is pointer-mode-only and gated on `GrpEnb`;
+  arming requires a click landing ON a grip; relocation reuses the same kernel
+  `with_grip_moved` the drag path already commits. (The old click-grab warp bug
+  was a plain click silently arming a stretch that a later stray click applied —
+  avoided here: the red grip + rubber band make the mode explicit, and Esc / any
+  command cancels it.)
+- **Verification:** `cargo build --release -p cad_app` green (2m15s);
+  `cargo test -p cad_app` 121 pass. Owner to verify in-app: select a dobject →
+  click a grip (turns red, rubber band appears) → move → click to relocate; Esc
+  cancels; drag still works.
+- **Follow-up (same day):** owner reported osnap didn't work for the relocation
+  click. Root cause: `snap_phase_active` (the gate that computes `snap_hit`)
+  listed `grip_drag` but not `hot_grip`, so running osnap / overrides were dead
+  during a hot-grip edit. Fix: add `|| self.hot_grip.is_some()`. Now the snap
+  marker draws and `click_world` (relocation + ghost) snaps to END/MID/CEN/…
+- **Status:** implemented, local — awaiting owner in-app verification.
+
+## Entry 061 — JOIN live-prompt: drop Enter/Esc + select chips, add `[ Layer ]` toggle
+
+- **Date:** 2026-07-30
+- **Area:** `cad_app/src/app.rs` — `Command::Join` prompt, a new JOIN sub-command
+  intercept in `run_command_inner`, the pill builder's select-mode branch,
+  `accent_chips`, `apply_join`. New field `join_layer_current: bool`.
+- **Owner request (JOIN prompt):**
+  1. Remove the "Enter to apply" and "[Esc=cancel]" text (both still work).
+  2. Remove the selection-method chips from the pill — but the selection
+     methods themselves stay (drag window/crossing, typed w/c/f/last/…).
+  3. Add a `[ Layer ]` sub-command that works like offset's Layer: ON → the
+     merged dobject adopts the CURRENT layer's specs; OFF (default) → each
+     source dobject's specs are preserved (the merged piece inherits the
+     first-selected style, as before).
+- **Change:**
+  - Prompt is now just `join: select dobjects to merge`; the pill's `running`
+    select-mode branch special-cases `token == "join"` to append `   [ Layer ]`
+    instead of `select_choices_bracket()`. Other select-mode ops (move/copy/…)
+    are unchanged.
+  - `run_command_inner` intercepts the full word `layer` while
+    `queued_op == Join && select_mode != Off` and toggles `join_layer_current`
+    (echoed to history). Placed before the offset intercept + the main parser so
+    it isn't taken as the LAYER command; only the full word (the chip), not `l`
+    (which stays the `last` selection method).
+  - `apply_join`: ON → `d.style = Style::on_layer(active)`; OFF → inherit the
+    first-selected style. The chip lights accent when on (join branch of
+    `accent_chips`). `join_layer_current` resets to false on each `join` start.
+- **Risk:** low. Prompt/display + one gated intercept + a style branch in the
+  merge loop; selection function and merge geometry untouched.
+- **Verification:** `cargo build --release -p cad_app` green (2m37s);
+  `cargo test -p cad_app` 121 pass. Owner to verify in-app: JOIN pill shows only
+  `[ Layer ]` (no Enter/Esc, no method chips), drag/keyboard selection still
+  works, Layer lit accent when on, ON → merged piece on current layer.
+- **Status:** implemented, local — awaiting owner in-app verification.
+
 ## Entry 060 — Toggle-accent generalized to ALL commands + SPLINE offset
 
 - **Date:** 2026-07-30
