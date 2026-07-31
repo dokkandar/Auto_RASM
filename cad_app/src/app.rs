@@ -1317,6 +1317,11 @@ pub struct CadApp {
     /// handle of a selected dobject. v1 semantic: dragging any grip
     /// translates the whole dobject by the cursor delta.
     grip_drag: Option<GripDrag>,
+    /// HOT grip (AutoCAD click-click edit) — Some(GripDrag) after the user
+    /// CLICKS a grip (no drag): the grip goes red + a rubber band tracks the
+    /// cursor; the NEXT click relocates it. Esc / new command clears it. Runs
+    /// alongside the drag path (`grip_drag`), which is a one-gesture alternative.
+    hot_grip: Option<GripDrag>,
     /// Snapshot from the last render pass — how many dobjects exist,
     /// how many landed in the viewport, how many were painted, plus
     /// per-cull skip counters. Surfaced in the "Screen Stats" floating
@@ -2166,6 +2171,11 @@ pub struct CadApp {
     /// layer, everything ByLayer). `false` (OFF, default) = PRESERVE the
     /// original dobject's specs (keep its layer/colour/linetype). Toggle `l`.
     offset_layer_current: bool,
+    /// JOIN `[ Layer ]` toggle — same meaning as `offset_layer_current` but for
+    /// the merged result: `true` (ON) = adopt the CURRENT layer's specs;
+    /// `false` (OFF, default) = preserve the source dobjects' specs (the merged
+    /// piece inherits the first-selected dobject's style, as before).
+    join_layer_current: bool,
     /// Count of successful offsets since the last `Off`. Used by the
     /// in-command `u` undo to know whether anything is on the
     /// per-offset stack to pop (prevents popping prior unrelated state).
@@ -3580,6 +3590,7 @@ impl Default for CadApp {
             last_command:       None,
             empty_enter_count_in_select: 0,
             grip_drag: None,
+            hot_grip: None,
             last_render_stats:   RenderStats::default(),
             screen_stats_open:   false,
             screen_stats_was_open: false,
@@ -3856,6 +3867,7 @@ impl Default for CadApp {
             offset_applied_count: 0,
             offset_dist_pick:    OffsetDistPick::Off,
             offset_dist_combined: false,
+            join_layer_current:  false,
             lengthen_state: LengthenState::Off,
             break_state:    BreakState::Off,
             align_state:    AlignState::Off,
@@ -4344,6 +4356,9 @@ impl CadApp {
         let trimmed = raw.trim();
         // Any non-empty input cancels the 2-stage-Enter notice.
         self.empty_enter_count_in_select = 0;
+        // A typed / chip command abandons a pending HOT-grip edit (the grip
+        // relocation is click-driven, never via run_command).
+        self.hot_grip = None;
         // A typed value (or any command) resolves / abandons a half-finished
         // "value by two points" pick, so the leftover first point can't be
         // mistaken for the start of the next measurement. The 2-point path
@@ -5675,6 +5690,24 @@ impl CadApp {
             }
         }
 
+        // ---- JOIN sub-command intercept: [ Layer ] toggle --------------
+        // While the JOIN select session is active, `layer` toggles whether the
+        // MERGED result adopts the CURRENT layer's specs (ON) or preserves the
+        // source dobjects' specs (OFF, default) — same meaning as offset's
+        // Layer. Must run before the main parser so `layer` isn't taken as the
+        // LAYER command. Only the full word (the chip) — `l` stays free for a
+        // future selection method.
+        if self.queued_op == QueuedOp::Join && self.select_mode != SelectMode::Off
+            && trimmed.eq_ignore_ascii_case("layer")
+        {
+            self.join_layer_current = !self.join_layer_current;
+            self.history.push(format!(
+                "  join: result specs → {}",
+                if self.join_layer_current { "CURRENT layer (adopt)" }
+                else { "ORIGINAL dobjects (preserve)" }));
+            return;
+        }
+
         // ---- Offset sub-command intercept ------------------------------
         // Sub-options recognized while offset is active:
         //   t / through         → switch to Through-point mode
@@ -6939,8 +6972,11 @@ impl CadApp {
                 if self.selection.is_empty() {
                     self.begin_selection(SelectMode::ForSelect);
                     self.queued_op = QueuedOp::Join;
-                    self.set_prompt(
-                        "join: select dobjects to merge, Enter to apply  [Esc=cancel]");
+                    self.join_layer_current = false;   // OFF = preserve source specs
+                    // No "Enter to apply / Esc=cancel" text (both still work); no
+                    // selection-method chips (drag / typed w-c-f still work). Just
+                    // the [ Layer ] toggle. The pill's join branch appends it.
+                    self.set_prompt("join: select dobjects to merge");
                 } else {
                     self.apply_join();
                 }
@@ -14747,6 +14783,10 @@ impl CadApp {
                 | OffsetState::WaitingForSide(OffsetMode::Through, _))
             { accent_chips.push("through"); }
         }
+        // Join Layer toggle.
+        if self.queued_op == QueuedOp::Join && self.join_layer_current {
+            accent_chips.push("layer");
+        }
         // Remembered method of the running TOOL (arc), for the pill glyph (§ owner).
         let tool_method_key: Option<String> =
             tool_chip(self.tool).and_then(|(gk, _)| self.command_method.get(gk).cloned());
@@ -14795,7 +14835,12 @@ impl CadApp {
                     // live step IN the pill instead of the generic "select
                     // dobjects" — the step used to only appear in history above.
                     if let Some(step) = self.select_method_step() { rest = step; }
-                    if !rest.contains(Self::select_choices_bracket()) {
+                    // JOIN owns its chip row: NO selection-method chips (owner —
+                    // the drag / typed w-c-f methods still work), just the
+                    // `[ Layer ]` toggle (adopt-current vs preserve, like offset).
+                    if token == "join" {
+                        if !rest.contains("[ Layer ]") { rest.push_str("   [ Layer ]"); }
+                    } else if !rest.contains(Self::select_choices_bracket()) {
                         rest.push_str("   ");
                         rest.push_str(Self::select_choices_bracket());
                     }
@@ -22080,10 +22125,17 @@ impl CadApp {
                 self.doc.dobjects.remove(*idx);
             }
         }
-        // Append merged geoms.
+        // Append merged geoms. Layer toggle: ON → the merged piece adopts the
+        // CURRENT layer's specs (fresh ByLayer style on the active layer); OFF
+        // (default) → preserve the source specs (inherit the first-selected
+        // dobject's full style), matching offset's Layer semantics.
         for g in out.merged {
             let mut d = DObject::new(g);
-            if let Some(s) = inherit_style { d.style = s; }
+            if self.join_layer_current {
+                d.style = Style::on_layer(self.doc.layers.active);
+            } else if let Some(s) = inherit_style {
+                d.style = s;
+            }
             self.doc.push(d);
         }
         // The selection's old indices are now stale — clear it.
@@ -31328,6 +31380,10 @@ impl eframe::App for CadApp {
                 self.grip_drag = None;
                 self.history.push("  grip drag cancelled".into());
             }
+            if self.hot_grip.is_some() {
+                self.hot_grip = None;
+                self.history.push("  grip edit cancelled".into());
+            }
             if self.text_draft != TextDraftState::Off {
                 self.text_draft   = TextDraftState::Off;
                 self.pending_text = None;
@@ -33259,6 +33315,8 @@ impl eframe::App for CadApp {
                 // A grip drag commits a precise coordinate too — it needs
                 // running osnap so the dragged grip lands ON an END/MID/CEN/…
                 || self.grip_drag.is_some()
+                // …and so does a HOT grip's relocation click (click-click edit).
+                || self.hot_grip.is_some()
                 || self.block_def_state  != BlockDefState::Off;
             // Phantom dobject for the in-progress polyline so snap kinds
             // (END / MID / CEN / …) work against vertices the user has
@@ -34039,6 +34097,49 @@ impl eframe::App for CadApp {
                     if self.block_diff_pick_click(world) {
                         self.refocus_cmd = true;
                         return;
+                    }
+
+                    // HOT GRIP (AutoCAD click-click grip edit). Only in
+                    // pointer-mode idle with grips on. The grip goes red and a
+                    // rubber band tracks the cursor between the two clicks.
+                    if pointer_mode_idle && self.env.GrpEnb {
+                        // SECOND click: a grip is hot → relocate it to this
+                        // point (osnap/CARD/grid honoured via `click_world`).
+                        if let Some(hg) = self.hot_grip.take() {
+                            if click_world.dist(hg.grip_origin) > 1e-9 {
+                                self.snapshot_doc();
+                                if let Some(d) = self.doc.dobjects.get_mut(hg.dobject_idx) {
+                                    d.geom = d.geom.with_grip_moved(hg.role, click_world);
+                                }
+                                self.intersections.clear();
+                                self.index_dirty = true;
+                                self.gpu_dirty = true;
+                                self.history.push(format!(
+                                    "  ⊕ grip: #{} {:?} → ({:.3}, {:.3})",
+                                    hg.dobject_idx, hg.role, click_world.x, click_world.y));
+                            }
+                            self.refocus_cmd = true;
+                            return;
+                        }
+                        // FIRST click: on a grip of a selected dobject → make it
+                        // hot (raw cursor test so snapping can't shift the pick).
+                        let tol = self.env.GrpHvR as f64 / self.scale as f64;
+                        let mut targets: Vec<usize> = self.selection.clone();
+                        if let Some(s) = self.selected { targets.push(s); }
+                        targets.sort_unstable(); targets.dedup();
+                        for idx in targets {
+                            let Some(d) = self.doc.dobjects.get(idx) else { continue };
+                            if let Some((gp, role)) = d.geom.grip_points()
+                                .into_iter().find(|(gp, _)| world.dist(*gp) < tol)
+                            {
+                                self.hot_grip = Some(GripDrag {
+                                    dobject_idx: idx, role, grip_origin: gp });
+                                self.history.push(
+                                    "  grip HOT — click a point to relocate (Esc cancels)".into());
+                                self.refocus_cmd = true;
+                                return;
+                            }
+                        }
                     }
 
                     if self.move_state != MoveState::Off {
@@ -36326,17 +36427,22 @@ impl eframe::App for CadApp {
                 );
                 let grip_col_u = egui::Color32::from_rgb(cu_r, cu_g, cu_b);
                 let grip_col_s = egui::Color32::from_rgb(cs_r, cs_g, cs_b);
+                // The ACTIVE grip edit — either a drag (`grip_drag`) or a hot
+                // click-click grip (`hot_grip`). Both drive the same live
+                // with_grip_moved preview at the cursor.
+                let active_grip = self.grip_drag.or(self.hot_grip);
+                let grip_col_hot = crate::theme::color::DANGER;  // red = hot grip
                 for idx in &grip_targets {
                     let Some(d) = self.doc.dobjects.get(*idx) else { continue; };
-                    // If this dobject is the active drag target, preview
-                    // the role-specific edit at the cursor position.
-                    let preview_geom = if let Some(gd) = self.grip_drag {
-                        if gd.dobject_idx == *idx {
+                    // If this dobject is the active edit target, preview the
+                    // role-specific edit at the cursor position.
+                    let preview_geom = if let Some(ag) = active_grip {
+                        if ag.dobject_idx == *idx {
                             if let Some(cur) = resp.hover_pos() {
                                 let w = self.cursor_world_constrained(
                                     Some(cur), rect, snap_hit.map(|h| h.point))
                                     .unwrap_or_else(|| self.s2w(cur, rect));
-                                Some(d.geom.with_grip_moved(gd.role, w))
+                                Some(d.geom.with_grip_moved(ag.role, w))
                             } else { None }
                         } else { None }
                     } else { None };
@@ -36357,12 +36463,12 @@ impl eframe::App for CadApp {
                     let hover_r2_px = (self.env.GrpHvR as f32).powi(2);
                     for (gp, _role) in geom_ref.grip_points() {
                         let sp = self.w2s(gp, rect);
-                        let active_drag = self.grip_drag
-                            .map(|gd| gd.dobject_idx == *idx
-                                 && gd.grip_origin.dist(gp) < 1e-6)
+                        let active_drag = active_grip
+                            .map(|ag| ag.dobject_idx == *idx
+                                 && ag.grip_origin.dist(gp) < 1e-6)
                             .unwrap_or(false);
                         let hover = !active_drag
-                            && self.grip_drag.is_none()
+                            && active_grip.is_none()
                             && cursor_screen.map(|c| {
                                 let d = sp - c;
                                 d.x*d.x + d.y*d.y <= hover_r2_px
@@ -36387,6 +36493,23 @@ impl eframe::App for CadApp {
                         painter.rect_stroke(r, 0.0, egui::Stroke::new(1.0,
                             egui::Color32::from_rgb(20, 20, 20)));
                     }
+                }
+                // HOT grip overlay: the clicked grip stays RED at its anchor and
+                // a rubber band tracks the cursor until the relocation click. The
+                // moved-geometry ghost is already drawn above via `preview_geom`.
+                if let Some(hg) = self.hot_grip {
+                    let anchor_s = self.w2s(hg.grip_origin, rect);
+                    if let Some(cs) = resp.hover_pos() {
+                        painter.line_segment([anchor_s, cs], egui::Stroke::new(1.3,
+                            egui::Color32::from_rgba_unmultiplied(
+                                grip_col_hot.r(), grip_col_hot.g(), grip_col_hot.b(), 190)));
+                    }
+                    let half = gsz + 2.0;
+                    let r = egui::Rect::from_center_size(
+                        anchor_s, egui::vec2(half * 2.0, half * 2.0));
+                    painter.rect_filled(r, 0.0, grip_col_hot);
+                    painter.rect_stroke(r, 0.0, egui::Stroke::new(1.0,
+                        egui::Color32::from_rgb(20, 20, 20)));
                 }
             }
 
