@@ -2218,6 +2218,8 @@ pub struct CadApp {
     offset_dist_combined: bool,
     lengthen_state: LengthenState,
     break_state:    BreakState,
+    /// DIVIDE / MEASURE point-distribution flow.
+    ptdist_state:   PtDistribState,
     align_state:    AlignState,
     stretch_state:  StretchState,
 
@@ -3054,6 +3056,18 @@ pub enum ChamferDistWait { Off, WaitingD1, WaitingD2(f64) }
 pub enum DistState { Off, WaitingForP1, WaitingForP2(Vec2) }
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum BreakState    { Off, WaitingForPoint }
+
+/// DIVIDE / MEASURE — place POINT dobjects along a curve. Pick the object, then
+/// type a segment COUNT (divide → equal parts) or a spacing DISTANCE (measure →
+/// stepped from the start end). The usize holds the picked object index.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum PtDistribState {
+    Off,
+    DivideObject,
+    DivideValue(usize),
+    MeasureObject,
+    MeasureValue(usize),
+}
 
 /// Text drafting flow:
 ///   Off                          — tool inactive
@@ -3926,6 +3940,7 @@ impl Default for CadApp {
             join_layer_current:  false,
             lengthen_state: LengthenState::Off,
             break_state:    BreakState::Off,
+            ptdist_state:   PtDistribState::Off,
             align_state:    AlignState::Off,
             stretch_state:  StretchState::Off,
             fillet_state:   FilletState::Off,
@@ -4037,6 +4052,7 @@ impl CadApp {
             || self.mirror_state     != MirrorState::Off
             || self.align_state      != AlignState::Off
             || self.break_state      != BreakState::Off
+            || self.ptdist_state     != PtDistribState::Off
             || self.lengthen_state   != LengthenState::Off
             || self.offset_state     != OffsetState::Off
             || self.stretch_state    != StretchState::Off
@@ -4324,6 +4340,7 @@ impl CadApp {
         self.dist_state = DistState::Off;
         self.lengthen_state = LengthenState::Off;
         self.break_state = BreakState::Off;
+        self.ptdist_state = PtDistribState::Off;
         self.align_state = AlignState::Off;
         self.fillet_state = FilletState::Off;
         self.fillet_multiple = false; self.fillet_waiting_radius = false; self.fillet_poly_all = false;
@@ -6067,6 +6084,36 @@ impl CadApp {
             self.array_open = true;
             return;
         }
+
+        // ---- DIVIDE / MEASURE value entry ---------------------------------
+        // The START verbs (`divide`/`measure`) are real parser Commands handled
+        // in the `match parsed` block below. But once an object is picked, the
+        // typed COUNT / DISTANCE must be intercepted BEFORE the parser (a bare
+        // number would otherwise be read as a coordinate / rejected).
+        {
+            // Value entry while an object is picked.
+            if let PtDistribState::DivideValue(idx) = self.ptdist_state {
+                if let Ok(n) = trimmed.parse::<usize>() {
+                    self.apply_divide(idx, n);
+                    self.ptdist_state = PtDistribState::Off;
+                    self.clear_prompt();
+                } else {
+                    self.history.push("  ! divide: type a whole number of segments (≥ 2)".into());
+                }
+                return;
+            }
+            if let PtDistribState::MeasureValue(idx) = self.ptdist_state {
+                if let Some(d) = parse_dist_lenient(trimmed) {
+                    self.apply_measure(idx, d);
+                    self.ptdist_state = PtDistribState::Off;
+                    self.clear_prompt();
+                } else {
+                    self.history.push("  ! measure: type the segment length".into());
+                }
+                return;
+            }
+        }
+
         let parsed = parse(&effective);
         // Commit-on-interrupt: starting a real command while a PLINE/SPLINE draw
         // is in progress FINISHES it — placed vertices are never discarded.
@@ -6859,6 +6906,14 @@ impl CadApp {
                     self.set_prompt(format!(
                         "break ({} dobject(s)): click cut point", self.selection.len()));
                 }
+            }
+            Ok(Command::Divide) => {
+                self.ptdist_state = PtDistribState::DivideObject;
+                self.set_prompt("divide: select a curve to divide");
+            }
+            Ok(Command::Measure) => {
+                self.ptdist_state = PtDistribState::MeasureObject;
+                self.set_prompt("measure: select a curve to measure");
             }
             Ok(Command::Align) => {
                 // Universal selection model: empty basket → open a select
@@ -20479,6 +20534,8 @@ impl CadApp {
             || self.lengthen_state   != LengthenState::Off
             || self.picking_source
             || self.array_pick_path       // array PATH pick = an object pick
+            || matches!(self.ptdist_state,
+                PtDistribState::DivideObject | PtDistribState::MeasureObject)
             || self.blockdiff_pick   != BlockDiffPick::Off
             // Offset: choosing the SOURCE is an object pick — including the
             // combined FIRST step (a click may hit a dobject). An explicit
@@ -24963,6 +25020,94 @@ impl CadApp {
         self.array_open = false;   // Apply = place & done
     }
 
+    /// DIVIDE — place points that split the picked curve into `n` EQUAL-length
+    /// segments (open curve → n−1 interior points; closed loop → n points).
+    fn apply_divide(&mut self, obj_idx: usize, n: usize) {
+        if n < 2 {
+            self.history.push("  ! divide: need ≥ 2 segments".into());
+            return;
+        }
+        let Some(geom) = self.doc.dobjects.get(obj_idx).map(|d| d.geom.clone()) else {
+            self.history.push("  ! divide: object is gone".into());
+            return;
+        };
+        let pts = sample_path_points(&geom, 600);
+        if pts.len() < 2 {
+            self.history.push("  ! divide: not a divisible curve".into());
+            return;
+        }
+        let mut cum = vec![0.0_f64; pts.len()];
+        for i in 1..pts.len() { cum[i] = cum[i - 1] + pts[i].dist(pts[i - 1]); }
+        let total = cum[pts.len() - 1];
+        if total < 1e-9 {
+            self.history.push("  ! divide: zero-length curve".into());
+            return;
+        }
+        let closed = geom_is_closed_loop(&geom);
+        let (style, size) = (self.current_point_style, self.current_point_size);
+        self.snapshot_doc();
+        // Open: interior marks k = 1..n-1 (the two ends already exist). Closed
+        // loop: n marks around it (k = 0..n-1).
+        let ks: Vec<usize> = if closed { (0..n).collect() } else { (1..n).collect() };
+        let mut placed = 0;
+        for k in ks {
+            let s = total * k as f64 / n as f64;
+            let loc = point_at_arclen(&pts, &cum, total, s);
+            self.doc.push(DObject::new(Geom::Point(Point { location: loc, style, size })));
+            placed += 1;
+        }
+        self.intersections.clear();
+        self.index_dirty = true;
+        self.gpu_dirty = true;
+        self.history.push(format!(
+            "  ⋯ divide: {} point(s) along #{} ({} segments)", placed, obj_idx, n));
+        self.ensure_index();
+    }
+
+    /// MEASURE — place points at a fixed arc-length `dist` along the picked
+    /// curve, stepping from the start end until the remaining length is shorter.
+    fn apply_measure(&mut self, obj_idx: usize, dist: f64) {
+        let d = dist.abs();
+        if d < 1e-9 {
+            self.history.push("  ! measure: length must be greater than 0".into());
+            return;
+        }
+        let Some(geom) = self.doc.dobjects.get(obj_idx).map(|d| d.geom.clone()) else {
+            self.history.push("  ! measure: object is gone".into());
+            return;
+        };
+        let pts = sample_path_points(&geom, 600);
+        if pts.len() < 2 {
+            self.history.push("  ! measure: not a measurable curve".into());
+            return;
+        }
+        let mut cum = vec![0.0_f64; pts.len()];
+        for i in 1..pts.len() { cum[i] = cum[i - 1] + pts[i].dist(pts[i - 1]); }
+        let total = cum[pts.len() - 1];
+        if d >= total {
+            self.history.push("  ! measure: length ≥ curve length — no points placed".into());
+            return;
+        }
+        let (style, size) = (self.current_point_style, self.current_point_size);
+        self.snapshot_doc();
+        let mut placed = 0usize;
+        let mut k = 1usize;
+        loop {
+            let s = k as f64 * d;
+            if s >= total - 1e-9 { break; }
+            let loc = point_at_arclen(&pts, &cum, total, s);
+            self.doc.push(DObject::new(Geom::Point(Point { location: loc, style, size })));
+            placed += 1; k += 1;
+            if placed > 200_000 { break; }   // safety
+        }
+        self.intersections.clear();
+        self.index_dirty = true;
+        self.gpu_dirty = true;
+        self.history.push(format!(
+            "  ⋯ measure: {} point(s) along #{} (every {:.4})", placed, obj_idx, d));
+        self.ensure_index();
+    }
+
     // ===================================================================
     //  P-TEST — built-in performance benchmark (Tools ▸ Run P-Test)
     //  One trigger builds the canonical 1.5M scene and runs a scripted zoom
@@ -25803,6 +25948,25 @@ fn hatch_pick_glyph(p: &egui::Painter, c: egui::Pos2,
     p.line_segment([egui::pos2(c.x - a, c.y), egui::pos2(c.x + a, c.y)], st);
     p.line_segment([egui::pos2(c.x, c.y - a), egui::pos2(c.x, c.y + a)], st);
     p.circle_filled(c, 2.0, dot_col);
+}
+
+/// Point at arc length `s` along a pre-sampled polyline (`pts` + cumulative
+/// lengths `cum`, total `total`). Used by DIVIDE / MEASURE / the path array.
+fn point_at_arclen(pts: &[Vec2], cum: &[f64], total: f64, s: f64) -> Vec2 {
+    let s = s.clamp(0.0, total);
+    let mut i = 1;
+    while i < pts.len() && cum[i] < s { i += 1; }
+    let i = i.min(pts.len() - 1);
+    let seg = cum[i] - cum[i - 1];
+    let f = if seg > 1e-12 { (s - cum[i - 1]) / seg } else { 0.0 };
+    pts[i - 1] + (pts[i] - pts[i - 1]) * f
+}
+
+/// A closed loop (circle / full ellipse / closed polyline) — DIVIDE places `n`
+/// marks around it, vs `n−1` interior marks on an open curve.
+fn geom_is_closed_loop(g: &Geom) -> bool {
+    matches!(g, Geom::Circle(_) | Geom::Ellipse(_))
+        || matches!(g, Geom::Polyline(p) if p.closed)
 }
 
 /// Sample a curve dobject into a dense polyline of world points for the PATH
@@ -27298,6 +27462,8 @@ const MODIFY_CMDS: &[(GlyphKind, &str, &'static str)] = &[
     (GlyphKind::Break,       "break",      "Break"),
     (GlyphKind::Lengthen,    "lengthen 1", "Lengthen"),
     (GlyphKind::Reverse,     "reverse",    "Reverse"),
+    (GlyphKind::Divide,      "divide",     "Divide  (DIV)"),
+    (GlyphKind::Measure,     "measure",    "Measure  (ME)"),
     (GlyphKind::ArrayGrid,   "array",      "Array  (AR)"),
     (GlyphKind::MatchProps,  "matchprop",  "Match properties"),
     (GlyphKind::ChangeLayer, "chlayer",    "Change layer"),
@@ -27664,6 +27830,11 @@ fn icon_for(key: &str) -> MenuIcon<'static> {
         "modify.lengthen" => MenuIcon::Cmd(GlyphKind::Lengthen),
         "modify.reverse"  => MenuIcon::Cmd(GlyphKind::Reverse),
         "modify.array"    => MenuIcon::Cmd(GlyphKind::ArrayGrid),
+        // Glyph-only (commands not built yet — POINT_STYLE_MENTOR §7). Mapped so
+        // a future `divide` / `measure` command/menu/rail picks the art up
+        // automatically; bare keys satisfy `icon_for("divide"/"measure")`.
+        "modify.divide"   | "divide"  => MenuIcon::Cmd(GlyphKind::Divide),
+        "modify.measure"  | "measure" => MenuIcon::Cmd(GlyphKind::Measure),
         "modify.explode"  => MenuIcon::Cmd(GlyphKind::Explode),
         "modify.matchprop"=> MenuIcon::Cmd(GlyphKind::MatchProps),
         "modify.chlayer"  => MenuIcon::Cmd(GlyphKind::ChangeLayer),
@@ -30837,6 +31008,10 @@ pub(crate) enum GlyphKind {
     Dist, List,
     Undo, Redo,
     Block, Insert, Explode,
+    // Glyph-only for now — the `divide` / `measure` commands don't exist yet
+    // (POINT_STYLE_MENTOR §7). Artwork ready for when they land; NO command,
+    // rail entry, menu row, or parser verb is wired to them.
+    Divide, Measure,
 }
 
 /// Minimal SVG path parser → subpaths as polylines (cubics tessellated). Handles
@@ -31205,6 +31380,34 @@ fn draw_cmd_glyph(
                 seg(v(3.0*sx,3.0*sy), v(8.6*sx,8.6*sy), cyp);
                 ahead(v(10.4*sx,10.4*sy), sx, sy, cy);
             }
+        }
+        // POINT_STYLE_MENTOR §7 — DIVIDE: object bar + end caps (tone), 3 EQUAL
+        // marker dots (accent = identity). Reads symmetric / no remainder.
+        // Geometry in the 24-box; `vv` recentres 0..24 onto the ±12 envelope.
+        GlyphKind::Divide => {
+            let vv = |x: f32, y: f32| v(x - 12.0, y - 12.0);
+            seg(vv(3.0, 12.0), vv(21.0, 12.0), gp);        // object line
+            seg(vv(3.0, 8.8),  vv(3.0, 15.2), gp);         // left end bar
+            seg(vv(21.0, 8.8), vv(21.0, 15.2), gp);        // right end bar
+            for x in [7.5_f32, 12.0, 16.5] {
+                p.circle_filled(vv(x, 12.0), 1.8 * scale, cy);   // equal markers
+            }
+        }
+        // POINT_STYLE_MENTOR §7 — MEASURE: object bar + end caps (tone), 3
+        // LEFT-STEPPED marker dots (accent), + a short dimension cue (tone) under
+        // the first step. Reads left-stepped with a shorter remainder.
+        GlyphKind::Measure => {
+            let vv = |x: f32, y: f32| v(x - 12.0, y - 12.0);
+            seg(vv(3.0, 11.0), vv(21.0, 11.0), gp);        // object line
+            seg(vv(3.0, 8.0),  vv(3.0, 14.0), gp);         // left end bar
+            seg(vv(21.0, 8.0), vv(21.0, 14.0), gp);        // right end bar
+            for x in [8.0_f32, 13.0, 18.0] {
+                p.circle_filled(vv(x, 11.0), 1.8 * scale, cy);   // stepped markers
+            }
+            // dimension cue under the first step (tone)
+            seg(vv(3.0, 18.0), vv(8.0, 18.0), gp);
+            seg(vv(3.0, 16.8), vv(3.0, 19.2), gp);
+            seg(vv(8.0, 16.8), vv(8.0, 19.2), gp);
         }
     }
 }
@@ -32014,6 +32217,11 @@ impl eframe::App for CadApp {
             if self.break_state != BreakState::Off {
                 self.break_state = BreakState::Off;
                 self.history.push("  break cancelled".into());
+            }
+            if self.ptdist_state != PtDistribState::Off {
+                self.ptdist_state = PtDistribState::Off;
+                self.clear_prompt();
+                self.history.push("  cancelled".into());
             }
             if self.align_state != AlignState::Off {
                 self.align_state = AlignState::Off;
@@ -34703,6 +34911,32 @@ impl eframe::App for CadApp {
                         }
                         self.array_pick_path = false;
                         if self.current_prompt.starts_with("array (") { self.clear_prompt(); }
+                        self.refocus_cmd = true;
+                        return;
+                    }
+                    // DIVIDE / MEASURE — click picks the curve, then the value is
+                    // typed at the command line.
+                    if matches!(self.ptdist_state,
+                        PtDistribState::DivideObject | PtDistribState::MeasureObject)
+                    {
+                        let tol = 10.0 / self.scale as f64;
+                        match self.nearest_entity_under(world, tol) {
+                            Some(i) => {
+                                if matches!(self.ptdist_state, PtDistribState::DivideObject) {
+                                    self.ptdist_state = PtDistribState::DivideValue(i);
+                                    self.set_prompt("divide: enter number of segments");
+                                    self.history.push(format!(
+                                        "  divide: object #{} — type the number of segments", i));
+                                } else {
+                                    self.ptdist_state = PtDistribState::MeasureValue(i);
+                                    self.set_prompt("measure: enter segment length");
+                                    self.history.push(format!(
+                                        "  measure: object #{} — type the segment length", i));
+                                }
+                            }
+                            None => self.history.push(
+                                "  ! click ON a curve (line / arc / polyline / circle / spline)".into()),
+                        }
                         self.refocus_cmd = true;
                         return;
                     }
@@ -39004,6 +39238,7 @@ impl eframe::App for CadApp {
             || self.mirror_state     != MirrorState::Off
             || self.align_state      != AlignState::Off
             || self.break_state      != BreakState::Off
+            || self.ptdist_state     != PtDistribState::Off
             || self.lengthen_state   != LengthenState::Off
             || self.offset_state     != OffsetState::Off
             || self.stretch_state    != StretchState::Off

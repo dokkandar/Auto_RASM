@@ -172,6 +172,12 @@ pub enum Command {
     Lengthen(f64),
     /// Split a single selected dobject at the next click point.
     Break,
+    /// DIVIDE — place points that split a picked curve into N equal-length
+    /// segments. App drives the object pick + segment-count entry.
+    Divide,
+    /// MEASURE — place points at a fixed length along a picked curve. App
+    /// drives the object pick + length entry.
+    Measure,
     /// Align: 4 clicks (2 source + 2 target). Translate + rotate.
     Align,
     /// Stretch: crossing window + 2 clicks (base + dest). Vertices inside
@@ -262,6 +268,8 @@ impl Command {
             Command::ChProp(_)          => "ChProp",
             Command::Lengthen(_)        => "Lengthen",
             Command::Break              => "Break",
+            Command::Divide             => "Divide",
+            Command::Measure            => "Measure",
             Command::Align              => "Align",
             Command::Stretch            => "Stretch",
             Command::Trim               => "Trim",
@@ -513,6 +521,8 @@ pub fn parse(line: &str) -> Result<Command, String> {
             Ok(Command::Lengthen(d))
         }
         "break" | "br"    => Ok(Command::Break),
+        "divide" | "div"  => Ok(Command::Divide),
+        "measure" | "me"  => Ok(Command::Measure),
         "align"           => Ok(Command::Align),
         "stretch" | "st" | "s"   => Ok(Command::Stretch),
         "trim" | "tr"     => Ok(Command::Trim),
