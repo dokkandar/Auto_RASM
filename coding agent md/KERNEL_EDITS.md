@@ -14,6 +14,40 @@
 
 ---
 
+## Entry 065 — DIVIDE / MEASURE commands (glyphs + wiring)
+
+- **Date:** 2026-07-30
+- **Area:** `cad_app/src/app.rs` — `GlyphKind::{Divide,Measure}` + their
+  `draw_cmd_glyph` arms + `icon_for` + `MODIFY_CMDS`; new `PtDistribState`
+  enum + field; `run_command_inner` intercept (start + value); the canvas
+  object-pick; `apply_divide` / `apply_measure`; free helpers
+  `point_at_arclen` / `geom_is_closed_loop`; `in_object_pick_phase`; resets.
+- **Glyphs (POINT_STYLE_MENTOR §7, done first as design-only, now surfaced):**
+  DIVIDE = object bar + end caps (tone) with 3 EQUAL marker dots (accent);
+  MEASURE = object bar + end caps with 3 LEFT-STEPPED dots + a dimension cue
+  under the first step. Markers = accent (cyan on rail / tone in menus); line +
+  bars + cue always tone; 0.75 stroke; 24-box → ±12 envelope.
+- **Commands:** `divide`/`div` and `measure`/`me` are **real parser verbs**
+  (`cad_kernel::parser` `Command::Divide` / `Command::Measure` + `canonical_name`;
+  handled in the app's `match parsed`). NOTE: the first attempt intercepted them
+  before the parser like `array`, but that failed — a prompt-based command (vs a
+  persistent dialog flag) needs the parser to recognise the verb or the
+  command-line submit clears the prompt on the "unknown command" parse. Only the
+  typed COUNT/DISTANCE value entry is still intercepted before the parser (a bare
+  number would otherwise read as a coordinate). Flow: pick a curve → type a segment
+  COUNT (divide) / segment LENGTH (measure) → POINT dobjects placed in the
+  current point style along the curve by ARC LENGTH (reuses `sample_path_points`).
+  Divide: open curve → n−1 interior marks, closed loop → n marks. Measure:
+  stepped from the start end until the remainder is shorter than the step.
+  Now in `MODIFY_CMDS` so the rail "+" / palette expose them with the glyphs.
+- **Risk:** low. Additive command + arc-length placement reusing shipped
+  sampling; no geometry mutated (only POINT dobjects appended, undoable).
+- **Verification:** `cargo build --release -p cad_app` green; `cargo test -p
+  cad_app` 121 pass. Owner to verify in-app: `divide` → pick a line/arc/pline →
+  type N → N−1 evenly-spaced points; `measure` → pick → type length → stepped
+  points; glyphs render on the rail/palette.
+- **Status:** implemented, local — awaiting owner in-app verification.
+
 ## Entry 064 — ARRAY dialog rebuilt on the DIALOG_STANDARD shell + POLAR method
 
 - **Date:** 2026-07-30
