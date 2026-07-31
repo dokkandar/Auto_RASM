@@ -14,6 +14,109 @@
 
 ---
 
+## Entry 064 — ARRAY dialog rebuilt on the DIALOG_STANDARD shell + POLAR method
+
+- **Date:** 2026-07-30
+- **Area:** `cad_app/src/app.rs` — the array dialog (was an inline `egui::Window`),
+  now `render_array_dialog` + `array_panel_body` on the dock shell; new
+  `generate_polar_array`; the array rail dispatch; the click handler (centre
+  pick); `snap_phase_active`; the dock plumbing (dock_order / dock_cfg /
+  dispatch_dock_body / close_dock_panel / dock_panel_open_docked). New state:
+  `array_polar`, `array_dock_state`, `array_center`, `array_count`,
+  `array_fill_deg`, `array_rotate_items`, `array_pick_center`. New glyphs
+  `array_linear_glyph` / `array_polar_glyph`.
+- **Owner request:** restyle the Array dialog to our design (Hatch as reference)
+  and add a **Polar** method alongside Linear.
+- **Change:**
+  - The bare "Rectangular Array" window is replaced by an **Inspector panel** on
+    the DIALOG_STANDARD shell (rail header, grip→Close, dockable L/R, 264 wide) —
+    mirrors `render_hatch_dialog`. Two **method glyphs** at top (Linear grid /
+    Polar ring), active = accent, exactly like Hatch's Select/Pick row.
+  - **Linear** section = columns / rows / dx / dy in `hatch_num_box` value boxes.
+  - **Polar** section = centre X/Y (+ "Pick centre ⌖" arms a snapped canvas
+    click), item count, **fill angle** on the shared `hatch_angle_dial` (+ an
+    editable °-box), and a "rotate items" checkbox. Count/total preview + Apply
+    (greyed until a source is picked; Apply keeps the panel open).
+  - `generate_polar_array` reuses `duplicate_dobjects` with `g.rotated(centre,
+    k·step)`; full-circle uses step = fill/count, a partial fan uses
+    fill/(count−1) (AutoCAD convention). "rotate items = off" revolves each
+    copy's bbox-centre around the pole without spinning.
+  - The rail's Linear/Polar sub-methods set `array_polar` then open the dialog.
+- **Risk:** low–moderate. Self-contained dialog + a new generator; the existing
+  rectangular `generate_array` and its budget guards are unchanged. The polar
+  math reuses the shipped `Geom::rotated`.
+- **Verification:** `cargo build --release -p cad_app` green; `cargo test -p
+  cad_app` 121 pass. Owner to verify in-app: Array opens as the docked/floating
+  inspector panel; Linear vs Polar glyphs switch the params; polar centre pick
+  snaps; Apply generates the ring; "rotate items" on/off differ.
+- **Follow-up (same day) — owner refinements:**
+  1. **Typed `array` was "unknown command"** — it's a UI special, never a parser
+     command; the rail's `run_command("array")` hit the parser too. Added an
+     intercept in `run_command_inner` (before `parse`) so typing/rail/menu all
+     open it.
+  2. **Third method: PATH.** `array_polar: bool` → `array_method: ArrayMethod
+     {Linear, Polar, Path}`. New `generate_path_array` + free `sample_path_points`
+     (per-type curve sampler → dense polyline → arc-length distribution; align
+     rotates each copy to the path tangent). New `array_path_glyph`; rail flyout
+     gains "Path".
+  3. **Centre pick shows the pickbox/crosshair** (`array_pick_center` added to
+     `in_click_only_phase`); the path pick shows the pickbox (`array_pick_path`
+     in `in_object_pick_phase`).
+  4. **Live ghost preview** — while the panel is open with sources, the would-be
+     copies (all three methods) ghost dashed and update on every param change
+     (capped at 400 for speed); polar shows a centre ✛.
+  5. **No centre coordinates** — the polar centre X/Y boxes are gone; centre is
+     pick-only.
+  6. **Group toggle** — "group the result" collects the sources + new copies into
+     one `self.groups` entry after Apply.
+- **Follow-up 2 (same day) — owner refinements:**
+  - **Canvas click = APPLY** (was: deselected sources → felt like cancel + the
+    ghost vanished). New `apply_array()` (shared by the Apply button + a canvas
+    click) generates, optionally groups, optionally removes sources, then closes.
+    A click while the dialog is open with sources committed the array.
+  - **Path options:** `keep source (copy)` toggle (off → sources removed, only
+    copies remain — shared with all methods), `measure (fixed distance)` vs
+    divide spacing (`array_path_dist`), and a Left/Middle/Right **anchor** for
+    measure mode. Shared helper `path_array_placements` drives generate + ghost.
+  - **Count label fixed** — showed the whole-document total (confusing "8 total");
+    now shows "N new · M item(s) in array".
+  - **Removed** the "Apply keeps the panel open · grip → Close" hint (Apply now
+    closes).
+- **Status:** implemented, local — awaiting owner in-app verification.
+
+## Entry 063 — Grip-drag no longer window-selects + BREAK select-first flow
+
+- **Date:** 2026-07-30
+- **Area:** `cad_app/src/app.rs` — the canvas gesture classifier + grip-drag
+  arming + window-marquee preview; the `Command::Break` arm, `QueuedOp::Break`
+  (new enum variant + handler), and the break-point click.
+- **(1) Dragging a grip showed a window marquee.** Root cause: the grip DRAG
+  path armed only when `!pending_release_swallow`, which is set on every press
+  and stays set through a slow press→pause→drag — so the drag fell through to
+  the window-selection intent, and the marquee preview (which never checked the
+  grip state) drew regardless. Fix: compute `press_on_grip` from the stashed
+  press world pos (is it within `GrpHvR` of a selected dobject's grip?). Then
+  (a) `drag_intent_is_window &&= !press_on_grip`, (b) grip-drag arms when
+  `(!pending_release_swallow || press_on_grip)`, (c) the marquee preview is
+  suppressed when `press_on_grip || grip_drag.is_some()`. A drag that starts on
+  a grip now reliably moves the grip; empty-space drags still window-select.
+- **(2) BREAK required a pre-selection + had no live prompt.** Clicking the
+  glyph on an empty basket only logged "empty basket — select first". Fixed to
+  the universal selection model (like Move/Copy/Align): empty basket →
+  `begin_selection(ForSelect)` + `queued_op = Break` + prompt "break: select
+  dobjects"; on Enter the `QueuedOp::Break` handler enters
+  `BreakState::WaitingForPoint` with "break (N): click cut point"; the cut-point
+  click applies and clears the prompt. Snap already active (`break_state` is in
+  `snap_phase_active`).
+- **Risk:** low. (1) narrows the window-intent by one guard + adds a reliable
+  arm condition; empty-space selection unchanged. (2) mirrors the established
+  select-first pattern already used by five other commands.
+- **Verification:** `cargo build --release -p cad_app` green (2m29s);
+  `cargo test -p cad_app` 121 pass. Owner to verify in-app: drag a grip → it
+  moves (no marquee); empty-space drag still window-selects; `break` on empty
+  basket opens a select session with a live prompt, then the cut-point click.
+- **Status:** implemented, local — awaiting owner in-app verification.
+
 ## Entry 062 — Hot-grip editing: click a grip → red + rubber band → click to relocate
 
 - **Date:** 2026-07-30
