@@ -1,5 +1,21 @@
 # PROJECT REVIEW — RUST-AutoRASM (for an incoming AI agent)
 
+> **2026-07-30 — PUSHED `1316bfb..a12048b`** to `HSI-Lighting/RUST-AutoRASM`
+> (branch `windows-ui-session-2026-06-20`). App-layer only; KERNEL_EDITS #063–#064.
+> - **Grips / selection / break** — dragging a grip no longer shows the window
+>   marquee (reliably moves the grip); BREAK uses the universal select-first flow
+>   with a live prompt; pointer-mode clicks now ACCUMULATE the selection
+>   (AutoCAD grip-select — multi-select without Shift).
+> - **ARRAY dialog rebuilt** on the DIALOG_STANDARD shell (Hatch reference):
+>   Inspector panel, three method glyphs (Linear / Polar / Path via the rail's
+>   `draw_method_glyph`). **Polar** = pick centre (pickbox+snap, no coord boxes) +
+>   count + fill-angle dial + rotate-items. **Path** = pick curve; divide (count)
+>   vs measure (fixed distance); Left/Middle/Right arrange glyphs (measure only);
+>   align-to-path (`generate_path_array` + `sample_path_points` +
+>   `path_array_placements`). Live ghost preview for all three; shared "keep
+>   source (copy)" + "group the result"; `apply_array()` on the Apply button AND
+>   a canvas click; `array` intercepted before the parser. cad_app 121 tests.
+>
 > **2026-07-30 — PUSHED `8995746..769d7ff`** to `HSI-Lighting/RUST-AutoRASM`
 > (branch `windows-ui-session-2026-06-20`). App-layer only; KERNEL_EDITS #061–#062.
 > - **JOIN live prompt** — dropped the "Enter to apply / [Esc=cancel]" text and
