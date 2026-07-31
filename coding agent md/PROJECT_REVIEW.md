@@ -1,5 +1,20 @@
 # PROJECT REVIEW — RUST-AutoRASM (for an incoming AI agent)
 
+> **2026-07-30 — PUSHED `1a7a81d..51525cf`** to `HSI-Lighting/RUST-AutoRASM`
+> (branch `windows-ui-session-2026-06-20`). KERNEL_EDITS #065.
+> - **DIVIDE / MEASURE** — new commands + glyphs (POINT_STYLE_MENTOR §7). Real
+>   parser verbs `Command::{Divide,Measure}` (aliases `div`/`me`). Pick a curve →
+>   type a segment COUNT (divide → equal parts) or LENGTH (measure → stepped from
+>   the start end) → POINT dobjects placed along the curve by arc length (reuses
+>   `sample_path_points` + new `point_at_arclen`/`geom_is_closed_loop`;
+>   `PtDistribState` + `apply_divide`/`apply_measure`). Glyphs: `GlyphKind::
+>   {Divide,Measure}` + `draw_cmd_glyph` arms + `icon_for` + `MODIFY_CMDS`
+>   (surfaced on the rail "+"/palette). Fix: `ptdist_state` added to the
+>   `any_edit_active`/`any_command_active` checks so the live prompt isn't wiped
+>   each frame. cad_app 121, cad_kernel 243.
+> - **NEXT (tomorrow):** owner may want measure's LENGTH to also accept a 2-point
+>   pick (standing value-or-two-points rule — currently typed only).
+>
 > **2026-07-30 — PUSHED `1316bfb..a12048b`** to `HSI-Lighting/RUST-AutoRASM`
 > (branch `windows-ui-session-2026-06-20`). App-layer only; KERNEL_EDITS #063–#064.
 > - **Grips / selection / break** — dragging a grip no longer shows the window
