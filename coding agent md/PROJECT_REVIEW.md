@@ -1,5 +1,18 @@
 # PROJECT REVIEW — RUST-AutoRASM (for an incoming AI agent)
 
+> **2026-07-30 — PUSHED `8995746..769d7ff`** to `HSI-Lighting/RUST-AutoRASM`
+> (branch `windows-ui-session-2026-06-20`). App-layer only; KERNEL_EDITS #061–#062.
+> - **JOIN live prompt** — dropped the "Enter to apply / [Esc=cancel]" text and
+>   the selection-method chips (drag / typed w-c-f selection still works); added a
+>   `[ Layer ]` toggle like offset's (ON = merged dobject adopts the CURRENT
+>   layer's specs via `Style::on_layer`; OFF/default = preserve source specs; lit
+>   accent when on).
+> - **Hot-grip editing** — with a dobject selected (no command), CLICKING a grip
+>   makes it hot: red anchor + rubber band + moved-geometry ghost; a second click
+>   relocates it (`with_grip_moved`, undoable). Esc / any command cancels; running
+>   osnap works on the relocation click (`hot_grip` added to `snap_phase_active`).
+>   The one-gesture DRAG path is unchanged. cad_app 121 tests.
+>
 > **2026-07-30 — PUSHED `84507e3..5a5cbbf`** to `HSI-Lighting/RUST-AutoRASM`
 > (branch `windows-ui-session-2026-06-20`). Batch = OFFSET live-prompt + flow
 > overhaul and three **cross-command live-prompt rules**, plus two kernel offset
