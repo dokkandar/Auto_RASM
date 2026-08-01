@@ -1,5 +1,20 @@
 # PROJECT REVIEW — RUST-AutoRASM (for an incoming AI agent)
 
+> **2026-07-31 — PUSHED `b07e5c8..0471c50`** to `HSI-Lighting/RUST-AutoRASM`
+> (branch `windows-ui-session-2026-06-20`). KERNEL_EDITS #066.
+> - **DIVIDE / MEASURE** now in the **Modify menu** + a full **flyout panel**
+>   (Inspector shell): Divide/Measure method glyphs, Select-curve glyph + value
+>   box, a **point/block accordion** (PDMODE grid + size OR a block dropdown →
+>   places POINTs or BlockRefs), **group** + **break** (+ remove marks) toggles,
+>   **measure arrange-on-path** (L/M/R), and color/layer spec bars. Pre-selected
+>   dobject seeds the curve; canvas-click / typed value / Apply all commit via one
+>   `apply_divmeasure`; live ghost; deselect after apply. Break on a CIRCLE builds
+>   arcs between marks (no split_at); lines/arcs/polylines chain `split_at`. Marks
+>   take the current color+layer. cad_app 121 tests.
+> - **NEXT:** point size/style are runtime-only (reset on app restart) — a
+>   PtSz/PtMode env var would persist them (owner flagged, deferred). Ellipse
+>   break not yet supported (circle is).
+>
 > **2026-07-30 — PUSHED `1a7a81d..51525cf`** to `HSI-Lighting/RUST-AutoRASM`
 > (branch `windows-ui-session-2026-06-20`). KERNEL_EDITS #065.
 > - **DIVIDE / MEASURE** — new commands + glyphs (POINT_STYLE_MENTOR §7). Real
