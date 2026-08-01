@@ -4646,12 +4646,20 @@ impl CadApp {
         }
 
         // ---- In-hatch subcommands (live-prompt keywords) -----------------
-        // While the Hatch panel is open, its command-bar keywords route to the
-        // PANEL, not the global command line: Select / Pick arm a method, Undo
-        // pops the last designated boundary, Apply commits. (The panel is a live
-        // designation flow, not a `Tool`, so it must catch these before the
-        // command-internal-undo + parser below — else `u` would do a doc undo.)
-        if self.hatch_dialog_open {
+        // While the Hatch command is RUNNING (its live prompt + chips are up),
+        // its command-bar keywords route to the PANEL, not the global command
+        // line: Select / Pick arm a method, Undo pops the last designated
+        // boundary, Apply commits. (The panel is a live designation flow, not a
+        // `Tool`, so it must catch these before the command-internal-undo +
+        // parser below — else `u` would do a doc undo.)
+        // Gate on `hatch_running`, NOT merely `hatch_dialog_open`: once the box
+        // goes idle (Esc, or after a boundary set) the user can type `select`,
+        // `pick`, etc. as NORMAL commands with the box still docked open — the
+        // dialog's own Select/Pick GLYPHS re-arm it (they call arm_hatch_method
+        // directly), and the chips only appear while it's running anyway. This is
+        // what stopped hatch from hijacking typed commands (owner: "clashing when
+        // starting other commands with the hatch box open").
+        if self.hatch_running {
             match trimmed.to_ascii_lowercase().as_str() {
                 "select"             => { self.arm_hatch_method(HatchMethod::Select); return; }
                 "pick" | "pickpoint" => { self.arm_hatch_method(HatchMethod::PickPoint); return; }
@@ -6224,14 +6232,17 @@ impl CadApp {
             | Command::SelectFence | Command::SelectLast));
         if matches!(&parsed, Ok(c) if !matches!(c, Command::SnapOverride(_))) && !is_select_subcmd {
             self.supersede_active_command();
-            // A new non-Hatch command DISARMS the hatch input methods (so its
-            // clicks/Enter go to the new command) but LEAVES the panel open with
-            // its boundary intact — the hatch boundary is decoupled from general
-            // selection, so the two coexist (owner design).
+            // A new non-Hatch command DISARMS the hatch input methods AND puts the
+            // command to sleep (`hatch_running = false`) so its live prompt does
+            // NOT re-grab the command line when the new command finishes — the box
+            // stays open with its boundary intact (re-arm via the Select/Pick
+            // glyph). Owner: after running `erase` with the box open, the hatch
+            // prompt kept coming back on the next run until Esc.
             if self.hatch_dialog_open
                 && !matches!(&parsed, Ok(Command::Hatch { .. })) {
                 self.hatch_select_armed = false;
                 self.hatch_pick_point_armed = false;
+                self.hatch_running = false;
             }
         }
         match parsed {
@@ -6544,8 +6555,7 @@ impl CadApp {
                 if self.selection.is_empty() {
                     self.begin_selection(SelectMode::ForSelect);
                     self.queued_op = QueuedOp::Erase;
-                    self.set_prompt(
-                        "erase: select dobjects to delete, Enter to commit  [Esc=cancel]");
+                    self.set_prompt("erase: select dobjects");
                 } else {
                     self.snapshot_doc();
                     // Remove from highest index downward so earlier indices stay valid.
@@ -10993,6 +11003,21 @@ impl CadApp {
     /// doing normal selection. Only one method is armed at a time; nothing
     /// commits until **Apply / Enter**.
     fn arm_hatch_method(&mut self, m: HatchMethod) {
+        // A HATCH and a draw tool can't be active at once — cancel any in-progress
+        // draw tool so the command pill/prompt read HATCH, not the stale tool
+        // (owner: pill showed the LINE glyph + name while the chips were hatch's).
+        if self.tool != Tool::None {
+            self.commit_active_draw();
+            self.tool = Tool::None;
+            self.pending.clear();
+            self.pending_bulges.clear();
+            self.pending_widths.clear();
+            self.line_chain_start = None;
+            self.cmd_flow = None;
+        }
+        // HATCH driven purely from the dialog still counts as the last command, so
+        // an empty Enter repeats it (owner: "after ending hatch, Enter ran erase").
+        self.last_command = Some("hatch".into());
         self.hatch_method = m;
         self.hatch_running = true;   // re-engage the command (drives the live prompt)
         match m {
@@ -11038,6 +11063,7 @@ impl CadApp {
                 "hatch: no boundary yet — pick Select/Pick point and click, or select then run hatch  [Esc=cancel]".to_string());
             return;
         }
+        self.last_command = Some("hatch".into());   // Enter repeats HATCH after a commit
         self.pending_hatch_pattern = self.current_hatch_pattern();
         // apply_hatch reads self.selection — feed it the hatch boundary, then
         // restore whatever the user had selected for other work.
@@ -32869,7 +32895,7 @@ impl eframe::App for CadApp {
         // (the current boundary selection), then the panel stays open for another.
         // Consumes Enter so it never re-runs the last command. No boundary yet →
         // just a reminder prompt.
-        if trigger && cmd_is_empty && self.hatch_dialog_open
+        if trigger && cmd_is_empty && self.hatch_running
             && !self.hatch_boundary.is_empty()
             && matches!(self.select_mode, SelectMode::Off)
             && matches!(self.queued_op, QueuedOp::None)
@@ -33125,9 +33151,12 @@ impl eframe::App for CadApp {
                 self.chamfer_dist_wait = ChamferDistWait::Off;
                 self.clear_prompt();
                 self.history.push("  chamfer — ended".into());
-            } else if self.hatch_dialog_open {
-                // The Hatch panel owns the command line — empty Enter was already
-                // handled above (commit if a boundary exists). Never repeat-last.
+            } else if self.hatch_running {
+                // Hatch is ACTIVELY running — empty Enter was already handled
+                // above (commit if a boundary exists). Never repeat-last here.
+                // Gated on hatch_running (not hatch_dialog_open) so that once the
+                // box goes idle, Enter repeats the last command with the box open
+                // (owner: "hatch box open → Enter doesn't run last command").
             } else {
                 // Item 4 — fully idle: Enter on empty cmd repeats last cmd.
                 if let Some(last) = self.last_command.clone() {
@@ -35285,6 +35314,13 @@ impl eframe::App for CadApp {
                             click_world, 10.0 / self.scale as f64)
                         {
                             self.hatch_toggle_boundary(i);
+                        } else {
+                            // Empty-area click → drop any normal selection so it
+                            // isn't stuck highlighted while the hatch Select method
+                            // owns the clicks (owner: "after hatch doesn't
+                            // deselect" — couldn't clear a pre-hatch selection).
+                            self.selection.clear();
+                            self.selected = None;
                         }
                         let p = self.hatch_prompt();
                         self.set_prompt(p);
@@ -39709,6 +39745,11 @@ impl eframe::App for CadApp {
             // their live prompt gets wiped every frame (CIRCLE "blinked" blank).
             || self.cmd_flow.is_some()
             || self.zoom_state != ZoomState::Off
+            // HATCH is a live-prompt dialog: while it runs it RE-SETS its prompt
+            // each frame (render_hatch_dialog). Without it here, this keeper
+            // wiped that prompt every frame → set/clear flicker that also stomped
+            // on other commands' prompts when the box was left open.
+            || self.hatch_running
             || self.var_set_pending.is_some();
         if !any_edit_active && !self.current_prompt.is_empty() {
             self.clear_prompt();
