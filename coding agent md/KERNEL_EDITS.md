@@ -14,6 +14,58 @@
 
 ---
 
+## Entry 068 — Hatch dialog stops clashing with other commands
+
+- **Date:** 2026-07-31
+- **Area:** `cad_app/src/app.rs` — the per-frame `any_edit_active` prompt keeper,
+  and the in-hatch keyword intercept in `run_command_inner`.
+- **Owner report:** with the Hatch box open, starting/reentering other commands
+  clashes. Dump 1 showed the command prompt oscillating `hatch: …` ⇄ `(cleared →
+  idle)` every frame (~2700 events). Dump 2 (after the first fix) showed typed
+  `select` being hijacked into `hatch: select boundary` even though the hatch
+  prompt was idle.
+- **Fix 1 (flicker):** Hatch is a live-prompt dialog — `render_hatch_dialog`
+  RE-SETS its prompt every frame while `hatch_running`. `any_edit_active` (which
+  wipes the prompt when no recognized command is active) didn't list
+  `hatch_running`, so the two fought → set/clear flicker that also stomped other
+  commands' prompts. Added `|| self.hatch_running` to `any_edit_active`.
+- **Fix 2 (keyword hijack):** the `select`/`pick`/`apply`/`undo` intercept was
+  gated on `hatch_dialog_open` (box merely open), so a typed `select` was grabbed
+  by hatch even when it was idle. Re-gated on `hatch_running` (hatch actively
+  prompting, chips visible). The dialog's Select/Pick GLYPHS re-arm via
+  `arm_hatch_method` directly, and the chips only render while running — so the
+  hatch flow is intact, but typed commands with an idle box now run normally.
+- **Fix 3 (Enter repeat-last with box open):** empty-Enter blocked repeat-last
+  whenever `hatch_dialog_open`; the Enter-commit was gated the same way. Re-gated
+  both on `hatch_running` — with the box open but idle, empty Enter now repeats
+  the last command (while actively hatching, Enter still commits the boundary).
+- **Fix 4 (couldn't deselect during hatch):** while the hatch Select method was
+  armed, an empty-area click did nothing, so a pre-hatch normal selection stayed
+  stuck highlighted (owner clicked empty 8× to no effect). Empty-area click now
+  clears `selection`/`selected` (boundary clicks unaffected — they use
+  `hatch_boundary`).
+- **Verification:** `cargo build --release -p cad_app` green; `cargo test -p
+  cad_app` 121 pass. Owner to verify.
+- **Status:** implemented, local — awaiting owner in-app verification.
+
+## Entry 067 — ERASE live-prompt cleanup
+
+- **Date:** 2026-07-31
+- **Area:** `cad_app/src/app.rs` — the `Command::DeleteSelected` empty-basket
+  prompt.
+- **Owner request:** ERASE prompt should read `erase: select dobjects` (was
+  `erase: select dobjects to delete, Enter to commit  [Esc=cancel]`) — drop the
+  "to delete" / "Enter to commit" / "[Esc=cancel]" text.
+- **Change:** `set_prompt("erase: select dobjects")`.
+- **Enter-repeat:** owner also flagged "enter doesn't repeat the command". Traced
+  the mechanism — `erase` IS recorded as `last_command` (run_command_inner, no
+  exclusion) and the idle empty-Enter branch re-runs it, so Enter on the empty
+  command line should repeat ERASE (and Enter during the select commits it). Left
+  as-is pending a repro that shows the Enter press (the dump only showed the verb
+  re-typed).
+- **Verification:** `cargo build --release -p cad_app` green. Owner to verify.
+- **Status:** implemented, local — awaiting owner in-app verification.
+
 ## Entry 066 — DIVIDE / MEASURE in the Modify menu + a flyout panel
 
 - **Date:** 2026-07-31
