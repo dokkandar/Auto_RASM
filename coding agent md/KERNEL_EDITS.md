@@ -14,6 +14,35 @@
 
 ---
 
+## Entry 070 — Layer Manager rebuild (WIP, iterating on glyphs)
+
+- **Date:** 2026-08-01
+- **Area:** `cad_app/src/app.rs` (`render_layer_panel` fully replaced ~13818),
+  new `cad_app/src/layer_glyphs.rs` (generated), `main.rs` (`mod layer_glyphs`),
+  generator `coding agent md/svg2snip.py`.
+- **Spec:** `mentor MD/LAYER_DIALOG_MENTOR.md`. App-layer only, no kernel edits.
+- **Done:** all-inline wide table (~672px) on a custom `egui::Window`
+  (title-bar off, `#34414B` header band + Close-×, no chevron/grip); borderless
+  hover-only toolbar (New/Set-current/Delete = ink paper-stack + big bottom-right
+  badge) + 240px search; sticky column header; rows with 21px owner glyphs, 24px
+  gaps, 24px L/R margins, current cyan check in Status, white names, color
+  swatch+code, linetype sample, lineweight bar+mm, every cell edits in place
+  (swatch→ACI picker, linetype/lineweight→dropdowns, name→rename, toggle→flip).
+- **Glyphs — KEY LEARNING:** egui's built-in path fill is a CONVEX FAN → mangles
+  concave shapes (×, snowflake, bulb). SOLUTION: rasterise the owner SVGs with
+  **resvg** (already a dep, logo-only before) into cached textures. Pipeline:
+  `svg2snip.py` parses the SVGs, splits each into its two states by x-region,
+  maps source colours → §4 tokens, emits token-coloured SVG snippets into
+  `layer_glyphs.rs`; `ensure_layer_glyph_textures` rasterises each once via
+  `raster_layer_glyph`; `blit_layer_glyph` aspect-fits them per cell. Toolbar
+  recomposes stack + big badge from `layer status rev2.svg`. Check/close are
+  white glyphs tinted (accent / muted→danger). Gotcha fixed: a stroke *path* must
+  emit `<path stroke=…>`, NOT `<polyline points=…>` (broke the current-check).
+- **Status:** IMPLEMENTED, LOCAL — mid-iteration with the owner on glyph
+  size/badges/lock+plot legibility. NOT owner-verified. Resume next week: confirm
+  the latest glyph pass, then finish + reconcile the spec doc.
+- **Verification:** `cargo build/test -p cad_app` green (121 tests).
+
 ## Entry 069 — Hatch boundary hover-highlight
 
 - **Date:** 2026-08-01
