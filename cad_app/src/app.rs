@@ -8510,6 +8510,39 @@ impl CadApp {
         self.render_hatch_fill(painter, rect, &temp, col);
     }
 
+    /// HATCH — while a boundary INPUT method is armed (Select / Pick point),
+    /// highlight the boundary the cursor is over so the user sees exactly what a
+    /// click would designate (owner: "while pointing the boundary should be
+    /// highlighted"). Select → the dobject under the cursor; Pick point → the
+    /// smallest enclosing closed region (+ its islands). Accent outline, pulsing.
+    fn render_hatch_hover_highlight(&self, painter: &egui::Painter, rect: egui::Rect) {
+        if !self.hatch_dialog_open { return; }
+        if !(self.hatch_select_armed || self.hatch_pick_point_armed) { return; }
+        let Some(cur) = painter.ctx().input(|i| i.pointer.hover_pos()) else { return; };
+        if !rect.contains(cur) { return; }
+        let seed = self.s2w(cur, rect);
+        let mut targets: Vec<usize> = Vec::new();
+        if self.hatch_select_armed {
+            if let Some(i) = self.nearest_entity_under(seed, 10.0 / self.scale as f64) {
+                targets.push(i);
+            }
+        } else if let Some(i) = self.find_smallest_containing_closed_scoped(seed, None) {
+            targets.push(i);
+            targets.extend(self.collect_islands_inside_scoped(i, seed, None));
+        }
+        if targets.is_empty() { return; }
+        // Pulsing accent outline so the hover cue reads at a glance.
+        let t = painter.ctx().input(|i| i.time) as f32;
+        let a = (150.0 + 90.0 * (0.5 + 0.5 * (t * 4.0).sin())) as u8;
+        let acc = crate::theme::color::ACCENT;
+        let col = egui::Color32::from_rgba_unmultiplied(acc.r(), acc.g(), acc.b(), a);
+        for i in targets {
+            if let Some(d) = self.doc.dobjects.get(i) {
+                draw_dobject(painter, rect, self, &d.geom, col);
+            }
+        }
+    }
+
     fn apply_hatch(&mut self) {
         self.hatch_dbg(format!(
             "apply_hatch() entry — selection.len() = {}, idx = {:?}",
@@ -36629,7 +36662,10 @@ impl eframe::App for CadApp {
                 || fillet_or_chamfer_picked
                 || offset_picked
                 || dist_picked
-                || text_typing;
+                || text_typing
+                // HATCH boundary hover highlight pulses while a method is armed.
+                || self.hatch_select_armed
+                || self.hatch_pick_point_armed;
             if pulse_animation_active {
                 // ~30 fps repaint so the pulse ramps smoothly, not in visible
                 // steps (was 80 ms ≈ 12 fps → choppy).
@@ -37330,6 +37366,7 @@ impl eframe::App for CadApp {
             // HATCH_DIALOG §5 — live hatch preview on the boundary (mode-agnostic
             // overlay; drawn on top of the committed geometry).
             self.render_hatch_live_preview(&painter, rect);
+            self.render_hatch_hover_highlight(&painter, rect);
             // Parametric DOF overlay: tint under-defined geometry blue and
             // fully-defined geometry black-ish, SolidWorks style. Reads the
             // per-handle map cached by render_param_panel earlier this frame.
