@@ -14,6 +14,73 @@
 
 ---
 
+## Entry 066 — DIVIDE / MEASURE in the Modify menu + a flyout panel
+
+- **Date:** 2026-07-31
+- **Area:** `cad_app/src/app.rs` — the Modify menubar dropdown (2 rows), the
+  `Command::{Divide,Measure}` arms (now open the flyout), the curve-pick click
+  handler, `apply_divide`/`apply_measure` (points now take the current color +
+  layer), the typed-value shortcut, and a new `render_divmeasure_dialog` /
+  `divmeasure_panel_body` / `close_divmeasure_dialog` on the DIALOG_STANDARD
+  shell + its 5 dock hooks + `dock_order`. New fields `divmeasure_open`,
+  `divmeasure_dock_state`, `divmeasure_is_measure`, `divmeasure_count`,
+  `divmeasure_dist`.
+- **Owner request:** add Divide + Measure to the Modify category bar, and a
+  flyout for the command with: count/distance, point type + size, and point
+  color / layer.
+- **Change:**
+  - **Modify menu** gets `Divide…` + `Measure…` rows (own group before Array),
+    each `run_command`s the verb → opens the flyout.
+  - **Flyout** (Inspector panel, dockable): Divide/Measure method glyphs, a
+    `Pick curve ⌖` button (arms `ptdist_state`; the canvas click stores the
+    curve, no longer prompts for a typed value), a value box (segments / segment
+    length), the 8-tile PDMODE point-type grid + a size % box (writes
+    `current_point_style`/`current_point_size`), and color + layer spec bars
+    (`hatch_spec_bar` → `AciPickRequest::CurrentColor` / a layer popup). Apply
+    (greyed until a curve is picked) runs `apply_divide`/`apply_measure` with the
+    chosen style/color/layer, then closes. Typing a value still works as a
+    shortcut (also closes the flyout).
+- **Risk:** low–moderate. New dialog reusing the array/hatch shell + existing
+  pickers; the placement math (`apply_*`) is unchanged apart from stamping
+  color/layer onto the new points.
+- **Follow-up (owner refinements):**
+  - **Pre-selected dobject seeds the curve** — running divide/measure with a
+    selection uses `selection.first()` as the curve (skip the pick); the flyout's
+    Select glyph re-picks another (one at a time).
+  - **Select-glyph toggle** replaces the "pick curve" button (hatch-style, accent
+    while armed), with the **value box beside it** and no section label.
+  - **Color + layer** compressed onto ONE line, two columns.
+  - **Live ghost** — `divmeasure_positions` + a render block draw the would-be
+    points with `paint_point_style` at the real `point_half_px` size, so value +
+    style + size preview on the curve.
+  - **Canvas click applies** when a curve is picked + the flyout is open.
+  - Point size uses the same %-of-view repr as the point picker (visually
+    matches). NOTE still-open: point size/style are runtime-only (no env
+    var) → don't persist across app launches; owner flagged this — a PtSz/PtMode
+    env var is the fix (deferred).
+- **Verification:** `cargo build --release -p cad_app` green; `cargo test -p
+  cad_app` 121 pass. Owner to verify in-app.
+- **Follow-up 2 (owner refinements) — bigger flyout rework:**
+  - Layout: **divider** after the method glyphs; **Select glyph (left) + value box
+    (right)** as two aligned columns (value box = the layer box width); color +
+    layer already one line; **removed the bottom hint**.
+  - **point / block accordion** replaces the PARAMETER heading — two hoverable
+    toggles (accent when active); `point` opens the PDMODE grid + size, `block`
+    opens a block-name dropdown (`doc.blocks`). New field `divmeasure_use_block`.
+  - **Block mode** places `Geom::BlockRef` instances at each mark; **Point mode**
+    places styled `Point`s (both take the current color/layer).
+  - **group** / **break** hoverable toggles (accent when on); `break` splits the
+    curve at the marks via `Geom::split_at` (loop keep-tail), and its **remove
+    marks** sub-toggle drops the marks so only the split curve remains. New
+    fields `divmeasure_group/break/remove`.
+  - **Measure arrange-on-path** (Left/Middle/Right glyphs) — `divmeasure_anchor`
+    feeds `divmeasure_positions` (measure branch now anchors the run).
+  - All commit paths (Apply / canvas click / typed value) route through one new
+    `apply_divmeasure(obj_idx)`; the old single-purpose `apply_divide`/
+    `apply_measure` were removed (superseded).
+- **Verification:** green; `cargo test -p cad_app` 121 pass. Owner to verify.
+- **Status:** implemented, local — awaiting owner in-app verification.
+
 ## Entry 065 — DIVIDE / MEASURE commands (glyphs + wiring)
 
 - **Date:** 2026-07-30
