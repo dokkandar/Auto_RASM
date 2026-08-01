@@ -14,6 +14,24 @@
 
 ---
 
+## Entry 069 — Hatch boundary hover-highlight
+
+- **Date:** 2026-08-01
+- **Area:** `cad_app/src/app.rs` — new `render_hatch_hover_highlight` (called next
+  to `render_hatch_live_preview`), + `pulse_animation_active`.
+- **Owner request:** in HATCH, while a boundary INPUT method is armed, the
+  boundary under the cursor should be highlighted so the user sees what a click
+  will designate.
+- **Change:** while `hatch_select_armed` → highlight the dobject under the cursor
+  (`nearest_entity_under`); while `hatch_pick_point_armed` → highlight the
+  smallest enclosing closed region + its islands (`find_smallest_containing_
+  closed_scoped` + `collect_islands_inside_scoped`). Pulsing ACCENT outline via
+  `draw_dobject`. Added the two armed flags to `pulse_animation_active` so the
+  cue animates smoothly (30 fps repaint).
+- **Verification:** `cargo build --release -p cad_app` green; `cargo test -p
+  cad_app` 121 pass. Owner to verify.
+- **Status:** implemented, local — awaiting owner in-app verification.
+
 ## Entry 068 — Hatch dialog stops clashing with other commands
 
 - **Date:** 2026-07-31
