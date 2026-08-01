@@ -1,5 +1,21 @@
 # PROJECT REVIEW — RUST-AutoRASM (for an incoming AI agent)
 
+> **2026-07-31 — PUSHED `33a6c8e..2dc39a3`** to `HSI-Lighting/RUST-AutoRASM`
+> (branch `windows-ui-session-2026-06-20`). KERNEL_EDITS #067 + #068.
+> - **ERASE prompt** trimmed to `erase: select dobjects` (#067).
+> - **HATCH ⇄ other-command clash** fully resolved (#068): the dialog no longer
+>   fights the command line. Fixes — prompt flicker (added `hatch_running` to the
+>   `any_edit_active` per-frame keeper); typed `select`/`pick`/`apply`/`undo` run
+>   normally when the box is idle (intercept re-gated on `hatch_running`); empty
+>   Enter repeats the last command with the box open+idle (commit/repeat gated on
+>   `hatch_running`); empty-area click clears a stuck selection while Select is
+>   armed; a superseding command sleeps the hatch (`hatch_running=false`) so its
+>   prompt doesn't re-grab the line; arming a hatch cancels any active draw tool
+>   (pill was showing LINE); arming/committing registers `hatch` as `last_command`
+>   so Enter repeats HATCH. cad_app 121 tests.
+> - **Pattern:** hatch behaviours must key off `hatch_running` (actively
+>   prompting), NOT `hatch_dialog_open` (box merely docked).
+>
 > **2026-07-31 — PUSHED `b07e5c8..0471c50`** to `HSI-Lighting/RUST-AutoRASM`
 > (branch `windows-ui-session-2026-06-20`). KERNEL_EDITS #066.
 > - **DIVIDE / MEASURE** now in the **Modify menu** + a full **flyout panel**
