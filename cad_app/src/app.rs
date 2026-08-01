@@ -1971,6 +1971,15 @@ pub struct CadApp {
     layer_rename_focus_pending: bool,
     /// Counter for default layer names ("Layer1", "Layer2", …).
     layer_name_counter: u32,
+    /// Layer Manager: the row the user has SELECTED (for Set-current / Delete
+    /// toolbar buttons + the surface-3 row tint). None = nothing selected.
+    layer_selected: Option<LayerId>,
+    /// Layer Manager: the toolbar search / filter text (case-insensitive name
+    /// substring); empty = show all rows.
+    layer_search: String,
+    /// Layer Manager: cache of the owner-SVG glyph textures (rasterised once by
+    /// resvg), keyed by glyph name ("on", "frozen", "tool_new", …).
+    layer_glyph_tex: std::collections::HashMap<&'static str, egui::TextureHandle>,
 
     // ---- Pen palette (Slice C) ----
     /// Is the pen palette dock open? Toggled from the top toolbar.
@@ -3878,6 +3887,9 @@ impl Default for CadApp {
             layer_panel_open:   true,
             layer_rename:       None,
             layer_rename_buf:   String::new(),
+            layer_selected:     None,
+            layer_search:       String::new(),
+            layer_glyph_tex:    std::collections::HashMap::new(),
             layer_rename_focus_pending: false,
             layer_name_counter: 0,
             pen_panel_open:     true,
@@ -13803,328 +13815,447 @@ impl CadApp {
         self.screen_stats_open = open;
     }
 
+    /// Build (once) the owner-SVG glyph textures the Layer Manager needs.
+    fn ensure_layer_glyph_textures(&mut self, ctx: &egui::Context) {
+        use crate::layer_glyphs as lg;
+        const E: &[(&str, &str)] = &[
+            ("on", lg::SVG_ON), ("off", lg::SVG_OFF),
+            ("frozen", lg::SVG_FROZEN), ("thawed", lg::SVG_THAWED),
+            ("locked", lg::SVG_LOCKED), ("unlocked", lg::SVG_UNLOCKED),
+            ("check", lg::SVG_CHECK), ("close", lg::SVG_CLOSE),
+            ("stack", lg::SVG_STACK), ("spark", lg::SVG_SPARKLE),
+            ("bcur", lg::SVG_BADGE_CUR), ("bdel", lg::SVG_BADGE_DEL),
+        ];
+        for &(key, svg) in E {
+            if !self.layer_glyph_tex.contains_key(key) {
+                if let Some(t) = raster_layer_glyph(ctx, key, svg) {
+                    self.layer_glyph_tex.insert(key, t);
+                }
+            }
+        }
+    }
+
+    /// LAYER MANAGER — all-inline wide table on a DIALOG_STANDARD-style shell
+    /// with the owner's status glyphs (LAYER_DIALOG_MENTOR.md). Custom header
+    /// (title + Close ×, no chevron/grip); borderless hover-only toolbar; every
+    /// cell edits in place.
     fn render_layer_panel(&mut self, ctx: &egui::Context) {
-        let mut open = self.layers_window_open;
-        let win = egui::Window::new(format!("Layers ({})", self.doc.layers.len()))
-            .open(&mut open)
+        if !self.layer_panel_open { return; }
+        self.ensure_layer_glyph_textures(ctx);
+        // Pre-fetch texture (id, px-size) so the render closure needs no self
+        // borrow for glyph blits.
+        let gt = |k: &str| self.layer_glyph_tex.get(k).map(|t| (t.id(), t.size_vec2()));
+        let (gx_on, gx_off) = (gt("on"), gt("off"));
+        let (gx_frozen, gx_thawed) = (gt("frozen"), gt("thawed"));
+        let (gx_locked, gx_unlocked) = (gt("locked"), gt("unlocked"));
+        let (gx_check, gx_close) = (gt("check"), gt("close"));
+        let gx_stack = gt("stack");
+        let (gx_spark, gx_bcur, gx_bdel) = (gt("spark"), gt("bcur"), gt("bdel"));
+        use crate::theme::color as tc;
+
+        // ---- deferred mutations (applied AFTER the borrow-heavy row loop) ----
+        let mut do_new = false;
+        let mut do_delete = false;
+        let mut do_setcurrent = false;
+        let mut set_active: Option<LayerId> = None;
+        let mut set_selected: Option<LayerId> = None;
+        let mut toggle_change: Option<(LayerId, u8, bool)> = None;
+        let mut color_pick: Option<LayerId> = None;
+        let mut linetype_change: Vec<(LayerId, u32)> = Vec::new();
+        let mut lineweight_change: Vec<(LayerId, cad_kernel::Lineweight)> = Vec::new();
+        let mut rename_commit: Option<(LayerId, String)> = None;
+        let mut rename_cancel = false;
+        let mut close_panel = false;
+
+        // Snapshot of the linetype table for the inline samples + popups.
+        let lt_entries: Vec<(u32, Vec<f32>, String)> = self.doc.linetypes.linetypes
+            .iter().enumerate()
+            .map(|(i, lt)| (i as u32, lt.pattern.clone(), lt.name.clone()))
+            .collect();
+        // Lineweight popup presets (mm).
+        const LW_PRESETS: &[f32] = &[0.05, 0.09, 0.13, 0.18, 0.25, 0.30, 0.35,
+                                     0.40, 0.50, 0.70, 1.00, 1.40, 2.00];
+        let lw_code = |lw: cad_kernel::Lineweight| -> String {
+            match lw {
+                cad_kernel::Lineweight::Custom(mm) =>
+                    format!("{:03}", (mm * 100.0).round().clamp(0.0, 999.0) as i32),
+                _ => "def".to_string(),
+            }
+        };
+
+        let frame = egui::Frame::none()
+            .fill(tc::SURFACE_1)
+            .rounding(egui::Rounding::same(12.0))
+            .stroke(egui::Stroke::new(1.0, tc::BORDER))
+            .inner_margin(egui::Margin::ZERO);
+        let win = egui::Window::new("Layers")
+            .id(egui::Id::new("layer_manager_panel"))
+            .title_bar(false)
+            .frame(frame)
             .default_pos(egui::pos2(10.0, 70.0))
-            .default_size(egui::vec2(320.0, 480.0))
-            .min_width(240.0)
+            .default_size(egui::vec2(672.0, 460.0))
+            .min_width(648.0)
             .resizable(true)
-            .collapsible(true);
+            .movable(true);
         let win = self.apply_dock_pos("Layers", ctx, win);
         let resp = win.show(ctx, |ui| {
-                ui.separator();
+            ui.set_min_width(644.0);
+            let area = ui.max_rect();
+            let full_w = area.width();
+            let l = area.left() + 24.0;    // 24px fixed left margin
+            let r = area.right() - 24.0;   // 24px fixed right margin
+            let name_font = crate::theme::typ::body();
+            let cap_font = crate::theme::typ::caption();
+            let hdr_font = egui::TextStyle::Button.resolve(ui.style());
 
-                // ---- toolbar row: add + rename + delete -----------------
-                ui.horizontal(|ui| {
-                    if ui.button("➕ add").on_hover_text("Add a new layer").clicked() {
-                        self.layer_name_counter += 1;
-                        let mut name = format!("Layer{}", self.layer_name_counter);
-                        // Bump the counter until the name is unique.
-                        while self.doc.layers.find(&name).is_some() {
-                            self.layer_name_counter += 1;
-                            name = format!("Layer{}", self.layer_name_counter);
-                        }
-                        self.snapshot_doc();   // FIX A: undo for "add layer"
-                        let id = self.doc.layers.add(Layer {
-                            name,
-                            ..Layer::layer_zero()
+            // ===== shared column x-layout (search align + sticky header + rows) =====
+            let g = 21.0_f32; let gap = 24.0_f32;
+            let colw = 72.0_f32; let ltw = 48.0_f32; let lww = 56.0_f32;
+            let block_w = g * 4.0 + colw + ltw + lww + gap * 6.0;
+            let cluster0 = r - block_w;
+            let chk_x = l;
+            let name_x = chk_x + g + 12.0;                 // 12px check → name
+            let name_right = cluster0 - 40.0;              // 40px name → first glyph
+            let onoff_cx = cluster0 + g * 0.5;
+            let freeze_cx = onoff_cx + g + gap;
+            let lock_cx = freeze_cx + g + gap;
+            let plot_cx = lock_cx + g + gap;
+            let color_x0 = plot_cx + g * 0.5 + gap;
+            let lt_x0 = color_x0 + colw + gap;
+            let lw_x0 = lt_x0 + ltw + gap;
+            let last_col_right = lw_x0 + lww;
+
+            // ===== HEADER band (#34414B, title, Close ×; no chevron/grip) =====
+            let (hdr, _) = ui.allocate_exact_size(egui::vec2(full_w, 30.0), egui::Sense::hover());
+            {
+                let hp = ui.painter_at(hdr);
+                hp.rect_filled(hdr, egui::Rounding { nw: 12.0, ne: 12.0, sw: 0.0, se: 0.0 }, tc::BORDER);
+                hp.text(egui::pos2(l, hdr.center().y), egui::Align2::LEFT_CENTER,
+                    "Layers", hdr_font, tc::TEXT_PRIMARY);
+            }
+            let xr = egui::Rect::from_center_size(egui::pos2(r - 3.0, hdr.center().y), egui::vec2(18.0, 18.0));
+            let xresp = ui.interact(xr, egui::Id::new("layer_close_x"), egui::Sense::click());
+            {
+                let hp = ui.painter_at(hdr);
+                let xcol = if xresp.hovered() {
+                    hp.rect_filled(xr.expand(3.0), 4.0, egui::Color32::from_rgba_unmultiplied(0xE5, 0x48, 0x4D, 45));
+                    LYR_DANGER
+                } else { LYR_MUTED };
+                blit_layer_glyph(&hp, xr, gx_close, xcol);
+            }
+            if xresp.clicked() { close_panel = true; }
+            ui.add_space(6.0);
+
+            // ===== TOOLBAR — borderless hover-only New / Set-current / Delete + search =====
+            let has_sel = self.layer_selected.is_some();
+            {
+                let (tbar, _) = ui.allocate_exact_size(egui::vec2(full_w, 30.0), egui::Sense::hover());
+                let mut bx = l;
+                // Each button = the ink paper-stack base + a BIG bottom-right badge
+                // (~⅔ the cell, per the owner design image).
+                let mut tool_btn = |ui: &mut egui::Ui, bx: &mut f32, tip: &str,
+                                    badge: Option<(egui::TextureId, egui::Vec2)>, tag: u8, enabled: bool| -> bool {
+                    let rect = egui::Rect::from_min_size(
+                        egui::pos2(*bx, tbar.center().y - 16.0), egui::vec2(32.0, 32.0));
+                    *bx += 38.0;
+                    let resp = ui.interact(rect, egui::Id::new(("lyr_tool", tag)),
+                        if enabled { egui::Sense::click() } else { egui::Sense::hover() });
+                    if resp.hovered() && enabled { ui.painter().rect_filled(rect, 4.0, tc::SURFACE_3); }
+                    let gp = ui.painter_at(rect);
+                    let gr = egui::Rect::from_center_size(rect.center(), egui::vec2(28.0, 28.0));
+                    blit_layer_glyph(&gp, gr, gx_stack, egui::Color32::WHITE);
+                    let bsz = gr.width() * 0.66;
+                    let br = egui::Rect::from_center_size(
+                        egui::pos2(gr.right() - bsz * 0.34, gr.bottom() - bsz * 0.34), egui::vec2(bsz, bsz));
+                    blit_layer_glyph(&gp, br, badge, egui::Color32::WHITE);
+                    if !enabled { ui.painter().rect_filled(rect, 4.0, egui::Color32::from_black_alpha(110)); }
+                    let resp = resp.on_hover_text(tip);
+                    resp.clicked() && enabled
+                };
+                if tool_btn(ui, &mut bx, "New layer — add + make current", gx_spark, 0, true) { do_new = true; }
+                if tool_btn(ui, &mut bx, "Set current — activate the selected layer", gx_bcur, 1, has_sel) { do_setcurrent = true; }
+                if tool_btn(ui, &mut bx, "Delete the selected layer (dobjects reassigned to 0)", gx_bdel, 2, has_sel) { do_delete = true; }
+                // search pill — fixed 240px wide, right edge aligned to the last column.
+                let s_right = last_col_right;
+                let s_left = (s_right - 240.0).max(bx + 12.0);
+                let s_rect = egui::Rect::from_min_max(
+                    egui::pos2(s_left, tbar.center().y - 12.0), egui::pos2(s_right, tbar.center().y + 12.0));
+                ui.allocate_ui_at_rect(s_rect, |ui| {
+                    ui.add_sized(s_rect.size(),
+                        egui::TextEdit::singleline(&mut self.layer_search).hint_text("search"));
+                });
+            }
+            ui.add_space(4.0);
+
+            // ===== sticky header (column names) =====
+            {
+                let (hr, _) = ui.allocate_exact_size(egui::vec2(full_w, 18.0), egui::Sense::hover());
+                let hy = hr.center().y;
+                let hc = tc::COLUMN_HEADER;
+                let mut lbl = |x: f32, a: egui::Align2, t: &str| {
+                    ui.painter().text(egui::pos2(x, hy), a, t, cap_font.clone(), hc);
+                };
+                lbl(name_x, egui::Align2::LEFT_CENTER, "Name");
+                lbl(onoff_cx, egui::Align2::CENTER_CENTER, "On");
+                lbl(freeze_cx, egui::Align2::CENTER_CENTER, "Frz");
+                lbl(lock_cx, egui::Align2::CENTER_CENTER, "Lck");
+                lbl(plot_cx, egui::Align2::CENTER_CENTER, "Plot");
+                lbl(color_x0, egui::Align2::LEFT_CENTER, "Color");
+                lbl(lt_x0, egui::Align2::LEFT_CENTER, "Linetype");
+                lbl(lw_x0, egui::Align2::LEFT_CENTER, "LWt");
+                ui.painter().hline(egui::Rangef::new(area.left(), area.right()), hr.bottom(),
+                    egui::Stroke::new(1.0, tc::BORDER));
+            }
+
+            // ===== ROWS =====
+            let active = self.doc.layers.active;
+            let selected = self.layer_selected;
+            let search = self.layer_search.to_ascii_lowercase();
+            let n = self.doc.layers.len();
+            egui::ScrollArea::vertical().auto_shrink([false; 2]).show(ui, |ui| {
+                let rowh = 22.0_f32;
+                for id in 0..(n as LayerId) {
+                    let (lname, rgb, is_aci, lvis, lfrz, llck, lplot, l_lt, l_lw) = {
+                        let ly = match self.doc.layers.get(id) { Some(l) => l, None => continue };
+                        if !search.is_empty()
+                            && !ly.name.to_ascii_lowercase().contains(&search) { continue; }
+                        let (rgb, is_aci) = match ly.color {
+                            Color::TrueColorRef(idx) => {
+                                let v = self.doc.truecolors.get(idx).unwrap_or(0xFFFFFF);
+                                ((((v >> 16) & 0xFF) as u8, ((v >> 8) & 0xFF) as u8, (v & 0xFF) as u8), None)
+                            }
+                            Color::Aci(i) => (aci_palette(i), Some(i)),
+                            _ => ((255, 255, 255), None),
+                        };
+                        (ly.name.clone(), rgb, is_aci, ly.visible, ly.frozen, ly.locked,
+                         ly.plottable, ly.linetype, ly.lineweight)
+                    };
+                    let is_current = id == active;
+                    let is_selected = selected == Some(id);
+                    let (row, _) = ui.allocate_exact_size(
+                        egui::vec2(ui.available_width(), rowh), egui::Sense::hover());
+                    let hovered = ui.rect_contains_pointer(row);
+                    if is_selected { ui.painter().rect_filled(row, 3.0, tc::SURFACE_3); }
+                    else if hovered { ui.painter().rect_filled(row, 3.0, tc::SURFACE_2); }
+                    let cy = row.center().y;
+                    let dim = if lvis { tc::TEXT_SECONDARY } else { tc::TEXT_MUTED };
+
+                    // current-check slot.
+                    let chk = egui::Rect::from_center_size(egui::pos2(chk_x + g * 0.5, cy), egui::vec2(g, g));
+                    if is_current { blit_layer_glyph(&ui.painter_at(chk), chk, gx_check, LYR_ACCENT); }
+                    if ui.interact(chk, egui::Id::new(("lyr_chk", id)), egui::Sense::click())
+                        .on_hover_text("Make current").clicked() { set_active = Some(id); }
+
+                    let cellr = |cx: f32| egui::Rect::from_center_size(egui::pos2(cx, cy), egui::vec2(g, g));
+                    let onoff_r = cellr(onoff_cx); let freeze_r = cellr(freeze_cx);
+                    let lock_r = cellr(lock_cx); let plot_r = cellr(plot_cx);
+
+                    // name — flex, editable.
+                    let name_rect = egui::Rect::from_min_max(
+                        egui::pos2(name_x, row.top()),
+                        egui::pos2(name_right.max(name_x + 30.0), row.bottom()));
+                    if self.layer_rename == Some(id) {
+                        ui.allocate_ui_at_rect(name_rect, |ui| {
+                            let rr = ui.text_edit_singleline(&mut self.layer_rename_buf);
+                            if self.layer_rename_focus_pending {
+                                rr.request_focus(); self.layer_rename_focus_pending = false;
+                            }
+                            if rr.lost_focus() {
+                                if ui.input(|i| i.key_pressed(egui::Key::Escape)) { rename_cancel = true; }
+                                else { rename_commit = Some((id, self.layer_rename_buf.clone())); }
+                            }
                         });
-                        self.doc.layers.active = id;
-                        self.history.push(format!(
-                            "  + layer #{} (active)", id
-                        ));
+                    } else {
+                        let nr = ui.interact(name_rect, egui::Id::new(("lyr_name", id)), egui::Sense::click());
+                        let name_col = if lvis { tc::TEXT_PRIMARY } else { tc::TEXT_MUTED };
+                        ui.painter().text(egui::pos2(name_rect.left(), cy),
+                            egui::Align2::LEFT_CENTER, &lname, name_font.clone(), name_col);
+                        if nr.clicked() { set_selected = Some(id); }
+                        if nr.double_clicked() && id != LayerTable::LAYER_ZERO {
+                            self.layer_rename = Some(id);
+                            self.layer_rename_focus_pending = true;
+                            self.layer_rename_buf = lname.clone();
+                        }
                     }
-                    let active = self.doc.layers.active;
-                    let can_delete = active != LayerTable::LAYER_ZERO;
-                    ui.add_enabled_ui(can_delete, |ui| {
-                        if ui.button("🗑 delete")
-                            .on_hover_text("Delete the ACTIVE layer (Dobjects on it are NOT deleted; reassign them first)")
-                            .clicked()
-                        {
-                            let name = self.doc.layers.get(active)
-                                .map(|l| l.name.clone()).unwrap_or_default();
-                            self.snapshot_doc();   // FIX A: undo for "delete layer" (+ remap)
-                            if self.doc.layers.remove(active) {
-                                self.history.push(format!(
-                                    "  - layer '{}' (#{}) deleted; active → 0", name, active
-                                ));
-                                // Reassign Dobjects on the removed layer to "0".
-                                // Layers above `active` shifted down by 1; we
-                                // need to remap their style.layer too.
-                                for d in self.doc.dobjects.iter_mut() {
-                                    if d.style.layer == active {
-                                        d.style.layer = LayerTable::LAYER_ZERO;
-                                    } else if d.style.layer > active {
-                                        d.style.layer -= 1;
-                                    }
-                                }
+
+                    // cluster toggle glyphs (owner SVG textures; plot = line-art).
+                    blit_layer_glyph(&ui.painter_at(onoff_r), onoff_r, if lvis { gx_on } else { gx_off }, egui::Color32::WHITE);
+                    if ui.interact(onoff_r, egui::Id::new(("lyr_v", id)), egui::Sense::click())
+                        .on_hover_text(if lvis { "On — click to turn off" } else { "Off — click to turn on" })
+                        .clicked() { toggle_change = Some((id, 0, !lvis)); }
+                    blit_layer_glyph(&ui.painter_at(freeze_r), freeze_r, if lfrz { gx_frozen } else { gx_thawed }, egui::Color32::WHITE);
+                    if ui.interact(freeze_r, egui::Id::new(("lyr_f", id)), egui::Sense::click())
+                        .on_hover_text(if lfrz { "Frozen — click to thaw" } else { "Thawed — click to freeze" })
+                        .clicked() { toggle_change = Some((id, 1, !lfrz)); }
+                    blit_layer_glyph(&ui.painter_at(lock_r), lock_r, if llck { gx_locked } else { gx_unlocked }, egui::Color32::WHITE);
+                    if ui.interact(lock_r, egui::Id::new(("lyr_l", id)), egui::Sense::click())
+                        .on_hover_text(if llck { "Locked — click to unlock" } else { "Unlocked — click to lock" })
+                        .clicked() { toggle_change = Some((id, 2, !llck)); }
+                    lyr_glyph_plot(&ui.painter_at(plot_r), plot_r, lplot);
+                    if ui.interact(plot_r, egui::Id::new(("lyr_p", id)), egui::Sense::click())
+                        .on_hover_text(if lplot { "Plottable — click for no-plot" } else { "No-plot — click to plot" })
+                        .clicked() { toggle_change = Some((id, 3, !lplot)); }
+
+                    // color — rounded-square swatch + code text, name on hover → ACI picker.
+                    let swr = egui::Rect::from_center_size(egui::pos2(color_x0 + 8.0, cy), egui::vec2(15.0, 15.0));
+                    ui.painter().rect_filled(swr, 3.0, egui::Color32::from_rgb(rgb.0, rgb.1, rgb.2));
+                    ui.painter().rect_stroke(swr, 3.0, egui::Stroke::new(0.8, tc::BORDER));
+                    let code = match is_aci { Some(i) => format!("{}", i),
+                                              None => format!("{},{},{}", rgb.0, rgb.1, rgb.2) };
+                    ui.painter().text(egui::pos2(swr.right() + 6.0, cy),
+                        egui::Align2::LEFT_CENTER, code, cap_font.clone(), dim);
+                    let color_cell = egui::Rect::from_min_size(
+                        egui::pos2(color_x0, row.top()), egui::vec2(colw, rowh));
+                    let cname = match self.doc.layers.get(id).map(|l| l.color) {
+                        Some(Color::Aci(i)) => format!("ACI {}", i),
+                        Some(Color::TrueColorRef(_)) => format!("#{:02X}{:02X}{:02X}", rgb.0, rgb.1, rgb.2),
+                        _ => "By Layer".to_string(),
+                    };
+                    if ui.interact(color_cell, egui::Id::new(("lyr_c", id)), egui::Sense::click())
+                        .on_hover_text(cname).clicked() { color_pick = Some(id); }
+
+                    // linetype sample — name on hover → dropdown.
+                    let lt_r = egui::Rect::from_min_size(egui::pos2(lt_x0, row.top()), egui::vec2(ltw, rowh));
+                    let cur_lt = lt_entries.iter().find(|(i, _, _)| *i == l_lt);
+                    if let Some((_, pat, _)) = cur_lt {
+                        paint_linetype_sample(&ui.painter_at(lt_r),
+                            egui::Rect::from_min_max(egui::pos2(lt_x0, cy - 1.0), egui::pos2(lt_x0 + ltw, cy + 1.0)),
+                            pat, dim);
+                    }
+                    let lt_resp = ui.interact(lt_r, egui::Id::new(("lyr_lt", id)), egui::Sense::click())
+                        .on_hover_text(cur_lt.map(|(_, _, nm)| nm.clone()).unwrap_or_default());
+                    let lt_pop = egui::Id::new(("lyr_lt_pop", id));
+                    if lt_resp.clicked() { ui.memory_mut(|m| m.toggle_popup(lt_pop)); }
+                    egui::popup_below_widget(ui, lt_pop, &lt_resp, egui::PopupCloseBehavior::CloseOnClick, |ui| {
+                        ui.set_min_width(190.0);
+                        for (lid, pat, nm) in &lt_entries {
+                            let (rr, rp) = ui.allocate_exact_size(egui::vec2(184.0, 18.0), egui::Sense::click());
+                            if rp.hovered() { ui.painter().rect_filled(rr, 2.0, tc::SURFACE_3); }
+                            paint_linetype_sample(&ui.painter_at(rr),
+                                egui::Rect::from_min_max(egui::pos2(rr.left() + 4.0, rr.center().y - 1.0),
+                                    egui::pos2(rr.left() + 64.0, rr.center().y + 1.0)), pat, tc::TEXT_PRIMARY);
+                            ui.painter().text(egui::pos2(rr.left() + 72.0, rr.center().y),
+                                egui::Align2::LEFT_CENTER, nm, cap_font.clone(), tc::TEXT_PRIMARY);
+                            if rp.clicked() { linetype_change.push((id, *lid)); }
+                        }
+                    });
+
+                    // lineweight — real-thickness bar + mm value; full mm on hover → dropdown.
+                    let lw_r = egui::Rect::from_min_size(egui::pos2(lw_x0, row.top()), egui::vec2(lww, rowh));
+                    let lw_mm = match l_lw { cad_kernel::Lineweight::Custom(mm) => mm, _ => 0.25 };
+                    let lw_px = (lw_mm / 0.25 * 1.4).clamp(1.0, 5.0);
+                    ui.painter().line_segment(
+                        [egui::pos2(lw_x0, cy), egui::pos2(lw_x0 + 22.0, cy)],
+                        egui::Stroke::new(lw_px, dim));
+                    ui.painter().text(egui::pos2(lw_x0 + 28.0, cy),
+                        egui::Align2::LEFT_CENTER, format!("{:.2}", lw_mm), cap_font.clone(), dim);
+                    let lw_tip = match l_lw {
+                        cad_kernel::Lineweight::Custom(mm) => format!("{:.2} mm", mm),
+                        cad_kernel::Lineweight::Default => "Default".to_string(),
+                        cad_kernel::Lineweight::ByLayer => "By Layer".to_string(),
+                        cad_kernel::Lineweight::ByBlock => "By Block".to_string(),
+                    };
+                    let lw_resp = ui.interact(lw_r, egui::Id::new(("lyr_lw", id)), egui::Sense::click())
+                        .on_hover_text(lw_tip);
+                    let lw_pop = egui::Id::new(("lyr_lw_pop", id));
+                    if lw_resp.clicked() { ui.memory_mut(|m| m.toggle_popup(lw_pop)); }
+                    egui::popup_below_widget(ui, lw_pop, &lw_resp, egui::PopupCloseBehavior::CloseOnClick, |ui| {
+                        ui.set_min_width(120.0);
+                        if ui.selectable_label(false, "Default").clicked() {
+                            lineweight_change.push((id, cad_kernel::Lineweight::Default));
+                        }
+                        for &mm in LW_PRESETS {
+                            if ui.selectable_label(false, format!("{:.2} mm", mm)).clicked() {
+                                lineweight_change.push((id, cad_kernel::Lineweight::Custom(mm)));
                             }
                         }
                     });
-                });
-                ui.separator();
+                }
+            });
 
-                // ---- header row -----------------------------------------
-                egui::Grid::new("layer_header_grid")
-                    .num_columns(7)
-                    .spacing([6.0, 4.0])
-                    .show(ui, |ui| {
-                        ui.label(""); // active
-                        ui.label("👁");
-                        ui.label("❄");
-                        ui.label("🔒");
-                        ui.label("color");
-                        ui.label("linetype");
-                        ui.label("name");
-                        ui.end_row();
-                    });
-
-                // ---- one row per layer ----------------------------------
-                let active = self.doc.layers.active;
-                let mut new_active: Option<LayerId> = None;
-                let mut rename_commit: Option<(LayerId, String)> = None;
-                let mut rename_cancel = false;
-                // FIX A: a 👁/❄/🔒 toggle can't `snapshot_doc()` inline (it holds a
-                // &mut layer). Capture (layer, which, new-value) and apply it WITH a
-                // snapshot after the loop — 0=visible, 1=frozen, 2=locked.
-                let mut toggle_change: Option<(LayerId, u8, bool)> = None;
-                // Color edits can't intern into self.doc.truecolors directly
-                // because the layer loop holds &mut self.doc.layers. Capture
-                // (layer_id, packed_rgb) here; intern + assign after the loop.
-                let mut color_change: Vec<(LayerId, u32)> = Vec::new();
-                // Pick-button captures the layer id the user clicked; the
-                // window-open assignment runs after the loop to stay clear
-                // of the &mut self borrow chain.
-                let mut pick_layer_color: Option<LayerId> = None;
-                // Linetype changes captured here, applied AFTER the loop —
-                // same pattern as color edits (can't borrow doc.linetypes
-                // while doc.layers is borrowed mutably).
-                let mut linetype_change: Vec<(LayerId, u32)> = Vec::new();
-                // Snapshot the available linetypes (id, pattern, name) so the
-                // graphical picker can render a sample per row without holding
-                // a borrow on self.doc.
-                let lt_entries: Vec<(u32, Vec<f32>, String)> = self.doc.linetypes.linetypes
-                    .iter().enumerate()
-                    .map(|(i, lt)| (i as u32, lt.pattern.clone(), lt.name.clone()))
-                    .collect();
-                let n = self.doc.layers.len();
-
-                egui::ScrollArea::vertical()
-                    .auto_shrink([false; 2])
-                    .show(ui, |ui| {
-                        egui::Grid::new("layer_rows")
-                            .num_columns(7)
-                            .spacing([6.0, 4.0])
-                            .striped(true)
-                            .show(ui, |ui| {
-                                for id in 0..(n as LayerId) {
-                                    // Read-only first: pull the current
-                                    // display color while no &mut layer
-                                    // borrow exists, so we can dereference
-                                    // self.doc.truecolors freely.
-                                    let cur_color = self.doc.layers.get(id).map(|l| l.color);
-                                    let rgb = match cur_color {
-                                        Some(Color::TrueColorRef(idx)) => {
-                                            let v = self.doc.truecolors.get(idx).unwrap_or(0xFFFFFF);
-                                            (((v >> 16) & 0xFF) as u8,
-                                             ((v >>  8) & 0xFF) as u8,
-                                             ( v        & 0xFF) as u8)
-                                        }
-                                        Some(Color::Aci(i)) => aci_palette(i),
-                                        _ => (255, 255, 255),
-                                    };
-                                    let layer = match self.doc.layers.get_mut(id) {
-                                        Some(l) => l, None => continue,
-                                    };
-
-                                    // ----- active radio -------------------
-                                    if ui.radio(id == active, "")
-                                        .on_hover_text("Click to make this the active layer")
-                                        .clicked()
-                                    {
-                                        new_active = Some(id);
-                                    }
-
-                                    // ----- visible toggle -----------------
-                                    let mut v = layer.visible;
-                                    if ui.checkbox(&mut v, "")
-                                        .on_hover_text("Visible")
-                                        .changed()
-                                    {
-                                        toggle_change = Some((id, 0, v));   // FIX A: deferred
-                                    }
-
-                                    // ----- freeze toggle ------------------
-                                    let mut f = layer.frozen;
-                                    if ui.checkbox(&mut f, "")
-                                        .on_hover_text("Frozen (like hidden, also skipped on regen)")
-                                        .changed()
-                                    {
-                                        toggle_change = Some((id, 1, f));
-                                    }
-
-                                    // ----- lock toggle --------------------
-                                    let mut l = layer.locked;
-                                    if ui.checkbox(&mut l, "")
-                                        .on_hover_text("Locked — Dobjects render but can't be selected")
-                                        .changed()
-                                    {
-                                        toggle_change = Some((id, 2, l));
-                                    }
-
-                                    // ----- color swatch -------------------
-                                    // Clickable swatch — opens the polar ACI
-                                    // picker window for this layer. ACI is
-                                    // the primary picker (see memo
-                                    // `feedback_rust_cad_color_aci_primary`).
-                                    let (swatch_rect, swatch_resp) = ui.allocate_exact_size(
-                                        egui::vec2(22.0, 18.0), egui::Sense::click(),
-                                    );
-                                    ui.painter().rect_filled(
-                                        swatch_rect, 2.0,
-                                        egui::Color32::from_rgb(rgb.0, rgb.1, rgb.2),
-                                    );
-                                    ui.painter().rect_stroke(
-                                        swatch_rect, 2.0,
-                                        egui::Stroke::new(0.7, egui::Color32::from_rgb(70, 80, 95)),
-                                    );
-                                    if swatch_resp
-                                        .on_hover_text("Click to pick an ACI color")
-                                        .clicked()
-                                    {
-                                        pick_layer_color = Some(id);
-                                    }
-
-                                    // ----- linetype combo (graphical) -----
-                                    // Each row renders a SAMPLE of the pattern
-                                    // (line / dashes / dots) next to its name.
-                                    // Selecting one updates the layer's default
-                                    // linetype; dobjects on this layer pick it
-                                    // up via ByLayer in paint_dobject_with_style.
-                                    let cur_lt = layer.linetype;
-                                    if let Some(picked) = graphical_linetype_combo(
-                                        ui, ("layer_lt", id), cur_lt, &lt_entries)
-                                    {
-                                        linetype_change.push((id, picked));
-                                    }
-
-                                    // ----- name (click to rename) ---------
-                                    if self.layer_rename == Some(id) {
-                                        let resp = ui.text_edit_singleline(&mut self.layer_rename_buf);
-                                        // First frame after rename activation —
-                                        // steal focus from the always-listen
-                                        // command line so keystrokes land here.
-                                        if self.layer_rename_focus_pending {
-                                            resp.request_focus();
-                                            self.layer_rename_focus_pending = false;
-                                        }
-                                        // Commit on ANY focus loss (Enter, or
-                                        // clicking Add / another layer), not just
-                                        // Enter — otherwise a typed name is
-                                        // silently discarded and the layer falls
-                                        // back to its default name. Escape cancels.
-                                        if resp.lost_focus() {
-                                            if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-                                                rename_cancel = true;
-                                            } else {
-                                                rename_commit = Some((id, self.layer_rename_buf.clone()));
-                                            }
-                                        }
-                                    } else {
-                                        let mut label = layer.name.clone();
-                                        if id == LayerTable::LAYER_ZERO {
-                                            label.push_str("  (reserved)");
-                                        }
-                                        let resp = ui.selectable_label(false, label);
-                                        if resp.double_clicked() && id != LayerTable::LAYER_ZERO {
-                                            self.layer_rename = Some(id);
-                                            self.layer_rename_focus_pending = true;
-                                            self.layer_rename_buf = layer.name.clone();
-                                        }
-                                    }
-                                    ui.end_row();
-                                }
-                            });
-                    });
-
-                // Apply deferred mutations (made outside the borrow chain).
-                if let Some(id) = new_active {
-                    // Pure active-layer SELECTION — no doc mutation, NO snapshot.
+            // ===== apply deferred mutations =====
+            if let Some(id) = set_active {
+                self.doc.layers.active = id;
+                self.history.push(format!("  active layer → #{}", id));
+            }
+            if let Some(id) = set_selected { self.layer_selected = Some(id); }
+            if do_new {
+                self.layer_name_counter += 1;
+                let mut name = format!("Layer{}", self.layer_name_counter);
+                while self.doc.layers.find(&name).is_some() {
+                    self.layer_name_counter += 1;
+                    name = format!("Layer{}", self.layer_name_counter);
+                }
+                self.snapshot_doc();
+                let id = self.doc.layers.add(Layer { name, ..Layer::layer_zero() });
+                self.doc.layers.active = id;
+                self.layer_selected = Some(id);
+                self.history.push(format!("  + layer #{} (active)", id));
+            }
+            if do_setcurrent {
+                if let Some(id) = self.layer_selected {
                     self.doc.layers.active = id;
                     self.history.push(format!("  active layer → #{}", id));
                 }
-                // FIX A: apply a 👁/❄/🔒 toggle WITH one undo snapshot.
-                if let Some((id, which, val)) = toggle_change {
-                    self.snapshot_doc();
-                    if let Some(layer) = self.doc.layers.get_mut(id) {
-                        match which {
-                            0 => layer.visible = val,
-                            1 => layer.frozen  = val,
-                            _ => layer.locked  = val,
+            }
+            if do_delete {
+                if let Some(del) = self.layer_selected {
+                    if del != LayerTable::LAYER_ZERO {
+                        let name = self.doc.layers.get(del).map(|l| l.name.clone()).unwrap_or_default();
+                        self.snapshot_doc();
+                        if self.doc.layers.remove(del) {
+                            self.history.push(format!("  - layer '{}' (#{}) deleted; active → 0", name, del));
+                            for d in self.doc.dobjects.iter_mut() {
+                                if d.style.layer == del { d.style.layer = LayerTable::LAYER_ZERO; }
+                                else if d.style.layer > del { d.style.layer -= 1; }
+                            }
                         }
-                    }
-                    self.gpu_dirty = true;
-                }
-                // Color edits captured during the layer loop — intern into
-                // the truecolor table, then assign the ref. Two stages
-                // because we couldn't borrow `doc.truecolors` mutably
-                // inside the &mut layer scope.
-                if !color_change.is_empty() { self.snapshot_doc(); }   // FIX A: undo
-                for (id, packed_rgb) in color_change.drain(..) {
-                    let idx = self.doc.truecolors.intern(packed_rgb);
-                    if let Some(l) = self.doc.layers.get_mut(id) {
-                        l.color = Color::TrueColorRef(idx);
-                    }
-                }
-                // Apply linetype changes (deferred to escape borrow chain).
-                if !linetype_change.is_empty() { self.snapshot_doc(); }   // FIX A: undo
-                for (id, lt_id) in linetype_change.drain(..) {
-                    if let Some(l) = self.doc.layers.get_mut(id) {
-                        let lt_name = self.doc.linetypes.get(lt_id)
-                            .map(|lt| lt.name.clone()).unwrap_or_default();
-                        l.linetype = lt_id;
-                        self.history.push(format!(
-                            "  layer '{}' linetype → '{}'", l.name, lt_name));
+                        self.layer_selected = None;
                         self.gpu_dirty = true;
                     }
                 }
-                if let Some((id, new_name)) = rename_commit {
-                    let trimmed = new_name.trim().to_string();
-                    // FIX A: snapshot ONLY when the rename will actually change the
-                    // name (non-empty, different, not a duplicate) — a no-op /
-                    // rejected rename must not take a wasted undo entry / clear redo.
-                    let will_change = !trimmed.is_empty()
-                        && self.doc.layers.get(id).map(|l| l.name != trimmed).unwrap_or(false)
-                        && self.doc.layers.find(&trimmed).is_none();
-                    if will_change { self.snapshot_doc(); }
-                    if !trimmed.is_empty() && self.doc.layers.rename(id, &trimmed) {
-                        self.history.push(format!("  layer #{} renamed → '{}'", id, trimmed));
-                    } else {
-                        self.history.push(format!(
-                            "  ! rename failed (empty or duplicate)"
-                        ));
-                    }
-                    // Only close the editor if we're still editing THIS layer —
-                    // the user may have clicked straight onto another layer's
-                    // name in the same frame, which already armed its rename.
-                    if self.layer_rename == Some(id) {
-                        self.layer_rename = None;
-                        self.layer_rename_buf.clear();
+            }
+            if let Some((id, which, val)) = toggle_change {
+                self.snapshot_doc();
+                if let Some(layer) = self.doc.layers.get_mut(id) {
+                    match which {
+                        0 => layer.visible = val,
+                        1 => layer.frozen = val,
+                        2 => layer.locked = val,
+                        _ => layer.plottable = val,
                     }
                 }
-                if rename_cancel {
-                    self.layer_rename = None;
-                    self.layer_rename_buf.clear();
+                self.gpu_dirty = true;
+            }
+            if !linetype_change.is_empty() { self.snapshot_doc(); }
+            for (id, lt_id) in linetype_change.drain(..) {
+                if let Some(l) = self.doc.layers.get_mut(id) { l.linetype = lt_id; }
+                self.gpu_dirty = true;
+            }
+            if !lineweight_change.is_empty() { self.snapshot_doc(); }
+            for (id, lw) in lineweight_change.drain(..) {
+                if let Some(l) = self.doc.layers.get_mut(id) { l.lineweight = lw; }
+                self.gpu_dirty = true;
+            }
+            if let Some((id, new_name)) = rename_commit {
+                let trimmed = new_name.trim().to_string();
+                let will_change = !trimmed.is_empty()
+                    && self.doc.layers.get(id).map(|l| l.name != trimmed).unwrap_or(false)
+                    && self.doc.layers.find(&trimmed).is_none();
+                if will_change { self.snapshot_doc(); }
+                if !trimmed.is_empty() && self.doc.layers.rename(id, &trimmed) {
+                    self.history.push(format!("  layer #{} renamed → '{}'", id, trimmed));
                 }
-                if let Some(id) = pick_layer_color {
-                    self.aci_pick_request = Some(AciPickRequest::Layer(id));
+                if self.layer_rename == Some(id) {
+                    self.layer_rename = None; self.layer_rename_buf.clear();
                 }
-            });
+            }
+            if rename_cancel { self.layer_rename = None; self.layer_rename_buf.clear(); }
+            if let Some(id) = color_pick { self.aci_pick_request = Some(AciPickRequest::Layer(id)); }
+        });
         self.raise_after_show("Layers", ctx, &resp);
-        self.process_dock_after_show("Layers", ctx, resp);
-        self.layers_window_open = open;
+        let _ = resp;
+        if close_panel { self.layer_panel_open = false; }
     }
 
     // ===================================================================
@@ -28973,6 +29104,74 @@ fn paint_rail_grip(p: &egui::Painter, tray: egui::Rect, grip_edge: f32, ppp: f32
 
 /// Drop shadow on the BOTTOM + RIGHT edges only (CANVAS_RAIL §1 / SPEC_RAIL §2)
 /// — the canvas-facing sides, so a rail reads as raised (the top edge is flush
+// ===================================================================
+//  LAYER MANAGER glyphs — the owner's status SVGs, rasterised at runtime
+//  by resvg into crisp textures (token-coloured snippets in
+//  cad_app/src/layer_glyphs.rs, generated by svg2snip.py). resvg fills
+//  concave contours & beziers correctly, which egui's convex-fan path
+//  fill cannot. Plot stays hand-coded line-art (not an owner SVG).
+// ===================================================================
+const LYR_INK:   egui::Color32 = egui::Color32::from_rgb(0xC7, 0xD0, 0xDA);
+const LYR_MUTED: egui::Color32 = egui::Color32::from_rgb(0x93, 0xA1, 0xAC);
+const LYR_ACCENT:egui::Color32 = egui::Color32::from_rgb(0x00, 0xE5, 0xFF);
+const LYR_DANGER:egui::Color32 = egui::Color32::from_rgb(0xE5, 0x48, 0x4D);
+
+/// Rasterise a token-coloured glyph SVG snippet to a texture (~72px long side).
+fn raster_layer_glyph(ctx: &egui::Context, key: &str, svg: &str) -> Option<egui::TextureHandle> {
+    use resvg::{tiny_skia, usvg};
+    let opt = usvg::Options::default();
+    let tree = usvg::Tree::from_data(svg.as_bytes(), &opt).ok()?;
+    let size = tree.size();
+    let target = 72.0;
+    let scale = target / size.width().max(size.height());
+    let pw = (size.width() * scale).ceil().max(1.0) as u32;
+    let ph = (size.height() * scale).ceil().max(1.0) as u32;
+    let mut pm = tiny_skia::Pixmap::new(pw, ph)?;
+    resvg::render(&tree, tiny_skia::Transform::from_scale(scale, scale), &mut pm.as_mut());
+    let img = egui::ColorImage::from_rgba_premultiplied([pw as usize, ph as usize], pm.data());
+    Some(ctx.load_texture(format!("lyr_glyph_{key}"), img, egui::TextureOptions::LINEAR))
+}
+
+/// Blit a pre-rasterised glyph (id + px size) centred + aspect-fit into `r`,
+/// tinted by `tint` (WHITE keeps the multi-tone colours; a colour tints a
+/// white glyph such as the check / close ×).
+fn blit_layer_glyph(p: &egui::Painter, r: egui::Rect,
+                    t: Option<(egui::TextureId, egui::Vec2)>, tint: egui::Color32) {
+    if let Some((id, sz)) = t {
+        let a = sz.x / sz.y.max(0.001);
+        let (w, h) = if a >= 1.0 { (r.width(), r.width() / a) }
+                     else { (r.height() * a, r.height()) };
+        let fit = egui::Rect::from_center_size(r.center(), egui::vec2(w, h));
+        p.image(id, fit, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), tint);
+    }
+}
+
+/// PLOT / NO-PLOT — a printer, line-art (not an owner SVG). Plottable = INK body
+/// with a solid ink sheet feeding out the top; no-plot = MUTED, hollow, empty
+/// (no sheet) — a clear shape difference, not just a tint. Centred, no slash.
+fn lyr_glyph_plot(p: &egui::Painter, r: egui::Rect, plot: bool) {
+    let c = r.center();
+    let s = r.width().min(r.height());
+    let col = if plot { LYR_INK } else { LYR_MUTED };
+    let st = egui::Stroke::new((s * 0.055).max(1.0), col);
+    let body = egui::Rect::from_center_size(c, egui::vec2(s * 0.60, s * 0.34));
+    p.rect_stroke(body, s * 0.05, st);
+    // paper feeding out the TOP — solid sheet when plottable, absent otherwise.
+    let sheet = egui::Rect::from_min_max(
+        egui::pos2(c.x - s * 0.20, body.top() - s * 0.24),
+        egui::pos2(c.x + s * 0.20, body.top() + s * 0.02));
+    if plot { p.rect_filled(sheet, s * 0.02, col); }
+    // tray out the bottom (always outlined).
+    let tray = egui::Rect::from_min_max(
+        egui::pos2(c.x - s * 0.20, body.bottom() - s * 0.02),
+        egui::pos2(c.x + s * 0.20, body.bottom() + s * 0.18));
+    p.rect_stroke(tray, 0.0, st);
+    // status LED on the body: lit (filled) for plot, hollow ring for no-plot.
+    let led = egui::pos2(body.right() - s * 0.10, body.center().y);
+    if plot { p.circle_filled(led, s * 0.045, LYR_ACCENT); }
+    else { p.circle_stroke(led, s * 0.045, egui::Stroke::new(1.0, col)); }
+}
+
 /// against the chrome above, so no top shadow). A soft ~6px gradient of
 /// translucent bands stacked just outside the bottom and right edges, darkest
 /// (~46%) at the edge and fading out. `p` MUST be a screen-clipped / Middle-order
@@ -33686,7 +33885,7 @@ impl eframe::App for CadApp {
                         self.palette_query.clear(); self.palette_sel = 0;
                         ui.close_menu();
                     }
-                    panel_row!("Layers", self.layers_window_open, "Layers");
+                    panel_row!("Layers", self.layer_panel_open, "Layers");
                     panel_row!("Pens", self.pens_window_open, "Pens");
                     panel_row!("Inspector", self.info_window_open, "Inspector");
                     panel_row!("DObjects list", self.dobjects_window_open, "DObjects");

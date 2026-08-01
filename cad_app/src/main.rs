@@ -5,6 +5,7 @@ mod dbg_recorder;
 mod dock;
 mod gpu;
 mod hatch_trace;
+mod layer_glyphs;
 mod param_editor;
 mod settings;
 mod theme;
