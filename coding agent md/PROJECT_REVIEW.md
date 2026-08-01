@@ -1,5 +1,24 @@
 # PROJECT REVIEW — RUST-AutoRASM (for an incoming AI agent)
 
+> **2026-08-01 — PUSHED `104cddf..b24b502`** to `HSI-Lighting/RUST-AutoRASM`
+> (branch `windows-ui-session-2026-06-20`). KERNEL_EDITS #070. **WIP — not
+> owner-verified; resume next week.**
+> - **LAYER MANAGER rebuild** (spec `mentor MD/LAYER_DIALOG_MENTOR.md`):
+>   `render_layer_panel` replaced with an all-inline wide table (~672px) on a
+>   custom `egui::Window` (own `#34414B` header + Close-×, no chevron/grip);
+>   borderless hover-only toolbar (paper-stack + big badge) + 240px search; sticky
+>   column header; rows = 21px owner glyphs + current cyan check in Status + white
+>   names + swatch/code + linetype/lineweight samples; every cell edits in place.
+>   New fields `layer_selected`, `layer_search`, `layer_glyph_tex`.
+>   **Glyphs are rasterised with resvg** (egui's convex-fan path fill mangles
+>   concave shapes) — `svg2snip.py` (in `coding agent md/`) → `layer_glyphs.rs`
+>   snippets → `raster_layer_glyph`/`blit_layer_glyph`. Owner SVGs live in
+>   `~/Desktop/autorasm logo/icons/` (`layer status rev2.svg` = toolbar).
+> - **RESUME:** owner is mid-review of glyph legibility (size, badge size, lock
+>   vs unlock, plot vs no-plot). Open Layers, confirm the latest pass, tune any
+>   individual snippet (edit `svg2snip.py`, rerun, rebuild), then finish +
+>   reconcile the spec doc + update memory `project_autorasm_layer_dialog`.
+>
 > **2026-08-01 — PUSHED `fa0ed9b..ed10183`** to `HSI-Lighting/RUST-AutoRASM`
 > (branch `windows-ui-session-2026-06-20`). KERNEL_EDITS #069.
 > - **HATCH boundary hover-highlight**: while a boundary INPUT method is armed,
