@@ -1730,6 +1730,24 @@ pub struct CadApp {
     array_rows: usize,
     array_dx:   f64,
     array_dy:   f64,
+    /// DIVIDE / MEASURE flyout panel. `ptdist_state` still drives the curve
+    /// pick + holds the picked object; these carry the panel's own state.
+    divmeasure_open: bool,
+    divmeasure_dock_state: crate::dock::DockState,
+    divmeasure_is_measure: bool,   // false = Divide, true = Measure (the method)
+    divmeasure_count: usize,       // divide segment count
+    divmeasure_dist: f64,          // measure segment length
+    /// Place BLOCK instances instead of POINTs (the point/block accordion).
+    divmeasure_use_block: bool,
+    divmeasure_block_idx: Option<usize>,   // chosen block definition
+    /// Group the produced marks into one group after Apply.
+    divmeasure_group: bool,
+    /// Break the curve at each mark; `remove` also drops the marks (leaving the
+    /// split curve only).
+    divmeasure_break: bool,
+    divmeasure_remove: bool,
+    /// Measure arrange-on-path anchor (Left / Middle / Right), like the path array.
+    divmeasure_anchor: PathAnchor,
     /// Array METHOD — Linear (grid), Polar (circular), or Path (along a curve).
     array_method: ArrayMethod,
     /// Path-array: the picked path dobject (index) to distribute copies along,
@@ -3674,7 +3692,7 @@ impl Default for CadApp {
             pens_window_open:    false,
             info_window_open:    false,
             inspector_dock_state: crate::dock::DockState::Docked(crate::dock::DockRegion::Right),
-            dock_order: vec!["inspector", "hatch", "text", "array"],
+            dock_order: vec!["inspector", "hatch", "text", "array", "divmeasure"],
             props_layout_capture: false,
             ui_inspect:          false,
             ui_inspect_log:      Vec::new(),
@@ -3749,6 +3767,18 @@ impl Default for CadApp {
             array_rows:     10,
             array_dx:       50.0,
             array_dy:       50.0,
+            divmeasure_open: false,
+            divmeasure_dock_state:
+                crate::dock::DockState::Floating(egui::pos2(720.0, 96.0)),
+            divmeasure_is_measure: false,
+            divmeasure_count: 6,
+            divmeasure_dist:  10.0,
+            divmeasure_use_block: false,
+            divmeasure_block_idx: None,
+            divmeasure_group: false,
+            divmeasure_break: false,
+            divmeasure_remove: false,
+            divmeasure_anchor: PathAnchor::Start,
             array_method:   ArrayMethod::Linear,
             array_path_idx: None,
             array_pick_path: false,
@@ -6091,12 +6121,13 @@ impl CadApp {
         // typed COUNT / DISTANCE must be intercepted BEFORE the parser (a bare
         // number would otherwise be read as a coordinate / rejected).
         {
-            // Value entry while an object is picked.
+            // Value entry while an object is picked (a typed shortcut for the
+            // flyout's value box — also closes the flyout).
             if let PtDistribState::DivideValue(idx) = self.ptdist_state {
                 if let Ok(n) = trimmed.parse::<usize>() {
-                    self.apply_divide(idx, n);
-                    self.ptdist_state = PtDistribState::Off;
-                    self.clear_prompt();
+                    self.divmeasure_count = n.max(2);
+                    self.apply_divmeasure(idx);
+                    self.close_divmeasure_dialog();
                 } else {
                     self.history.push("  ! divide: type a whole number of segments (≥ 2)".into());
                 }
@@ -6104,9 +6135,9 @@ impl CadApp {
             }
             if let PtDistribState::MeasureValue(idx) = self.ptdist_state {
                 if let Some(d) = parse_dist_lenient(trimmed) {
-                    self.apply_measure(idx, d);
-                    self.ptdist_state = PtDistribState::Off;
-                    self.clear_prompt();
+                    self.divmeasure_dist = d;
+                    self.apply_divmeasure(idx);
+                    self.close_divmeasure_dialog();
                 } else {
                     self.history.push("  ! measure: type the segment length".into());
                 }
@@ -6908,12 +6939,27 @@ impl CadApp {
                 }
             }
             Ok(Command::Divide) => {
-                self.ptdist_state = PtDistribState::DivideObject;
-                self.set_prompt("divide: select a curve to divide");
+                self.divmeasure_open = true;
+                self.divmeasure_is_measure = false;
+                // Pre-selected dobject → use it as the curve; else arm the pick.
+                if let Some(&i) = self.selection.first() {
+                    self.ptdist_state = PtDistribState::DivideValue(i);
+                    self.clear_prompt();
+                } else {
+                    self.ptdist_state = PtDistribState::DivideObject;
+                    self.set_prompt("divide: select a curve to divide");
+                }
             }
             Ok(Command::Measure) => {
-                self.ptdist_state = PtDistribState::MeasureObject;
-                self.set_prompt("measure: select a curve to measure");
+                self.divmeasure_open = true;
+                self.divmeasure_is_measure = true;
+                if let Some(&i) = self.selection.first() {
+                    self.ptdist_state = PtDistribState::MeasureValue(i);
+                    self.clear_prompt();
+                } else {
+                    self.ptdist_state = PtDistribState::MeasureObject;
+                    self.set_prompt("measure: select a curve to measure");
+                }
             }
             Ok(Command::Align) => {
                 // Universal selection model: empty basket → open a select
@@ -10613,6 +10659,313 @@ impl CadApp {
         if do_generate { self.apply_array(); }
     }
 
+    /// DIVIDE / MEASURE flyout — Inspector panel on the DIALOG_STANDARD shell.
+    /// Method glyphs (Divide/Measure), a curve pick, the count / distance value,
+    /// the point type + size, and the point color + layer, then Apply.
+    fn render_divmeasure_dialog(&mut self, ctx: &egui::Context) {
+        if !self.divmeasure_open { return; }
+        let cfg = crate::dock::DockConfig {
+            id: "divmeasure", title: "Divide / Measure", badge: None,
+            dock_region: crate::dock::DockRegion::Right,
+            alt_region: Some(crate::dock::DockRegion::Left),
+            rail_header: true, collapsible: true,
+            size: 264.0, min: 264.0, max: 380.0,
+            resizable: false, flush_body: true, float_w: 264.0, float_max_h_frac: 0.9,
+        };
+        let mut state = self.divmeasure_dock_state;
+        let mut open = true;
+        if matches!(state, crate::dock::DockState::Floating(_)) {
+            crate::dock::HOST.show(ctx, &cfg, &mut state, &mut open, |ui, _cap| {
+                egui::Frame::none()
+                    .inner_margin(egui::Margin { left: 16.0, right: 16.0, top: 12.0, bottom: 14.0 })
+                    .show(ui, |ui| { self.divmeasure_panel_body(ui); });
+            });
+        }
+        self.divmeasure_dock_state = state;
+        if !open { self.close_divmeasure_dialog(); }
+    }
+
+    fn close_divmeasure_dialog(&mut self) {
+        self.divmeasure_open = false;
+        self.ptdist_state = PtDistribState::Off;
+        if self.current_prompt.starts_with("divide") || self.current_prompt.starts_with("measure") {
+            self.clear_prompt();
+        }
+    }
+
+    fn divmeasure_panel_body(&mut self, ui: &mut egui::Ui) {
+        use crate::theme::color as tc;
+        let cyan = tc::ACCENT;
+        let grey = tc::TEXT_MUTED;
+        let cw = ui.available_width();
+        let cap = |s: &str, c: egui::Color32| egui::RichText::new(s.to_string())
+            .font(crate::theme::typ::caption()).color(c);
+        // Hoverable on/off toggle — label ACCENT when on, grey when off.
+        let toggle = |ui: &mut egui::Ui, label: &str, on: bool| -> bool {
+            let col = if on { cyan } else { grey };
+            let r = ui.add(egui::Label::new(
+                egui::RichText::new(label).font(crate::theme::typ::body()).color(col))
+                .sense(egui::Sense::click()));
+            if r.hovered() { ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
+            r.clicked()
+        };
+        // A 1px section divider line (#34414B), matching pp_section's rule.
+        let divider = |ui: &mut egui::Ui| {
+            ui.add_space(8.0);
+            let y = ui.cursor().min.y;
+            let r = ui.max_rect();
+            ui.painter().hline(r.left()..=r.right(), y,
+                egui::Stroke::new(1.0, egui::Color32::from_rgb(0x34, 0x41, 0x4B)));
+            ui.add_space(8.0);
+        };
+
+        // ── method row — Divide (equal) / Measure (stepped) glyphs. ─────────
+        let btn_w = cw * 0.5;
+        let mut set_measure: Option<bool> = None;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            for (is_meas, name) in [(false, "Divide"), (true, "Measure")] {
+                let (rect, resp) = ui.allocate_exact_size(
+                    egui::vec2(btn_w, 46.0), egui::Sense::click());
+                let active = self.divmeasure_is_measure == is_meas;
+                let col = if active { cyan } else { grey };
+                let p = ui.painter_at(rect);
+                let gc = egui::pos2(rect.center().x, rect.top() + 15.0);
+                if resp.hovered() {
+                    p.rect_filled(egui::Rect::from_center_size(gc, egui::vec2(20.0, 20.0)),
+                        4.0, tc::SURFACE_3);
+                }
+                let key = if is_meas { "measure" } else { "divide" };
+                draw_cmd_glyph(&p, gc, if is_meas { GlyphKind::Measure } else { GlyphKind::Divide },
+                    egui::Stroke::new(1.0, col), |_q| {}, col, col, 1.1);
+                let _ = key;
+                p.text(egui::pos2(rect.center().x, rect.top() + 34.0),
+                    egui::Align2::CENTER_CENTER, name, crate::theme::typ::caption(), col);
+                if resp.clicked() { set_measure = Some(is_meas); }
+            }
+        });
+        if let Some(m) = set_measure {
+            if self.divmeasure_is_measure != m {
+                self.divmeasure_is_measure = m;
+                // Re-arm the pick in the new mode, drop any picked object.
+                self.ptdist_state = if m { PtDistribState::MeasureObject } else { PtDistribState::DivideObject };
+            }
+        }
+        divider(ui);
+
+        // ── Select glyph (left col) + value box (right col, = layer width). ─
+        let picked: Option<usize> = match self.ptdist_state {
+            PtDistribState::DivideValue(i) | PtDistribState::MeasureValue(i) => Some(i),
+            _ => None,
+        };
+        let is_meas = self.divmeasure_is_measure;
+        let arming = matches!(self.ptdist_state,
+            PtDistribState::DivideObject | PtDistribState::MeasureObject);
+        let mut toggle_pick = false;
+        let colw = (cw - 8.0) * 0.5;
+        ui.horizontal(|ui| {
+            // Left column — Select-curve glyph (accent while armed).
+            ui.vertical(|ui| {
+                ui.set_width(colw);
+                let (gr, gresp) = ui.allocate_exact_size(egui::vec2(colw, 40.0), egui::Sense::click());
+                let gcol = if arming { cyan } else { grey };
+                let gp = ui.painter_at(gr);
+                let gc = egui::pos2(gr.center().x, gr.top() + 13.0);
+                if gresp.hovered() || arming {
+                    gp.rect_filled(egui::Rect::from_center_size(gc, egui::vec2(22.0, 22.0)), 4.0, tc::SURFACE_3);
+                }
+                hatch_select_glyph(&gp, gc, gcol);
+                gp.text(egui::pos2(gr.center().x, gr.top() + 31.0),
+                    egui::Align2::CENTER_CENTER, "Select", crate::theme::typ::caption(), gcol);
+                if gresp.hovered() {
+                    gresp.clone().on_hover_text(match picked {
+                        Some(i) => format!("Curve #{} — click to pick another", i),
+                        None => "Select the curve".to_string() });
+                }
+                if gresp.clicked() { toggle_pick = true; }
+            });
+            ui.add_space(8.0);
+            // Right column — value box (same width as the layer box below).
+            ui.vertical(|ui| {
+                ui.set_width(colw);
+                if is_meas {
+                    ui.label(cap("segment length", grey));
+                    hatch_num_box(ui, colw, &mut self.divmeasure_dist, 1.0, 0.001..=1e6, "");
+                } else {
+                    ui.label(cap("segments", grey));
+                    let mut n = self.divmeasure_count as f64;
+                    hatch_num_box(ui, colw, &mut n, 1.0, 2.0..=4096.0, "");
+                    self.divmeasure_count = n.round().max(2.0) as usize;
+                }
+            });
+        });
+        if toggle_pick {
+            if arming {
+                self.ptdist_state = PtDistribState::Off;
+                if self.current_prompt.starts_with("divide") || self.current_prompt.starts_with("measure") {
+                    self.clear_prompt();
+                }
+            } else {
+                self.ptdist_state = if is_meas { PtDistribState::MeasureObject } else { PtDistribState::DivideObject };
+                self.set_prompt(if is_meas { "measure: select a curve" } else { "divide: select a curve" });
+            }
+        }
+
+        // ── Measure: arrange-on-path (Left / Middle / Right) glyphs. ────────
+        if is_meas {
+            ui.add_space(8.0);
+            ui.label(cap("arrange on path", grey));
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                for (a, tip) in [(PathAnchor::Start, "Left"), (PathAnchor::Middle, "Middle"), (PathAnchor::End, "Right")] {
+                    let (r, resp) = ui.allocate_exact_size(egui::vec2(40.0, 28.0), egui::Sense::click());
+                    let active = self.divmeasure_anchor == a;
+                    let pp = ui.painter_at(r);
+                    if active { pp.rect(r, crate::theme::radius::SM, tc::SURFACE_3, egui::Stroke::new(1.0, cyan)); }
+                    else if resp.hovered() { pp.rect_filled(r, crate::theme::radius::SM, tc::SURFACE_3.gamma_multiply(0.5)); }
+                    array_arrange_glyph(&pp, r.center(), a, grey, cyan);
+                    if resp.hovered() { resp.clone().on_hover_text(tip); }
+                    if resp.clicked() { self.divmeasure_anchor = a; }
+                }
+            });
+        }
+
+        divider(ui);
+
+        // ── point / block accordion toggles — click opens that section. ────
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 16.0;
+            if toggle(ui, "point", !self.divmeasure_use_block) { self.divmeasure_use_block = false; }
+            if toggle(ui, "block", self.divmeasure_use_block)  { self.divmeasure_use_block = true; }
+        });
+        ui.add_space(4.0);
+        if !self.divmeasure_use_block {
+            // Point type grid + size.
+            let bw = (cw - 8.0) * 0.5;
+            ui.label(cap("point type", grey));
+            const STYLES: [u8; 8] = [0, 2, 3, 32, 35, 64, 67, 96];
+            let mut set_style: Option<u8> = None;
+            egui::Grid::new("dm_pt_grid").spacing(egui::vec2(4.0, 4.0)).show(ui, |ui| {
+                for (k, pd) in STYLES.iter().enumerate() {
+                    let (rect, resp) = ui.allocate_exact_size(egui::vec2(28.0, 28.0), egui::Sense::click());
+                    let is_cur = self.current_point_style == *pd;
+                    ui.painter().rect(rect, crate::theme::radius::SM, tc::SURFACE_0,
+                        egui::Stroke::new(if is_cur { 2.0 } else { 1.0 }, if is_cur { cyan } else { tc::BORDER }));
+                    paint_point_style(ui.painter(), rect.center(), *pd, 7.0,
+                        egui::Stroke::new(RAIL_ICON_STROKE, if is_cur { cyan } else { tc::TEXT_PRIMARY }));
+                    if resp.clicked() { set_style = Some(*pd); }
+                    if (k + 1) % 4 == 0 { ui.end_row(); }
+                }
+            });
+            if let Some(pd) = set_style { self.current_point_style = pd; }
+            ui.add_space(6.0);
+            ui.label(cap("size %", grey));
+            let mut pct = (-self.current_point_size).clamp(1.0, 20.0) as f64;
+            if hatch_num_box(ui, bw, &mut pct, 0.5, 1.0..=20.0, "%").changed() {
+                self.current_point_size = -(pct as f32);
+            }
+        } else {
+            // Block dropdown.
+            ui.label(cap("block", grey));
+            let blocks: Vec<(u32, String)> = self.doc.blocks.blocks.iter().enumerate()
+                .map(|(i, b)| (i as u32, b.name.clone())).collect();
+            if blocks.is_empty() {
+                ui.colored_label(tc::WARNING, "no blocks defined — make one first");
+            } else {
+                let cur_name = self.divmeasure_block_idx
+                    .and_then(|i| blocks.iter().find(|(id, _)| *id == i as u32).map(|(_, n)| n.clone()))
+                    .unwrap_or_else(|| "— choose —".to_string());
+                let br = pp_dropdown_box(ui, cw, &cur_name, true);
+                let bid = egui::Id::new("divmeasure_block_popup");
+                if br.clicked() { ui.memory_mut(|m| m.toggle_popup(bid)); }
+                let mut set_block: Option<usize> = None;
+                egui::popup_below_widget(ui, bid, &br, egui::PopupCloseBehavior::CloseOnClick, |ui| {
+                    ui.set_min_width(150.0);
+                    for (id, nm) in &blocks {
+                        if ui.selectable_label(self.divmeasure_block_idx == Some(*id as usize), nm).clicked() {
+                            set_block = Some(*id as usize);
+                        }
+                    }
+                });
+                if let Some(b) = set_block { self.divmeasure_block_idx = Some(b); }
+            }
+        }
+
+        // ── group / break toggles (accent when on). ────────────────────────
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 16.0;
+            if toggle(ui, "group", self.divmeasure_group) { self.divmeasure_group = !self.divmeasure_group; }
+            if toggle(ui, "break", self.divmeasure_break) { self.divmeasure_break = !self.divmeasure_break; }
+            if self.divmeasure_break
+                && toggle(ui, "remove marks", self.divmeasure_remove) { self.divmeasure_remove = !self.divmeasure_remove; }
+        });
+
+        // ── APPEARANCE — color + layer, one line, two columns. ─────────────
+        let active_layer = self.doc.layers.active;
+        let ccolor = self.resolve_color32(self.doc.current_color, active_layer);
+        let clabel = match self.doc.current_color {
+            Color::ByLayer => "ByLayer".to_string(),
+            Color::ByBlock => "ByBlock".to_string(),
+            Color::Aci(i)  => format!("ACI {}", i),
+            c @ Color::TrueColorRef(_) => { let cc = self.resolve_color32(c, active_layer);
+                format!("#{:02X}{:02X}{:02X}", cc.r(), cc.g(), cc.b()) }
+        };
+        let lname = self.doc.layers.get(active_layer).map(|l| l.name.clone()).unwrap_or_else(|| "0".into());
+        let lcolor = self.resolve_color32(Color::ByLayer, active_layer);
+        let layer_list: Vec<(u32, String)> = self.doc.layers.layers.iter().enumerate()
+            .map(|(i, l)| (i as u32, l.name.clone())).collect();
+        let mut open_color = false;
+        let mut set_layer: Option<u32> = None;
+        pp_section(ui, "dm_appear_sec", "APPEARANCE", true, true, |ui| {
+            let colw = (ui.available_width() - 8.0) * 0.5;
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.set_width(colw);
+                    ui.label(cap("color", grey));
+                    if hatch_spec_bar(ui, ccolor, &clabel).clicked() { open_color = true; }
+                });
+                ui.add_space(8.0);
+                ui.vertical(|ui| {
+                    ui.set_width(colw);
+                    ui.label(cap("layer", grey));
+                    let lr = hatch_spec_bar(ui, lcolor, &lname);
+                    let lid = egui::Id::new("divmeasure_layer_popup");
+                    if lr.clicked() { ui.memory_mut(|m| m.toggle_popup(lid)); }
+                    egui::popup_below_widget(ui, lid, &lr, egui::PopupCloseBehavior::CloseOnClick, |ui| {
+                        ui.set_min_width(150.0);
+                        for (id, nm) in &layer_list {
+                            if ui.selectable_label(*id == active_layer, nm).clicked() { set_layer = Some(*id); }
+                        }
+                    });
+                });
+            });
+        });
+        if open_color { self.aci_pick_request = Some(AciPickRequest::CurrentColor); }
+        if let Some(id) = set_layer { self.doc.layers.active = id; }
+
+        // ── Apply — greyed until a curve is picked. ────────────────────────
+        ui.add_space(14.0);
+        let has_curve = picked.is_some();
+        let (rect, resp) = ui.allocate_exact_size(
+            egui::vec2(ui.available_width(), 24.0), egui::Sense::click());
+        let p = ui.painter_at(rect);
+        let (fill, txt) = if has_curve {
+            let f = if resp.hovered() { tc::ACCENT } else { tc::ACCENT.gamma_multiply(0.88) };
+            (f, tc::ON_ACCENT)
+        } else { (tc::SURFACE_2, tc::TEXT_DISABLED) };
+        p.rect_filled(rect, 12.0, fill);
+        p.text(rect.center(), egui::Align2::CENTER_CENTER, "Apply",
+            crate::theme::typ::body_strong(), txt);
+        if has_curve && resp.hovered() { ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
+        let do_apply = has_curve && resp.clicked();
+
+        if do_apply {
+            if let Some(i) = picked { self.apply_divmeasure(i); }
+            self.close_divmeasure_dialog();
+        }
+    }
+
     /// The Hatch panel's live command-bar prompt (COMMAND_BAR live-prompt rule):
     /// `hatch: <step>  [Select / Pick / Undo / Apply]`. The leading `hatch` token
     /// gives the chip its glyph + name; the bracket keywords render as clickable
@@ -14083,6 +14436,7 @@ impl CadApp {
             "hatch"     => self.hatch_dialog_open && self.hatch_dialog_dock_state == Docked(region),
             "text"      => self.text_input_dialog_open && self.text_dialog_dock_state == Docked(region),
             "array"     => self.array_open && self.array_dock_state == Docked(region),
+            "divmeasure"=> self.divmeasure_open && self.divmeasure_dock_state == Docked(region),
             _ => false,
         }
     }
@@ -14101,6 +14455,7 @@ impl CadApp {
             "inspector" => base("inspector", "Inspector", false, 264.0, 520.0),
             "hatch"     => base("hatch", "Hatch", true, 264.0, 340.0),
             "array"     => base("array", "Array", true, 264.0, 360.0),
+            "divmeasure"=> base("divmeasure", "Divide / Measure", true, 264.0, 380.0),
             _           => base("text", "Text", true, 276.0, 340.0),
         }
     }
@@ -14113,6 +14468,7 @@ impl CadApp {
             "hatch"     => self.hatch_panel_body(ui),
             "text"      => self.text_dialog_body(ui),
             "array"     => self.array_panel_body(ui),
+            "divmeasure"=> self.divmeasure_panel_body(ui),
             _ => {}
         }
     }
@@ -14124,6 +14480,7 @@ impl CadApp {
             "hatch"     => self.close_hatch_dialog(),
             "text"      => self.close_text_dialog(true),
             "array"     => self.array_open = false,
+            "divmeasure"=> self.close_divmeasure_dialog(),
             _ => {}
         }
     }
@@ -25020,91 +25377,152 @@ impl CadApp {
         self.array_open = false;   // Apply = place & done
     }
 
-    /// DIVIDE — place points that split the picked curve into `n` EQUAL-length
-    /// segments (open curve → n−1 interior points; closed loop → n points).
-    fn apply_divide(&mut self, obj_idx: usize, n: usize) {
-        if n < 2 {
-            self.history.push("  ! divide: need ≥ 2 segments".into());
-            return;
-        }
-        let Some(geom) = self.doc.dobjects.get(obj_idx).map(|d| d.geom.clone()) else {
-            self.history.push("  ! divide: object is gone".into());
-            return;
-        };
-        let pts = sample_path_points(&geom, 600);
-        if pts.len() < 2 {
-            self.history.push("  ! divide: not a divisible curve".into());
-            return;
-        }
+
+    /// The point LOCATIONS the DIVIDE/MEASURE flyout would place on `geom` with
+    /// the current mode + value — used for the live ghost preview.
+    fn divmeasure_positions(&self, geom: &Geom) -> Vec<Vec2> {
+        let pts = sample_path_points(geom, 600);
+        if pts.len() < 2 { return Vec::new(); }
         let mut cum = vec![0.0_f64; pts.len()];
         for i in 1..pts.len() { cum[i] = cum[i - 1] + pts[i].dist(pts[i - 1]); }
         let total = cum[pts.len() - 1];
-        if total < 1e-9 {
-            self.history.push("  ! divide: zero-length curve".into());
-            return;
+        if total < 1e-9 { return Vec::new(); }
+        let mut out = Vec::new();
+        if self.divmeasure_is_measure {
+            let d = self.divmeasure_dist.abs().max(1e-6);
+            if d >= total { return Vec::new(); }
+            // As many marks as fit, anchored Left / Middle / Right (the remainder
+            // sits at the opposite end / is split).
+            let n = ((total - 1e-9) / d).floor() as usize;
+            let span = n as f64 * d;
+            let base = match self.divmeasure_anchor {
+                PathAnchor::Start  => 0.0,
+                PathAnchor::End    => total - span,
+                PathAnchor::Middle => (total - span) * 0.5,
+            };
+            for k in 1..=n {
+                out.push(point_at_arclen(&pts, &cum, total, base + k as f64 * d));
+                if out.len() >= 4000 { break; }
+            }
+        } else {
+            let n = self.divmeasure_count.max(2);
+            let ks: Vec<usize> = if geom_is_closed_loop(geom) { (0..n).collect() } else { (1..n).collect() };
+            for k in ks { out.push(point_at_arclen(&pts, &cum, total, total * k as f64 / n as f64)); }
         }
-        let closed = geom_is_closed_loop(&geom);
-        let (style, size) = (self.current_point_style, self.current_point_size);
-        self.snapshot_doc();
-        // Open: interior marks k = 1..n-1 (the two ends already exist). Closed
-        // loop: n marks around it (k = 0..n-1).
-        let ks: Vec<usize> = if closed { (0..n).collect() } else { (1..n).collect() };
-        let mut placed = 0;
-        for k in ks {
-            let s = total * k as f64 / n as f64;
-            let loc = point_at_arclen(&pts, &cum, total, s);
-            self.doc.push(DObject::new(Geom::Point(Point { location: loc, style, size })));
-            placed += 1;
-        }
-        self.intersections.clear();
-        self.index_dirty = true;
-        self.gpu_dirty = true;
-        self.history.push(format!(
-            "  ⋯ divide: {} point(s) along #{} ({} segments)", placed, obj_idx, n));
-        self.ensure_index();
+        out
     }
 
-    /// MEASURE — place points at a fixed arc-length `dist` along the picked
-    /// curve, stepping from the start end until the remaining length is shorter.
-    fn apply_measure(&mut self, obj_idx: usize, dist: f64) {
-        let d = dist.abs();
-        if d < 1e-9 {
-            self.history.push("  ! measure: length must be greater than 0".into());
-            return;
-        }
+    /// Commit the DIVIDE / MEASURE flyout: place POINTs or BLOCKs at the marks,
+    /// optionally GROUP them, optionally BREAK the curve at the marks (and, with
+    /// `remove`, drop the marks so only the split curve remains).
+    fn apply_divmeasure(&mut self, obj_idx: usize) {
         let Some(geom) = self.doc.dobjects.get(obj_idx).map(|d| d.geom.clone()) else {
-            self.history.push("  ! measure: object is gone".into());
+            self.history.push("  ! divide/measure: curve is gone".into());
             return;
         };
-        let pts = sample_path_points(&geom, 600);
-        if pts.len() < 2 {
-            self.history.push("  ! measure: not a measurable curve".into());
+        let positions = self.divmeasure_positions(&geom);
+        if positions.is_empty() {
+            self.history.push("  ! divide/measure: no marks to place (check the value)".into());
             return;
         }
-        let mut cum = vec![0.0_f64; pts.len()];
-        for i in 1..pts.len() { cum[i] = cum[i - 1] + pts[i].dist(pts[i - 1]); }
-        let total = cum[pts.len() - 1];
-        if d >= total {
-            self.history.push("  ! measure: length ≥ curve length — no points placed".into());
+        // Block mode needs a chosen block.
+        if self.divmeasure_use_block && self.divmeasure_block_idx.is_none() {
+            self.history.push("  ! divide/measure: pick a block first".into());
             return;
         }
-        let (style, size) = (self.current_point_style, self.current_point_size);
+        let (color, layer) = (self.doc.current_color, self.doc.layers.active);
         self.snapshot_doc();
-        let mut placed = 0usize;
-        let mut k = 1usize;
-        loop {
-            let s = k as f64 * d;
-            if s >= total - 1e-9 { break; }
-            let loc = point_at_arclen(&pts, &cum, total, s);
-            self.doc.push(DObject::new(Geom::Point(Point { location: loc, style, size })));
-            placed += 1; k += 1;
-            if placed > 200_000 { break; }   // safety
+        let before = self.doc.dobjects.len();
+        // Place the marks unless we're breaking + removing them.
+        if !(self.divmeasure_break && self.divmeasure_remove) {
+            if self.divmeasure_use_block {
+                let bid = self.divmeasure_block_idx.unwrap() as u32;
+                for p in &positions {
+                    let br = cad_kernel::BlockRef {
+                        block: bid, insert: *p, scale: 1.0, scale_y: 1.0,
+                        rotation: 0.0, mirror_x: false,
+                        param_values: [0.0; cad_kernel::MAX_BLOCK_PARAMS],
+                    };
+                    let mut d = DObject::new(Geom::BlockRef(br));
+                    d.style.color = color; d.style.layer = layer;
+                    self.doc.push(d);
+                }
+            } else {
+                let (style, size) = (self.current_point_style, self.current_point_size);
+                for p in &positions {
+                    let mut d = DObject::new(Geom::Point(Point { location: *p, style, size }));
+                    d.style.color = color; d.style.layer = layer;
+                    self.doc.push(d);
+                }
+            }
         }
+        let mark_end = self.doc.dobjects.len();
+        // Group the marks.
+        if self.divmeasure_group && mark_end > before {
+            let members: Vec<u64> = self.doc.dobjects[before..mark_end].iter().map(|d| d.handle).collect();
+            if members.len() >= 2 {
+                let set: std::collections::HashSet<u64> = members.iter().copied().collect();
+                self.groups.retain(|g| !g.iter().any(|h| set.contains(h)));
+                self.groups.push(members);
+            }
+        }
+        // Break the curve at the marks (split into pieces, replace the source).
+        if self.divmeasure_break {
+            let src_style = self.doc.dobjects.get(obj_idx).map(|d| d.style);
+            let mut pieces: Vec<Geom> = Vec::new();
+            let mut broke = false;
+            // A full CIRCLE has no split_at (it needs two points) — build one ARC
+            // between each pair of consecutive marks around it instead.
+            if let Geom::Circle(c) = &geom {
+                use std::f64::consts::TAU;
+                if positions.len() >= 2 {
+                    let n = positions.len();
+                    for w in 0..n {
+                        let a0 = (positions[w] - c.center).angle();
+                        let a1 = (positions[(w + 1) % n] - c.center).angle();
+                        let sweep = (a1 - a0).rem_euclid(TAU);
+                        pieces.push(Geom::Arc(Arc {
+                            center: c.center, radius: c.radius,
+                            start_angle: a0, sweep_angle: sweep,
+                        }));
+                    }
+                    broke = true;
+                }
+            } else {
+                // Open curves / arcs / polylines: chain split_at, keeping the tail.
+                let mut remaining = geom.clone();
+                for p in &positions {
+                    match remaining.split_at(*p) {
+                        Ok((h, t)) => { pieces.push(h); remaining = t; broke = true; }
+                        Err(_) => {}
+                    }
+                }
+                if broke { pieces.push(remaining); }
+            }
+            if broke {
+                if obj_idx < self.doc.dobjects.len() { self.doc.dobjects.remove(obj_idx); }
+                for g in pieces {
+                    let mut d = DObject::new(g);
+                    if let Some(s) = src_style { d.style = s; }
+                    self.doc.push(d);
+                }
+            } else {
+                self.history.push("  ! break: this curve type can't be split at those points".into());
+            }
+        }
+        // Deselect — the source curve's index is stale after a break, and the op
+        // is done (owner: "after apply, deselect").
+        self.selection.clear();
+        self.selected = None;
         self.intersections.clear();
         self.index_dirty = true;
         self.gpu_dirty = true;
         self.history.push(format!(
-            "  ⋯ measure: {} point(s) along #{} (every {:.4})", placed, obj_idx, d));
+            "  ⋯ {}: {} mark(s) placed{}{}",
+            if self.divmeasure_is_measure { "measure" } else { "divide" },
+            positions.len(),
+            if self.divmeasure_break { ", curve broken" } else { "" },
+            if self.divmeasure_group { ", grouped" } else { "" }));
         self.ensure_index();
     }
 
@@ -33014,6 +33432,7 @@ impl eframe::App for CadApp {
                         ("Chamfer", RowT::Plain), ("Offset", RowT::Plain),
                         ("Join", RowT::Plain), ("Break", RowT::Plain),
                         ("Lengthen", RowT::Plain), ("Reverse", RowT::Plain),
+                        ("Divide…", RowT::Plain), ("Measure…", RowT::Plain),
                         ("Array…", RowT::Plain), ("Explode", RowT::Plain),
                         ("Inspector…", RowT::Plain),
                         ("Match Properties", RowT::Plain),
@@ -33054,6 +33473,11 @@ impl eframe::App for CadApp {
                             { self.execute(id); ui.close_menu(); }
                     }
                     menu_divider(ui, w);
+                    // Point-distribution group.
+                    if paint_menu_row(ui, w, arrow_x, icon_for("modify.divide"), "Divide…", nc, RowT::Plain).0
+                        { self.run_command("divide"); ui.close_menu(); }
+                    if paint_menu_row(ui, w, arrow_x, icon_for("modify.measure"), "Measure…", nc, RowT::Plain).0
+                        { self.run_command("measure"); ui.close_menu(); }
                     // Multi-instance / properties group.
                     if paint_menu_row(ui, w, arrow_x, icon_for("modify.array"), "Array…", nc, RowT::Plain).0
                         { self.array_open = true; ui.close_menu(); }
@@ -33410,6 +33834,7 @@ impl eframe::App for CadApp {
 
         // ---- array dialog (Inspector-panel; DIALOG_STANDARD shell) ---------
         self.render_array_dialog(ctx);
+        self.render_divmeasure_dialog(ctx);
 
         // ---- floating: Screen Stats (renderer's view of the doc) -------
         // Always called — it checks `screen_stats_open` and bails if
@@ -34914,8 +35339,8 @@ impl eframe::App for CadApp {
                         self.refocus_cmd = true;
                         return;
                     }
-                    // DIVIDE / MEASURE — click picks the curve, then the value is
-                    // typed at the command line.
+                    // DIVIDE / MEASURE — click picks the curve; the value + point
+                    // style are set in the flyout, then Apply commits.
                     if matches!(self.ptdist_state,
                         PtDistribState::DivideObject | PtDistribState::MeasureObject)
                     {
@@ -34924,21 +35349,32 @@ impl eframe::App for CadApp {
                             Some(i) => {
                                 if matches!(self.ptdist_state, PtDistribState::DivideObject) {
                                     self.ptdist_state = PtDistribState::DivideValue(i);
-                                    self.set_prompt("divide: enter number of segments");
-                                    self.history.push(format!(
-                                        "  divide: object #{} — type the number of segments", i));
                                 } else {
                                     self.ptdist_state = PtDistribState::MeasureValue(i);
-                                    self.set_prompt("measure: enter segment length");
-                                    self.history.push(format!(
-                                        "  measure: object #{} — type the segment length", i));
                                 }
+                                if self.current_prompt.starts_with("divide")
+                                    || self.current_prompt.starts_with("measure") {
+                                    self.clear_prompt();
+                                }
+                                self.history.push(format!(
+                                    "  {}: curve = #{} — set the value + Apply in the panel",
+                                    if self.divmeasure_is_measure { "measure" } else { "divide" }, i));
                             }
                             None => self.history.push(
                                 "  ! click ON a curve (line / arc / polyline / circle / spline)".into()),
                         }
                         self.refocus_cmd = true;
                         return;
+                    }
+                    // DIVIDE / MEASURE — a curve is already picked and the flyout
+                    // is open: a canvas click COMMITS (owner: "click applies").
+                    if self.divmeasure_open {
+                        if let PtDistribState::DivideValue(i) | PtDistribState::MeasureValue(i) = self.ptdist_state {
+                            self.apply_divmeasure(i);
+                            self.close_divmeasure_dialog();
+                            self.refocus_cmd = true;
+                            return;
+                        }
                     }
                     // ARRAY: with the dialog configured (sources picked, not
                     // sub-picking), a canvas click COMMITS the array — owner:
@@ -37607,6 +38043,27 @@ impl eframe::App for CadApp {
                             draw_dimension(&painter, rect, self, &ghost, preview_col);
                         }
                         _ => {}
+                    }
+                }
+            }
+
+            // ---- Divide / Measure live ghost preview ----------------------
+            // While the flyout is open with a curve picked, ghost the points it
+            // would place (using the current point style) so the value + style
+            // preview live on the dobject.
+            if self.divmeasure_open {
+                let obj = match self.ptdist_state {
+                    PtDistribState::DivideValue(i) | PtDistribState::MeasureValue(i) => Some(i),
+                    _ => None,
+                };
+                if let Some(pg) = obj.and_then(|i| self.doc.dobjects.get(i).map(|d| d.geom.clone())) {
+                    let locs = self.divmeasure_positions(&pg);
+                    let base = crate::theme::color::ACCENT;
+                    let col = egui::Color32::from_rgba_unmultiplied(base.r(), base.g(), base.b(), pulse_alpha);
+                    let pen = egui::Stroke::new(1.3, col);
+                    let half = point_half_px(self.current_point_size, self.scale, rect.height());
+                    for w in &locs {
+                        paint_point_style(&painter, self.w2s(*w, rect), self.current_point_style, half, pen);
                     }
                 }
             }
