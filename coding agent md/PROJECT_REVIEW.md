@@ -1,5 +1,14 @@
 # PROJECT REVIEW — RUST-AutoRASM (for an incoming AI agent)
 
+> **2026-08-01 — PUSHED `fa0ed9b..ed10183`** to `HSI-Lighting/RUST-AutoRASM`
+> (branch `windows-ui-session-2026-06-20`). KERNEL_EDITS #069.
+> - **HATCH boundary hover-highlight**: while a boundary INPUT method is armed,
+>   the boundary under the cursor lights up (pulsing accent outline) so the user
+>   sees what a click will designate — Select → the dobject under the cursor;
+>   Pick point → the smallest enclosing closed region + islands.
+>   `render_hatch_hover_highlight` (next to the live preview); armed flags added
+>   to `pulse_animation_active`. cad_app 121 tests.
+>
 > **2026-07-31 — PUSHED `33a6c8e..2dc39a3`** to `HSI-Lighting/RUST-AutoRASM`
 > (branch `windows-ui-session-2026-06-20`). KERNEL_EDITS #067 + #068.
 > - **ERASE prompt** trimmed to `erase: select dobjects` (#067).
