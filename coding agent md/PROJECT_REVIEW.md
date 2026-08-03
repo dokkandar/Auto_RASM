@@ -1,5 +1,18 @@
 # PROJECT REVIEW — RUST-AutoRASM (for an incoming AI agent)
 
+> **2026-08-01 — PUSHED `678852b..4e710ea`** to `HSI-Lighting/RUST-AutoRASM`
+> (branch `windows-ui-session-2026-06-20`). Layer Manager + Specs-rail sync.
+> - **Specs rail** (`specs_rail`, app.rs ~9901): Layer-box status glyphs now use
+>   the owner-SVG textures (`blit_layer_glyph`, shared with the manager); the
+>   Linetype + Line-width boxes now read AND write the **active layer's own**
+>   `linetype`/`lineweight` in the no-selection case (was `doc.current_*`) so the
+>   rail and the Layer Manager stay in sync.
+> - **Layer Manager**: rows sorted alphabetically with layer 0 (LAYER B) pinned
+>   top; type-ahead (hover rows + type a letter → jump/select/scroll); fixed width
+>   but resizable height with a bounded scroll area (no partial rows); new layers
+>   default to 0.00 width / Continuous / on / thawed / unlocked / plottable.
+> - cad_app 121 tests. Owner iterating; near sign-off.
+>
 > **2026-08-01 — PUSHED `7c31a6c..11e930b`** to `HSI-Lighting/RUST-AutoRASM`
 > (branch `windows-ui-session-2026-06-20`). Layer Manager polish (KERNEL_EDITS
 > #070 cont.). Glyphs now **rasterised at device resolution** (dpi-aware) so they
