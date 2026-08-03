@@ -59,6 +59,10 @@ pub struct Document {
     /// Embedded reference raster underlays. Drafted over, not vectorized;
     /// persisted in RSM (v4+). Empty by default.
     pub raster_images: Vec<RasterImage>,
+    /// Per-document plot style table (AutoCAD CTB analog) — the color→pen
+    /// assignment edited by the Plot Style Table Editor and applied at plot
+    /// time. Default = all `UseObject`. Persisted in RSM (version-gated).
+    pub plot_styles: crate::plotstyle::PlotStyleTable,
     /// SPECS-RAIL current defaults for NEW dobjects (SPEC_RAIL_MENTOR §11). Each is
     /// the ByLayer sentinel (default — inherit from the active layer, as before) OR
     /// an explicit value the user set from the Specs rail with nothing selected. A
@@ -86,6 +90,7 @@ impl Default for Document {
             wall_styles: WallStyleTable::with_defaults(),
             blocks:      BlockTable::default(),
             raster_images: Vec::new(),
+            plot_styles: crate::plotstyle::PlotStyleTable::default(),
             current_color:      Color::ByLayer,
             current_linetype:   LinetypeTable::CONTINUOUS,
             current_lineweight: Lineweight::ByLayer,

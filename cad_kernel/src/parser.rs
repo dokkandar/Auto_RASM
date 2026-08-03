@@ -178,6 +178,9 @@ pub enum Command {
     /// MEASURE — place points at a fixed length along a picked curve. App
     /// drives the object pick + length entry.
     Measure,
+    /// PLOTSTYLE — open the Plot Style Table Editor (the CTB color→pen editor).
+    /// App-driven dialog; no geometry.
+    PlotStyle,
     /// Align: 4 clicks (2 source + 2 target). Translate + rotate.
     Align,
     /// Stretch: crossing window + 2 clicks (base + dest). Vertices inside
@@ -270,6 +273,7 @@ impl Command {
             Command::Break              => "Break",
             Command::Divide             => "Divide",
             Command::Measure            => "Measure",
+            Command::PlotStyle          => "PlotStyle",
             Command::Align              => "Align",
             Command::Stretch            => "Stretch",
             Command::Trim               => "Trim",
@@ -523,6 +527,7 @@ pub fn parse(line: &str) -> Result<Command, String> {
         "break" | "br"    => Ok(Command::Break),
         "divide" | "div"  => Ok(Command::Divide),
         "measure" | "me"  => Ok(Command::Measure),
+        "plotstyle" | "pst" | "stylesmanager" => Ok(Command::PlotStyle),
         "align"           => Ok(Command::Align),
         "stretch" | "st" | "s"   => Ok(Command::Stretch),
         "trim" | "tr"     => Ok(Command::Trim),

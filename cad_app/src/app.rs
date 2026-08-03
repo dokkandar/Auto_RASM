@@ -1959,6 +1959,16 @@ pub struct CadApp {
     // ---- Layer panel (Slice B) ----
     /// Is the layer dock open? Toggled from the top toolbar.
     layer_panel_open: bool,
+    /// Plot Style Table Editor (CTB editor) open flag — standalone floating
+    /// window (like the Layer Manager). Edits `doc.plot_styles`.
+    plotstyle_open: bool,
+    /// Selected ACI colors (1..=255) in the editor's left list. Multi-select:
+    /// edits in the property panel apply to all of these.
+    plotstyle_sel: Vec<u8>,
+    /// Shift-range anchor for the color list.
+    plotstyle_anchor: Option<u8>,
+    /// Editor tab: 0 = Form View, 1 = Table View, 2 = General (A3 wires 1/2).
+    plotstyle_tab: u8,
     /// LayerId currently being renamed in the panel (click name to enter
     /// rename mode); None = no rename in progress.
     layer_rename: Option<LayerId>,
@@ -3631,6 +3641,109 @@ pub enum AciPickRequest {
     /// Picker is setting the Specs-rail CURRENT color for new dobjects
     /// (`doc.current_color`) — SPEC_RAIL_MENTOR §11, no-selection mode.
     CurrentColor,
+    /// Picker is setting the `plot_color` of the currently-selected plot styles
+    /// in the Plot Style Table Editor (targets = `CadApp.plotstyle_sel`).
+    PlotStyleColor,
+}
+
+// ===================================================================
+// Plot Style Table Editor — helpers (module-level, used by the editor
+// methods below). See PRINT_PLOT_MENTOR §8.
+// ===================================================================
+
+/// The common value of a plot-style field across a multi-selection, or `None`
+/// if the selected colors disagree (shown as "*Varies*").
+fn plotstyle_common<T: PartialEq + Copy>(
+    sel: &[u8],
+    table: &cad_kernel::plotstyle::PlotStyleTable,
+    f: impl Fn(&cad_kernel::plotstyle::PlotStyle) -> T,
+) -> Option<T> {
+    let mut it = sel.iter().map(|&a| f(table.style(a)));
+    let first = it.next()?;
+    if it.all(|v| v == first) { Some(first) } else { None }
+}
+
+/// Pending edits collected while rendering the property panel; applied to every
+/// selected style after the frame (avoids borrow conflicts with the read side).
+#[derive(Default)]
+struct PlotStyleEdit {
+    plot_color:  Option<cad_kernel::plotstyle::PlotColor>,
+    dither:      Option<bool>,
+    grayscale:   Option<bool>,
+    pen:         Option<cad_kernel::plotstyle::PenNum>,
+    vpen:        Option<cad_kernel::plotstyle::PenNum>,
+    screening:   Option<u8>,
+    linetype:    Option<cad_kernel::plotstyle::PlotLinetype>,
+    adaptive:    Option<bool>,
+    lineweight:  Option<cad_kernel::plotstyle::PlotWidth>,
+    end_style:   Option<cad_kernel::plotstyle::EndStyle>,
+    join_style:  Option<cad_kernel::plotstyle::JoinStyle>,
+    fill_style:  Option<cad_kernel::plotstyle::FillStyle>,
+}
+
+/// Label + optional swatch rgb for a plot color.
+fn lbl_plot_color(c: cad_kernel::plotstyle::PlotColor) -> (String, Option<(u8, u8, u8)>) {
+    use cad_kernel::plotstyle::PlotColor as PC;
+    match c {
+        PC::UseObject   => ("Use object color".into(), None),
+        PC::Black       => ("Black".into(), Some((0, 0, 0))),
+        PC::Aci(i)      => (format!("Color {}", i), Some(aci_palette(i))),
+        PC::Rgb(r, g, b) => (format!("RGB {},{},{}", r, g, b), Some((r, g, b))),
+    }
+}
+
+fn lbl_plot_width(w: cad_kernel::plotstyle::PlotWidth) -> String {
+    use cad_kernel::plotstyle::PlotWidth as PW;
+    match w { PW::UseObject => "Use object".into(), PW::Fixed(mm) => format!("{:.2} mm", mm) }
+}
+
+fn lbl_pen(p: cad_kernel::plotstyle::PenNum) -> String {
+    use cad_kernel::plotstyle::PenNum as PN;
+    match p { PN::Automatic => "Automatic".into(), PN::N(n) => format!("{}", n) }
+}
+
+fn lbl_end(e: cad_kernel::plotstyle::EndStyle) -> &'static str {
+    use cad_kernel::plotstyle::EndStyle as E;
+    match e { E::UseObject => "Use object", E::Butt => "Butt", E::Square => "Square", E::Round => "Round", E::Diamond => "Diamond" }
+}
+
+fn lbl_join(j: cad_kernel::plotstyle::JoinStyle) -> &'static str {
+    use cad_kernel::plotstyle::JoinStyle as J;
+    match j { J::UseObject => "Use object", J::Miter => "Miter", J::Bevel => "Bevel", J::Round => "Round", J::Diamond => "Diamond" }
+}
+
+fn lbl_fill(f: cad_kernel::plotstyle::FillStyle) -> &'static str {
+    use cad_kernel::plotstyle::FillStyle as F;
+    match f {
+        F::UseObject => "Use object", F::Solid => "Solid", F::Checkerboard => "Checkerboard",
+        F::Crosshatch => "Crosshatch", F::Diamonds => "Diamonds", F::HorizontalBars => "Horizontal bars",
+        F::SlantLeft => "Slant left", F::SlantRight => "Slant right", F::SquareDots => "Square dots",
+        F::VerticalBars => "Vertical bars",
+    }
+}
+
+/// An On/Off dropdown that shows "*Varies*" for a mixed selection and writes the
+/// picked bool to `out` (applied to all selected styles after the frame).
+fn on_off_combo(ui: &mut egui::Ui, id: &str, common: Option<bool>, out: &mut Option<bool>) {
+    let txt = match common { Some(true) => "On", Some(false) => "Off", None => "*Varies*" };
+    egui::ComboBox::from_id_source(id).width(150.0).selected_text(txt).show_ui(ui, |ui| {
+        if ui.selectable_label(false, "On").clicked() { *out = Some(true); }
+        if ui.selectable_label(false, "Off").clicked() { *out = Some(false); }
+    });
+}
+
+/// A pen-number field: a DragValue where 0 shows as "Auto" (PenNum::Automatic),
+/// 1..=max as the pen number. Writes the picked value to `out` on change.
+fn pen_field(ui: &mut egui::Ui, _id: &str, common: Option<cad_kernel::plotstyle::PenNum>,
+             max: u16, out: &mut Option<cad_kernel::plotstyle::PenNum>) {
+    use cad_kernel::plotstyle::PenNum;
+    let mut v: i32 = match common { Some(PenNum::N(n)) => n as i32, _ => 0 };
+    let r = ui.add(egui::DragValue::new(&mut v).clamp_range(0..=max as i32)
+        .custom_formatter(|n, _| if n <= 0.0 { "Auto".to_string() } else { format!("{}", n as i32) }));
+    if r.changed() {
+        *out = Some(if v <= 0 { PenNum::Automatic } else { PenNum::N(v as u16) });
+    }
+    if common.is_none() { r.on_hover_text("*Varies* — set to override all selected"); }
 }
 
 impl Default for CadApp {
@@ -3885,6 +3998,10 @@ impl Default for CadApp {
             gpu_cache_valid: false,
             gpu_dirty:    true,
             layer_panel_open:   true,
+            plotstyle_open:     false,
+            plotstyle_sel:      vec![1],
+            plotstyle_anchor:   Some(1),
+            plotstyle_tab:      0,
             layer_rename:       None,
             layer_rename_buf:   String::new(),
             layer_selected:     None,
@@ -6279,6 +6396,13 @@ impl CadApp {
             Ok(Command::Clear) => {
                 self.clear_all();
                 self.history.push("  cleared".into());
+            }
+            Ok(Command::PlotStyle) => {
+                // Open the Plot Style Table Editor (CTB color->pen editor). App
+                // dialog only — no geometry, no undo.
+                self.plotstyle_open = true;
+                if self.plotstyle_sel.is_empty() { self.plotstyle_sel = vec![1]; self.plotstyle_anchor = Some(1); }
+                self.history.push("  plot style table editor".into());
             }
             Ok(Command::Help) => {
                 for line in HELP.lines() {
@@ -14370,6 +14494,313 @@ impl CadApp {
         if close_panel { self.layer_panel_open = false; }
     }
 
+    /// Multi-select handling for the plot-style color list (Shift = range from
+    /// the anchor, Ctrl/Cmd = toggle, plain = single).
+    fn plotstyle_select(&mut self, n: u8, shift: bool, toggle: bool) {
+        if shift {
+            let anchor = self.plotstyle_anchor.unwrap_or(n);
+            let (lo, hi) = if anchor <= n { (anchor, n) } else { (n, anchor) };
+            self.plotstyle_sel = (lo..=hi).collect();
+        } else if toggle {
+            if let Some(pos) = self.plotstyle_sel.iter().position(|&x| x == n) {
+                if self.plotstyle_sel.len() > 1 { self.plotstyle_sel.remove(pos); }
+            } else {
+                self.plotstyle_sel.push(n);
+            }
+            self.plotstyle_anchor = Some(n);
+        } else {
+            self.plotstyle_sel = vec![n];
+            self.plotstyle_anchor = Some(n);
+        }
+    }
+
+    /// Plot Style Table Editor (AutoCAD CTB editor analog) — Form View (A2).
+    /// Standalone floating window with DIALOG_STANDARD chrome (like the Layer
+    /// Manager). Left = 255-color list (multi-select); right = the 12 CTB
+    /// properties, applied to every selected color. Edits `doc.plot_styles`.
+    fn render_plot_style_editor(&mut self, ctx: &egui::Context) {
+        if !self.plotstyle_open { return; }
+        self.ensure_layer_glyph_textures(ctx);
+        let gx_close = self.layer_glyph_tex.get("close").map(|t| (t.id(), t.size_vec2()));
+        use crate::theme::color as tc;
+        use cad_kernel::plotstyle::{EndStyle, FillStyle, JoinStyle, PlotColor, PlotLinetype, PlotWidth};
+
+        // Pre-clone the linetype list + ladder so the render closure needs no
+        // borrow of self.doc for them.
+        let ladder = self.doc.plot_styles.lineweight_ladder.clone();
+        let lt_list: Vec<(u32, String)> = self.doc.linetypes.linetypes.iter()
+            .enumerate().map(|(i, l)| (i as u32, l.name.clone())).collect();
+        let table_name = self.doc.plot_styles.name.clone();
+
+        let mut close_panel = false;
+        let mut open_color_picker = false;
+        let mut edit = PlotStyleEdit::default();
+
+        let frame = egui::Frame::none()
+            .fill(tc::SURFACE_1)
+            .rounding(egui::Rounding::same(12.0))
+            .stroke(egui::Stroke::new(1.0, tc::BORDER))
+            .inner_margin(egui::Margin::ZERO);
+        let win = egui::Window::new("Plot Style Table Editor")
+            .id(egui::Id::new("plot_style_editor"))
+            .title_bar(false)
+            .frame(frame)
+            .default_pos(egui::pos2(140.0, 90.0))
+            .default_size(egui::vec2(600.0, 520.0))
+            .min_width(560.0).max_width(720.0)
+            .resizable(true).movable(true);
+        let win = self.apply_dock_pos("PlotStyleEditor", ctx, win);
+        let resp = win.show(ctx, |ui| {
+            let area = ui.max_rect();
+            let full_w = area.width();
+            let hdr_font = egui::TextStyle::Button.resolve(ui.style());
+
+            // ===== header band (#34414B, title, Close ×) =====
+            let (hdr, _) = ui.allocate_exact_size(egui::vec2(full_w, 30.0), egui::Sense::hover());
+            {
+                let hp = ui.painter_at(hdr);
+                hp.rect_filled(hdr, egui::Rounding { nw: 12.0, ne: 12.0, sw: 0.0, se: 0.0 }, tc::BORDER);
+                hp.text(egui::pos2(area.left() + 14.0, hdr.center().y), egui::Align2::LEFT_CENTER,
+                    format!("Plot Style Table Editor — {}", table_name), hdr_font, tc::TEXT_PRIMARY);
+            }
+            let xr = egui::Rect::from_center_size(egui::pos2(area.right() - 13.0, hdr.center().y), egui::vec2(13.5, 13.5));
+            let xresp = ui.interact(xr, egui::Id::new("pse_close"), egui::Sense::click());
+            {
+                let hp = ui.painter_at(hdr);
+                let xcol = if xresp.hovered() {
+                    hp.rect_filled(xr.expand(3.0), 4.0, egui::Color32::from_rgba_unmultiplied(0xE5, 0x48, 0x4D, 45));
+                    LYR_DANGER
+                } else { LYR_MUTED };
+                blit_layer_glyph(&hp, xr, gx_close, xcol);
+            }
+            if xresp.clicked() { close_panel = true; }
+            ui.add_space(8.0);
+
+            let sel = self.plotstyle_sel.clone();
+            egui::Frame::none().inner_margin(egui::Margin::symmetric(14.0, 4.0)).show(ui, |ui| {
+                ui.horizontal_top(|ui| {
+                    // ---------- LEFT: color list + description ----------
+                    ui.vertical(|ui| {
+                        ui.set_width(188.0);
+                        ui.label(egui::RichText::new("Plot styles").color(tc::COLUMN_HEADER).small());
+                        let list_h = (area.height() - 210.0).max(150.0);
+                        egui::ScrollArea::vertical().id_source("pse_list")
+                            .max_height(list_h).auto_shrink([false, false]).show(ui, |ui| {
+                            let row_w = ui.available_width();
+                            for n in 1u8..=255 {
+                                let is_sel = sel.contains(&n);
+                                let (rect, resp) = ui.allocate_exact_size(egui::vec2(row_w, 18.0), egui::Sense::click());
+                                if is_sel { ui.painter().rect_filled(rect, 3.0, tc::SURFACE_3); }
+                                else if resp.hovered() { ui.painter().rect_filled(rect, 3.0, tc::SURFACE_2); }
+                                let (r, g, b) = aci_palette(n);
+                                let sw = egui::Rect::from_min_size(egui::pos2(rect.left() + 4.0, rect.center().y - 6.0), egui::vec2(12.0, 12.0));
+                                ui.painter().rect_filled(sw, 2.0, egui::Color32::from_rgb(r, g, b));
+                                ui.painter().rect_stroke(sw, 2.0, egui::Stroke::new(1.0, tc::BORDER));
+                                ui.painter().text(egui::pos2(sw.right() + 8.0, rect.center().y), egui::Align2::LEFT_CENTER,
+                                    format!("Color {}", n), egui::TextStyle::Body.resolve(ui.style()),
+                                    if is_sel { tc::TEXT_PRIMARY } else { tc::TEXT_SECONDARY });
+                                if resp.clicked() {
+                                    let m = ui.input(|i| i.modifiers);
+                                    self.plotstyle_select(n, m.shift, m.command || m.ctrl);
+                                }
+                            }
+                        });
+                        ui.add_space(6.0);
+                        ui.label(egui::RichText::new("Description").color(tc::COLUMN_HEADER).small());
+                        ui.add(egui::TextEdit::multiline(&mut self.doc.plot_styles.description)
+                            .desired_rows(2).desired_width(184.0));
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            ui.add_enabled(false, egui::Button::new("Add Style"))
+                                .on_disabled_hover_text("Color-dependent table — the 255 colors are fixed");
+                            ui.add_enabled(false, egui::Button::new("Delete Style"))
+                                .on_disabled_hover_text("Color-dependent table — the 255 colors are fixed");
+                        });
+                    });
+
+                    ui.add_space(12.0);
+                    ui.separator();
+                    ui.add_space(8.0);
+
+                    // ---------- RIGHT: 12-property panel ----------
+                    ui.vertical(|ui| {
+                        ui.label(egui::RichText::new(format!("Properties  ({} color{} selected)",
+                            sel.len(), if sel.len() == 1 { "" } else { "s" }))
+                            .color(tc::COLUMN_HEADER).small());
+                        ui.add_space(6.0);
+                        if sel.is_empty() {
+                            ui.label("Select one or more colors on the left.");
+                            return;
+                        }
+                        let varies = "*Varies*";
+                        egui::Grid::new("pse_props").num_columns(2).spacing([10.0, 7.0]).show(ui, |ui| {
+                            let t = &self.doc.plot_styles;
+
+                            // 1 — Color
+                            ui.label("Color");
+                            let cc = plotstyle_common(&sel, t, |s| s.plot_color);
+                            ui.horizontal(|ui| {
+                                let (rect, _) = ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
+                                if let Some(c) = cc {
+                                    if let (_, Some((r, g, b))) = lbl_plot_color(c) {
+                                        ui.painter().rect_filled(rect, 2.0, egui::Color32::from_rgb(r, g, b));
+                                    }
+                                }
+                                ui.painter().rect_stroke(rect, 2.0, egui::Stroke::new(1.0, tc::BORDER));
+                                let txt = cc.map(|c| lbl_plot_color(c).0).unwrap_or_else(|| varies.into());
+                                ui.menu_button(txt, |ui| {
+                                    if ui.button("Use object color").clicked() { edit.plot_color = Some(PlotColor::UseObject); ui.close_menu(); }
+                                    if ui.button("Black").clicked() { edit.plot_color = Some(PlotColor::Black); ui.close_menu(); }
+                                    if ui.button("Select Color…").clicked() { open_color_picker = true; ui.close_menu(); }
+                                });
+                            });
+                            ui.end_row();
+
+                            // 2 — Dither (stored)
+                            ui.label("Dither").on_hover_text("Stored — no effect on a vector PDF (§1a)");
+                            let dv = plotstyle_common(&sel, t, |s| s.dither);
+                            on_off_combo(ui, "pse_dither", dv, &mut edit.dither);
+                            ui.end_row();
+
+                            // 3 — Grayscale
+                            ui.label("Grayscale");
+                            let gv = plotstyle_common(&sel, t, |s| s.grayscale);
+                            on_off_combo(ui, "pse_gray", gv, &mut edit.grayscale);
+                            ui.end_row();
+
+                            // 4 — Pen # (stored)
+                            ui.label("Pen #").on_hover_text("Stored — legacy pen-plotter routing (§1a)");
+                            let pv = plotstyle_common(&sel, t, |s| s.pen_number);
+                            pen_field(ui, "pse_pen", pv, 32, &mut edit.pen);
+                            ui.end_row();
+
+                            // 5 — Virtual pen # (stored)
+                            ui.label("Virtual pen #").on_hover_text("Stored — legacy (§1a)");
+                            let vv = plotstyle_common(&sel, t, |s| s.virtual_pen);
+                            pen_field(ui, "pse_vpen", vv, 255, &mut edit.vpen);
+                            ui.end_row();
+
+                            // 6 — Screening
+                            ui.label("Screening");
+                            let sv = plotstyle_common(&sel, t, |s| s.screening);
+                            let mut sc = sv.unwrap_or(100) as i32;
+                            let r = ui.add(egui::DragValue::new(&mut sc).clamp_range(0..=100).suffix(" %"));
+                            if r.changed() { edit.screening = Some(sc.clamp(0, 100) as u8); }
+                            if sv.is_none() { r.on_hover_text(varies); }
+                            ui.end_row();
+
+                            // 7 — Linetype
+                            ui.label("Linetype");
+                            let lv = plotstyle_common(&sel, t, |s| s.linetype);
+                            let lt_txt = match lv {
+                                Some(PlotLinetype::UseObject) => "Use object linetype".to_string(),
+                                Some(PlotLinetype::Id(id)) => lt_list.iter().find(|(i, _)| *i == id)
+                                    .map(|(_, n)| n.clone()).unwrap_or_else(|| format!("Linetype {}", id)),
+                                None => varies.to_string(),
+                            };
+                            egui::ComboBox::from_id_source("pse_lt").width(150.0).selected_text(lt_txt).show_ui(ui, |ui| {
+                                if ui.selectable_label(false, "Use object linetype").clicked() { edit.linetype = Some(PlotLinetype::UseObject); }
+                                for (id, nm) in &lt_list {
+                                    if ui.selectable_label(false, nm).clicked() { edit.linetype = Some(PlotLinetype::Id(*id)); }
+                                }
+                            });
+                            ui.end_row();
+
+                            // 8 — Adaptive (stored)
+                            ui.label("Adaptive").on_hover_text("Stored — adaptive linetype scale (§1a)");
+                            let av = plotstyle_common(&sel, t, |s| s.adaptive);
+                            on_off_combo(ui, "pse_adaptive", av, &mut edit.adaptive);
+                            ui.end_row();
+
+                            // 9 — Lineweight (THE pen width)
+                            ui.label("Lineweight");
+                            let wv = plotstyle_common(&sel, t, |s| s.lineweight);
+                            let w_txt = wv.map(lbl_plot_width).unwrap_or_else(|| varies.into());
+                            egui::ComboBox::from_id_source("pse_lw").width(150.0).selected_text(w_txt).show_ui(ui, |ui| {
+                                if ui.selectable_label(false, "Use object lineweight").clicked() { edit.lineweight = Some(PlotWidth::UseObject); }
+                                for &mm in &ladder {
+                                    if ui.selectable_label(false, format!("{:.2} mm", mm)).clicked() { edit.lineweight = Some(PlotWidth::Fixed(mm)); }
+                                }
+                            });
+                            ui.end_row();
+
+                            // 10 — Line end style
+                            ui.label("Line end style");
+                            let ev = plotstyle_common(&sel, t, |s| s.end_style);
+                            let e_txt = ev.map(|e| lbl_end(e).to_string()).unwrap_or_else(|| varies.into());
+                            egui::ComboBox::from_id_source("pse_end").width(150.0).selected_text(e_txt).show_ui(ui, |ui| {
+                                for e in [EndStyle::UseObject, EndStyle::Butt, EndStyle::Square, EndStyle::Round, EndStyle::Diamond] {
+                                    if ui.selectable_label(false, lbl_end(e)).clicked() { edit.end_style = Some(e); }
+                                }
+                            });
+                            ui.end_row();
+
+                            // 11 — Line join style
+                            ui.label("Line join style");
+                            let jv = plotstyle_common(&sel, t, |s| s.join_style);
+                            let j_txt = jv.map(|j| lbl_join(j).to_string()).unwrap_or_else(|| varies.into());
+                            egui::ComboBox::from_id_source("pse_join").width(150.0).selected_text(j_txt).show_ui(ui, |ui| {
+                                for j in [JoinStyle::UseObject, JoinStyle::Miter, JoinStyle::Bevel, JoinStyle::Round, JoinStyle::Diamond] {
+                                    if ui.selectable_label(false, lbl_join(j)).clicked() { edit.join_style = Some(j); }
+                                }
+                            });
+                            ui.end_row();
+
+                            // 12 — Fill style (stored)
+                            ui.label("Fill style").on_hover_text("Stored — MVP renders Solid (§1a)");
+                            let fv = plotstyle_common(&sel, t, |s| s.fill_style);
+                            let f_txt = fv.map(|f| lbl_fill(f).to_string()).unwrap_or_else(|| varies.into());
+                            egui::ComboBox::from_id_source("pse_fill").width(150.0).selected_text(f_txt).show_ui(ui, |ui| {
+                                for f in [FillStyle::UseObject, FillStyle::Solid, FillStyle::Checkerboard, FillStyle::Crosshatch,
+                                          FillStyle::Diamonds, FillStyle::HorizontalBars, FillStyle::SlantLeft, FillStyle::SlantRight,
+                                          FillStyle::SquareDots, FillStyle::VerticalBars] {
+                                    if ui.selectable_label(false, lbl_fill(f)).clicked() { edit.fill_style = Some(f); }
+                                }
+                            });
+                            ui.end_row();
+                        });
+
+                        ui.add_space(8.0);
+                        ui.label(egui::RichText::new(
+                            "Dither · Pen # · Virtual pen · Adaptive · Fill are stored for CTB fidelity — no PDF effect yet (§1a).")
+                            .color(tc::TEXT_MUTED).small());
+                        ui.add_space(8.0);
+                        ui.horizontal(|ui| {
+                            ui.add_enabled(false, egui::Button::new("Edit Lineweights…"))
+                                .on_disabled_hover_text("Coming in A3");
+                            ui.add_enabled(false, egui::Button::new("Save As…"))
+                                .on_disabled_hover_text("Coming in A4 (.pst)");
+                        });
+                    });
+                });
+            });
+        });
+        self.raise_after_show("PlotStyleEditor", ctx, &resp);
+        let _ = resp;
+
+        // ---- apply pending edits to every selected color ----
+        if open_color_picker {
+            self.aci_pick_request = Some(AciPickRequest::PlotStyleColor);
+        }
+        let sel = self.plotstyle_sel.clone();
+        for a in sel {
+            let st = self.doc.plot_styles.style_mut(a);
+            if let Some(v) = edit.plot_color { st.plot_color = v; }
+            if let Some(v) = edit.dither { st.dither = v; }
+            if let Some(v) = edit.grayscale { st.grayscale = v; }
+            if let Some(v) = edit.pen { st.pen_number = v; }
+            if let Some(v) = edit.vpen { st.virtual_pen = v; }
+            if let Some(v) = edit.screening { st.screening = v; }
+            if let Some(v) = edit.linetype { st.linetype = v; }
+            if let Some(v) = edit.adaptive { st.adaptive = v; }
+            if let Some(v) = edit.lineweight { st.lineweight = v; }
+            if let Some(v) = edit.end_style { st.end_style = v; }
+            if let Some(v) = edit.join_style { st.join_style = v; }
+            if let Some(v) = edit.fill_style { st.fill_style = v; }
+        }
+        if close_panel { self.plotstyle_open = false; }
+    }
+
     // ===================================================================
     // Floating ACI color picker — the polar AutoRasm wheel.
     // ===================================================================
@@ -14417,6 +14848,9 @@ impl CadApp {
             },
             AciPickRequest::BlockForm => "ACI color — block instance".to_string(),
             AciPickRequest::CurrentColor => "ACI color — current (new dobjects)".to_string(),
+            AciPickRequest::PlotStyleColor => {
+                format!("ACI color — plot color ({} styles)", self.plotstyle_sel.len())
+            }
         };
 
         let mut open = true;
@@ -14567,6 +15001,14 @@ impl CadApp {
                 AciPickRequest::CurrentColor => {
                     // §11 — set the current color for NEW dobjects (sticky).
                     self.doc.current_color = Color::Aci(aci);
+                }
+                AciPickRequest::PlotStyleColor => {
+                    // Set plot_color = Aci(picked) for every selected plot style.
+                    let sel = self.plotstyle_sel.clone();
+                    for a in sel {
+                        self.doc.plot_styles.style_mut(a).plot_color =
+                            cad_kernel::plotstyle::PlotColor::Aci(aci);
+                    }
                 }
             }
             self.aci_pick_request = None;
@@ -34220,6 +34662,9 @@ impl eframe::App for CadApp {
         // ---- left panel: Layer dock (Slice B) ---------------------------
         if self.layer_panel_open {
             self.render_layer_panel(ctx);
+        }
+        if self.plotstyle_open {
+            self.render_plot_style_editor(ctx);
         }
 
         // ---- left panel (further left): Pen palette (Slice C) -----------

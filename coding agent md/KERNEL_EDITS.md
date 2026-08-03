@@ -14,6 +14,30 @@
 
 ---
 
+## Entry 071 — `plotstyle` / `pst` command → Plot Style Table Editor
+
+- **Date:** 2026-08-03
+- **Area (command line):** `cad_kernel/src/parser.rs` — new `Command::PlotStyle`
+  variant + `name()` arm + parse mapping `"plotstyle" | "pst" | "stylesmanager"
+  → Ok(Command::PlotStyle)`. `cad_app/src/app.rs` — `run_command` match arm
+  `Command::PlotStyle => { open the editor }` (opens the dockable editor;
+  no geometry, no undo).
+- **Also (additive, not command-line):** `cad_kernel::Document` gains a
+  `plot_styles: PlotStyleTable` field (per-doc CTB table, RSM-persisted in A4);
+  RSM reader already spreads `..Document::default()` so it defaults cleanly on
+  old files. `cad_kernel/src/plotstyle.rs` expanded to the full 12-property CTB
+  `PlotStyle` (serde-able) — see commit `feat(kernel): full plot style…`.
+- **Why command-line touch is in scope:** the WP (`WP_PLOT_STYLE_EDITOR_PROMPT`
+  A2) directs adding the `plotstyle` command to open the editor, and the mentor
+  guardrail requires logging it here.
+- **Risk:** low/additive. New Command variant is exhaustively handled in
+  cad_app; `cad_cli`'s Command match is separately (pre-existing) non-exhaustive
+  and already flagged for a standalone fix — this entry does not change that.
+- **Verification:** `cargo test -p cad_kernel` green (254); `cargo build
+  -p cad_app -p cad_io -p cad_plot` green. Owner verifies `plotstyle` opens the
+  editor in-app (A2).
+- **Status:** parser + kernel done; cad_app arm + editor land in A2.
+
 ## Entry 070 — Layer Manager rebuild (WIP, iterating on glyphs)
 
 - **Date:** 2026-08-01
