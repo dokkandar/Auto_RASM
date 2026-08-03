@@ -6673,6 +6673,8 @@ impl CadApp {
                 // Open the Plot dialog (paper/area/scale + table -> PDF). App
                 // dialog only — read-only on the doc, no undo.
                 self.plot_dialog_open = true;
+                self.plot_win_pick = 0;   // defensive: never reopen mid-pick (parked)
+                self.plot_win_p1 = None;
                 if self.plot_pdf_path.is_empty() {
                     self.plot_pdf_path = self.default_plot_pdf_path();
                 }
@@ -15607,7 +15609,7 @@ impl CadApp {
         if pick_window {
             self.plot_win_pick = 1;
             self.plot_win_p1 = None;
-            self.set_prompt("plot: click FIRST window corner  [Esc=cancel]");
+            self.set_prompt("plot: drag a window rectangle on the drawing  [Esc=cancel]");
         }
         if browse {
             self.plot_pdf_browse = true;
@@ -36137,7 +36139,46 @@ impl eframe::App for CadApp {
             // not react to ANY pointer gesture (pan/zoom/select/grip/draw) —
             // all block editing happens inside that window. Every interaction
             // gate below is AND-ed with `!canvas_locked`. See `BlockEditor`.
-            let canvas_locked = self.block_editor.is_some();
+            // Lock normal canvas input (selection/tools/context menu) while the
+            // Plot dialog's "Window" area is being picked — the drag defines the
+            // plot region, it must NOT select dobjects.
+            let canvas_locked = self.block_editor.is_some() || self.plot_win_pick != 0;
+
+            // ---- Plot "Window" area pick — rubber-band, no selection ----
+            if self.plot_win_pick != 0 {
+                if resp.drag_started() {
+                    if let Some(pos) = resp.interact_pointer_pos() {
+                        if rect.contains(pos) { self.plot_win_p1 = Some(self.s2w(pos, rect)); }
+                    }
+                }
+                // Live preview: red rubber-band from the first corner to the cursor.
+                if let (Some(p1), Some(cur)) = (self.plot_win_p1, resp.hover_pos().or_else(|| resp.interact_pointer_pos())) {
+                    let a = self.w2s(p1, rect);
+                    let rb = egui::Rect::from_two_pos(a, cur);
+                    let lp = ctx.layer_painter(egui::LayerId::new(
+                        egui::Order::Foreground, egui::Id::new("plot_win_rubber")));
+                    lp.rect_filled(rb, 0.0, egui::Color32::from_rgba_unmultiplied(0xE5, 0x48, 0x4D, 26));
+                    lp.rect_stroke(rb, 0.0, egui::Stroke::new(1.2, egui::Color32::from_rgb(0xE5, 0x48, 0x4D)));
+                }
+                if resp.drag_stopped() {
+                    if let (Some(p1), Some(pos)) = (self.plot_win_p1, resp.interact_pointer_pos()) {
+                        let p2 = self.s2w(pos, rect);
+                        let mn = Vec2::new(p1.x.min(p2.x), p1.y.min(p2.y));
+                        let mx = Vec2::new(p1.x.max(p2.x), p1.y.max(p2.y));
+                        if (mx.x - mn.x) > 1e-3 && (mx.y - mn.y) > 1e-3 {
+                            self.plot_window = Some((mn, mx));
+                            self.plot_area_kind = 1;   // Window is the active area
+                            self.history.push(format!(
+                                "  plot: window ({:.2},{:.2})–({:.2},{:.2})", mn.x, mn.y, mx.x, mx.y));
+                        }
+                    }
+                    // Done (or a zero-size drag) → unpark the dialog.
+                    self.plot_win_pick = 0;
+                    self.plot_win_p1 = None;
+                    self.clear_prompt();
+                }
+            }
+
             // ---- right-click shortcut (context) menu --------------------
             // Opens on a secondary CLICK (a right-DRAG still pans). Shown only
             // when there's a selection or something on the clipboard.
@@ -37696,25 +37737,6 @@ impl eframe::App for CadApp {
                                 self.clear_prompt();
                             }
                             DistState::Off => unreachable!(),
-                        }
-                        self.refocus_cmd = true;
-                    } else if self.plot_win_pick != 0 {
-                        // Plot dialog "Window" area — pick two corners; the dialog
-                        // is parked (hidden) while picking, then reopens.
-                        if self.plot_win_pick == 1 {
-                            self.plot_win_p1 = Some(click_world);
-                            self.plot_win_pick = 2;
-                            self.set_prompt("plot: click SECOND window corner  [Esc=cancel]");
-                        } else {
-                            let p1 = self.plot_win_p1.unwrap_or(click_world);
-                            let mn = Vec2::new(p1.x.min(click_world.x), p1.y.min(click_world.y));
-                            let mx = Vec2::new(p1.x.max(click_world.x), p1.y.max(click_world.y));
-                            self.plot_window = Some((mn, mx));
-                            self.plot_win_pick = 0;
-                            self.plot_win_p1 = None;
-                            self.clear_prompt();
-                            self.history.push(format!(
-                                "  plot: window ({:.2},{:.2})–({:.2},{:.2})", mn.x, mn.y, mx.x, mx.y));
                         }
                         self.refocus_cmd = true;
                     } else if self.lengthen_state != LengthenState::Off {

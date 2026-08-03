@@ -50,8 +50,13 @@
   C-2); Preset `<None>` greyed (+ save icon, C-2); ☑ **Plot to file** (fixed on)
   + cyan **PDF options…** link → opens the output-path file dialog.
 - **AREA & SCALE**: **What to plot** `Extents / Window / Display`; when Window →
-  a **Pick window <** button parks the dialog and picks two canvas corners
-  (`plot_win_pick`), red-outlined in the preview. **☑ Fit to paper** shows a live
+  a **Pick window <** button parks the dialog and the user **drags a rubber-band**
+  on the canvas (`plot_win_pick`). During the pick the canvas is **locked**
+  (`canvas_locked |= plot_win_pick != 0`) so it does NOT select dobjects; a red
+  rubber-band previews the region, drag-release commits `plot_window` + sets area
+  = Window + unparks the dialog. The window shows as a **red rect in the preview
+  pane**. (Re-running `plot` and Esc both reset `plot_win_pick` so it can never
+  stay parked.) **☑ Fit to paper** shows a live
   `1 mm = N units` readout (`plot_fit_units_per_mm`); unchecked → editable 1:N.
   **☐ Center the plot** + X/Y mm boxes (greyed when centred).
 - **PEN & QUALITY**: **Plot style** = the doc's `PlotStyleTable` (popup with
