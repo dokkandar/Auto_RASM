@@ -1967,8 +1967,16 @@ pub struct CadApp {
     plotstyle_sel: Vec<u8>,
     /// Shift-range anchor for the color list.
     plotstyle_anchor: Option<u8>,
-    /// Editor tab: 0 = Form View, 1 = Table View, 2 = General (A3 wires 1/2).
+    /// Editor tab: 0 = General, 1 = Table View, 2 = Form View.
     plotstyle_tab: u8,
+    /// Edit-Lineweights sub-dialog state.
+    plotstyle_ladder_open: bool,
+    /// Working copy of the ladder while the Edit-Lineweights dialog is open;
+    /// committed to `table.lineweight_ladder` on OK.
+    plotstyle_ladder_work: Vec<f32>,
+    plotstyle_ladder_sel:  Option<usize>,
+    /// Display units in the Edit-Lineweights dialog (values are stored mm).
+    plotstyle_ladder_inch: bool,
     /// LayerId currently being renamed in the panel (click name to enter
     /// rename mode); None = no rename in progress.
     layer_rename: Option<LayerId>,
@@ -3746,6 +3754,206 @@ fn pen_field(ui: &mut egui::Ui, _id: &str, common: Option<cad_kernel::plotstyle:
     if common.is_none() { r.on_hover_text("*Varies* — set to override all selected"); }
 }
 
+/// The 12 CTB properties in Form-View order — the single enum both the Form View
+/// and Table View iterate, so the two can never drift.
+#[derive(Clone, Copy, PartialEq)]
+enum PlotProp {
+    Color, Dither, Grayscale, Pen, VPen, Screening,
+    Linetype, Adaptive, Lineweight, EndStyle, JoinStyle, FillStyle,
+}
+
+impl PlotProp {
+    const ALL: [PlotProp; 12] = [
+        PlotProp::Color, PlotProp::Dither, PlotProp::Grayscale, PlotProp::Pen,
+        PlotProp::VPen, PlotProp::Screening, PlotProp::Linetype, PlotProp::Adaptive,
+        PlotProp::Lineweight, PlotProp::EndStyle, PlotProp::JoinStyle, PlotProp::FillStyle,
+    ];
+    fn label(self) -> &'static str {
+        match self {
+            PlotProp::Color => "Color", PlotProp::Dither => "Dither",
+            PlotProp::Grayscale => "Grayscale", PlotProp::Pen => "Pen #",
+            PlotProp::VPen => "Virtual pen #", PlotProp::Screening => "Screening",
+            PlotProp::Linetype => "Linetype", PlotProp::Adaptive => "Adaptive",
+            PlotProp::Lineweight => "Lineweight", PlotProp::EndStyle => "Line end style",
+            PlotProp::JoinStyle => "Line join style", PlotProp::FillStyle => "Fill style",
+        }
+    }
+    /// §1a store-only (round-trips + editable, but no plot effect yet).
+    fn store_only(self) -> bool {
+        matches!(self, PlotProp::Dither | PlotProp::Pen | PlotProp::VPen | PlotProp::Adaptive | PlotProp::FillStyle)
+    }
+}
+
+/// The COMPACT display value of a property for one style — a short label (fits a
+/// narrow grid cell) + optional swatch rgb. Used by every Table View cell.
+fn plotprop_cell(prop: PlotProp, s: &cad_kernel::plotstyle::PlotStyle,
+                 lt_list: &[(u32, String)]) -> (String, Option<(u8, u8, u8)>) {
+    use cad_kernel::plotstyle::{EndStyle as E, FillStyle as F, JoinStyle as J, PenNum, PlotColor as PC, PlotLinetype, PlotWidth};
+    let onoff = |b: bool| if b { "On".to_string() } else { "Off".to_string() };
+    let pen = |p: PenNum| match p { PenNum::Automatic => "Auto".to_string(), PenNum::N(n) => format!("{n}") };
+    match prop {
+        PlotProp::Color      => match s.plot_color {
+            PC::UseObject => ("Obj".to_string(), None),
+            PC::Black => ("Blk".to_string(), Some((0, 0, 0))),
+            PC::Aci(i) => (format!("C{i}"), Some(aci_palette(i))),
+            PC::Rgb(r, g, b) => ("RGB".to_string(), Some((r, g, b))),
+        },
+        PlotProp::Dither     => (onoff(s.dither), None),
+        PlotProp::Grayscale  => (onoff(s.grayscale), None),
+        PlotProp::Pen        => (pen(s.pen_number), None),
+        PlotProp::VPen       => (pen(s.virtual_pen), None),
+        PlotProp::Screening  => (format!("{}%", s.screening), None),
+        PlotProp::Linetype   => (match s.linetype {
+            PlotLinetype::UseObject => "Obj".to_string(),
+            PlotLinetype::Id(id) => lt_list.iter().find(|(i, _)| *i == id)
+                .map(|(_, n)| n.chars().take(6).collect::<String>()).unwrap_or_else(|| format!("LT{id}")),
+        }, None),
+        PlotProp::Adaptive   => (onoff(s.adaptive), None),
+        PlotProp::Lineweight => (match s.lineweight {
+            PlotWidth::UseObject => "Obj".to_string(),
+            PlotWidth::Fixed(mm) => format!("{:.2}", mm),
+        }, None),
+        PlotProp::EndStyle   => (match s.end_style {
+            E::UseObject => "Obj", E::Butt => "Butt", E::Square => "Sqr", E::Round => "Rnd", E::Diamond => "Dmd",
+        }.to_string(), None),
+        PlotProp::JoinStyle  => (match s.join_style {
+            J::UseObject => "Obj", J::Miter => "Mitr", J::Bevel => "Bevl", J::Round => "Rnd", J::Diamond => "Dmd",
+        }.to_string(), None),
+        PlotProp::FillStyle  => (match s.fill_style {
+            F::UseObject => "Obj", F::Solid => "Sld", F::Checkerboard => "Chk", F::Crosshatch => "Xhch",
+            F::Diamonds => "Dmd", F::HorizontalBars => "HBar", F::SlantLeft => "SlL", F::SlantRight => "SlR",
+            F::SquareDots => "SDot", F::VerticalBars => "VBar",
+        }.to_string(), None),
+    }
+}
+
+/// The INTERACTIVE editor control for one property — the single control shared
+/// by the Form View property panel AND the Table View row editor. Computes the
+/// common value across `sel` ("*Varies*" if mixed) and records the picked value
+/// into `edit` (applied to every selected color after the frame). `salt` keeps
+/// egui ids unique between the two views.
+#[allow(clippy::too_many_arguments)]
+fn plotprop_editor(
+    ui: &mut egui::Ui,
+    prop: PlotProp,
+    sel: &[u8],
+    table: &cad_kernel::plotstyle::PlotStyleTable,
+    ladder: &[f32],
+    lt_list: &[(u32, String)],
+    edit: &mut PlotStyleEdit,
+    open_color_picker: &mut bool,
+    salt: &str,
+) {
+    use cad_kernel::plotstyle::{EndStyle, FillStyle, JoinStyle, PlotColor, PlotLinetype, PlotWidth};
+    use crate::theme::color as tc;
+    let varies = "*Varies*";
+    match prop {
+        PlotProp::Color => {
+            let cc = plotstyle_common(sel, table, |s| s.plot_color);
+            ui.horizontal(|ui| {
+                let (rect, _) = ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
+                if let Some(c) = cc {
+                    if let (_, Some((r, g, b))) = lbl_plot_color(c) {
+                        ui.painter().rect_filled(rect, 2.0, egui::Color32::from_rgb(r, g, b));
+                    }
+                }
+                ui.painter().rect_stroke(rect, 2.0, egui::Stroke::new(1.0, tc::BORDER));
+                let txt = cc.map(|c| lbl_plot_color(c).0).unwrap_or_else(|| varies.into());
+                ui.menu_button(txt, |ui| {
+                    if ui.button("Use object color").clicked() { edit.plot_color = Some(PlotColor::UseObject); ui.close_menu(); }
+                    if ui.button("Black").clicked() { edit.plot_color = Some(PlotColor::Black); ui.close_menu(); }
+                    if ui.button("Select Color…").clicked() { *open_color_picker = true; ui.close_menu(); }
+                });
+            });
+        }
+        PlotProp::Dither => { let v = plotstyle_common(sel, table, |s| s.dither); on_off_combo(ui, &format!("{salt}_dith"), v, &mut edit.dither); }
+        PlotProp::Grayscale => { let v = plotstyle_common(sel, table, |s| s.grayscale); on_off_combo(ui, &format!("{salt}_gray"), v, &mut edit.grayscale); }
+        PlotProp::Pen => { let v = plotstyle_common(sel, table, |s| s.pen_number); pen_field(ui, &format!("{salt}_pen"), v, 32, &mut edit.pen); }
+        PlotProp::VPen => { let v = plotstyle_common(sel, table, |s| s.virtual_pen); pen_field(ui, &format!("{salt}_vpen"), v, 255, &mut edit.vpen); }
+        PlotProp::Screening => {
+            let sv = plotstyle_common(sel, table, |s| s.screening);
+            let mut sc = sv.unwrap_or(100) as i32;
+            let r = ui.add(egui::DragValue::new(&mut sc).clamp_range(0..=100).suffix(" %"));
+            if r.changed() { edit.screening = Some(sc.clamp(0, 100) as u8); }
+            if sv.is_none() { r.on_hover_text(varies); }
+        }
+        PlotProp::Linetype => {
+            let lv = plotstyle_common(sel, table, |s| s.linetype);
+            let txt = match lv {
+                Some(PlotLinetype::UseObject) => "Use object linetype".to_string(),
+                Some(PlotLinetype::Id(id)) => lt_list.iter().find(|(i, _)| *i == id)
+                    .map(|(_, n)| n.clone()).unwrap_or_else(|| format!("Linetype {id}")),
+                None => varies.to_string(),
+            };
+            egui::ComboBox::from_id_source(format!("{salt}_lt")).width(150.0).selected_text(txt).show_ui(ui, |ui| {
+                if ui.selectable_label(false, "Use object linetype").clicked() { edit.linetype = Some(PlotLinetype::UseObject); }
+                for (id, nm) in lt_list {
+                    if ui.selectable_label(false, nm).clicked() { edit.linetype = Some(PlotLinetype::Id(*id)); }
+                }
+            });
+        }
+        PlotProp::Adaptive => { let v = plotstyle_common(sel, table, |s| s.adaptive); on_off_combo(ui, &format!("{salt}_adap"), v, &mut edit.adaptive); }
+        PlotProp::Lineweight => {
+            let wv = plotstyle_common(sel, table, |s| s.lineweight);
+            let txt = wv.map(lbl_plot_width).unwrap_or_else(|| varies.into());
+            egui::ComboBox::from_id_source(format!("{salt}_lw")).width(150.0).selected_text(txt).show_ui(ui, |ui| {
+                if ui.selectable_label(false, "Use object lineweight").clicked() { edit.lineweight = Some(PlotWidth::UseObject); }
+                for &mm in ladder {
+                    if ui.selectable_label(false, format!("{:.2} mm", mm)).clicked() { edit.lineweight = Some(PlotWidth::Fixed(mm)); }
+                }
+            });
+        }
+        PlotProp::EndStyle => {
+            let ev = plotstyle_common(sel, table, |s| s.end_style);
+            let txt = ev.map(|e| lbl_end(e).to_string()).unwrap_or_else(|| varies.into());
+            egui::ComboBox::from_id_source(format!("{salt}_end")).width(150.0).selected_text(txt).show_ui(ui, |ui| {
+                for e in [EndStyle::UseObject, EndStyle::Butt, EndStyle::Square, EndStyle::Round, EndStyle::Diamond] {
+                    if ui.selectable_label(false, lbl_end(e)).clicked() { edit.end_style = Some(e); }
+                }
+            });
+        }
+        PlotProp::JoinStyle => {
+            let jv = plotstyle_common(sel, table, |s| s.join_style);
+            let txt = jv.map(|j| lbl_join(j).to_string()).unwrap_or_else(|| varies.into());
+            egui::ComboBox::from_id_source(format!("{salt}_join")).width(150.0).selected_text(txt).show_ui(ui, |ui| {
+                for j in [JoinStyle::UseObject, JoinStyle::Miter, JoinStyle::Bevel, JoinStyle::Round, JoinStyle::Diamond] {
+                    if ui.selectable_label(false, lbl_join(j)).clicked() { edit.join_style = Some(j); }
+                }
+            });
+        }
+        PlotProp::FillStyle => {
+            let fv = plotstyle_common(sel, table, |s| s.fill_style);
+            let txt = fv.map(|f| lbl_fill(f).to_string()).unwrap_or_else(|| varies.into());
+            egui::ComboBox::from_id_source(format!("{salt}_fill")).width(150.0).selected_text(txt).show_ui(ui, |ui| {
+                for f in [FillStyle::UseObject, FillStyle::Solid, FillStyle::Checkerboard, FillStyle::Crosshatch,
+                          FillStyle::Diamonds, FillStyle::HorizontalBars, FillStyle::SlantLeft, FillStyle::SlantRight,
+                          FillStyle::SquareDots, FillStyle::VerticalBars] {
+                    if ui.selectable_label(false, lbl_fill(f)).clicked() { edit.fill_style = Some(f); }
+                }
+            });
+        }
+    }
+}
+
+/// Apply the collected `PlotStyleEdit` to every color in `sel`.
+fn apply_plot_edit(table: &mut cad_kernel::plotstyle::PlotStyleTable, sel: &[u8], edit: &PlotStyleEdit) {
+    for &a in sel {
+        let st = table.style_mut(a);
+        if let Some(v) = edit.plot_color { st.plot_color = v; }
+        if let Some(v) = edit.dither { st.dither = v; }
+        if let Some(v) = edit.grayscale { st.grayscale = v; }
+        if let Some(v) = edit.pen { st.pen_number = v; }
+        if let Some(v) = edit.vpen { st.virtual_pen = v; }
+        if let Some(v) = edit.screening { st.screening = v; }
+        if let Some(v) = edit.linetype { st.linetype = v; }
+        if let Some(v) = edit.adaptive { st.adaptive = v; }
+        if let Some(v) = edit.lineweight { st.lineweight = v; }
+        if let Some(v) = edit.end_style { st.end_style = v; }
+        if let Some(v) = edit.join_style { st.join_style = v; }
+        if let Some(v) = edit.fill_style { st.fill_style = v; }
+    }
+}
+
 impl Default for CadApp {
     fn default() -> Self {
         // Build the command registry from the seed arrays FIRST, then derive the
@@ -4001,7 +4209,11 @@ impl Default for CadApp {
             plotstyle_open:     false,
             plotstyle_sel:      vec![1],
             plotstyle_anchor:   Some(1),
-            plotstyle_tab:      0,
+            plotstyle_tab:      2,               // open on Form View
+            plotstyle_ladder_open: false,
+            plotstyle_ladder_work: Vec::new(),
+            plotstyle_ladder_sel:  None,
+            plotstyle_ladder_inch: false,
             layer_rename:       None,
             layer_rename_buf:   String::new(),
             layer_selected:     None,
@@ -14523,7 +14735,6 @@ impl CadApp {
         self.ensure_layer_glyph_textures(ctx);
         let gx_close = self.layer_glyph_tex.get("close").map(|t| (t.id(), t.size_vec2()));
         use crate::theme::color as tc;
-        use cad_kernel::plotstyle::{EndStyle, FillStyle, JoinStyle, PlotColor, PlotLinetype, PlotWidth};
 
         // Pre-clone the linetype list + ladder so the render closure needs no
         // borrow of self.doc for them.
@@ -14534,6 +14745,7 @@ impl CadApp {
 
         let mut close_panel = false;
         let mut open_color_picker = false;
+        let mut open_ladder = false;
         let mut edit = PlotStyleEdit::default();
 
         let frame = egui::Frame::none()
@@ -14574,206 +14786,43 @@ impl CadApp {
                 blit_layer_glyph(&hp, xr, gx_close, xcol);
             }
             if xresp.clicked() { close_panel = true; }
-            ui.add_space(8.0);
 
-            let sel = self.plotstyle_sel.clone();
-            egui::Frame::none().inner_margin(egui::Margin::symmetric(14.0, 4.0)).show(ui, |ui| {
-                ui.horizontal_top(|ui| {
-                    // ---------- LEFT: color list + description ----------
-                    ui.vertical(|ui| {
-                        ui.set_width(188.0);
-                        ui.label(egui::RichText::new("Plot styles").color(tc::COLUMN_HEADER).small());
-                        let list_h = (area.height() - 210.0).max(150.0);
-                        egui::ScrollArea::vertical().id_source("pse_list")
-                            .max_height(list_h).auto_shrink([false, false]).show(ui, |ui| {
-                            let row_w = ui.available_width();
-                            for n in 1u8..=255 {
-                                let is_sel = sel.contains(&n);
-                                let (rect, resp) = ui.allocate_exact_size(egui::vec2(row_w, 18.0), egui::Sense::click());
-                                if is_sel { ui.painter().rect_filled(rect, 3.0, tc::SURFACE_3); }
-                                else if resp.hovered() { ui.painter().rect_filled(rect, 3.0, tc::SURFACE_2); }
-                                let (r, g, b) = aci_palette(n);
-                                let sw = egui::Rect::from_min_size(egui::pos2(rect.left() + 4.0, rect.center().y - 6.0), egui::vec2(12.0, 12.0));
-                                ui.painter().rect_filled(sw, 2.0, egui::Color32::from_rgb(r, g, b));
-                                ui.painter().rect_stroke(sw, 2.0, egui::Stroke::new(1.0, tc::BORDER));
-                                ui.painter().text(egui::pos2(sw.right() + 8.0, rect.center().y), egui::Align2::LEFT_CENTER,
-                                    format!("Color {}", n), egui::TextStyle::Body.resolve(ui.style()),
-                                    if is_sel { tc::TEXT_PRIMARY } else { tc::TEXT_SECONDARY });
-                                if resp.clicked() {
-                                    let m = ui.input(|i| i.modifiers);
-                                    self.plotstyle_select(n, m.shift, m.command || m.ctrl);
-                                }
-                            }
-                        });
-                        ui.add_space(6.0);
-                        ui.label(egui::RichText::new("Description").color(tc::COLUMN_HEADER).small());
-                        ui.add(egui::TextEdit::multiline(&mut self.doc.plot_styles.description)
-                            .desired_rows(2).desired_width(184.0));
-                        ui.add_space(4.0);
-                        ui.horizontal(|ui| {
-                            ui.add_enabled(false, egui::Button::new("Add Style"))
-                                .on_disabled_hover_text("Color-dependent table — the 255 colors are fixed");
-                            ui.add_enabled(false, egui::Button::new("Delete Style"))
-                                .on_disabled_hover_text("Color-dependent table — the 255 colors are fixed");
-                        });
-                    });
-
-                    ui.add_space(12.0);
-                    ui.separator();
-                    ui.add_space(8.0);
-
-                    // ---------- RIGHT: 12-property panel ----------
-                    ui.vertical(|ui| {
-                        ui.label(egui::RichText::new(format!("Properties  ({} color{} selected)",
-                            sel.len(), if sel.len() == 1 { "" } else { "s" }))
-                            .color(tc::COLUMN_HEADER).small());
-                        ui.add_space(6.0);
-                        if sel.is_empty() {
-                            ui.label("Select one or more colors on the left.");
-                            return;
+            // ===== tab bar: General | Table View | Form View =====
+            egui::Frame::none().inner_margin(egui::Margin { left: 14.0, right: 14.0, top: 4.0, bottom: 0.0 }).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    for (i, name) in ["General", "Table View", "Form View"].iter().enumerate() {
+                        if ui.selectable_label(self.plotstyle_tab == i as u8, *name).clicked() {
+                            self.plotstyle_tab = i as u8;
                         }
-                        let varies = "*Varies*";
-                        egui::Grid::new("pse_props").num_columns(2).spacing([10.0, 7.0]).show(ui, |ui| {
-                            let t = &self.doc.plot_styles;
-
-                            // 1 — Color
-                            ui.label("Color");
-                            let cc = plotstyle_common(&sel, t, |s| s.plot_color);
-                            ui.horizontal(|ui| {
-                                let (rect, _) = ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
-                                if let Some(c) = cc {
-                                    if let (_, Some((r, g, b))) = lbl_plot_color(c) {
-                                        ui.painter().rect_filled(rect, 2.0, egui::Color32::from_rgb(r, g, b));
-                                    }
-                                }
-                                ui.painter().rect_stroke(rect, 2.0, egui::Stroke::new(1.0, tc::BORDER));
-                                let txt = cc.map(|c| lbl_plot_color(c).0).unwrap_or_else(|| varies.into());
-                                ui.menu_button(txt, |ui| {
-                                    if ui.button("Use object color").clicked() { edit.plot_color = Some(PlotColor::UseObject); ui.close_menu(); }
-                                    if ui.button("Black").clicked() { edit.plot_color = Some(PlotColor::Black); ui.close_menu(); }
-                                    if ui.button("Select Color…").clicked() { open_color_picker = true; ui.close_menu(); }
-                                });
-                            });
-                            ui.end_row();
-
-                            // 2 — Dither (stored)
-                            ui.label("Dither").on_hover_text("Stored — no effect on a vector PDF (§1a)");
-                            let dv = plotstyle_common(&sel, t, |s| s.dither);
-                            on_off_combo(ui, "pse_dither", dv, &mut edit.dither);
-                            ui.end_row();
-
-                            // 3 — Grayscale
-                            ui.label("Grayscale");
-                            let gv = plotstyle_common(&sel, t, |s| s.grayscale);
-                            on_off_combo(ui, "pse_gray", gv, &mut edit.grayscale);
-                            ui.end_row();
-
-                            // 4 — Pen # (stored)
-                            ui.label("Pen #").on_hover_text("Stored — legacy pen-plotter routing (§1a)");
-                            let pv = plotstyle_common(&sel, t, |s| s.pen_number);
-                            pen_field(ui, "pse_pen", pv, 32, &mut edit.pen);
-                            ui.end_row();
-
-                            // 5 — Virtual pen # (stored)
-                            ui.label("Virtual pen #").on_hover_text("Stored — legacy (§1a)");
-                            let vv = plotstyle_common(&sel, t, |s| s.virtual_pen);
-                            pen_field(ui, "pse_vpen", vv, 255, &mut edit.vpen);
-                            ui.end_row();
-
-                            // 6 — Screening
-                            ui.label("Screening");
-                            let sv = plotstyle_common(&sel, t, |s| s.screening);
-                            let mut sc = sv.unwrap_or(100) as i32;
-                            let r = ui.add(egui::DragValue::new(&mut sc).clamp_range(0..=100).suffix(" %"));
-                            if r.changed() { edit.screening = Some(sc.clamp(0, 100) as u8); }
-                            if sv.is_none() { r.on_hover_text(varies); }
-                            ui.end_row();
-
-                            // 7 — Linetype
-                            ui.label("Linetype");
-                            let lv = plotstyle_common(&sel, t, |s| s.linetype);
-                            let lt_txt = match lv {
-                                Some(PlotLinetype::UseObject) => "Use object linetype".to_string(),
-                                Some(PlotLinetype::Id(id)) => lt_list.iter().find(|(i, _)| *i == id)
-                                    .map(|(_, n)| n.clone()).unwrap_or_else(|| format!("Linetype {}", id)),
-                                None => varies.to_string(),
-                            };
-                            egui::ComboBox::from_id_source("pse_lt").width(150.0).selected_text(lt_txt).show_ui(ui, |ui| {
-                                if ui.selectable_label(false, "Use object linetype").clicked() { edit.linetype = Some(PlotLinetype::UseObject); }
-                                for (id, nm) in &lt_list {
-                                    if ui.selectable_label(false, nm).clicked() { edit.linetype = Some(PlotLinetype::Id(*id)); }
-                                }
-                            });
-                            ui.end_row();
-
-                            // 8 — Adaptive (stored)
-                            ui.label("Adaptive").on_hover_text("Stored — adaptive linetype scale (§1a)");
-                            let av = plotstyle_common(&sel, t, |s| s.adaptive);
-                            on_off_combo(ui, "pse_adaptive", av, &mut edit.adaptive);
-                            ui.end_row();
-
-                            // 9 — Lineweight (THE pen width)
-                            ui.label("Lineweight");
-                            let wv = plotstyle_common(&sel, t, |s| s.lineweight);
-                            let w_txt = wv.map(lbl_plot_width).unwrap_or_else(|| varies.into());
-                            egui::ComboBox::from_id_source("pse_lw").width(150.0).selected_text(w_txt).show_ui(ui, |ui| {
-                                if ui.selectable_label(false, "Use object lineweight").clicked() { edit.lineweight = Some(PlotWidth::UseObject); }
-                                for &mm in &ladder {
-                                    if ui.selectable_label(false, format!("{:.2} mm", mm)).clicked() { edit.lineweight = Some(PlotWidth::Fixed(mm)); }
-                                }
-                            });
-                            ui.end_row();
-
-                            // 10 — Line end style
-                            ui.label("Line end style");
-                            let ev = plotstyle_common(&sel, t, |s| s.end_style);
-                            let e_txt = ev.map(|e| lbl_end(e).to_string()).unwrap_or_else(|| varies.into());
-                            egui::ComboBox::from_id_source("pse_end").width(150.0).selected_text(e_txt).show_ui(ui, |ui| {
-                                for e in [EndStyle::UseObject, EndStyle::Butt, EndStyle::Square, EndStyle::Round, EndStyle::Diamond] {
-                                    if ui.selectable_label(false, lbl_end(e)).clicked() { edit.end_style = Some(e); }
-                                }
-                            });
-                            ui.end_row();
-
-                            // 11 — Line join style
-                            ui.label("Line join style");
-                            let jv = plotstyle_common(&sel, t, |s| s.join_style);
-                            let j_txt = jv.map(|j| lbl_join(j).to_string()).unwrap_or_else(|| varies.into());
-                            egui::ComboBox::from_id_source("pse_join").width(150.0).selected_text(j_txt).show_ui(ui, |ui| {
-                                for j in [JoinStyle::UseObject, JoinStyle::Miter, JoinStyle::Bevel, JoinStyle::Round, JoinStyle::Diamond] {
-                                    if ui.selectable_label(false, lbl_join(j)).clicked() { edit.join_style = Some(j); }
-                                }
-                            });
-                            ui.end_row();
-
-                            // 12 — Fill style (stored)
-                            ui.label("Fill style").on_hover_text("Stored — MVP renders Solid (§1a)");
-                            let fv = plotstyle_common(&sel, t, |s| s.fill_style);
-                            let f_txt = fv.map(|f| lbl_fill(f).to_string()).unwrap_or_else(|| varies.into());
-                            egui::ComboBox::from_id_source("pse_fill").width(150.0).selected_text(f_txt).show_ui(ui, |ui| {
-                                for f in [FillStyle::UseObject, FillStyle::Solid, FillStyle::Checkerboard, FillStyle::Crosshatch,
-                                          FillStyle::Diamonds, FillStyle::HorizontalBars, FillStyle::SlantLeft, FillStyle::SlantRight,
-                                          FillStyle::SquareDots, FillStyle::VerticalBars] {
-                                    if ui.selectable_label(false, lbl_fill(f)).clicked() { edit.fill_style = Some(f); }
-                                }
-                            });
-                            ui.end_row();
-                        });
-
-                        ui.add_space(8.0);
-                        ui.label(egui::RichText::new(
-                            "Dither · Pen # · Virtual pen · Adaptive · Fill are stored for CTB fidelity — no PDF effect yet (§1a).")
-                            .color(tc::TEXT_MUTED).small());
-                        ui.add_space(8.0);
-                        ui.horizontal(|ui| {
-                            ui.add_enabled(false, egui::Button::new("Edit Lineweights…"))
-                                .on_disabled_hover_text("Coming in A3");
-                            ui.add_enabled(false, egui::Button::new("Save As…"))
-                                .on_disabled_hover_text("Coming in A4 (.pst)");
-                        });
-                    });
+                    }
                 });
             });
+            ui.separator();
+
+            // ===== the active tab body =====
+            egui::Frame::none().inner_margin(egui::Margin::symmetric(14.0, 6.0)).show(ui, |ui| {
+                match self.plotstyle_tab {
+                    0 => self.plotstyle_general_body(ui),
+                    1 => self.plotstyle_table_body(ui, area, &ladder, &lt_list, &mut edit, &mut open_color_picker),
+                    _ => self.plotstyle_form_body(ui, area, &ladder, &lt_list, &mut edit, &mut open_color_picker),
+                }
+            });
+
+            // ===== shared footer (Form + Table): store-only note + buttons =====
+            if self.plotstyle_tab != 0 {
+                ui.separator();
+                egui::Frame::none().inner_margin(egui::Margin::symmetric(14.0, 6.0)).show(ui, |ui| {
+                    ui.label(egui::RichText::new(
+                        "Dither · Pen # · Virtual pen · Adaptive · Fill (marked *) are stored for CTB fidelity — no PDF effect yet (§1a).")
+                        .color(tc::TEXT_MUTED).small());
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Edit Lineweights…").clicked() { open_ladder = true; }
+                        ui.add_enabled(false, egui::Button::new("Save As…"))
+                            .on_disabled_hover_text("Coming in A4 (.pst)");
+                    });
+                });
+            }
         });
         self.raise_after_show("PlotStyleEditor", ctx, &resp);
         let _ = resp;
@@ -14783,22 +14832,304 @@ impl CadApp {
             self.aci_pick_request = Some(AciPickRequest::PlotStyleColor);
         }
         let sel = self.plotstyle_sel.clone();
-        for a in sel {
-            let st = self.doc.plot_styles.style_mut(a);
-            if let Some(v) = edit.plot_color { st.plot_color = v; }
-            if let Some(v) = edit.dither { st.dither = v; }
-            if let Some(v) = edit.grayscale { st.grayscale = v; }
-            if let Some(v) = edit.pen { st.pen_number = v; }
-            if let Some(v) = edit.vpen { st.virtual_pen = v; }
-            if let Some(v) = edit.screening { st.screening = v; }
-            if let Some(v) = edit.linetype { st.linetype = v; }
-            if let Some(v) = edit.adaptive { st.adaptive = v; }
-            if let Some(v) = edit.lineweight { st.lineweight = v; }
-            if let Some(v) = edit.end_style { st.end_style = v; }
-            if let Some(v) = edit.join_style { st.join_style = v; }
-            if let Some(v) = edit.fill_style { st.fill_style = v; }
+        apply_plot_edit(&mut self.doc.plot_styles, &sel, &edit);
+
+        // Edit Lineweights sub-dialog — seed the working copy on open, then render.
+        if open_ladder {
+            self.plotstyle_ladder_open = true;
+            self.plotstyle_ladder_work = self.doc.plot_styles.lineweight_ladder.clone();
+            self.plotstyle_ladder_sel = None;
         }
+        self.render_plot_ladder_dialog(ctx);
+
         if close_panel { self.plotstyle_open = false; }
+    }
+
+    /// Form View body — left color list + description; right = the 12 shared
+    /// property editors (`plotprop_editor`), applied to every selected color.
+    fn plotstyle_form_body(
+        &mut self, ui: &mut egui::Ui, area: egui::Rect, ladder: &[f32],
+        lt_list: &[(u32, String)], edit: &mut PlotStyleEdit, open_color_picker: &mut bool,
+    ) {
+        use crate::theme::color as tc;
+        let sel = self.plotstyle_sel.clone();
+        ui.horizontal_top(|ui| {
+            // ---- LEFT: color list + description ----
+            ui.vertical(|ui| {
+                ui.set_width(188.0);
+                ui.label(egui::RichText::new("Plot styles").color(tc::COLUMN_HEADER).small());
+                let list_h = (area.height() - 260.0).max(140.0);
+                egui::ScrollArea::vertical().id_source("pse_list")
+                    .max_height(list_h).auto_shrink([false, false]).show(ui, |ui| {
+                    let row_w = ui.available_width();
+                    for n in 1u8..=255 {
+                        let is_sel = sel.contains(&n);
+                        let (rect, resp) = ui.allocate_exact_size(egui::vec2(row_w, 18.0), egui::Sense::click());
+                        if is_sel { ui.painter().rect_filled(rect, 3.0, tc::SURFACE_3); }
+                        else if resp.hovered() { ui.painter().rect_filled(rect, 3.0, tc::SURFACE_2); }
+                        let (r, g, b) = aci_palette(n);
+                        let sw = egui::Rect::from_min_size(egui::pos2(rect.left() + 4.0, rect.center().y - 6.0), egui::vec2(12.0, 12.0));
+                        ui.painter().rect_filled(sw, 2.0, egui::Color32::from_rgb(r, g, b));
+                        ui.painter().rect_stroke(sw, 2.0, egui::Stroke::new(1.0, tc::BORDER));
+                        ui.painter().text(egui::pos2(sw.right() + 8.0, rect.center().y), egui::Align2::LEFT_CENTER,
+                            format!("Color {}", n), egui::TextStyle::Body.resolve(ui.style()),
+                            if is_sel { tc::TEXT_PRIMARY } else { tc::TEXT_SECONDARY });
+                        if resp.clicked() {
+                            let m = ui.input(|i| i.modifiers);
+                            self.plotstyle_select(n, m.shift, m.command || m.ctrl);
+                        }
+                    }
+                });
+                ui.add_space(6.0);
+                ui.label(egui::RichText::new("Description").color(tc::COLUMN_HEADER).small());
+                ui.add(egui::TextEdit::multiline(&mut self.doc.plot_styles.description)
+                    .desired_rows(2).desired_width(184.0));
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.add_enabled(false, egui::Button::new("Add Style"))
+                        .on_disabled_hover_text("Color-dependent table — the 255 colors are fixed");
+                    ui.add_enabled(false, egui::Button::new("Delete Style"))
+                        .on_disabled_hover_text("Color-dependent table — the 255 colors are fixed");
+                });
+            });
+
+            ui.add_space(12.0);
+            ui.separator();
+            ui.add_space(8.0);
+
+            // ---- RIGHT: the 12 shared property editors ----
+            ui.vertical(|ui| {
+                ui.label(egui::RichText::new(format!("Properties  ({} color{} selected)",
+                    sel.len(), if sel.len() == 1 { "" } else { "s" }))
+                    .color(tc::COLUMN_HEADER).small());
+                ui.add_space(6.0);
+                if sel.is_empty() {
+                    ui.label("Select one or more colors on the left.");
+                    return;
+                }
+                egui::Grid::new("pse_form_props").num_columns(2).spacing([10.0, 7.0]).show(ui, |ui| {
+                    for prop in PlotProp::ALL {
+                        let mut name = prop.label().to_string();
+                        if prop.store_only() { name.push_str(" *"); }
+                        let l = ui.label(name);
+                        if prop.store_only() { l.on_hover_text("Stored — no plot effect yet (§1a)"); }
+                        plotprop_editor(ui, prop, &sel, &self.doc.plot_styles, ladder, lt_list, edit, open_color_picker, "form");
+                        ui.end_row();
+                    }
+                });
+            });
+        });
+    }
+
+    /// Table View body — rows = the 12 properties, columns = the 255 colors.
+    /// Left: property name + the SAME shared editor (`plotprop_editor`) applied
+    /// to the selected column range. Right: a virtualized value grid (only the
+    /// visible columns are painted). Click a column header to select (Shift =
+    /// range, Ctrl = toggle).
+    fn plotstyle_table_body(
+        &mut self, ui: &mut egui::Ui, area: egui::Rect, ladder: &[f32],
+        lt_list: &[(u32, String)], edit: &mut PlotStyleEdit, open_color_picker: &mut bool,
+    ) {
+        use crate::theme::color as tc;
+        let sel = self.plotstyle_sel.clone();
+        ui.label(egui::RichText::new(
+            "Click column headers to select colors (Shift = range, Ctrl = toggle), then set a property on the left — it applies to all selected columns.")
+            .color(tc::TEXT_MUTED).small());
+        ui.add_space(6.0);
+        let (row_h, header_h, col_w) = (24.0_f32, 24.0_f32, 52.0_f32);
+        let cap = egui::TextStyle::Small.resolve(ui.style());
+        ui.horizontal_top(|ui| {
+            // ---- LEFT: property name + shared editor per row ----
+            ui.vertical(|ui| {
+                ui.set_width(266.0);
+                ui.spacing_mut().item_spacing.y = 2.0;
+                let (corner, _) = ui.allocate_exact_size(egui::vec2(266.0, header_h), egui::Sense::hover());
+                ui.painter().text(egui::pos2(corner.left(), corner.center().y), egui::Align2::LEFT_CENTER,
+                    format!("Set →  ({} selected)", sel.len()), cap.clone(), tc::COLUMN_HEADER);
+                for prop in PlotProp::ALL {
+                    ui.allocate_ui_with_layout(egui::vec2(266.0, row_h),
+                        egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        let mut nm = prop.label().to_string();
+                        if prop.store_only() { nm.push_str(" *"); }
+                        let l = ui.add_sized([104.0, row_h - 2.0], egui::Label::new(nm).truncate());
+                        if prop.store_only() { l.on_hover_text("Stored — no plot effect yet (§1a)"); }
+                        if sel.is_empty() {
+                            ui.label("—");
+                        } else {
+                            plotprop_editor(ui, prop, &sel, &self.doc.plot_styles, ladder, lt_list, edit, open_color_picker, "tbl");
+                        }
+                    });
+                }
+            });
+            ui.add_space(6.0);
+
+            // ---- RIGHT: virtualized value grid ----
+            let grid_h = (area.height() - 220.0).max(180.0).min(header_h + 12.0 * row_h + 6.0);
+            egui::ScrollArea::horizontal().id_source("pse_tbl").max_height(grid_h)
+                .show_viewport(ui, |ui, vp| {
+                let ncol = 255usize;
+                let content = egui::vec2(ncol as f32 * col_w, header_h + 12.0 * row_h);
+                let (resp, p) = ui.allocate_painter(content, egui::Sense::click());
+                let o = resp.rect.min;
+                let first = ((vp.min.x / col_w).floor() as isize).max(0) as usize;
+                let last = (((vp.max.x / col_w).ceil() as usize) + 1).min(ncol);
+                for ci in first..last {
+                    let n = (ci + 1) as u8;
+                    let x = o.x + ci as f32 * col_w;
+                    let is_sel = sel.contains(&n);
+                    // header
+                    let hr = egui::Rect::from_min_size(egui::pos2(x, o.y), egui::vec2(col_w, header_h));
+                    if is_sel { p.rect_filled(hr, 0.0, tc::SURFACE_3); }
+                    p.rect_stroke(hr, 0.0, egui::Stroke::new(0.4, tc::BORDER));
+                    let (r, g, b) = aci_palette(n);
+                    let sw = egui::Rect::from_min_size(egui::pos2(x + 3.0, o.y + header_h / 2.0 - 5.0), egui::vec2(10.0, 10.0));
+                    p.rect_filled(sw, 2.0, egui::Color32::from_rgb(r, g, b));
+                    p.rect_stroke(sw, 2.0, egui::Stroke::new(0.5, tc::BORDER));
+                    p.text(egui::pos2(x + 16.0, o.y + header_h / 2.0), egui::Align2::LEFT_CENTER,
+                        format!("{n}"), cap.clone(), if is_sel { tc::TEXT_PRIMARY } else { tc::TEXT_SECONDARY });
+                    // value cells
+                    for (ri, prop) in PlotProp::ALL.iter().enumerate() {
+                        let y = o.y + header_h + ri as f32 * row_h;
+                        let cr = egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(col_w, row_h));
+                        if is_sel { p.rect_filled(cr, 0.0, tc::SURFACE_2); }
+                        p.rect_stroke(cr, 0.0, egui::Stroke::new(0.3, tc::BORDER));
+                        let (label, swrgb) = plotprop_cell(*prop, self.doc.plot_styles.style(n), lt_list);
+                        let mut tx = cr.left() + 4.0;
+                        if let Some((r, g, b)) = swrgb {
+                            let d = egui::Rect::from_min_size(egui::pos2(cr.left() + 3.0, cr.center().y - 5.0), egui::vec2(10.0, 10.0));
+                            p.rect_filled(d, 2.0, egui::Color32::from_rgb(r, g, b));
+                            tx = cr.left() + 16.0;
+                        }
+                        p.clone().with_clip_rect(cr).text(egui::pos2(tx, cr.center().y),
+                            egui::Align2::LEFT_CENTER, label, cap.clone(), tc::TEXT_SECONDARY);
+                    }
+                }
+                // click a header cell → select that column
+                if resp.clicked() {
+                    if let Some(pos) = resp.interact_pointer_pos() {
+                        if pos.y <= o.y + header_h {
+                            let ci = ((pos.x - o.x) / col_w).floor() as isize;
+                            if ci >= 0 && (ci as usize) < ncol {
+                                let n = (ci as u8).wrapping_add(1);
+                                let m = ui.input(|i| i.modifiers);
+                                self.plotstyle_select(n, m.shift, m.command || m.ctrl);
+                            }
+                        }
+                    }
+                }
+            });
+        });
+    }
+
+    /// General tab — name (read-only), type, path, editable Description, and the
+    /// global-linetype-scale toggle + percent.
+    fn plotstyle_general_body(&mut self, ui: &mut egui::Ui) {
+        use crate::theme::color as tc;
+        egui::Grid::new("pse_general").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
+            ui.label("Table name");
+            ui.label(egui::RichText::new(self.doc.plot_styles.name.clone()).color(tc::TEXT_PRIMARY));
+            ui.end_row();
+            ui.label("Table type");
+            ui.label("Color-Dependent Plot Style Table");
+            ui.end_row();
+            ui.label("File");
+            ui.label(egui::RichText::new("— (not yet saved; .pst save/load in A4)").color(tc::TEXT_MUTED));
+            ui.end_row();
+            ui.label("Description");
+            ui.add(egui::TextEdit::multiline(&mut self.doc.plot_styles.description)
+                .desired_rows(3).desired_width(340.0));
+            ui.end_row();
+            ui.label("Linetypes");
+            ui.checkbox(&mut self.doc.plot_styles.apply_global_ltscale,
+                "Apply global scale factor to non-ISO linetypes");
+            ui.end_row();
+            ui.label("Scale factor");
+            let mut pct = self.doc.plot_styles.ltscale_percent as f64;
+            let enabled = self.doc.plot_styles.apply_global_ltscale;
+            if ui.add_enabled(enabled, egui::DragValue::new(&mut pct)
+                .clamp_range(1.0..=10000.0).suffix(" %")).changed() {
+                self.doc.plot_styles.ltscale_percent = pct as f32;
+            }
+            ui.end_row();
+        });
+    }
+
+    /// Edit Lineweights sub-dialog — edits the table's `lineweight_ladder` (the
+    /// mm set offered by every Lineweight dropdown). Values stored in mm; the
+    /// mm/inch toggle only changes the display. OK writes the sorted/deduped set
+    /// back to the table.
+    fn render_plot_ladder_dialog(&mut self, ctx: &egui::Context) {
+        if !self.plotstyle_ladder_open { return; }
+        let mut commit = false;
+        let mut cancel = false;
+        egui::Window::new("Edit Lineweights")
+            .id(egui::Id::new("plot_ladder_dialog"))
+            .collapsible(false).resizable(true)
+            .default_size(egui::vec2(300.0, 440.0))
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("Units:");
+                    ui.selectable_value(&mut self.plotstyle_ladder_inch, false, "mm");
+                    ui.selectable_value(&mut self.plotstyle_ladder_inch, true, "inch");
+                });
+                ui.separator();
+                let inch = self.plotstyle_ladder_inch;
+                egui::ScrollArea::vertical().max_height(300.0).auto_shrink([false, false]).show(ui, |ui| {
+                    let mut del: Option<usize> = None;
+                    for i in 0..self.plotstyle_ladder_work.len() {
+                        ui.horizontal(|ui| {
+                            let is_sel = self.plotstyle_ladder_sel == Some(i);
+                            if ui.selectable_label(is_sel, format!("{:>2}", i + 1)).clicked() {
+                                self.plotstyle_ladder_sel = Some(i);
+                            }
+                            let (suffix, speed) = if inch { (" in", 0.001) } else { (" mm", 0.01) };
+                            let mut disp = if inch {
+                                (self.plotstyle_ladder_work[i] / 25.4) as f64
+                            } else {
+                                self.plotstyle_ladder_work[i] as f64
+                            };
+                            if ui.add(egui::DragValue::new(&mut disp).speed(speed)
+                                .clamp_range(0.0..=100.0).suffix(suffix)).changed() {
+                                self.plotstyle_ladder_work[i] =
+                                    if inch { (disp * 25.4) as f32 } else { disp as f32 };
+                            }
+                            if ui.small_button("✕").on_hover_text("Remove").clicked() { del = Some(i); }
+                        });
+                    }
+                    if let Some(i) = del {
+                        if self.plotstyle_ladder_work.len() > 1 {
+                            self.plotstyle_ladder_work.remove(i);
+                            self.plotstyle_ladder_sel = None;
+                        }
+                    }
+                });
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if ui.button("Add").clicked() {
+                        self.plotstyle_ladder_work.push(0.0);
+                        self.plotstyle_ladder_sel = Some(self.plotstyle_ladder_work.len() - 1);
+                    }
+                    if ui.button("Sort").clicked() {
+                        self.plotstyle_ladder_work
+                            .sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+                    }
+                });
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if ui.button("OK").clicked() { commit = true; }
+                    if ui.button("Cancel").clicked() { cancel = true; }
+                });
+            });
+        if commit {
+            let mut v = self.plotstyle_ladder_work.clone();
+            v.retain(|w| *w >= 0.0);
+            v.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            v.dedup_by(|a, b| (*a - *b).abs() < 1e-4);
+            if v.is_empty() { v.push(0.0); }
+            self.doc.plot_styles.lineweight_ladder = v;
+            self.plotstyle_ladder_open = false;
+        }
+        if cancel { self.plotstyle_ladder_open = false; }
     }
 
     // ===================================================================
