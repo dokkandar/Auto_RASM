@@ -34074,6 +34074,7 @@ impl eframe::App for CadApp {
                         (save_label.as_str(), RowT::Plain),
                         ("Save As .dxf…", RowT::Plain), ("Save As .rsm…", RowT::Plain),
                         ("Import", RowT::Arrow),
+                        ("Plot Style Table…", RowT::Plain),
                         ("New parametric sketch", RowT::Plain), ("Exit", RowT::Plain),
                     ]);
                     ui.set_width(w);
@@ -34091,6 +34092,11 @@ impl eframe::App for CadApp {
                     // Import ▸ — generalized flyout (raster / vector).
                     let (_ib, ia, irect) = paint_menu_row(ui, w, arrow_x, icon_for("file.import"), "Import", nc, RowT::Arrow);
                     if ia { self.open_flyout(FlyMenu::Import, irect); }
+                    menu_divider(ui, w);
+                    // Plot Style Table editor (CTB color→pen editor). Also on the
+                    // `plotstyle` / `pst` command.
+                    if paint_menu_row(ui, w, arrow_x, MenuIcon::None, "Plot Style Table…", nc, RowT::Plain).0
+                        { self.run_command("plotstyle"); ui.close_menu(); }
                     menu_divider(ui, w);
                     if paint_menu_row(ui, w, arrow_x, MenuIcon::None, "New parametric sketch", nc, RowT::Plain).0 {
                         self.run_command("clear");
