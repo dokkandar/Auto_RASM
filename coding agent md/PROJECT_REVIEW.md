@@ -20,11 +20,25 @@
 >   `feedback_autorasm_per_menu_md`). `cad_cli` non-exhaustive match fixed
 >   (`013e195`) → `cargo build --workspace` green. KERNEL_EDITS #071 (plotstyle),
 >   #072 (plot).
-> - **NEXT (tomorrow):** C-1b = render the live drawing into the Plot preview
->   pane (+ dashed margin / red window already stubbed); close the
->   **dimensions-in-plot** gap (cad_plot currently skips dims); optionally sweep
->   the plotstyle editor to the 24px `pp_box` standard + add its
->   `PLOT_STYLE_EDITOR_MENU.md`. Then C-2 (printer/presets/copies/upside-down).
+> - **★ NEXT (tomorrow) — FIRST TASK: COMPLETE UI-MENTOR HANDOFF DOCUMENT.**
+>   Build ONE complete handoff doc for the UI mentor covering everything NOT yet
+>   reconciled. Handed off already (skip): Text dialog, File/Edit glyphs, View/
+>   Zoom glyphs, ACI-picker/command-pill (2026-07-24), transform-prompts/title-
+>   bar/file-dialog, PRINT/PLOT. **NOT handed off (do these):** Layer Manager
+>   (`LAYER_DIALOG_MENTOR`), Divide/Measure + Point styles (`POINT_STYLE_MENTOR`),
+>   Array (path-array), Hatch dialog (`HATCH_DIALOG_MENTOR`), Inspector
+>   (`INSPECTOR_DESIGN_MENTOR`), Draw/Modify/Canvas rails
+>   (`DRAW_/MODIFY_/CANVAS_RAIL_MENTOR`), dropdown menus + method-access/palette
+>   (`MENU_DROPDOWN_MENTOR`, `METHOD_ACCESS_MENTOR`), Specs rail
+>   (`SPEC_RAIL_MENTOR`), Plot Style editor, and the **DIALOG_STANDARD 24px
+>   `pp_box` field rule**. Two parts: (a) write the MISSING per-menu as-built MDs
+>   (Hatch, Inspector, the 3 rails, menu/method-access, Specs rail, Point styles,
+>   Plot Style editor) per the one-MD-per-menu rule; (b) a consolidated
+>   "previously-unreconciled menus" handoff listing each menu's concrete as-built
+>   deltas vs its `*_MENTOR.md` spec. Then continue plot work.
+> - **THEN:** C-1b = render the live drawing into the Plot preview pane; close the
+>   **dimensions-in-plot** gap (cad_plot skips dims); sweep the plotstyle editor
+>   to the 24px `pp_box` standard. Then C-2 (printer/presets/copies/upside-down).
 >
 
 
