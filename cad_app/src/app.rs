@@ -14706,16 +14706,22 @@ impl CadApp {
         if close_panel { self.layer_panel_open = false; }
     }
 
-    /// Multi-select handling for the plot-style color list (Shift = range from
-    /// the anchor, Ctrl/Cmd = toggle, plain = single).
-    fn plotstyle_select(&mut self, n: u8, shift: bool, toggle: bool) {
-        if shift {
-            let anchor = self.plotstyle_anchor.unwrap_or(n);
-            let (lo, hi) = if anchor <= n { (anchor, n) } else { (n, anchor) };
-            self.plotstyle_sel = (lo..=hi).collect();
-        } else if toggle {
+    /// Multi-select handling for the plot-style color list / Table columns.
+    /// Alt = deselect, Shift = add the whole range from the anchor (union),
+    /// Ctrl/Cmd = toggle one, plain = single.
+    fn plotstyle_select(&mut self, n: u8, shift: bool, ctrl: bool, alt: bool) {
+        if alt {
             if let Some(pos) = self.plotstyle_sel.iter().position(|&x| x == n) {
-                if self.plotstyle_sel.len() > 1 { self.plotstyle_sel.remove(pos); }
+                self.plotstyle_sel.remove(pos);
+            }
+            self.plotstyle_anchor = Some(n);
+        } else if shift {
+            // Add the in-between colors to the current selection (keep anchor so
+            // a further Shift+click keeps extending from the same start).
+            self.plotstyle_extend_to(n);
+        } else if ctrl {
+            if let Some(pos) = self.plotstyle_sel.iter().position(|&x| x == n) {
+                self.plotstyle_sel.remove(pos);
             } else {
                 self.plotstyle_sel.push(n);
             }
@@ -14724,6 +14730,35 @@ impl CadApp {
             self.plotstyle_sel = vec![n];
             self.plotstyle_anchor = Some(n);
         }
+    }
+
+    /// Union every color between the anchor (or `n`) and `n` into the selection
+    /// (Shift+click / Shift+End / Shift+Home).
+    fn plotstyle_extend_to(&mut self, n: u8) {
+        let anchor = self.plotstyle_anchor.unwrap_or(n);
+        let (lo, hi) = if anchor <= n { (anchor, n) } else { (n, anchor) };
+        for c in lo..=hi {
+            if !self.plotstyle_sel.contains(&c) { self.plotstyle_sel.push(c); }
+        }
+    }
+
+    /// Select all 255 colors (Ctrl+A while the color list / grid is hovered).
+    fn plotstyle_select_all(&mut self) {
+        self.plotstyle_sel = (1..=255).collect();
+    }
+
+    /// Read the shared color-list keyboard shortcuts (gated by the caller on the
+    /// list/grid being hovered): Ctrl+A = all, Shift+End = extend to last,
+    /// Shift+Home = extend to first.
+    fn plotstyle_list_keys(&mut self, ui: &egui::Ui) {
+        let (all, to_last, to_first) = ui.input(|i| (
+            i.key_pressed(egui::Key::A) && (i.modifiers.command || i.modifiers.ctrl),
+            i.key_pressed(egui::Key::End) && i.modifiers.shift,
+            i.key_pressed(egui::Key::Home) && i.modifiers.shift,
+        ));
+        if all { self.plotstyle_select_all(); }
+        if to_last { self.plotstyle_extend_to(255); }
+        if to_first { self.plotstyle_extend_to(1); }
     }
 
     /// Plot Style Table Editor (AutoCAD CTB editor analog) — Form View (A2).
@@ -14858,8 +14893,9 @@ impl CadApp {
             ui.vertical(|ui| {
                 ui.set_width(188.0);
                 ui.label(egui::RichText::new("Plot styles").color(tc::COLUMN_HEADER).small());
-                let list_h = (area.height() - 260.0).max(140.0);
-                egui::ScrollArea::vertical().id_source("pse_list")
+                // Show ~9 colors, then a scroll bar (owner). Row = 18px.
+                let list_h = 9.0 * 18.0;
+                let out = egui::ScrollArea::vertical().id_source("pse_list")
                     .max_height(list_h).auto_shrink([false, false]).show(ui, |ui| {
                     let row_w = ui.available_width();
                     for n in 1u8..=255 {
@@ -14876,10 +14912,12 @@ impl CadApp {
                             if is_sel { tc::TEXT_PRIMARY } else { tc::TEXT_SECONDARY });
                         if resp.clicked() {
                             let m = ui.input(|i| i.modifiers);
-                            self.plotstyle_select(n, m.shift, m.command || m.ctrl);
+                            self.plotstyle_select(n, m.shift, m.command || m.ctrl, m.alt);
                         }
                     }
                 });
+                // Keyboard shortcuts while the color list is hovered.
+                if ui.rect_contains_pointer(out.inner_rect) { self.plotstyle_list_keys(ui); }
                 ui.add_space(6.0);
                 ui.label(egui::RichText::new("Description").color(tc::COLUMN_HEADER).small());
                 ui.add(egui::TextEdit::multiline(&mut self.doc.plot_styles.description)
@@ -15012,11 +15050,13 @@ impl CadApp {
                             if ci >= 0 && (ci as usize) < ncol {
                                 let n = (ci as u8).wrapping_add(1);
                                 let m = ui.input(|i| i.modifiers);
-                                self.plotstyle_select(n, m.shift, m.command || m.ctrl);
+                                self.plotstyle_select(n, m.shift, m.command || m.ctrl, m.alt);
                             }
                         }
                     }
                 }
+                // Same keyboard shortcuts as the Form list when the grid is hovered.
+                if resp.hovered() { self.plotstyle_list_keys(ui); }
             });
         });
     }
