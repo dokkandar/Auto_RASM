@@ -176,22 +176,42 @@ impl<'a> Builder<'a> {
         base * self.cfg.lw_scale
     }
 
-    /// The plot color: global monochrome → black; else the per-color pen's
-    /// Monochrome/Force/AsIs decision.
+    /// The plot color, honouring the §1a subset: per-color plot_color override,
+    /// then grayscale, then screening, then global monochrome.
     fn plot_rgb(&self, aci: Option<u8>, rgb0: (u8, u8, u8)) -> (u8, u8, u8) {
+        // 1) per-color plot_color override (UseObject keeps the entity color).
+        let mut rgb = rgb0;
+        let mut style_gray = false;
+        let mut screening = 100u8;
+        if let Some(a) = aci {
+            let st = self.table.style(a);
+            rgb = match st.plot_color {
+                PlotColor::UseObject => rgb0,
+                PlotColor::Black => (0, 0, 0),
+                PlotColor::Aci(i) => cad_kernel::color::aci_palette(i),
+                PlotColor::Rgb(r, g, b) => (r, g, b),
+            };
+            style_gray = st.grayscale;
+            screening = st.screening;
+        }
+        // 2) grayscale → luminance (Rec. 601).
+        if style_gray {
+            let l = (0.299 * rgb.0 as f32 + 0.587 * rgb.1 as f32 + 0.114 * rgb.2 as f32)
+                .round()
+                .clamp(0.0, 255.0) as u8;
+            rgb = (l, l, l);
+        }
+        // 3) screening — tint toward white by (100 − s)%.
+        if screening < 100 {
+            let t = screening as f32 / 100.0;
+            let mix = |c: u8| (255.0 - (255.0 - c as f32) * t).round().clamp(0.0, 255.0) as u8;
+            rgb = (mix(rgb.0), mix(rgb.1), mix(rgb.2));
+        }
+        // 4) global monochrome wins last (plot-all-black option).
         if self.cfg.monochrome {
             return (0, 0, 0);
         }
-        if let Some(a) = aci {
-            match self.table.style(a).color {
-                PlotColor::Monochrome => return (0, 0, 0),
-                PlotColor::Force(c) => {
-                    return resolve_color(c, 0, &self.doc.layers, &self.doc.truecolors);
-                }
-                PlotColor::AsIs => {}
-            }
-        }
-        rgb0
+        rgb
     }
 
     fn s(&self) -> f64 { self.xform.s }
