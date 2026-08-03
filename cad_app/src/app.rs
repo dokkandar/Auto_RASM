@@ -9911,6 +9911,13 @@ impl CadApp {
         let has_sel = !targets.is_empty();
         let active = self.doc.layers.active;
 
+        // Owner-SVG status glyphs (same textures as the Layer Manager).
+        self.ensure_layer_glyph_textures(ui.ctx());
+        let gt = |k: &str| self.layer_glyph_tex.get(k).map(|t| (t.id(), t.size_vec2()));
+        let (gx_on, gx_off) = (gt("on"), gt("off"));
+        let (gx_frozen, gx_thawed) = (gt("frozen"), gt("thawed"));
+        let (gx_locked, gx_unlocked) = (gt("locked"), gt("unlocked"));
+
         let trunc8 = |s: &str| -> String {
             if s.chars().count() > 8 { s.chars().take(8).collect::<String>() + "…" } else { s.to_string() }
         };
@@ -9958,10 +9965,9 @@ impl CadApp {
                 None => ("Various".to_string(), Vec::new(), true),
             }
         } else {
-            // §11 no-selection: the CURRENT linetype (id 0 = default → "By Layer").
-            let id = self.doc.current_linetype;
-            let label = if id == 0 { "By Layer".to_string() }
-                        else { self.doc.linetypes.get(id).map(|l| trunc8(&l.name)).unwrap_or_else(|| "?".into()) };
+            // No selection → mirror the Layer Manager: the ACTIVE LAYER's own linetype.
+            let id = self.doc.layers.get(active).map(|l| l.linetype).unwrap_or(0);
+            let label = self.doc.linetypes.get(id).map(|l| trunc8(&l.name)).unwrap_or_else(|| "Continuous".into());
             (label, self.doc.linetypes.get(id).map(|l| l.pattern.clone()).unwrap_or_default(), true)
         };
 
@@ -9974,8 +9980,8 @@ impl CadApp {
                 None => ("Various".to_string(), 0.25, true),
             }
         } else {
-            // §11 no-selection: the CURRENT pen (lineweight) for new dobjects.
-            match self.doc.current_lineweight {
+            // No selection → mirror the Layer Manager: the ACTIVE LAYER's own lineweight.
+            match self.doc.layers.get(active).map(|l| l.lineweight).unwrap_or(Lineweight::Default) {
                 Lineweight::ByLayer    => ("By Layer".to_string(), 0.25, true),
                 Lineweight::ByBlock    => ("By Block".to_string(), 0.25, true),
                 Lineweight::Default    => ("Default".to_string(), 0.25, true),
@@ -10053,9 +10059,10 @@ impl CadApp {
                     let frz_c = egui::pos2(lck_c.x - t_gap, cy);
                     let vis_c = egui::pos2(frz_c.x - t_gap, cy);
                     if toggles_on {
-                        paint_bulb(&p, vis_c, lvis);
-                        paint_snowflake(&p, frz_c, lfrz);
-                        paint_lock(&p, lck_c, llck);
+                        let cell = |c: egui::Pos2| egui::Rect::from_center_size(c, egui::vec2(16.0, 16.0));
+                        blit_layer_glyph(&p, cell(vis_c), if lvis { gx_on } else { gx_off }, egui::Color32::WHITE);
+                        blit_layer_glyph(&p, cell(frz_c), if lfrz { gx_frozen } else { gx_thawed }, egui::Color32::WHITE);
+                        blit_layer_glyph(&p, cell(lck_c), if llck { gx_locked } else { gx_unlocked }, egui::Color32::WHITE);
                     } else {
                         // Various → dim + disabled: faint outlines only
                         let dim = egui::Stroke::new(1.0, tc::BORDER);
@@ -10223,11 +10230,20 @@ impl CadApp {
         }
         if let Some(id) = apply_lt {
             if has_sel { self.props_apply(&targets, true, |d| d.style.linetype = id); }
-            else { self.doc.current_linetype = id; }
+            else {
+                // No selection → edit the ACTIVE LAYER (in sync with the Layer Manager).
+                self.snapshot_doc();
+                if let Some(l) = self.doc.layers.get_mut(active) { l.linetype = id; }
+                self.gpu_dirty = true;
+            }
         }
         if let Some(lw) = apply_lw {
             if has_sel { self.props_apply(&targets, true, |d| d.style.lineweight = lw); }
-            else { self.doc.current_lineweight = lw; }
+            else {
+                self.snapshot_doc();
+                if let Some(l) = self.doc.layers.get_mut(active) { l.lineweight = lw; }
+                self.gpu_dirty = true;
+            }
         }
         if tog_vis || tog_frz || tog_lck {
             if let Some(lid) = shown_layer {
@@ -13893,8 +13909,9 @@ impl CadApp {
             .title_bar(false)
             .frame(frame)
             .default_pos(egui::pos2(10.0, 70.0))
-            .fixed_size(egui::vec2(672.0, 460.0))   // fixed length (owner request)
-            .resizable(false)
+            .default_size(egui::vec2(672.0, 460.0))
+            .min_width(672.0).max_width(672.0)      // fixed length (width), height resizes
+            .resizable(true)
             .movable(true);
         let win = self.apply_dock_pos("Layers", ctx, win);
         let resp = win.show(ctx, |ui| {
@@ -14024,9 +14041,46 @@ impl CadApp {
             let selected = self.layer_selected;
             let search = self.layer_search.to_ascii_lowercase();
             let n = self.doc.layers.len();
+            // Alphabetical order, with the default layer 0 ("LAYER B") pinned top.
+            let mut order: Vec<LayerId> = (0..(n as LayerId)).collect();
+            order.sort_by(|&a, &b| {
+                if a == LayerTable::LAYER_ZERO { return std::cmp::Ordering::Less; }
+                if b == LayerTable::LAYER_ZERO { return std::cmp::Ordering::Greater; }
+                let na = self.doc.layers.get(a).map(|l| l.name.to_ascii_lowercase()).unwrap_or_default();
+                let nb = self.doc.layers.get(b).map(|l| l.name.to_ascii_lowercase()).unwrap_or_default();
+                na.cmp(&nb)
+            });
+            // Type-ahead: while the pointer is over the rows, a typed letter jumps to
+            // (selects + scrolls to) the first layer whose name starts with it. Consume
+            // the char so it doesn't also leak to the command line.
+            let rows_region = egui::Rect::from_min_max(
+                egui::pos2(area.left(), ui.cursor().top()), area.max);
+            let over_rows = ui.rect_contains_pointer(rows_region);
+            let type_jump: Option<char> = if over_rows {
+                ui.input_mut(|i| {
+                    let mut c = None;
+                    i.events.retain(|e| {
+                        if let egui::Event::Text(t) = e {
+                            if c.is_none() {
+                                if let Some(ch) = t.chars().next().filter(|ch| ch.is_alphanumeric()) {
+                                    c = Some(ch); return false;
+                                }
+                            }
+                        }
+                        true
+                    });
+                    c
+                })
+            } else { None };
+            let jump_target: Option<LayerId> = type_jump.and_then(|ch| {
+                let ch = ch.to_ascii_lowercase();
+                order.iter().copied().find(|&id| self.doc.layers.get(id)
+                    .map(|l| l.name.to_ascii_lowercase().starts_with(ch)).unwrap_or(false))
+            });
+            if let Some(t) = jump_target { set_selected = Some(t); }
             egui::ScrollArea::vertical().auto_shrink([false; 2]).show(ui, |ui| {
                 let rowh = 22.0_f32;
-                for id in 0..(n as LayerId) {
+                for &id in &order {
                     let (lname, rgb, is_aci, lvis, lfrz, llck, lplot, l_lt, l_lw) = {
                         let ly = match self.doc.layers.get(id) { Some(l) => l, None => continue };
                         if !search.is_empty()
@@ -14044,8 +14098,9 @@ impl CadApp {
                     };
                     let is_current = id == active;
                     let is_selected = selected == Some(id);
-                    let (row, _) = ui.allocate_exact_size(
+                    let (row, row_resp) = ui.allocate_exact_size(
                         egui::vec2(ui.available_width(), rowh), egui::Sense::hover());
+                    if jump_target == Some(id) { row_resp.scroll_to_me(Some(egui::Align::Center)); }
                     let hovered = ui.rect_contains_pointer(row);
                     if is_selected { ui.painter().rect_filled(row, 3.0, tc::SURFACE_3); }
                     else if hovered { ui.painter().rect_filled(row, 3.0, tc::SURFACE_2); }
@@ -14203,7 +14258,18 @@ impl CadApp {
                     name = format!("Layer{}", self.layer_name_counter);
                 }
                 self.snapshot_doc();
-                let id = self.doc.layers.add(Layer { name, ..Layer::layer_zero() });
+                // New layer defaults: 0.00 width, Continuous, On, thawed, unlocked,
+                // plottable (owner request).
+                let id = self.doc.layers.add(Layer {
+                    name,
+                    color: Color::Aci(7),
+                    linetype: 0,
+                    lineweight: cad_kernel::Lineweight::Custom(0.0),
+                    visible: true,
+                    locked: false,
+                    frozen: false,
+                    plottable: true,
+                });
                 self.doc.layers.active = id;
                 self.layer_selected = Some(id);
                 self.history.push(format!("  + layer #{} (active)", id));
