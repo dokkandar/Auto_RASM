@@ -4019,6 +4019,12 @@ impl Default for CadApp {
             hatch_debug_open: false,
             trim_debug_frame: 0,
         };
+        // Owner request: the built-in base layer reads "Base layer" (the kernel
+        // default name is "LAYER B" and layer 0 is reserved from rename(); set the
+        // instance name directly here — app layer only, no kernel edit).
+        if let Some(l0) = s.doc.layers.get_mut(LayerTable::LAYER_ZERO) {
+            l0.name = "Base layer".into();
+        }
         // Demo layers so the Layer panel has visible content at first
         // launch. ACI palette colors keep these out of the truecolor
         // table (per the "ACI is primary" memo + the storage refactor
@@ -9975,7 +9981,8 @@ impl CadApp {
             match self.shared_style(&targets, |s| s.lineweight) {
                 Some(Lineweight::ByLayer)    => ("By Layer".to_string(), 0.25, true),
                 Some(Lineweight::ByBlock)    => ("By Block".to_string(), 0.25, true),
-                Some(Lineweight::Default)    => ("Default".to_string(), 0.25, true),
+                // Default → 0.00 mm (owner: default width = 0), synced with the menu.
+                Some(Lineweight::Default)    => ("0.00 mm".to_string(), 0.0, true),
                 Some(Lineweight::Custom(mm)) => (format!("{:.2} mm", mm), mm, true),
                 None => ("Various".to_string(), 0.25, true),
             }
@@ -9984,7 +9991,7 @@ impl CadApp {
             match self.doc.layers.get(active).map(|l| l.lineweight).unwrap_or(Lineweight::Default) {
                 Lineweight::ByLayer    => ("By Layer".to_string(), 0.25, true),
                 Lineweight::ByBlock    => ("By Block".to_string(), 0.25, true),
-                Lineweight::Default    => ("Default".to_string(), 0.25, true),
+                Lineweight::Default    => ("0.00 mm".to_string(), 0.0, true),
                 Lineweight::Custom(mm) => (format!("{:.2} mm", mm), mm, true),
             }
         };
@@ -10130,8 +10137,12 @@ impl CadApp {
                     ui.painter_at(egui::Rect::from_x_y_ranges(inner_l..=(inner_l + 60.0), brect.y_range()))
                         .text(egui::pos2(inner_l, cy), egui::Align2::LEFT_CENTER, &lt_label,
                               crate::theme::typ::body(), name_col);
-                    // dash preview — shared PREVIEW_LEN (§3)
-                    let (dl, dr) = (inner_l + 66.0, inner_l + 66.0 + PREVIEW_LEN);
+                    // dash preview — 8px after the actual name text (owner request),
+                    // box length unchanged (preview only shifts left, never widens).
+                    let name_w = ui.fonts(|f| f.layout_no_wrap(
+                        lt_label.clone(), crate::theme::typ::body(), name_col).size().x);
+                    let dl = inner_l + name_w + 8.0;
+                    let dr = dl + PREVIEW_LEN;
                     let st = egui::Stroke::new(1.5, tc::TEXT_PRIMARY);
                     if lt_pattern.is_empty() {
                         p.line_segment([egui::pos2(dl, cy), egui::pos2(dr, cy)], st);
@@ -13931,8 +13942,11 @@ impl CadApp {
             let cluster0 = r - block_w;
             let chk_x = l;
             let name_x = chk_x + g + 12.0;                 // 12px check → name
-            let name_right = cluster0 - 48.0;              // 48px name → first glyph
             let onoff_cx = cluster0 + g * 0.5;
+            // Name may run up to 8px before the On glyph (owner: keep ≥8px gap);
+            // beyond that it is clipped (drawn with a clip rect in the row loop).
+            // g*0.425 = half the 15%-smaller drawn glyph (gg = g*0.85).
+            let name_right = onoff_cx - g * 0.425 - 8.0;
             let freeze_cx = onoff_cx + g + gap;
             let lock_cx = freeze_cx + g + gap;
             let plot_cx = lock_cx + g + gap;
@@ -13987,7 +14001,7 @@ impl CadApp {
                     let resp = resp.on_hover_text(tip);
                     resp.clicked() && enabled
                 };
-                if tool_btn(ui, &mut bx, "New layer — add + make current", gx_spark, 0, true) { do_new = true; }
+                if tool_btn(ui, &mut bx, "New layer — add (not made current)", gx_spark, 0, true) { do_new = true; }
                 if tool_btn(ui, &mut bx, "Set current — activate the selected layer", gx_bcur, 1, has_sel) { do_setcurrent = true; }
                 if tool_btn(ui, &mut bx, "Delete the selected layer (dobjects reassigned to 0)", gx_bdel, 2, has_sel) { do_delete = true; }
                 // current layer name — centred in the menu box, thin/light.
@@ -14055,7 +14069,12 @@ impl CadApp {
             // the char so it doesn't also leak to the command line.
             let rows_region = egui::Rect::from_min_max(
                 egui::pos2(area.left(), ui.cursor().top()), area.max);
-            let over_rows = ui.rect_contains_pointer(rows_region);
+            // Type-ahead only when NOT editing a name and no widget owns focus —
+            // otherwise it steals the first keystroke each frame from the rename /
+            // search edit (which is why renaming appeared broken).
+            let over_rows = ui.rect_contains_pointer(rows_region)
+                && self.layer_rename.is_none()
+                && ui.memory(|m| m.focused().is_none());
             let type_jump: Option<char> = if over_rows {
                 ui.input_mut(|i| {
                     let mut c = None;
@@ -14120,6 +14139,12 @@ impl CadApp {
                     let cellr = |cx: f32| egui::Rect::from_center_size(egui::pos2(cx, cy), egui::vec2(g, g));
                     let onoff_r = cellr(onoff_cx); let freeze_r = cellr(freeze_cx);
                     let lock_r = cellr(lock_cx); let plot_r = cellr(plot_cx);
+                    // Drawn glyph 15% smaller than its cell (owner request); the full
+                    // cell stays the click target.
+                    let gg = g * 0.85;
+                    let gcellr = |cx: f32| egui::Rect::from_center_size(egui::pos2(cx, cy), egui::vec2(gg, gg));
+                    let (onoff_gr, freeze_gr, lock_gr, plot_gr) =
+                        (gcellr(onoff_cx), gcellr(freeze_cx), gcellr(lock_cx), gcellr(plot_cx));
 
                     // name — flex, editable.
                     let name_rect = egui::Rect::from_min_max(
@@ -14139,7 +14164,9 @@ impl CadApp {
                     } else {
                         let nr = ui.interact(name_rect, egui::Id::new(("lyr_name", id)), egui::Sense::click());
                         let name_col = if lvis { tc::TEXT_PRIMARY } else { tc::TEXT_MUTED };
-                        ui.painter().text(egui::pos2(name_rect.left(), cy),
+                        // Clip to the name column so a long name never overruns the
+                        // glyph cluster (keeps the ≥8px gap before the On glyph).
+                        ui.painter_at(name_rect).text(egui::pos2(name_rect.left(), cy),
                             egui::Align2::LEFT_CENTER, &lname, name_font.clone(), name_col);
                         if nr.clicked() { set_selected = Some(id); }
                         if nr.double_clicked() && id != LayerTable::LAYER_ZERO {
@@ -14150,19 +14177,19 @@ impl CadApp {
                     }
 
                     // cluster toggle glyphs (owner SVG textures; plot = line-art).
-                    blit_layer_glyph(&ui.painter_at(onoff_r), onoff_r, if lvis { gx_on } else { gx_off }, egui::Color32::WHITE);
+                    blit_layer_glyph(&ui.painter_at(onoff_r), onoff_gr, if lvis { gx_on } else { gx_off }, egui::Color32::WHITE);
                     if ui.interact(onoff_r, egui::Id::new(("lyr_v", id)), egui::Sense::click())
                         .on_hover_text(if lvis { "On — click to turn off" } else { "Off — click to turn on" })
                         .clicked() { toggle_change = Some((id, 0, !lvis)); }
-                    blit_layer_glyph(&ui.painter_at(freeze_r), freeze_r, if lfrz { gx_frozen } else { gx_thawed }, egui::Color32::WHITE);
+                    blit_layer_glyph(&ui.painter_at(freeze_r), freeze_gr, if lfrz { gx_frozen } else { gx_thawed }, egui::Color32::WHITE);
                     if ui.interact(freeze_r, egui::Id::new(("lyr_f", id)), egui::Sense::click())
                         .on_hover_text(if lfrz { "Frozen — click to thaw" } else { "Thawed — click to freeze" })
                         .clicked() { toggle_change = Some((id, 1, !lfrz)); }
-                    blit_layer_glyph(&ui.painter_at(lock_r), lock_r, if llck { gx_locked } else { gx_unlocked }, egui::Color32::WHITE);
+                    blit_layer_glyph(&ui.painter_at(lock_r), lock_gr, if llck { gx_locked } else { gx_unlocked }, egui::Color32::WHITE);
                     if ui.interact(lock_r, egui::Id::new(("lyr_l", id)), egui::Sense::click())
                         .on_hover_text(if llck { "Locked — click to unlock" } else { "Unlocked — click to lock" })
                         .clicked() { toggle_change = Some((id, 2, !llck)); }
-                    lyr_glyph_plot(&ui.painter_at(plot_r), plot_r, lplot);
+                    lyr_glyph_plot(&ui.painter_at(plot_r), plot_gr, lplot);
                     if ui.interact(plot_r, egui::Id::new(("lyr_p", id)), egui::Sense::click())
                         .on_hover_text(if lplot { "Plottable — click for no-plot" } else { "No-plot — click to plot" })
                         .clicked() { toggle_change = Some((id, 3, !lplot)); }
@@ -14213,7 +14240,9 @@ impl CadApp {
 
                     // lineweight — real-thickness bar + mm value; full mm on hover → dropdown.
                     let lw_r = egui::Rect::from_min_size(egui::pos2(lw_x0, row.top()), egui::vec2(lww, rowh));
-                    let lw_mm = match l_lw { cad_kernel::Lineweight::Custom(mm) => mm, _ => 0.25 };
+                    // Default/ByLayer/ByBlock → 0.00 (owner: default width = 0). Keeps
+                    // the menu value in sync with the Pen rail (which now also shows 0.00).
+                    let lw_mm = match l_lw { cad_kernel::Lineweight::Custom(mm) => mm, _ => 0.0 };
                     let lw_px = (lw_mm / 0.25 * 1.4).clamp(1.0, 5.0);
                     ui.painter().line_segment(
                         [egui::pos2(lw_x0, cy), egui::pos2(lw_x0 + 22.0, cy)],
@@ -14270,9 +14299,10 @@ impl CadApp {
                     frozen: false,
                     plottable: true,
                 });
-                self.doc.layers.active = id;
+                // New layer is SELECTED (ready to rename/set-current) but does NOT
+                // become the current layer — owner request.
                 self.layer_selected = Some(id);
-                self.history.push(format!("  + layer #{} (active)", id));
+                self.history.push(format!("  + layer #{}", id));
             }
             if do_setcurrent {
                 if let Some(id) = self.layer_selected {

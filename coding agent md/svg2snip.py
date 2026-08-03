@@ -92,23 +92,29 @@ for cls,tag,raw,pts in els:
 out["SVG_ON"]=make_svg(on); out["SVG_OFF"]=make_svg(off)
 
 # FREEZE -----------------------------------------------------------------
+# Frozen = owner's standalone snowflake (freeze.svg, single cyan path). Thawed =
+# the teardrop+flake right side of freeze-unfreeze (unchanged). The flake and the
+# teardrop both aspect-fit to the same square cell height, so they render at a
+# matched size (owner: "size matched with the current unfreeze glyph").
+fl=load("freeze.svg")
+fr=[(tag,raw,"#00E5FF",False,pts) for cls,tag,raw,pts in fl]
 els=load("freeze-unfreeze.svg")
-fr=[];th=[]
+th=[]
 for cls,tag,raw,pts in els:
-    if cxof(pts)<395:  # frozen: st2 drop cyan, st3 flake white
-        col="#00E5FF" if cls=="st2" else "#FFFFFF"
-        fr.append((tag,raw,col,False,pts))
-    else:              # thawed: st0 drop muted, st1 flake surface1
+    if cxof(pts)>=395:  # thawed: st0 drop muted, st1 flake surface1
         col="#93A1AC" if cls=="st0" else "#1A2430"
         th.append((tag,raw,col,False,pts))
 out["SVG_FROZEN"]=make_svg(fr); out["SVG_THAWED"]=make_svg(th)
 
 # LOCK -------------------------------------------------------------------
+# Owner ref image: the CLOSED padlock (right side, both shackle legs down) is
+# the LOCKED state; the left (ajar shackle) is UNLOCKED. Split x>=305 → locked.
 els=load("lock-unlock rev1.svg")
 lk=[];un=[]
 for cls,tag,raw,pts in els:
-    col="#C7D0DA" if cls=="st0" else "#1A2430"
-    (lk if cxof(pts)<305 else un).append((tag,raw,col,False,pts))
+    # Muted grey (owner: like the no-plot / unfreeze glyph), not near-white.
+    col="#93A1AC" if cls=="st0" else "#1A2430"
+    (lk if cxof(pts)>=305 else un).append((tag,raw,col,False,pts))
 out["SVG_LOCKED"]=make_svg(lk); out["SVG_UNLOCKED"]=make_svg(un)
 
 # CHECK (v1 filled contour; white, tinted at draw) ----------------------
