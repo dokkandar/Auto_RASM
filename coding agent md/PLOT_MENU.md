@@ -30,10 +30,13 @@
 ## 3. Design language (must match across all fields)
 - Section headers: **UPPERCASE**, `COLUMN_HEADER` colour, 11px strong, with a
   hairline **separation line above** each section (except the first).
-- **One field-box style** for every dropdown: `field_box` helper — 32px tall,
-  `FIELD` fill, `BORDER` (→ `ACCENT` on hover), 6px rounding, left text, right
-  chevron (`pp_arrow`); opens an `egui::popup_below_widget`. Do NOT mix egui
-  `ComboBox` with custom boxes (that was the drift bug).
+- **One field-box style** for every dropdown = the Inspector's exact primitive
+  `pp_box`: **24px tall** (`PP_ROW_H = CONTROL_H`), radius 4 (`radius::SM`),
+  surface-0 fill, 1px border (→ `ACCENT` on hover), 8px pad (`INPUT_PAD`),
+  `body()` 13px text, `pp_arrow` chevron; opens `egui::popup_below_widget`.
+  Numeric fields use `pp_num_field` (frameless mono-12). MUST match the
+  Inspector box height/font — do NOT hand-roll a taller box, and do NOT mix egui
+  `ComboBox` (both were drift bugs).
 - **Checkboxes** (`check` helper): 16px cyan filled square + white checkmark when
   on; muted outline when off; greyed for N/A.
 - **Icon buttons** (`icon_btn`): 32px bordered square with a drawn glyph

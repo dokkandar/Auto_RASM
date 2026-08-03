@@ -15334,18 +15334,19 @@ impl CadApp {
                 ui.label(egui::RichText::new(t).color(tc::COLUMN_HEADER).size(11.0).strong());
                 ui.add_space(8.0);
             };
+            // Same primitive the Inspector uses (`pp_box`): 24px tall, radius 4,
+            // surface-0 fill, 1px border (accent on hover), body() 13px text,
+            // 8px pad, pp_arrow chevron — so the boxes are pixel-identical.
             let field_box = |ui: &mut egui::Ui, w: f32, text: &str, chevron: bool, enabled: bool| -> egui::Response {
-                let (r, resp) = ui.allocate_exact_size(egui::vec2(w, 32.0), egui::Sense::click());
-                let brd = if enabled && resp.hovered() { tc::ACCENT } else { tc::BORDER };
-                ui.painter().rect(r, egui::Rounding::same(6.0),
-                    if enabled { tc::FIELD } else { tc::SURFACE_1 }, egui::Stroke::new(1.0, brd));
-                ui.painter().text(egui::pos2(r.left() + 10.0, r.center().y), egui::Align2::LEFT_CENTER,
-                    text, body_font.clone(), if enabled { tc::TEXT_PRIMARY } else { tc::TEXT_DISABLED });
+                let (r, resp) = pp_box(ui, w, enabled);
+                ui.painter().text(egui::pos2(r.left() + crate::theme::space::INPUT_PAD, r.center().y),
+                    egui::Align2::LEFT_CENTER, text, body_font.clone(),
+                    if enabled { PP_TEXT } else { tc::TEXT_DISABLED });
                 if chevron { pp_arrow(&ui.painter_at(r), r); }
                 resp
             };
             let lbl = |ui: &mut egui::Ui, t: &str, en: bool| {
-                ui.add_sized([70.0, 32.0], egui::Label::new(
+                ui.add_sized([70.0, PP_ROW_H], egui::Label::new(
                     egui::RichText::new(t).color(if en { tc::TEXT_MUTED } else { tc::TEXT_DISABLED })));
             };
             let check = |ui: &mut egui::Ui, w: f32, label: &str, checked: bool, en: bool| -> bool {
@@ -15365,9 +15366,9 @@ impl CadApp {
                 resp.clicked() && en
             };
             let icon_btn = |ui: &mut egui::Ui, kind: &str, en: bool| -> egui::Response {
-                let (r, resp) = ui.allocate_exact_size(egui::vec2(32.0, 32.0), egui::Sense::click());
+                let (r, resp) = ui.allocate_exact_size(egui::vec2(PP_ROW_H, PP_ROW_H), egui::Sense::click());
                 let brd = if en && resp.hovered() { tc::ACCENT } else { tc::BORDER };
-                ui.painter().rect(r, egui::Rounding::same(6.0), tc::SURFACE_1, egui::Stroke::new(1.0, brd));
+                ui.painter().rect(r, egui::Rounding::same(crate::theme::radius::SM), tc::SURFACE_1, egui::Stroke::new(1.0, brd));
                 let col = if en { tc::TEXT_MUTED } else { tc::TEXT_DISABLED };
                 let c = r.center();
                 let p = ui.painter();
@@ -15390,15 +15391,18 @@ impl CadApp {
                 }
                 resp
             };
+            // Numeric field identical to the Inspector's (`pp_num_field`: the
+            // pp_box shell + a frameless mono-12 DragValue). 24px tall.
             let num_box = |ui: &mut egui::Ui, w: f32, val: &mut f64, en: bool| {
-                let (r, _) = ui.allocate_exact_size(egui::vec2(w, 32.0), egui::Sense::hover());
-                ui.painter().rect(r, egui::Rounding::same(6.0),
-                    if en { tc::FIELD } else { tc::SURFACE_1 }, egui::Stroke::new(1.0, tc::BORDER));
+                let (r, _) = ui.allocate_exact_size(egui::vec2(w, PP_ROW_H), egui::Sense::hover());
                 if en {
                     pp_num_field(ui, r, val);
                 } else {
-                    ui.painter().text(egui::pos2(r.left() + 10.0, r.center().y), egui::Align2::LEFT_CENTER,
-                        format!("{:.2}", val), body_font.clone(), tc::TEXT_DISABLED);
+                    ui.painter().rect(r, egui::Rounding::same(crate::theme::radius::SM),
+                        PP_BG_LO, egui::Stroke::new(1.0, PP_BORDER));
+                    ui.painter().text(egui::pos2(r.left() + crate::theme::space::INPUT_PAD, r.center().y),
+                        egui::Align2::LEFT_CENTER, format!("{:.2}", val),
+                        crate::theme::typ::data_value(), tc::TEXT_DISABLED);
                 }
             };
 
@@ -15523,7 +15527,7 @@ impl CadApp {
                 });
 
                 // vertical divider (fixed length to match the columns)
-                let (dv, _) = ui.allocate_exact_size(egui::vec2(1.0, 402.0), egui::Sense::hover());
+                let (dv, _) = ui.allocate_exact_size(egui::vec2(1.0, 366.0), egui::Sense::hover());
                 ui.painter().vline(dv.center().x, dv.y_range(), egui::Stroke::new(1.0, tc::BORDER));
 
                 // ===================== RIGHT column =====================
@@ -15556,8 +15560,8 @@ impl CadApp {
                     sh(ui, "COPIES", false);
                     ui.horizontal(|ui| {
                         icon_btn(ui, "", false);
-                        let (r, _) = ui.allocate_exact_size(egui::vec2(46.0, 32.0), egui::Sense::hover());
-                        ui.painter().rect(r, egui::Rounding::same(6.0), tc::SURFACE_1, egui::Stroke::new(1.0, tc::BORDER));
+                        let (r, _) = ui.allocate_exact_size(egui::vec2(46.0, PP_ROW_H), egui::Sense::hover());
+                        ui.painter().rect(r, egui::Rounding::same(crate::theme::radius::SM), PP_BG_LO, egui::Stroke::new(1.0, PP_BORDER));
                         ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, "1", body_font.clone(), tc::TEXT_DISABLED);
                         icon_btn(ui, "", false);
                     });
