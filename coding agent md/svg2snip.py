@@ -111,9 +111,9 @@ for cls,tag,raw,pts in els:
     (lk if cxof(pts)<305 else un).append((tag,raw,col,False,pts))
 out["SVG_LOCKED"]=make_svg(lk); out["SVG_UNLOCKED"]=make_svg(un)
 
-# CHECK (white, tinted at draw) -----------------------------------------
-els=load("check mark current layer.svg")
-chk=[(tag,raw,"#FFFFFF",True,pts) for cls,tag,raw,pts in els]  # stroke path
+# CHECK (v1 filled contour; white, tinted at draw) ----------------------
+els=load("check mark v1 copy.svg")
+chk=[(tag,raw,"#FFFFFF",False,pts) for cls,tag,raw,pts in els]  # filled path
 out["SVG_CHECK"]=make_svg(chk)
 
 # CLOSE / DELETE (white, tinted at draw) --------------------------------

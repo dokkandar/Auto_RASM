@@ -13893,9 +13893,8 @@ impl CadApp {
             .title_bar(false)
             .frame(frame)
             .default_pos(egui::pos2(10.0, 70.0))
-            .default_size(egui::vec2(672.0, 460.0))
-            .min_width(648.0)
-            .resizable(true)
+            .fixed_size(egui::vec2(672.0, 460.0))   // fixed length (owner request)
+            .resizable(false)
             .movable(true);
         let win = self.apply_dock_pos("Layers", ctx, win);
         let resp = win.show(ctx, |ui| {
@@ -13909,13 +13908,13 @@ impl CadApp {
             let hdr_font = egui::TextStyle::Button.resolve(ui.style());
 
             // ===== shared column x-layout (search align + sticky header + rows) =====
-            let g = 21.0_f32; let gap = 24.0_f32;
+            let g = 19.0_f32; let gap = 24.0_f32;
             let colw = 72.0_f32; let ltw = 48.0_f32; let lww = 56.0_f32;
             let block_w = g * 4.0 + colw + ltw + lww + gap * 6.0;
             let cluster0 = r - block_w;
             let chk_x = l;
             let name_x = chk_x + g + 12.0;                 // 12px check → name
-            let name_right = cluster0 - 40.0;              // 40px name → first glyph
+            let name_right = cluster0 - 48.0;              // 48px name → first glyph
             let onoff_cx = cluster0 + g * 0.5;
             let freeze_cx = onoff_cx + g + gap;
             let lock_cx = freeze_cx + g + gap;
@@ -13933,7 +13932,7 @@ impl CadApp {
                 hp.text(egui::pos2(l, hdr.center().y), egui::Align2::LEFT_CENTER,
                     "Layers", hdr_font, tc::TEXT_PRIMARY);
             }
-            let xr = egui::Rect::from_center_size(egui::pos2(r - 3.0, hdr.center().y), egui::vec2(18.0, 18.0));
+            let xr = egui::Rect::from_center_size(egui::pos2(r - 3.0, hdr.center().y), egui::vec2(13.5, 13.5));
             let xresp = ui.interact(xr, egui::Id::new("layer_close_x"), egui::Sense::click());
             {
                 let hp = ui.painter_at(hdr);
@@ -13950,42 +13949,54 @@ impl CadApp {
             let has_sel = self.layer_selected.is_some();
             {
                 let (tbar, _) = ui.allocate_exact_size(egui::vec2(full_w, 30.0), egui::Sense::hover());
-                let mut bx = l;
-                // Each button = the ink paper-stack base + a BIG bottom-right badge
-                // (~⅔ the cell, per the owner design image).
+                let mut bx = name_x;   // toolbar left-aligned with the Name column
+                // Each button = the ink paper-stack base + a BIG bottom-right badge.
+                // Borderless — a background appears ONLY on hover (never at rest).
                 let mut tool_btn = |ui: &mut egui::Ui, bx: &mut f32, tip: &str,
                                     badge: Option<(egui::TextureId, egui::Vec2)>, tag: u8, enabled: bool| -> bool {
                     let rect = egui::Rect::from_min_size(
-                        egui::pos2(*bx, tbar.center().y - 16.0), egui::vec2(32.0, 32.0));
-                    *bx += 38.0;
+                        egui::pos2(*bx, tbar.center().y - 15.0), egui::vec2(30.0, 30.0));
+                    *bx += 42.0;   // 30px button + 12px gap
                     let resp = ui.interact(rect, egui::Id::new(("lyr_tool", tag)),
                         if enabled { egui::Sense::click() } else { egui::Sense::hover() });
-                    if resp.hovered() && enabled { ui.painter().rect_filled(rect, 4.0, tc::SURFACE_3); }
+                    if resp.hovered() { ui.painter().rect_filled(rect, 4.0, tc::SURFACE_3); }
                     let gp = ui.painter_at(rect);
-                    let gr = egui::Rect::from_center_size(rect.center(), egui::vec2(28.0, 28.0));
+                    let gr = egui::Rect::from_center_size(rect.center(), egui::vec2(25.0, 25.0));
                     blit_layer_glyph(&gp, gr, gx_stack, egui::Color32::WHITE);
                     let bsz = gr.width() * 0.66;
                     let br = egui::Rect::from_center_size(
                         egui::pos2(gr.right() - bsz * 0.34, gr.bottom() - bsz * 0.34), egui::vec2(bsz, bsz));
                     blit_layer_glyph(&gp, br, badge, egui::Color32::WHITE);
-                    if !enabled { ui.painter().rect_filled(rect, 4.0, egui::Color32::from_black_alpha(110)); }
                     let resp = resp.on_hover_text(tip);
                     resp.clicked() && enabled
                 };
                 if tool_btn(ui, &mut bx, "New layer — add + make current", gx_spark, 0, true) { do_new = true; }
                 if tool_btn(ui, &mut bx, "Set current — activate the selected layer", gx_bcur, 1, has_sel) { do_setcurrent = true; }
                 if tool_btn(ui, &mut bx, "Delete the selected layer (dobjects reassigned to 0)", gx_bdel, 2, has_sel) { do_delete = true; }
-                // search pill — fixed 240px wide, right edge aligned to the last column.
+                // current layer name — centred in the menu box, thin/light.
+                if let Some(nm) = self.doc.layers.get(self.doc.layers.active).map(|l| l.name.clone()) {
+                    ui.painter().text(egui::pos2(area.center().x, tbar.center().y),
+                        egui::Align2::CENTER_CENTER, nm, crate::theme::typ::hint(), tc::TEXT_SECONDARY);
+                }
+                // search — pill spans the Linetype column left edge to the LWt column
+                // right edge; a magnifier glyph replaces the "search" placeholder.
                 let s_right = last_col_right;
-                let s_left = (s_right - 240.0).max(bx + 12.0);
+                let s_left = lt_x0;
                 let s_rect = egui::Rect::from_min_max(
                     egui::pos2(s_left, tbar.center().y - 12.0), egui::pos2(s_right, tbar.center().y + 12.0));
-                ui.allocate_ui_at_rect(s_rect, |ui| {
-                    ui.add_sized(s_rect.size(),
-                        egui::TextEdit::singleline(&mut self.layer_search).hint_text("search"));
+                ui.painter().rect(s_rect, 11.0, tc::FIELD, egui::Stroke::new(1.0, tc::BORDER));
+                let mc = egui::pos2(s_left + 13.0, s_rect.center().y);
+                ui.painter().circle_stroke(egui::pos2(mc.x - 1.0, mc.y - 1.0), 4.0, egui::Stroke::new(1.4, tc::TEXT_MUTED));
+                ui.painter().line_segment([egui::pos2(mc.x + 2.0, mc.y + 2.0), egui::pos2(mc.x + 5.6, mc.y + 5.6)],
+                    egui::Stroke::new(1.4, tc::TEXT_MUTED));
+                let te = egui::Rect::from_min_max(
+                    egui::pos2(s_left + 25.0, s_rect.top()), egui::pos2(s_right - 8.0, s_rect.bottom()));
+                ui.allocate_ui_at_rect(te, |ui| {
+                    ui.add_sized(te.size(),
+                        egui::TextEdit::singleline(&mut self.layer_search).frame(false));
                 });
             }
-            ui.add_space(4.0);
+            ui.add_space(6.0);
 
             // ===== sticky header (column names) =====
             {
@@ -14006,6 +14017,7 @@ impl CadApp {
                 ui.painter().hline(egui::Rangef::new(area.left(), area.right()), hr.bottom(),
                     egui::Stroke::new(1.0, tc::BORDER));
             }
+            ui.add_space(8.0);   // 8px from the separation line to the first layer row
 
             // ===== ROWS =====
             let active = self.doc.layers.active;
@@ -14042,7 +14054,11 @@ impl CadApp {
 
                     // current-check slot.
                     let chk = egui::Rect::from_center_size(egui::pos2(chk_x + g * 0.5, cy), egui::vec2(g, g));
-                    if is_current { blit_layer_glyph(&ui.painter_at(chk), chk, gx_check, LYR_ACCENT); }
+                    if is_current {
+                        // Current-layer check — 20% smaller than the cell.
+                        let ck = egui::Rect::from_center_size(chk.center(), egui::vec2(g * 0.8, g * 0.8));
+                        blit_layer_glyph(&ui.painter_at(ck), ck, gx_check, LYR_ACCENT);
+                    }
                     if ui.interact(chk, egui::Id::new(("lyr_chk", id)), egui::Sense::click())
                         .on_hover_text("Make current").clicked() { set_active = Some(id); }
 
@@ -14097,7 +14113,7 @@ impl CadApp {
                         .clicked() { toggle_change = Some((id, 3, !lplot)); }
 
                     // color — rounded-square swatch + code text, name on hover → ACI picker.
-                    let swr = egui::Rect::from_center_size(egui::pos2(color_x0 + 8.0, cy), egui::vec2(15.0, 15.0));
+                    let swr = egui::Rect::from_center_size(egui::pos2(color_x0 + 8.0, cy), egui::vec2(13.5, 13.5));
                     ui.painter().rect_filled(swr, 3.0, egui::Color32::from_rgb(rgb.0, rgb.1, rgb.2));
                     ui.painter().rect_stroke(swr, 3.0, egui::Stroke::new(0.8, tc::BORDER));
                     let code = match is_aci { Some(i) => format!("{}", i),
@@ -29122,7 +29138,9 @@ fn raster_layer_glyph(ctx: &egui::Context, key: &str, svg: &str) -> Option<egui:
     let opt = usvg::Options::default();
     let tree = usvg::Tree::from_data(svg.as_bytes(), &opt).ok()?;
     let size = tree.size();
-    let target = 72.0;
+    // Device-aware: render ~2× the largest on-screen cell so the crisp resvg
+    // output isn't softened by a big downscale (egui has no glyph mipmaps).
+    let target = 56.0 * ctx.pixels_per_point().clamp(1.0, 3.0);
     let scale = target / size.width().max(size.height());
     let pw = (size.width() * scale).ceil().max(1.0) as u32;
     let ph = (size.height() * scale).ceil().max(1.0) as u32;
