@@ -1977,6 +1977,9 @@ pub struct CadApp {
     plotstyle_ladder_sel:  Option<usize>,
     /// Display units in the Edit-Lineweights dialog (values are stored mm).
     plotstyle_ladder_inch: bool,
+    /// When set, the shared file dialog is targeting a `.pst` plot-style table:
+    /// Some(true) = Save As, Some(false) = Load. None = normal drawing I/O.
+    plotstyle_pst_io: Option<bool>,
     /// LayerId currently being renamed in the panel (click name to enter
     /// rename mode); None = no rename in progress.
     layer_rename: Option<LayerId>,
@@ -4214,6 +4217,7 @@ impl Default for CadApp {
             plotstyle_ladder_work: Vec::new(),
             plotstyle_ladder_sel:  None,
             plotstyle_ladder_inch: false,
+            plotstyle_pst_io:      None,
             layer_rename:       None,
             layer_rename_buf:   String::new(),
             layer_selected:     None,
@@ -14781,6 +14785,8 @@ impl CadApp {
         let mut close_panel = false;
         let mut open_color_picker = false;
         let mut open_ladder = false;
+        let mut open_pst_save = false;
+        let mut open_pst_load = false;
         let mut edit = PlotStyleEdit::default();
 
         let frame = egui::Frame::none()
@@ -14853,8 +14859,8 @@ impl CadApp {
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
                         if ui.button("Edit Lineweights…").clicked() { open_ladder = true; }
-                        ui.add_enabled(false, egui::Button::new("Save As…"))
-                            .on_disabled_hover_text("Coming in A4 (.pst)");
+                        if ui.button("Load .pst…").clicked() { open_pst_load = true; }
+                        if ui.button("Save As .pst…").clicked() { open_pst_save = true; }
                     });
                 });
             }
@@ -14876,6 +14882,16 @@ impl CadApp {
             self.plotstyle_ladder_sel = None;
         }
         self.render_plot_ladder_dialog(ctx);
+
+        // .pst save/load — open the shared file dialog, targeted at the plot table.
+        if open_pst_save {
+            self.plotstyle_pst_io = Some(true);
+            self.open_file_dialog(FileDialogMode::Save, ".pst");
+        }
+        if open_pst_load {
+            self.plotstyle_pst_io = Some(false);
+            self.open_file_dialog(FileDialogMode::Open, ".pst");
+        }
 
         if close_panel { self.plotstyle_open = false; }
     }
@@ -18827,6 +18843,8 @@ impl CadApp {
     /// do_save.
     fn render_file_dialog(&mut self, ctx: &egui::Context) {
         let Some(mut dlg) = self.file_dialog.take() else { return; };
+        // Plot-style .pst targeting: Some(true)=save, Some(false)=load.
+        let pst_io = self.plotstyle_pst_io;
         let mut open      = true;
         let mut do_confirm = false;
         let mut do_cancel  = false;
@@ -18868,6 +18886,9 @@ impl CadApp {
                     // Open shows every readable drawing type (.dxf/.rsm/.dwg);
                     // Save filters to the chosen output extension.
                     let shows = match dlg.mode {
+                        // Loading a .pst plot table → show .pst files instead.
+                        FileDialogMode::Open if pst_io == Some(false) =>
+                            lname.ends_with(".pst"),
                         FileDialogMode::Open =>
                             lname.ends_with(".dxf") || lname.ends_with(".rsm")
                             || lname.ends_with(".dwg"),
@@ -18893,6 +18914,8 @@ impl CadApp {
         }
 
         let title = match dlg.mode {
+            _ if pst_io == Some(true)  => "Save Plot Style Table  ·  .pst",
+            _ if pst_io == Some(false) => "Load Plot Style Table  ·  .pst",
             FileDialogMode::Open => "Open  .dxf / .rsm / .dwg",
             FileDialogMode::ImportImage  => "Open Image  ·  raster → vector",
             FileDialogMode::ImportRaster => "Open Image  ·  raster underlay",
@@ -19166,6 +19189,7 @@ impl CadApp {
         if !open || do_cancel {
             self.file_dialog_dir = Some(dlg.dir);
             self.file_preview = None;   // drop cached preview doc
+            self.plotstyle_pst_io = None;   // clear any .pst targeting
             self.history.push("  file: cancelled".into());
             return;
         }
@@ -19175,6 +19199,29 @@ impl CadApp {
             if name.is_empty() {
                 dlg.error = Some("enter or pick a file name".into());
                 self.file_dialog = Some(dlg);
+                return;
+            }
+            // Plot-style .pst save/load intercepts the normal drawing I/O.
+            if let Some(save) = self.plotstyle_pst_io.take() {
+                let l = name.to_ascii_lowercase();
+                let fname = if l.ends_with(".pst") { name.to_string() } else { format!("{}.pst", name) };
+                let path = dlg.dir.join(fname);
+                if save {
+                    match cad_io::save_plot_table(&path, &self.doc.plot_styles) {
+                        Ok(()) => self.history.push(format!("  plot table saved → {}", path.display())),
+                        Err(e) => self.history.push(format!("  ! plot table save failed: {}", e)),
+                    }
+                } else {
+                    match cad_io::load_plot_table(&path) {
+                        Ok(t) => {
+                            self.doc.plot_styles = t;
+                            self.history.push(format!("  plot table loaded ← {}", path.display()));
+                        }
+                        Err(e) => self.history.push(format!("  ! plot table load failed: {}", e)),
+                    }
+                }
+                self.file_dialog_dir = Some(dlg.dir.clone());
+                self.file_preview = None;
                 return;
             }
             match dlg.mode {

@@ -254,6 +254,7 @@ name = "cad_io"
 version = "0.1.0"
 dependencies = [
  "cad_kernel",
+ "serde_json",
 ]
 
 [[package]]

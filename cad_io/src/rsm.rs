@@ -72,7 +72,7 @@ const MAGIC: [u8; 4] = *b"RSM\x01";
 //     HSI windows-ui branch shipped this as "v4"; renumbered to v7 here because
 //     our v4/v5/v6 were already taken by raster / mirror_x / scale_y. The width
 //     reader is therefore gated on ver >= 7 so v4..v6 files (no widths) load.
-const VERSION: u16  = 11;  // v8: TextStyle bold/outline; v9: per-entity Text specs; v10: underline; v11: paragraph list_mode/line_spacing
+const VERSION: u16  = 12;  // v8: TextStyle bold/outline; v9: per-entity Text specs; v10: underline; v11: paragraph list_mode/line_spacing; v12: plot style table
 
 // =============================================================================
 //   WRITER
@@ -95,8 +95,28 @@ pub fn write_rsm(doc: &Document) -> Vec<u8> {
     write_dim_style_table(&mut w, &doc.dim_styles);
     write_wall_style_table(&mut w, &doc.wall_styles);
     write_raster_images(&mut w, &doc.raster_images);          // v4
+    write_plot_styles(&mut w, &doc.plot_styles);              // v12
 
     w
+}
+
+/// v12 — the per-document plot style table (AutoCAD CTB analog). Stored as ONE
+/// length-prefixed JSON blob reusing the `.pst` serialization: it's a single
+/// bounded auxiliary section, so the geometry/core encoding stays hand-rolled
+/// binary while this table rides along as text. Older files have no section and
+/// load the default (all-`UseObject`) table.
+fn write_plot_styles(w: &mut Vec<u8>, t: &cad_kernel::plotstyle::PlotStyleTable) {
+    // The default (all-`UseObject`) table is the overwhelmingly common case; skip
+    // the ~59 KB JSON blob for it (write a 0-length section → reader uses default)
+    // so ordinary drawings stay compact. Only a table with assigned pens rides
+    // along as JSON.
+    if t == &cad_kernel::plotstyle::PlotStyleTable::default() {
+        write_u32(w, 0);
+        return;
+    }
+    let json = serde_json::to_vec(t).unwrap_or_default();
+    write_u32(w, json.len() as u32);
+    w.extend_from_slice(&json);
 }
 
 /// v4 — embedded raster underlays. Per image: name, placement (insert + world
@@ -639,6 +659,12 @@ pub fn read_rsm(bytes: &[u8]) -> Result<Document, String> {
     };
     // v4 — embedded raster underlays. Older files have no section.
     let raster_images = if ver >= 4 { read_raster_images(&mut r)? } else { Vec::new() };
+    // v12 — plot style table. Older files (v<12) have no section → default table.
+    let plot_styles = if ver >= 12 {
+        read_plot_styles(&mut r)?
+    } else {
+        cad_kernel::plotstyle::PlotStyleTable::default()
+    };
     // RSM PRESERVES handles, but `HANDLE_COUNTER` restarts at 1 every session —
     // so without this, the next dobject drawn after opening a file is handed a
     // handle a loaded dobject already owns. `Hatch.boundary_handles` resolves BY
@@ -649,11 +675,25 @@ pub fn read_rsm(bytes: &[u8]) -> Result<Document, String> {
     }
     Ok(Document {
         dobjects, layers, linetypes, pens, truecolors,
-        text_styles, dim_styles, wall_styles, blocks, raster_images,
+        text_styles, dim_styles, wall_styles, blocks, raster_images, plot_styles,
         // Specs-rail current defaults are session state, not persisted (SPEC_RAIL
         // §11) — a loaded doc starts at the ByLayer defaults.
         ..Document::default()
     })
+}
+
+/// v12 — read the plot style table's length-prefixed JSON blob (mirror of
+/// `write_plot_styles`). A malformed/empty blob falls back to the default table
+/// rather than failing the whole load.
+fn read_plot_styles(r: &mut R) -> Result<cad_kernel::plotstyle::PlotStyleTable, String> {
+    let n = r.u32()? as usize;
+    if n == 0 {
+        // 0-length section = the default table was skipped on write.
+        return Ok(cad_kernel::plotstyle::PlotStyleTable::default());
+    }
+    let bytes = r.take(n)?;
+    Ok(serde_json::from_slice(bytes)
+        .unwrap_or_else(|_| cad_kernel::plotstyle::PlotStyleTable::default()))
 }
 
 /// v4 — embedded raster underlays (mirror of `write_raster_images`).
@@ -1096,6 +1136,42 @@ mod tests {
         assert_eq!(r.insert, Vec2::new(-5.0, 42.0));
         assert_eq!(r.world_w, 1408.0);
         assert_eq!(r.world_h, 768.0);
+    }
+
+    #[test]
+    fn plot_styles_round_trip() {
+        // v12 — the per-document plot style table must survive save/load.
+        use cad_kernel::plotstyle::{PlotColor, PlotWidth};
+        let mut doc = Document::default();
+        doc.plot_styles.set_fixed_width(1, 0.70);
+        doc.plot_styles.style_mut(1).plot_color = PlotColor::Black;
+        doc.plot_styles.set_fixed_width(3, 0.13);
+        doc.plot_styles.description = "job pens".into();
+        doc.plot_styles.apply_global_ltscale = true;
+        doc.plot_styles.ltscale_percent = 75.0;
+        doc.plot_styles.lineweight_ladder.push(0.66);
+
+        let back = round_trip(&doc);
+        assert_eq!(back.plot_styles, doc.plot_styles);
+        assert_eq!(back.plot_styles.style(1).lineweight, PlotWidth::Fixed(0.70));
+        assert_eq!(back.plot_styles.style(1).plot_color, PlotColor::Black);
+        assert_eq!(back.plot_styles.style(3).lineweight, PlotWidth::Fixed(0.13));
+        assert!(back.plot_styles.lineweight_ladder.contains(&0.66));
+    }
+
+    #[test]
+    fn old_rsm_without_plot_styles_loads_default() {
+        // A pre-v12 file has no plot-style section. Downgrade the version byte to
+        // 11 so the reader skips the (trailing) section and synthesizes the
+        // default table — and must NOT error.
+        use cad_kernel::plotstyle::{PlotStyleTable, PlotWidth};
+        let mut doc = Document::default();
+        doc.plot_styles.set_fixed_width(1, 2.0);   // present in the bytes, must be ignored
+        let mut bytes = write_rsm(&doc);
+        bytes[4] = 11;   // u16 version (little-endian low byte) → pre-plot-styles
+        let back = read_rsm(&bytes).expect("old-version file loads without error");
+        assert_eq!(back.plot_styles, PlotStyleTable::default());
+        assert_eq!(back.plot_styles.style(1).lineweight, PlotWidth::UseObject);
     }
 
     #[test]

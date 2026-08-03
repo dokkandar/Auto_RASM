@@ -5,3 +5,4 @@ edition = "2021"
 
 [dependencies]
 cad_kernel = { path = "../cad_kernel" }
+serde_json = "1"
