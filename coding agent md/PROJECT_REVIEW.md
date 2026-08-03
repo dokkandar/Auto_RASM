@@ -1,5 +1,22 @@
 # PROJECT REVIEW — RUST-AutoRASM (for an incoming AI agent)
 
+> **2026-08-03 — PUSHED `8e487fd..43d3321`** to `HSI-Lighting/RUST-AutoRASM`
+> (branch `windows-ui-session-2026-06-20`). Layer Manager owner-feedback rounds.
+> - **Rename fixed**: the row type-ahead was consuming the first keystroke each
+>   frame (ate the rename/search edit) — now off while a name is being edited or
+>   any field owns focus. Double-click a name to rename works again.
+> - **New layer** is created + selected but **not made current** (owner request).
+> - **Base layer**: the built-in layer 0 now reads "Base layer" (set app-side at
+>   seed; kernel default name "LAYER B" + layer-0 rename lock untouched).
+> - **Width sync**: `Default` lineweight now shows **0.00** in BOTH the menu LWt
+>   column and the Pen rail (was menu "0.25" vs rail "Default").
+> - **Layout**: name column keeps ≥8px before the On glyph and clips overflow
+>   (no overrun); toggle glyphs 15% smaller; Linetype rail 8px name→dash gap.
+> - **Owner glyphs** (`svg2snip.py` → `layer_glyphs.rs`): lock/unlock un-reversed
+>   (closed padlock = locked) and **greyed** `#93A1AC` to match no-plot/unfreeze;
+>   frozen state = the standalone snowflake (`freeze.svg`), sized to the unfreeze
+>   glyph. cad_app 121 tests. Owner: "all looks good."
+>
 > **2026-08-01 — PUSHED `678852b..4e710ea`** to `HSI-Lighting/RUST-AutoRASM`
 > (branch `windows-ui-session-2026-06-20`). Layer Manager + Specs-rail sync.
 > - **Specs rail** (`specs_rail`, app.rs ~9901): Layer-box status glyphs now use
