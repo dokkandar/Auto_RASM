@@ -1,5 +1,16 @@
 # PROJECT REVIEW — RUST-AutoRASM (for an incoming AI agent)
 
+> **2026-08-01 — PUSHED `7c31a6c..11e930b`** to `HSI-Lighting/RUST-AutoRASM`
+> (branch `windows-ui-session-2026-06-20`). Layer Manager polish (KERNEL_EDITS
+> #070 cont.). Glyphs now **rasterised at device resolution** (dpi-aware) so they
+> read as crisp vectors; toolbar = paper-stack + big bottom-right badge (10%
+> smaller, 12px apart, left-aligned with Name, hover-only bg); rows on/freeze/
+> lock/plot + swatch 10% smaller, current check 20% smaller; header × 25% smaller;
+> sticky column header + 8px to first row; fixed-width panel; search pill spans
+> Linetype→LWt with a magnifier glyph; current-layer name centred+thin in the
+> toolbar. Owner: "rest all OK." cad_app 121 tests. **NEAR DONE — pending final
+> owner sign-off, then reconcile the spec doc.**
+>
 > **2026-08-01 — PUSHED `104cddf..b24b502`** to `HSI-Lighting/RUST-AutoRASM`
 > (branch `windows-ui-session-2026-06-20`). KERNEL_EDITS #070. **WIP — not
 > owner-verified; resume next week.**
