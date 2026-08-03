@@ -15290,9 +15290,8 @@ impl CadApp {
             .id(egui::Id::new("plot_dialog"))
             .title_bar(false).frame(frame)
             .default_pos(egui::pos2(140.0, 90.0))
-            .default_size(egui::vec2(724.0, 560.0))
             .min_width(724.0).max_width(724.0)
-            .resizable(true).movable(true);
+            .resizable(false).movable(true);
         let win = self.apply_dock_pos("PlotDialog", ctx, win);
         let resp = win.show(ctx, |ui| {
             let area = ui.max_rect();
@@ -15320,191 +15319,281 @@ impl CadApp {
             }
             if xresp.clicked() { close_panel = true; }
 
-            // section header + greyed helpers (sentence case, per our design system).
-            let sh = |ui: &mut egui::Ui, t: &str| {
-                ui.add_space(3.0);
-                ui.label(egui::RichText::new(t).color(tc::COLUMN_HEADER).small());
-                ui.add_space(5.0);
+            // ---- reusable painters for a consistent, aligned look (match the agreed UI) ----
+            let body_font = crate::theme::typ::body();
+            let sh = |ui: &mut egui::Ui, t: &str, first: bool| {
+                if first {
+                    ui.add_space(2.0);
+                } else {
+                    ui.add_space(11.0);
+                    let xr = ui.max_rect().x_range();
+                    let y = ui.cursor().top();
+                    ui.painter().hline(xr, y, egui::Stroke::new(1.0, tc::BORDER));
+                    ui.add_space(10.0);
+                }
+                ui.label(egui::RichText::new(t).color(tc::COLUMN_HEADER).size(11.0).strong());
+                ui.add_space(8.0);
             };
-            let field = |ui: &mut egui::Ui, label: &str, w: f32, text: &str, enabled: bool, arrow: bool| {
-                ui.label(egui::RichText::new(label).color(if enabled { tc::TEXT_MUTED } else { tc::TEXT_DISABLED }));
-                let (r, _) = ui.allocate_exact_size(egui::vec2(w, 30.0), egui::Sense::hover());
-                let p = ui.painter_at(r);
-                p.rect(r, egui::Rounding::same(6.0), if enabled { tc::FIELD } else { tc::SURFACE_1 },
-                    egui::Stroke::new(1.0, tc::BORDER));
-                p.text(egui::pos2(r.left() + 10.0, r.center().y), egui::Align2::LEFT_CENTER,
-                    text, egui::TextStyle::Body.resolve(ui.style().as_ref()),
-                    if enabled { tc::TEXT_PRIMARY } else { tc::TEXT_DISABLED });
-                if arrow { pp_arrow(&p, r); }
-                r
+            let field_box = |ui: &mut egui::Ui, w: f32, text: &str, chevron: bool, enabled: bool| -> egui::Response {
+                let (r, resp) = ui.allocate_exact_size(egui::vec2(w, 32.0), egui::Sense::click());
+                let brd = if enabled && resp.hovered() { tc::ACCENT } else { tc::BORDER };
+                ui.painter().rect(r, egui::Rounding::same(6.0),
+                    if enabled { tc::FIELD } else { tc::SURFACE_1 }, egui::Stroke::new(1.0, brd));
+                ui.painter().text(egui::pos2(r.left() + 10.0, r.center().y), egui::Align2::LEFT_CENTER,
+                    text, body_font.clone(), if enabled { tc::TEXT_PRIMARY } else { tc::TEXT_DISABLED });
+                if chevron { pp_arrow(&ui.painter_at(r), r); }
+                resp
+            };
+            let lbl = |ui: &mut egui::Ui, t: &str, en: bool| {
+                ui.add_sized([70.0, 32.0], egui::Label::new(
+                    egui::RichText::new(t).color(if en { tc::TEXT_MUTED } else { tc::TEXT_DISABLED })));
+            };
+            let check = |ui: &mut egui::Ui, w: f32, label: &str, checked: bool, en: bool| -> bool {
+                let (r, resp) = ui.allocate_exact_size(egui::vec2(w, 24.0), egui::Sense::click());
+                let bx = egui::Rect::from_min_size(egui::pos2(r.left(), r.center().y - 8.0), egui::vec2(16.0, 16.0));
+                if checked {
+                    ui.painter().rect_filled(bx, 4.0, if en { tc::ACCENT } else { tc::SURFACE_3 });
+                    let c = bx.center();
+                    ui.painter().add(egui::Shape::line(
+                        vec![egui::pos2(c.x - 3.5, c.y + 0.5), egui::pos2(c.x - 1.0, c.y + 3.0), egui::pos2(c.x + 4.0, c.y - 3.5)],
+                        egui::Stroke::new(1.9, if en { tc::ON_ACCENT } else { tc::TEXT_DISABLED })));
+                } else {
+                    ui.painter().rect_stroke(bx, 4.0, egui::Stroke::new(1.3, if en { tc::TEXT_MUTED } else { tc::TEXT_DISABLED }));
+                }
+                ui.painter().text(egui::pos2(bx.right() + 8.0, r.center().y), egui::Align2::LEFT_CENTER,
+                    label, body_font.clone(), if en { tc::TEXT_PRIMARY } else { tc::TEXT_DISABLED });
+                resp.clicked() && en
+            };
+            let icon_btn = |ui: &mut egui::Ui, kind: &str, en: bool| -> egui::Response {
+                let (r, resp) = ui.allocate_exact_size(egui::vec2(32.0, 32.0), egui::Sense::click());
+                let brd = if en && resp.hovered() { tc::ACCENT } else { tc::BORDER };
+                ui.painter().rect(r, egui::Rounding::same(6.0), tc::SURFACE_1, egui::Stroke::new(1.0, brd));
+                let col = if en { tc::TEXT_MUTED } else { tc::TEXT_DISABLED };
+                let c = r.center();
+                let p = ui.painter();
+                match kind {
+                    "sliders" => {
+                        p.line_segment([egui::pos2(c.x - 6.0, c.y - 4.0), egui::pos2(c.x + 6.0, c.y - 4.0)], egui::Stroke::new(1.4, col));
+                        p.circle_filled(egui::pos2(c.x + 2.5, c.y - 4.0), 2.2, col);
+                        p.line_segment([egui::pos2(c.x - 6.0, c.y + 4.0), egui::pos2(c.x + 6.0, c.y + 4.0)], egui::Stroke::new(1.4, col));
+                        p.circle_filled(egui::pos2(c.x - 2.5, c.y + 4.0), 2.2, col);
+                    }
+                    "save" => {
+                        p.rect_stroke(egui::Rect::from_center_size(c, egui::vec2(12.0, 12.0)), 1.0, egui::Stroke::new(1.3, col));
+                        p.rect_filled(egui::Rect::from_min_size(egui::pos2(c.x - 3.0, c.y - 6.0), egui::vec2(6.0, 3.5)), 0.0, col);
+                    }
+                    "pencil" => {
+                        p.line_segment([egui::pos2(c.x - 4.5, c.y + 4.5), egui::pos2(c.x + 3.5, c.y - 3.5)], egui::Stroke::new(1.7, col));
+                        p.line_segment([egui::pos2(c.x - 5.5, c.y + 5.5), egui::pos2(c.x - 3.5, c.y + 3.5)], egui::Stroke::new(1.7, col));
+                    }
+                    _ => {}
+                }
+                resp
+            };
+            let num_box = |ui: &mut egui::Ui, w: f32, val: &mut f64, en: bool| {
+                let (r, _) = ui.allocate_exact_size(egui::vec2(w, 32.0), egui::Sense::hover());
+                ui.painter().rect(r, egui::Rounding::same(6.0),
+                    if en { tc::FIELD } else { tc::SURFACE_1 }, egui::Stroke::new(1.0, tc::BORDER));
+                if en {
+                    pp_num_field(ui, r, val);
+                } else {
+                    ui.painter().text(egui::pos2(r.left() + 10.0, r.center().y), egui::Align2::LEFT_CENTER,
+                        format!("{:.2}", val), body_font.clone(), tc::TEXT_DISABLED);
+                }
             };
 
             ui.horizontal_top(|ui| {
                 // ===================== LEFT column =====================
-                egui::Frame::none().inner_margin(egui::Margin { left: 16.0, right: 14.0, top: 6.0, bottom: 8.0 }).show(ui, |ui| {
+                egui::Frame::none().inner_margin(egui::Margin { left: 18.0, right: 16.0, top: 8.0, bottom: 8.0 }).show(ui, |ui| {
                   ui.vertical(|ui| {
-                    ui.set_width(444.0);
+                    ui.set_width(392.0);
+                    ui.spacing_mut().item_spacing.y = 8.0;
 
                     // ---- DESTINATION ----
-                    sh(ui, "Destination");
+                    sh(ui, "DESTINATION", true);
                     ui.horizontal(|ui| {
-                        let r = field(ui, "Printer", 300.0, "PDF (cad_plot)", true, true);
-                        ui.interact(r, egui::Id::new("plot_printer_hint"), egui::Sense::hover())
-                            .on_hover_text("System printers are a later phase — PDF only for now");
+                        lbl(ui, "Printer", true);
+                        field_box(ui, 244.0, "PDF (cad_plot)", true, true);
+                        ui.add_space(6.0);
+                        icon_btn(ui, "sliders", false).on_hover_text("Printer settings — later phase");
                     });
                     ui.horizontal(|ui| {
-                        ui.label(egui::RichText::new("Output").color(tc::TEXT_MUTED));
-                        ui.add(egui::TextEdit::singleline(&mut self.plot_pdf_path).desired_width(228.0).hint_text("output.pdf"));
-                        if ui.button("Browse…").clicked() { browse = true; }
+                        lbl(ui, "Preset", false);
+                        field_box(ui, 244.0, "<None>", true, false);
+                        ui.add_space(6.0);
+                        icon_btn(ui, "save", false);
                     });
-                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        let _ = check(ui, 100.0, "Plot to file", true, true);
+                        if ui.add(egui::Label::new(egui::RichText::new("PDF options…").color(tc::ACCENT)).sense(egui::Sense::click()))
+                            .on_hover_text("Choose the output PDF path").clicked() { browse = true; }
+                    });
 
                     // ---- AREA & SCALE ----
-                    sh(ui, "Area & scale");
+                    sh(ui, "AREA & SCALE", false);
                     ui.horizontal(|ui| {
-                        ui.label(egui::RichText::new("What to plot").color(tc::TEXT_MUTED));
-                        egui::ComboBox::from_id_source("plot_what").width(150.0)
-                            .selected_text(["Extents", "Window", "Display"][self.plot_area_kind.min(2) as usize])
-                            .show_ui(ui, |ui| {
-                                ui.selectable_value(&mut self.plot_area_kind, 0u8, "Extents");
-                                ui.selectable_value(&mut self.plot_area_kind, 1u8, "Window");
-                                ui.selectable_value(&mut self.plot_area_kind, 2u8, "Display");
-                            });
-                        if self.plot_area_kind == 1 && ui.button("Pick <").clicked() { pick_window = true; }
+                        lbl(ui, "What to plot", true);
+                        let r = field_box(ui, 244.0, ["Extents", "Window", "Display"][self.plot_area_kind.min(2) as usize], true, true);
+                        let pid = egui::Id::new("plot_what_pop");
+                        if r.clicked() { ui.memory_mut(|m| m.toggle_popup(pid)); }
+                        egui::popup_below_widget(ui, pid, &r, egui::PopupCloseBehavior::CloseOnClick, |ui| {
+                            ui.set_min_width(150.0);
+                            if ui.selectable_label(self.plot_area_kind == 0, "Extents").clicked() { self.plot_area_kind = 0; }
+                            if ui.selectable_label(self.plot_area_kind == 1, "Window").clicked() { self.plot_area_kind = 1; }
+                            if ui.selectable_label(self.plot_area_kind == 2, "Display").clicked() { self.plot_area_kind = 2; }
+                        });
                     });
                     if self.plot_area_kind == 1 {
-                        let txt = match self.plot_window {
-                            Some((mn, mx)) => format!("window: ({:.1}, {:.1}) – ({:.1}, {:.1})", mn.x, mn.y, mx.x, mx.y),
-                            None => "window: not picked yet — click Pick <".to_string(),
-                        };
-                        ui.label(egui::RichText::new(txt).color(tc::TEXT_MUTED).small());
+                        ui.horizontal(|ui| {
+                            lbl(ui, "", true);
+                            if ui.button("Pick window <").clicked() { pick_window = true; }
+                            let t = match self.plot_window {
+                                Some((mn, mx)) => format!("({:.0},{:.0})–({:.0},{:.0})", mn.x, mn.y, mx.x, mx.y),
+                                None => "not picked yet".to_string(),
+                            };
+                            ui.label(egui::RichText::new(t).color(tc::TEXT_MUTED).small());
+                        });
                     }
                     ui.horizontal(|ui| {
-                        ui.checkbox(&mut self.plot_scale_fit, "Fit to paper");
-                        ui.add_space(8.0);
+                        if check(ui, 110.0, "Fit to paper", self.plot_scale_fit, true) { self.plot_scale_fit = !self.plot_scale_fit; }
                         ui.label(egui::RichText::new("1 mm =").color(tc::TEXT_MUTED).small());
                         if self.plot_scale_fit {
                             let t = fit_units.map(|u| format!("{:.3}", u)).unwrap_or_else(|| "—".into());
-                            field(ui, "", 64.0, &t, false, false);
+                            field_box(ui, 64.0, &t, false, false);
                         } else {
-                            ui.add(egui::DragValue::new(&mut self.plot_scale_n).speed(1.0).clamp_range(0.001..=1_000_000.0));
+                            let mut n = self.plot_scale_n;
+                            num_box(ui, 64.0, &mut n, true);
+                            self.plot_scale_n = n.max(0.001);
                         }
                         ui.label(egui::RichText::new("units").color(tc::TEXT_MUTED).small());
                     });
                     ui.horizontal(|ui| {
-                        ui.checkbox(&mut self.plot_offset_center, "Center the plot");
-                        if !self.plot_offset_center {
-                            ui.add_space(6.0);
-                            ui.label("X"); ui.add(egui::DragValue::new(&mut self.plot_offset_x).speed(0.5).suffix(" mm"));
-                            ui.label("Y"); ui.add(egui::DragValue::new(&mut self.plot_offset_y).speed(0.5).suffix(" mm"));
-                        }
+                        if check(ui, 110.0, "Center the plot", self.plot_offset_center, true) { self.plot_offset_center = !self.plot_offset_center; }
+                        let en = !self.plot_offset_center;
+                        ui.label(egui::RichText::new("X").color(tc::TEXT_MUTED));
+                        let mut x = self.plot_offset_x as f64;
+                        num_box(ui, 60.0, &mut x, en); self.plot_offset_x = x as f32;
+                        ui.label(egui::RichText::new("Y").color(tc::TEXT_MUTED));
+                        let mut y = self.plot_offset_y as f64;
+                        num_box(ui, 60.0, &mut y, en); self.plot_offset_y = y as f32;
                     });
-                    ui.add_space(4.0);
 
                     // ---- PEN & QUALITY ----
-                    sh(ui, "Pen & quality");
+                    sh(ui, "PEN & QUALITY", false);
                     ui.horizontal(|ui| {
-                        ui.label(egui::RichText::new("Plot style").color(tc::TEXT_MUTED));
-                        egui::ComboBox::from_id_source("plot_table").width(180.0)
-                            .selected_text(table_name.clone())
-                            .show_ui(ui, |ui| {
-                                ui.selectable_label(true, format!("{} (document)", table_name));
-                                if ui.selectable_label(false, "Load .pst…").clicked() { load_pst = true; }
-                            });
-                        if ui.button("Edit…").clicked() { open_editor = true; }
-                    });
-                    ui.add_enabled_ui(false, |ui| {
-                        ui.horizontal(|ui| {
-                            field(ui, "Quality", 150.0, "Vector (N/A)", false, true);
-                            field(ui, "DPI", 56.0, "—", false, false);
+                        lbl(ui, "Plot style", true);
+                        let r = field_box(ui, 244.0, &table_name, true, true);
+                        let pid = egui::Id::new("plot_table_pop");
+                        if r.clicked() { ui.memory_mut(|m| m.toggle_popup(pid)); }
+                        egui::popup_below_widget(ui, pid, &r, egui::PopupCloseBehavior::CloseOnClick, |ui| {
+                            ui.set_min_width(180.0);
+                            ui.selectable_label(true, format!("{} (document)", table_name));
+                            if ui.selectable_label(false, "Load .pst…").clicked() { load_pst = true; }
                         });
-                        ui.horizontal(|ui| { field(ui, "Shade plot", 200.0, "As displayed (N/A)", false, true); });
+                        ui.add_space(6.0);
+                        if icon_btn(ui, "pencil", true).on_hover_text("Edit the plot style table").clicked() { open_editor = true; }
                     });
-                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        lbl(ui, "Quality", false);
+                        field_box(ui, 168.0, "Vector (N/A)", true, false);
+                        ui.add_space(6.0);
+                        ui.label(egui::RichText::new("DPI").color(tc::TEXT_DISABLED));
+                        field_box(ui, 44.0, "—", false, false);
+                    });
+                    ui.horizontal(|ui| {
+                        lbl(ui, "Shade plot", false);
+                        field_box(ui, 244.0, "As displayed (N/A)", true, false);
+                    });
 
                     // ---- OPTIONS ----
-                    sh(ui, "Options");
-                    let mut off = false;
-                    egui::Grid::new("plot_opts").num_columns(2).spacing([28.0, 6.0]).show(ui, |ui| {
-                        ui.checkbox(&mut self.plot_object_lw, "Object lineweights");
-                        ui.checkbox(&mut self.plot_with_styles, "Plot styles");
-                        ui.end_row();
-                        ui.add_enabled(false, egui::Checkbox::new(&mut off, "Transparency"));
-                        ui.checkbox(&mut self.plot_scale_lw, "Scale lineweights");
-                        ui.end_row();
-                        ui.add_enabled(false, egui::Checkbox::new(&mut off, "Plot stamp"));
-                        ui.add_enabled(false, egui::Checkbox::new(&mut off, "Plot in background"));
-                        ui.end_row();
+                    sh(ui, "OPTIONS", false);
+                    ui.horizontal(|ui| {
+                        if check(ui, 176.0, "Object lineweights", self.plot_object_lw, true) { self.plot_object_lw = !self.plot_object_lw; }
+                        if check(ui, 150.0, "Plot styles", self.plot_with_styles, true) { self.plot_with_styles = !self.plot_with_styles; }
+                    });
+                    ui.horizontal(|ui| {
+                        let _ = check(ui, 176.0, "Transparency", false, false);
+                        if check(ui, 150.0, "Scale lineweights", self.plot_scale_lw, true) { self.plot_scale_lw = !self.plot_scale_lw; }
+                    });
+                    ui.horizontal(|ui| {
+                        let _ = check(ui, 176.0, "Plot stamp", false, false);
+                        let _ = check(ui, 150.0, "Plot in background", false, false);
                     });
                   });
                 });
 
-                // vertical divider
-                let (dv, _) = ui.allocate_exact_size(egui::vec2(1.0, area.height() - 92.0), egui::Sense::hover());
+                // vertical divider (fixed length to match the columns)
+                let (dv, _) = ui.allocate_exact_size(egui::vec2(1.0, 402.0), egui::Sense::hover());
                 ui.painter().vline(dv.center().x, dv.y_range(), egui::Stroke::new(1.0, tc::BORDER));
 
                 // ===================== RIGHT column =====================
-                egui::Frame::none().inner_margin(egui::Margin { left: 14.0, right: 16.0, top: 6.0, bottom: 8.0 }).show(ui, |ui| {
+                egui::Frame::none().inner_margin(egui::Margin { left: 16.0, right: 16.0, top: 8.0, bottom: 8.0 }).show(ui, |ui| {
                   ui.vertical(|ui| {
-                    ui.set_width(234.0);
+                    ui.set_width(238.0);
+                    ui.spacing_mut().item_spacing.y = 8.0;
                     let (pw, ph) = self.plot_paper.dims_mm();
                     let (pw, ph) = if self.plot_landscape { (ph, pw) } else { (pw, ph) };
-                    sh(ui, &format!("Preview · {} · {:.0}×{:.0} mm", paper_label(self.plot_paper), pw, ph));
-                    // paper preview + dimensions
-                    let (pv, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 210.0), egui::Sense::hover());
+                    sh(ui, &format!("PREVIEW · {} · {:.0}×{:.0} mm", paper_label(self.plot_paper), pw, ph), true);
+                    let (pv, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 208.0), egui::Sense::hover());
                     ui.painter().rect(pv, egui::Rounding::same(8.0), tc::SURFACE_2, egui::Stroke::new(1.0, tc::BORDER));
                     self.plot_preview_paint(&ui.painter_at(pv), pv, cap.clone());
 
-                    // ---- Orientation ----
-                    sh(ui, "Orientation");
+                    // ---- ORIENTATION ----
+                    sh(ui, "ORIENTATION", false);
                     ui.horizontal(|ui| {
                         let bw = (ui.available_width() - 8.0) * 0.5;
-                        if ui.add_sized([bw, 32.0], egui::SelectableLabel::new(!self.plot_landscape, "Portrait")).clicked() { self.plot_landscape = false; }
-                        if ui.add_sized([bw, 32.0], egui::SelectableLabel::new(self.plot_landscape, "Landscape")).clicked() { self.plot_landscape = true; }
+                        let mk = |sel: bool, t: &str| egui::Button::new(
+                            egui::RichText::new(t).color(if sel { tc::ON_ACCENT } else { tc::TEXT_PRIMARY }))
+                            .fill(if sel { tc::ACCENT } else { tc::SURFACE_1 })
+                            .stroke(egui::Stroke::new(1.0, tc::BORDER))
+                            .rounding(egui::Rounding::same(6.0));
+                        if ui.add_sized([bw, 34.0], mk(!self.plot_landscape, "Portrait")).clicked() { self.plot_landscape = false; }
+                        if ui.add_sized([bw, 34.0], mk(self.plot_landscape, "Landscape")).clicked() { self.plot_landscape = true; }
                     });
-                    let mut off2 = false;
-                    ui.add_enabled(false, egui::Checkbox::new(&mut off2, "Upside-down"));
-                    ui.add_space(4.0);
+                    let _ = check(ui, 130.0, "Upside-down", false, false);
 
-                    // ---- Copies (greyed) ----
+                    // ---- COPIES (greyed) ----
+                    sh(ui, "COPIES", false);
                     ui.horizontal(|ui| {
-                        ui.label(egui::RichText::new("Copies").color(tc::TEXT_DISABLED).small());
-                        ui.add_space(8.0);
-                        ui.add_enabled_ui(false, |ui| {
-                            let mut one = 1i32;
-                            let _ = ui.button("−");
-                            ui.add(egui::DragValue::new(&mut one));
-                            let _ = ui.button("+");
-                        });
+                        icon_btn(ui, "", false);
+                        let (r, _) = ui.allocate_exact_size(egui::vec2(46.0, 32.0), egui::Sense::hover());
+                        ui.painter().rect(r, egui::Rounding::same(6.0), tc::SURFACE_1, egui::Stroke::new(1.0, tc::BORDER));
+                        ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, "1", body_font.clone(), tc::TEXT_DISABLED);
+                        icon_btn(ui, "", false);
                     });
-                    ui.add_space(4.0);
 
-                    // ---- Paper size ----
-                    sh(ui, "Paper size");
-                    egui::ComboBox::from_id_source("plot_paper").width(ui.available_width())
-                        .selected_text(paper_label(self.plot_paper))
-                        .show_ui(ui, |ui| {
-                            for p in [PaperSize::A4, PaperSize::A3, PaperSize::A2, PaperSize::A1, PaperSize::A0, PaperSize::Letter] {
-                                ui.selectable_value(&mut self.plot_paper, p, paper_label(p));
-                            }
-                        });
-                    ui.add_space(8.0);
-                    ui.add_enabled(false, egui::Button::new("  Preview  "))
+                    // ---- PAPER SIZE ----
+                    sh(ui, "PAPER SIZE", false);
+                    let w = ui.available_width();
+                    let r = field_box(ui, w, paper_label(self.plot_paper), true, true);
+                    let pid = egui::Id::new("plot_paper_pop");
+                    if r.clicked() { ui.memory_mut(|m| m.toggle_popup(pid)); }
+                    egui::popup_below_widget(ui, pid, &r, egui::PopupCloseBehavior::CloseOnClick, |ui| {
+                        ui.set_min_width(180.0);
+                        for p in [PaperSize::A4, PaperSize::A3, PaperSize::A2, PaperSize::A1, PaperSize::A0, PaperSize::Letter] {
+                            if ui.selectable_label(self.plot_paper == p, paper_label(p)).clicked() { self.plot_paper = p; }
+                        }
+                    });
+                    ui.add_space(6.0);
+                    let w2 = ui.available_width();
+                    ui.add_enabled(false, egui::Button::new("Preview").min_size(egui::vec2(w2, 32.0)))
                         .on_disabled_hover_text("Live render into the pane — C-1b");
                   });
                 });
             });
 
-            // ===== footer: Apply to layout (greyed) · Cancel · Plot =====
+            // ===== footer: Apply to layout · Cancel · Plot =====
             ui.separator();
-            egui::Frame::none().inner_margin(egui::Margin::symmetric(16.0, 8.0)).show(ui, |ui| {
+            egui::Frame::none().inner_margin(egui::Margin::symmetric(18.0, 10.0)).show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.add_enabled(false, egui::Label::new(egui::RichText::new("Apply to layout").color(tc::TEXT_DISABLED)));
-                    ui.add_space(ui.available_width() - 150.0);
-                    if ui.button("Cancel").clicked() { close_panel = true; }
-                    let plot_btn = egui::Button::new(egui::RichText::new("Plot").color(tc::ON_ACCENT).strong())
-                        .fill(tc::ACCENT);
-                    if ui.add_sized([70.0, 30.0], plot_btn).clicked() { do_ok = true; }
+                    let _ = ui.add(egui::Label::new(egui::RichText::new("Apply to layout").color(tc::ACCENT)).sense(egui::Sense::click()));
+                    ui.add_space((ui.available_width() - 170.0).max(0.0));
+                    let cancel = egui::Button::new("Cancel").min_size(egui::vec2(74.0, 32.0))
+                        .fill(tc::SURFACE_1).stroke(egui::Stroke::new(1.0, tc::BORDER)).rounding(egui::Rounding::same(6.0));
+                    if ui.add(cancel).clicked() { close_panel = true; }
+                    let plot = egui::Button::new(egui::RichText::new("Plot").color(tc::ON_ACCENT).strong())
+                        .min_size(egui::vec2(80.0, 32.0)).fill(tc::ACCENT).rounding(egui::Rounding::same(6.0));
+                    if ui.add(plot).clicked() { do_ok = true; }
                 });
             });
         });
