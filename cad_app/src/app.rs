@@ -15342,6 +15342,7 @@ impl CadApp {
             ui.horizontal_top(|ui| {
                 // ===================== LEFT column =====================
                 egui::Frame::none().inner_margin(egui::Margin { left: 16.0, right: 14.0, top: 6.0, bottom: 8.0 }).show(ui, |ui| {
+                  ui.vertical(|ui| {
                     ui.set_width(444.0);
 
                     // ---- DESTINATION ----
@@ -15435,6 +15436,7 @@ impl CadApp {
                         ui.add_enabled(false, egui::Checkbox::new(&mut off, "Plot in background"));
                         ui.end_row();
                     });
+                  });
                 });
 
                 // vertical divider
@@ -15443,6 +15445,7 @@ impl CadApp {
 
                 // ===================== RIGHT column =====================
                 egui::Frame::none().inner_margin(egui::Margin { left: 14.0, right: 16.0, top: 6.0, bottom: 8.0 }).show(ui, |ui| {
+                  ui.vertical(|ui| {
                     ui.set_width(234.0);
                     let (pw, ph) = self.plot_paper.dims_mm();
                     let (pw, ph) = if self.plot_landscape { (ph, pw) } else { (pw, ph) };
@@ -15488,6 +15491,7 @@ impl CadApp {
                     ui.add_space(8.0);
                     ui.add_enabled(false, egui::Button::new("  Preview  "))
                         .on_disabled_hover_text("Live render into the pane — C-1b");
+                  });
                 });
             });
 
@@ -15551,13 +15555,16 @@ impl CadApp {
         use crate::theme::color as tc;
         let (pw, ph) = self.plot_paper.dims_mm();
         let (pw, ph) = if self.plot_landscape { (ph, pw) } else { (pw, ph) };
-        let pad = 20.0;
-        let avail = egui::vec2((box_rect.width() - 2.0 * pad).max(10.0),
-                               (box_rect.height() - 2.0 * pad - 12.0).max(10.0));
+        // Asymmetric margins: extra on the left for the height label, extra on
+        // the bottom for the width label — so neither is clipped by the box.
+        let (lm, rm, tm, bm) = (30.0_f32, 14.0_f32, 14.0_f32, 24.0_f32);
+        let avail = egui::vec2((box_rect.width() - lm - rm).max(10.0),
+                               (box_rect.height() - tm - bm).max(10.0));
         let s = (avail.x / pw).min(avail.y / ph);
         let sheet = egui::vec2(pw * s, ph * s);
-        let sheet_rect = egui::Rect::from_center_size(
-            egui::pos2(box_rect.center().x, box_rect.top() + pad + sheet.y * 0.5), sheet);
+        let region = egui::Rect::from_min_size(
+            egui::pos2(box_rect.left() + lm, box_rect.top() + tm), avail);
+        let sheet_rect = egui::Rect::from_center_size(region.center(), sheet);
         // sheet
         p.rect_filled(sheet_rect, 2.0, egui::Color32::from_rgb(0xE9, 0xE7, 0xE2));
         p.rect_stroke(sheet_rect, 2.0, egui::Stroke::new(1.0, tc::BORDER));
@@ -15582,10 +15589,10 @@ impl CadApp {
                 }
             }
         }
-        // dimension labels: width under the sheet, height at the left.
+        // dimension labels: width under the sheet, height in the left margin.
         p.text(egui::pos2(sheet_rect.center().x, sheet_rect.bottom() + 8.0),
             egui::Align2::CENTER_CENTER, format!("{:.0} mm", pw), cap.clone(), tc::TEXT_SECONDARY);
-        p.text(egui::pos2(sheet_rect.left() - 6.0, sheet_rect.center().y),
+        p.text(egui::pos2(box_rect.left() + lm - 8.0, sheet_rect.center().y),
             egui::Align2::RIGHT_CENTER, format!("{:.0}", ph), cap, tc::TEXT_SECONDARY);
     }
 
