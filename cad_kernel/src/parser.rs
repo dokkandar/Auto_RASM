@@ -181,6 +181,9 @@ pub enum Command {
     /// PLOTSTYLE — open the Plot Style Table Editor (the CTB color→pen editor).
     /// App-driven dialog; no geometry.
     PlotStyle,
+    /// PLOT / PRINT — open the Plot dialog (paper/area/scale + table → PDF).
+    /// App-driven dialog; no geometry.
+    Plot,
     /// Align: 4 clicks (2 source + 2 target). Translate + rotate.
     Align,
     /// Stretch: crossing window + 2 clicks (base + dest). Vertices inside
@@ -274,6 +277,7 @@ impl Command {
             Command::Divide             => "Divide",
             Command::Measure            => "Measure",
             Command::PlotStyle          => "PlotStyle",
+            Command::Plot               => "Plot",
             Command::Align              => "Align",
             Command::Stretch            => "Stretch",
             Command::Trim               => "Trim",
@@ -528,6 +532,7 @@ pub fn parse(line: &str) -> Result<Command, String> {
         "divide" | "div"  => Ok(Command::Divide),
         "measure" | "me"  => Ok(Command::Measure),
         "plotstyle" | "pst" | "stylesmanager" => Ok(Command::PlotStyle),
+        "plot" | "print" => Ok(Command::Plot),
         "align"           => Ok(Command::Align),
         "stretch" | "st" | "s"   => Ok(Command::Stretch),
         "trim" | "tr"     => Ok(Command::Trim),

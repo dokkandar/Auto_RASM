@@ -14,6 +14,34 @@
 
 ---
 
+## Entry 072 — `plot` / `print` command + Ctrl+P → Plot dialog
+
+- **Date:** 2026-08-03
+- **Area (command line):** `cad_kernel/src/parser.rs` — new `Command::Plot`
+  variant + `name()` arm + parse mapping `"plot" | "print" → Ok(Command::Plot)`.
+  `cad_app/src/app.rs` — `run_command` arm `Command::Plot => { open the Plot
+  dialog }`; a global **Ctrl+P** binding (Ctrl+Shift+P stays the command
+  palette) that calls `run_command("plot")`; an Esc/cancel-all reset of the new
+  `plot_win_pick` state; a Window-area 2-point pick added to the canvas click
+  chain (mirrors the DIST `WaitingForP1/P2` pattern). `cad_cli/src/main.rs` —
+  `Command::Plot` added to the "editing op ignored" arm (keeps the CLI
+  compiling; no interactive plot in the harness).
+- **Also (additive, not command-line):** `cad_app` now depends on `cad_plot`
+  (Section B); the Plot dialog builds a `PlotConfig` and calls
+  `cad_plot::plot(&doc, table, &cfg)`. Read-only on the doc — no mutation, no
+  undo. The output PDF path + `.pst` load reuse the shared file dialog via
+  small target flags (`plot_pdf_browse`, `plotstyle_pst_io`).
+- **Why command-line touch is in scope:** the WP (PRINT_PLOT §5 / Section C-1)
+  directs adding the `plot` command + Ctrl+P to open the dialog; the mentor
+  guardrail requires logging it here.
+- **Risk:** low/additive. New Command variant exhaustively handled in cad_app
+  and cad_cli. The click-chain branch only fires when `plot_win_pick != 0`
+  (set solely by the parked Plot dialog) and is cleared on Esc.
+- **Verification:** `cargo build --workspace` green; `plot`/Ctrl+P opens the
+  dialog; OK writes a PDF and reports the path in history. Owner verifies the
+  produced PDF in-app (C-1).
+- **Status:** implemented, local — awaiting owner in-app verification.
+
 ## Entry 071 — `plotstyle` / `pst` command → Plot Style Table Editor
 
 - **Date:** 2026-08-03

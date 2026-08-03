@@ -1980,6 +1980,27 @@ pub struct CadApp {
     /// When set, the shared file dialog is targeting a `.pst` plot-style table:
     /// Some(true) = Save As, Some(false) = Load. None = normal drawing I/O.
     plotstyle_pst_io: Option<bool>,
+
+    // ---- Plot dialog (Section C-1) ----
+    plot_dialog_open: bool,
+    plot_pdf_path:    String,        // output PDF path
+    plot_paper:       cad_kernel::plotstyle::PaperSize,
+    plot_landscape:   bool,
+    plot_area_kind:   u8,            // 0 = Extents, 1 = Window, 2 = Display
+    plot_window:      Option<(Vec2, Vec2)>,
+    plot_offset_center: bool,
+    plot_offset_x:    f32,
+    plot_offset_y:    f32,
+    plot_scale_fit:   bool,          // true = Fit, false = 1:N
+    plot_scale_n:     f64,           // the N in 1:N (model units per paper mm)
+    plot_scale_lw:    bool,          // "Scale lineweights" — default OFF
+    plot_with_styles: bool,          // "Plot with plot styles" — default ON
+    plot_object_lw:   bool,          // "Plot object lineweights" — default ON
+    /// Window-area pick: 0 = idle, 1 = waiting first corner, 2 = waiting second.
+    plot_win_pick:    u8,
+    plot_win_p1:      Option<Vec2>,
+    /// When set, the shared file dialog is choosing the output PDF path.
+    plot_pdf_browse:  bool,
     /// LayerId currently being renamed in the panel (click name to enter
     /// rename mode); None = no rename in progress.
     layer_rename: Option<LayerId>,
@@ -3713,6 +3734,15 @@ fn lbl_pen(p: cad_kernel::plotstyle::PenNum) -> String {
     match p { PN::Automatic => "Automatic".into(), PN::N(n) => format!("{}", n) }
 }
 
+/// Paper-size label for the Plot dialog dropdown.
+fn paper_label(p: cad_kernel::plotstyle::PaperSize) -> &'static str {
+    use cad_kernel::plotstyle::PaperSize as P;
+    match p {
+        P::A4 => "A4", P::A3 => "A3", P::A2 => "A2", P::A1 => "A1",
+        P::A0 => "A0", P::Letter => "Letter", P::Custom { .. } => "Custom",
+    }
+}
+
 fn lbl_end(e: cad_kernel::plotstyle::EndStyle) -> &'static str {
     use cad_kernel::plotstyle::EndStyle as E;
     match e { E::UseObject => "Use object", E::Butt => "Butt", E::Square => "Square", E::Round => "Round", E::Diamond => "Diamond" }
@@ -4218,6 +4248,24 @@ impl Default for CadApp {
             plotstyle_ladder_sel:  None,
             plotstyle_ladder_inch: false,
             plotstyle_pst_io:      None,
+
+            plot_dialog_open:   false,
+            plot_pdf_path:      String::new(),
+            plot_paper:         cad_kernel::plotstyle::PaperSize::A4,
+            plot_landscape:     true,
+            plot_area_kind:     0,
+            plot_window:        None,
+            plot_offset_center: true,
+            plot_offset_x:      0.0,
+            plot_offset_y:      0.0,
+            plot_scale_fit:     true,
+            plot_scale_n:       100.0,
+            plot_scale_lw:      false,
+            plot_with_styles:   true,
+            plot_object_lw:     true,
+            plot_win_pick:      0,
+            plot_win_p1:        None,
+            plot_pdf_browse:    false,
             layer_rename:       None,
             layer_rename_buf:   String::new(),
             layer_selected:     None,
@@ -4719,6 +4767,7 @@ impl CadApp {
         self.offset_erase = false; self.offset_layer_current = false; self.offset_applied_count = 0;
         self.offset_dist_pick = OffsetDistPick::Off; self.offset_dist_combined = false;
         self.dist_state = DistState::Off;
+        if self.plot_win_pick != 0 { self.plot_win_pick = 0; self.plot_win_p1 = None; }
         self.lengthen_state = LengthenState::Off;
         self.break_state = BreakState::Off;
         self.ptdist_state = PtDistribState::Off;
@@ -6619,6 +6668,16 @@ impl CadApp {
                 self.plotstyle_open = true;
                 if self.plotstyle_sel.is_empty() { self.plotstyle_sel = vec![1]; self.plotstyle_anchor = Some(1); }
                 self.history.push("  plot style table editor".into());
+            }
+            Ok(Command::Plot) => {
+                // Open the Plot dialog (paper/area/scale + table -> PDF). App
+                // dialog only — read-only on the doc, no undo.
+                self.plot_dialog_open = true;
+                if self.plot_pdf_path.is_empty() {
+                    self.plot_pdf_path = self.default_plot_pdf_path();
+                }
+                self.set_prompt("plot — set paper / area / scale in the dialog, then Plot");
+                self.history.push("  plot".into());
             }
             Ok(Command::Help) => {
                 for line in HELP.lines() {
@@ -15188,6 +15247,255 @@ impl CadApp {
         if cancel { self.plotstyle_ladder_open = false; }
     }
 
+    /// A sensible default PDF output path: the drawing's name with `.pdf`, else
+    /// `plot.pdf` in the last-used directory.
+    fn default_plot_pdf_path(&self) -> String {
+        if let Some(p) = &self.current_file {
+            let mut pb = p.clone();
+            pb.set_extension("pdf");
+            return pb.to_string_lossy().to_string();
+        }
+        let dir = self.file_dialog_dir.clone()
+            .or_else(|| std::env::current_dir().ok())
+            .unwrap_or_default();
+        dir.join("plot.pdf").to_string_lossy().to_string()
+    }
+
+    /// The Plot dialog (Section C-1, PRINT_PLOT_MENTOR §5) — standalone floating
+    /// window with DIALOG_STANDARD chrome. Builds a `PlotConfig` and calls
+    /// `cad_plot::plot`. Read-only on the doc.
+    fn render_plot_dialog(&mut self, ctx: &egui::Context) {
+        if !self.plot_dialog_open { return; }
+        // Parked while picking the Window area on the canvas.
+        if self.plot_win_pick != 0 { return; }
+        self.ensure_layer_glyph_textures(ctx);
+        let gx_close = self.layer_glyph_tex.get("close").map(|t| (t.id(), t.size_vec2()));
+        use crate::theme::color as tc;
+        use cad_kernel::plotstyle::PaperSize;
+
+        let table_name = self.doc.plot_styles.name.clone();
+        let mut close_panel = false;
+        let mut do_ok = false;
+        let mut open_editor = false;
+        let mut browse = false;
+        let mut pick_window = false;
+
+        let frame = egui::Frame::none()
+            .fill(tc::SURFACE_1).rounding(egui::Rounding::same(12.0))
+            .stroke(egui::Stroke::new(1.0, tc::BORDER)).inner_margin(egui::Margin::ZERO);
+        let win = egui::Window::new("Plot")
+            .id(egui::Id::new("plot_dialog"))
+            .title_bar(false).frame(frame)
+            .default_pos(egui::pos2(180.0, 110.0))
+            .default_size(egui::vec2(420.0, 520.0))
+            .min_width(400.0).resizable(true).movable(true);
+        let win = self.apply_dock_pos("PlotDialog", ctx, win);
+        let resp = win.show(ctx, |ui| {
+            let area = ui.max_rect();
+            let full_w = area.width();
+            let hdr_font = egui::TextStyle::Button.resolve(ui.style());
+            // header band + close
+            let (hdr, _) = ui.allocate_exact_size(egui::vec2(full_w, 30.0), egui::Sense::hover());
+            {
+                let hp = ui.painter_at(hdr);
+                hp.rect_filled(hdr, egui::Rounding { nw: 12.0, ne: 12.0, sw: 0.0, se: 0.0 }, tc::BORDER);
+                hp.text(egui::pos2(area.left() + 14.0, hdr.center().y), egui::Align2::LEFT_CENTER,
+                    "Plot — PDF", hdr_font, tc::TEXT_PRIMARY);
+            }
+            let xr = egui::Rect::from_center_size(egui::pos2(area.right() - 13.0, hdr.center().y), egui::vec2(13.5, 13.5));
+            let xresp = ui.interact(xr, egui::Id::new("plot_close"), egui::Sense::click());
+            {
+                let hp = ui.painter_at(hdr);
+                let xcol = if xresp.hovered() {
+                    hp.rect_filled(xr.expand(3.0), 4.0, egui::Color32::from_rgba_unmultiplied(0xE5, 0x48, 0x4D, 45));
+                    LYR_DANGER
+                } else { LYR_MUTED };
+                blit_layer_glyph(&hp, xr, gx_close, xcol);
+            }
+            if xresp.clicked() { close_panel = true; }
+
+            egui::Frame::none().inner_margin(egui::Margin::symmetric(14.0, 8.0)).show(ui, |ui| {
+                egui::ScrollArea::vertical().auto_shrink([false, false]).max_height(area.height() - 92.0).show(ui, |ui| {
+                    let hdr_col = tc::COLUMN_HEADER;
+
+                    // ----- OUTPUT -----
+                    ui.label(egui::RichText::new("OUTPUT").color(hdr_col).small());
+                    ui.horizontal(|ui| {
+                        ui.add(egui::TextEdit::singleline(&mut self.plot_pdf_path).desired_width(280.0).hint_text("output.pdf"));
+                        if ui.button("Browse…").clicked() { browse = true; }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Paper");
+                        egui::ComboBox::from_id_source("plot_paper")
+                            .selected_text(paper_label(self.plot_paper))
+                            .show_ui(ui, |ui| {
+                                for p in [PaperSize::A4, PaperSize::A3, PaperSize::A2, PaperSize::A1, PaperSize::A0, PaperSize::Letter] {
+                                    ui.selectable_value(&mut self.plot_paper, p, paper_label(p));
+                                }
+                            });
+                        ui.add_space(12.0);
+                        ui.label("Orientation");
+                        ui.selectable_value(&mut self.plot_landscape, false, "Portrait");
+                        ui.selectable_value(&mut self.plot_landscape, true, "Landscape");
+                    });
+                    ui.add_space(8.0);
+
+                    // ----- PLOT AREA -----
+                    ui.label(egui::RichText::new("PLOT AREA").color(hdr_col).small());
+                    ui.horizontal(|ui| {
+                        ui.selectable_value(&mut self.plot_area_kind, 0u8, "Extents");
+                        ui.selectable_value(&mut self.plot_area_kind, 1u8, "Window");
+                        ui.selectable_value(&mut self.plot_area_kind, 2u8, "Display");
+                        if self.plot_area_kind == 1 {
+                            if ui.button("Pick window <").clicked() { pick_window = true; }
+                        }
+                    });
+                    if self.plot_area_kind == 1 {
+                        let txt = match self.plot_window {
+                            Some((mn, mx)) => format!("  window: ({:.1},{:.1}) – ({:.1},{:.1})", mn.x, mn.y, mx.x, mx.y),
+                            None => "  window: (not picked yet)".to_string(),
+                        };
+                        ui.label(egui::RichText::new(txt).color(tc::TEXT_MUTED).small());
+                    }
+                    ui.add_space(8.0);
+
+                    // ----- SCALE + OFFSET -----
+                    ui.label(egui::RichText::new("SCALE & OFFSET").color(hdr_col).small());
+                    ui.horizontal(|ui| {
+                        ui.selectable_value(&mut self.plot_scale_fit, true, "Fit to paper");
+                        ui.selectable_value(&mut self.plot_scale_fit, false, "Scale 1:N");
+                        if !self.plot_scale_fit {
+                            ui.label("1 :");
+                            ui.add(egui::DragValue::new(&mut self.plot_scale_n).speed(1.0).clamp_range(0.01..=1_000_000.0));
+                        }
+                    });
+                    ui.checkbox(&mut self.plot_scale_lw, "Scale lineweights (off = physical mm on paper)");
+                    ui.horizontal(|ui| {
+                        ui.checkbox(&mut self.plot_offset_center, "Center on paper");
+                        if !self.plot_offset_center {
+                            ui.label("X");
+                            ui.add(egui::DragValue::new(&mut self.plot_offset_x).speed(0.5).suffix(" mm"));
+                            ui.label("Y");
+                            ui.add(egui::DragValue::new(&mut self.plot_offset_y).speed(0.5).suffix(" mm"));
+                        }
+                    });
+                    ui.add_space(8.0);
+
+                    // ----- PLOT STYLE TABLE -----
+                    ui.label(egui::RichText::new("PLOT STYLE TABLE").color(hdr_col).small());
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new(format!("Table: {}", table_name)).color(tc::TEXT_PRIMARY));
+                        if ui.button("Edit…").clicked() { open_editor = true; }
+                        if ui.button("Load .pst…").clicked() { self.plotstyle_pst_io = Some(false); self.open_file_dialog(FileDialogMode::Open, ".pst"); }
+                    });
+                    ui.checkbox(&mut self.plot_with_styles, "Plot with plot styles (per-color pens)");
+                    ui.checkbox(&mut self.plot_object_lw, "Plot object lineweights");
+                });
+            });
+
+            // ----- footer: OK / Cancel -----
+            ui.separator();
+            egui::Frame::none().inner_margin(egui::Margin::symmetric(14.0, 8.0)).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    if ui.add(egui::Button::new("  Plot  ")).clicked() { do_ok = true; }
+                    if ui.button("Cancel").clicked() { close_panel = true; }
+                });
+            });
+        });
+        self.raise_after_show("PlotDialog", ctx, &resp);
+        let _ = resp;
+
+        if pick_window {
+            // Park the dialog and pick two corners on the canvas.
+            self.plot_win_pick = 1;
+            self.plot_win_p1 = None;
+            self.set_prompt("plot: click FIRST window corner  [Esc=cancel]");
+        }
+        if browse {
+            self.plot_pdf_browse = true;
+            self.open_file_dialog(FileDialogMode::Save, ".pdf");
+        }
+        if open_editor {
+            self.plotstyle_open = true;
+            if self.plotstyle_sel.is_empty() { self.plotstyle_sel = vec![1]; self.plotstyle_anchor = Some(1); }
+        }
+        if do_ok { self.run_plot(); }
+        if close_panel { self.plot_dialog_open = false; self.clear_prompt(); }
+    }
+
+    /// Build a `PlotConfig` from the Plot dialog and run `cad_plot::plot`.
+    /// Read-only on the doc; reports the written PDF path in history.
+    fn run_plot(&mut self) {
+        use cad_kernel::plotstyle::{Offset, Orientation, PlotArea, PlotConfig, PlotScale, PlotStyleTable, PlotTarget};
+        let raw = self.plot_pdf_path.trim().to_string();
+        if raw.is_empty() {
+            self.history.push("  ! plot: no output path — set one or Browse…".into());
+            return;
+        }
+        let mut path = std::path::PathBuf::from(&raw);
+        if path.extension().map(|e| e.to_ascii_lowercase() != "pdf").unwrap_or(true) {
+            path.set_extension("pdf");
+        }
+        let area = match self.plot_area_kind {
+            1 => match self.plot_window {
+                Some((mn, mx)) => PlotArea::Window { min: mn, max: mx },
+                None => { self.history.push("  ! plot: pick the Window area first".into()); return; }
+            },
+            // Display has no view rect at the pipeline layer → treated as Extents.
+            _ => PlotArea::Extents,
+        };
+        let scale = if self.plot_scale_fit {
+            PlotScale::Fit
+        } else {
+            PlotScale::Ratio { model: self.plot_scale_n.max(1e-6), paper_mm: 1.0 }
+        };
+        let offset = if self.plot_offset_center {
+            Offset::Center
+        } else {
+            Offset::Xy { x_mm: self.plot_offset_x, y_mm: self.plot_offset_y }
+        };
+        // "Scale lineweights" OFF = physical mm (the ruling). ON = scale with the
+        // drawing (Ratio only; Fit's factor is internal → left physical). "Plot
+        // object lineweights" OFF forces hairline.
+        let mut lw_scale = if self.plot_scale_lw {
+            match scale { PlotScale::Ratio { model, paper_mm } => (paper_mm / model) as f32, PlotScale::Fit => 1.0 }
+        } else { 1.0 };
+        if !self.plot_object_lw { lw_scale = 0.0; }
+
+        let cfg = PlotConfig {
+            output: PlotTarget::PdfFile(path.clone()),
+            paper: self.plot_paper,
+            orientation: if self.plot_landscape { Orientation::Landscape } else { Orientation::Portrait },
+            area, scale, offset,
+            lw_scale,
+            monochrome: false,
+            margins_mm: 5.0,
+        };
+
+        // Table: with plot styles → the doc's table; without → a default table so
+        // object lineweights drive.
+        let default_table;
+        let table: &PlotStyleTable = if self.plot_with_styles {
+            &self.doc.plot_styles
+        } else {
+            default_table = PlotStyleTable::default();
+            &default_table
+        };
+
+        match cad_plot::plot(&self.doc, table, &cfg) {
+            Ok(out) => {
+                let dims = if out.skipped_dims > 0 {
+                    format!(", {} dimension(s) skipped", out.skipped_dims)
+                } else { String::new() };
+                self.history.push(format!("  plot → {} ({} KB, {} prims{})",
+                    out.path.display(), (out.bytes + 512) / 1024, out.prim_count, dims));
+            }
+            Err(e) => self.history.push(format!("  ! plot failed: {}", e)),
+        }
+        self.plot_dialog_open = false;
+        self.clear_prompt();
+    }
+
     // ===================================================================
     // Floating ACI color picker — the polar AutoRasm wheel.
     // ===================================================================
@@ -18845,6 +19153,7 @@ impl CadApp {
         let Some(mut dlg) = self.file_dialog.take() else { return; };
         // Plot-style .pst targeting: Some(true)=save, Some(false)=load.
         let pst_io = self.plotstyle_pst_io;
+        let pdf_browse = self.plot_pdf_browse;
         let mut open      = true;
         let mut do_confirm = false;
         let mut do_cancel  = false;
@@ -18914,6 +19223,7 @@ impl CadApp {
         }
 
         let title = match dlg.mode {
+            _ if pdf_browse            => "Plot output  ·  .pdf",
             _ if pst_io == Some(true)  => "Save Plot Style Table  ·  .pst",
             _ if pst_io == Some(false) => "Load Plot Style Table  ·  .pst",
             FileDialogMode::Open => "Open  .dxf / .rsm / .dwg",
@@ -19190,6 +19500,7 @@ impl CadApp {
             self.file_dialog_dir = Some(dlg.dir);
             self.file_preview = None;   // drop cached preview doc
             self.plotstyle_pst_io = None;   // clear any .pst targeting
+            self.plot_pdf_browse = false;   // clear any PDF-path targeting
             self.history.push("  file: cancelled".into());
             return;
         }
@@ -19199,6 +19510,16 @@ impl CadApp {
             if name.is_empty() {
                 dlg.error = Some("enter or pick a file name".into());
                 self.file_dialog = Some(dlg);
+                return;
+            }
+            // Plot dialog output-path picker: just capture the chosen path.
+            if self.plot_pdf_browse {
+                self.plot_pdf_browse = false;
+                let l = name.to_ascii_lowercase();
+                let fname = if l.ends_with(".pdf") { name.to_string() } else { format!("{}.pdf", name) };
+                self.plot_pdf_path = dlg.dir.join(fname).to_string_lossy().to_string();
+                self.file_dialog_dir = Some(dlg.dir.clone());
+                self.file_preview = None;
                 return;
             }
             // Plot-style .pst save/load intercepts the normal drawing I/O.
@@ -34027,6 +34348,10 @@ impl eframe::App for CadApp {
                 if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::G)) {
                     self.group_selection();
                 }
+                // Ctrl+P — open the Plot dialog (Ctrl+Shift+P is the command palette).
+                if ctx.input(|i| i.modifiers.command && !i.modifiers.shift && i.key_pressed(egui::Key::P)) {
+                    self.run_command("plot");
+                }
                 // Shift+A / Ctrl+D — select-all / deselect-all (mirror the Edit menu).
                 if select_all { self.run_command("select"); self.run_command("all"); }
                 if deselect_all { self.selection.clear(); self.selected = None; }
@@ -35089,6 +35414,9 @@ impl eframe::App for CadApp {
         }
         if self.plotstyle_open {
             self.render_plot_style_editor(ctx);
+        }
+        if self.plot_dialog_open {
+            self.render_plot_dialog(ctx);
         }
 
         // ---- left panel (further left): Pen palette (Slice C) -----------
@@ -37098,6 +37426,25 @@ impl eframe::App for CadApp {
                                 self.clear_prompt();
                             }
                             DistState::Off => unreachable!(),
+                        }
+                        self.refocus_cmd = true;
+                    } else if self.plot_win_pick != 0 {
+                        // Plot dialog "Window" area — pick two corners; the dialog
+                        // is parked (hidden) while picking, then reopens.
+                        if self.plot_win_pick == 1 {
+                            self.plot_win_p1 = Some(click_world);
+                            self.plot_win_pick = 2;
+                            self.set_prompt("plot: click SECOND window corner  [Esc=cancel]");
+                        } else {
+                            let p1 = self.plot_win_p1.unwrap_or(click_world);
+                            let mn = Vec2::new(p1.x.min(click_world.x), p1.y.min(click_world.y));
+                            let mx = Vec2::new(p1.x.max(click_world.x), p1.y.max(click_world.y));
+                            self.plot_window = Some((mn, mx));
+                            self.plot_win_pick = 0;
+                            self.plot_win_p1 = None;
+                            self.clear_prompt();
+                            self.history.push(format!(
+                                "  plot: window ({:.2},{:.2})–({:.2},{:.2})", mn.x, mn.y, mx.x, mx.y));
                         }
                         self.refocus_cmd = true;
                     } else if self.lengthen_state != LengthenState::Off {

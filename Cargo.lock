@@ -231,6 +231,7 @@ dependencies = [
  "cad_io",
  "cad_kernel",
  "cad_param",
+ "cad_plot",
  "cad_raster",
  "cad_text",
  "cad_wall",

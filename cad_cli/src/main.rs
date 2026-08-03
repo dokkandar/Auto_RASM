@@ -98,7 +98,7 @@ fn main() {
             | Ok(Command::BlockDiff(_)) | Ok(Command::BlockTaskRecorder)
             | Ok(Command::BlockTaskFinish)
             | Ok(Command::SelectFence) | Ok(Command::Divide) | Ok(Command::Measure)
-            | Ok(Command::PlotStyle) => {
+            | Ok(Command::PlotStyle) | Ok(Command::Plot) => {
                 writeln!(out, "(editing op ignored — CLI has no interactive selection)").ok();
             }
             Err(e) => { writeln!(out, "! parse error: {}", e).ok(); }
