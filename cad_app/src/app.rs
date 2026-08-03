@@ -15279,6 +15279,9 @@ impl CadApp {
         let mut open_editor = false;
         let mut browse = false;
         let mut pick_window = false;
+        let mut load_pst = false;
+        // Fit readout: model units per paper-mm (1 mm = N units), computed live.
+        let fit_units = self.plot_fit_units_per_mm();
 
         let frame = egui::Frame::none()
             .fill(tc::SURFACE_1).rounding(egui::Rounding::same(12.0))
@@ -15286,21 +15289,24 @@ impl CadApp {
         let win = egui::Window::new("Plot")
             .id(egui::Id::new("plot_dialog"))
             .title_bar(false).frame(frame)
-            .default_pos(egui::pos2(180.0, 110.0))
-            .default_size(egui::vec2(420.0, 520.0))
-            .min_width(400.0).resizable(true).movable(true);
+            .default_pos(egui::pos2(140.0, 90.0))
+            .default_size(egui::vec2(724.0, 560.0))
+            .min_width(724.0).max_width(724.0)
+            .resizable(true).movable(true);
         let win = self.apply_dock_pos("PlotDialog", ctx, win);
         let resp = win.show(ctx, |ui| {
             let area = ui.max_rect();
             let full_w = area.width();
             let hdr_font = egui::TextStyle::Button.resolve(ui.style());
-            // header band + close
+            let cap = crate::theme::typ::caption();
+
+            // ===== header band (#34414B, "Plot" + Close ×) — like the Layer menu =====
             let (hdr, _) = ui.allocate_exact_size(egui::vec2(full_w, 30.0), egui::Sense::hover());
             {
                 let hp = ui.painter_at(hdr);
                 hp.rect_filled(hdr, egui::Rounding { nw: 12.0, ne: 12.0, sw: 0.0, se: 0.0 }, tc::BORDER);
                 hp.text(egui::pos2(area.left() + 14.0, hdr.center().y), egui::Align2::LEFT_CENTER,
-                    "Plot — PDF", hdr_font, tc::TEXT_PRIMARY);
+                    "Plot", hdr_font, tc::TEXT_PRIMARY);
             }
             let xr = egui::Rect::from_center_size(egui::pos2(area.right() - 13.0, hdr.center().y), egui::vec2(13.5, 13.5));
             let xresp = ui.interact(xr, egui::Id::new("plot_close"), egui::Sense::click());
@@ -15314,91 +15320,187 @@ impl CadApp {
             }
             if xresp.clicked() { close_panel = true; }
 
-            egui::Frame::none().inner_margin(egui::Margin::symmetric(14.0, 8.0)).show(ui, |ui| {
-                egui::ScrollArea::vertical().auto_shrink([false, false]).max_height(area.height() - 92.0).show(ui, |ui| {
-                    let hdr_col = tc::COLUMN_HEADER;
+            // section header + greyed helpers (sentence case, per our design system).
+            let sh = |ui: &mut egui::Ui, t: &str| {
+                ui.add_space(3.0);
+                ui.label(egui::RichText::new(t).color(tc::COLUMN_HEADER).small());
+                ui.add_space(5.0);
+            };
+            let field = |ui: &mut egui::Ui, label: &str, w: f32, text: &str, enabled: bool, arrow: bool| {
+                ui.label(egui::RichText::new(label).color(if enabled { tc::TEXT_MUTED } else { tc::TEXT_DISABLED }));
+                let (r, _) = ui.allocate_exact_size(egui::vec2(w, 30.0), egui::Sense::hover());
+                let p = ui.painter_at(r);
+                p.rect(r, egui::Rounding::same(6.0), if enabled { tc::FIELD } else { tc::SURFACE_1 },
+                    egui::Stroke::new(1.0, tc::BORDER));
+                p.text(egui::pos2(r.left() + 10.0, r.center().y), egui::Align2::LEFT_CENTER,
+                    text, egui::TextStyle::Body.resolve(ui.style().as_ref()),
+                    if enabled { tc::TEXT_PRIMARY } else { tc::TEXT_DISABLED });
+                if arrow { pp_arrow(&p, r); }
+                r
+            };
 
-                    // ----- OUTPUT -----
-                    ui.label(egui::RichText::new("OUTPUT").color(hdr_col).small());
+            ui.horizontal_top(|ui| {
+                // ===================== LEFT column =====================
+                egui::Frame::none().inner_margin(egui::Margin { left: 16.0, right: 14.0, top: 6.0, bottom: 8.0 }).show(ui, |ui| {
+                    ui.set_width(444.0);
+
+                    // ---- DESTINATION ----
+                    sh(ui, "Destination");
                     ui.horizontal(|ui| {
-                        ui.add(egui::TextEdit::singleline(&mut self.plot_pdf_path).desired_width(280.0).hint_text("output.pdf"));
+                        let r = field(ui, "Printer", 300.0, "PDF (cad_plot)", true, true);
+                        ui.interact(r, egui::Id::new("plot_printer_hint"), egui::Sense::hover())
+                            .on_hover_text("System printers are a later phase — PDF only for now");
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new("Output").color(tc::TEXT_MUTED));
+                        ui.add(egui::TextEdit::singleline(&mut self.plot_pdf_path).desired_width(228.0).hint_text("output.pdf"));
                         if ui.button("Browse…").clicked() { browse = true; }
                     });
-                    ui.horizontal(|ui| {
-                        ui.label("Paper");
-                        egui::ComboBox::from_id_source("plot_paper")
-                            .selected_text(paper_label(self.plot_paper))
-                            .show_ui(ui, |ui| {
-                                for p in [PaperSize::A4, PaperSize::A3, PaperSize::A2, PaperSize::A1, PaperSize::A0, PaperSize::Letter] {
-                                    ui.selectable_value(&mut self.plot_paper, p, paper_label(p));
-                                }
-                            });
-                        ui.add_space(12.0);
-                        ui.label("Orientation");
-                        ui.selectable_value(&mut self.plot_landscape, false, "Portrait");
-                        ui.selectable_value(&mut self.plot_landscape, true, "Landscape");
-                    });
-                    ui.add_space(8.0);
+                    ui.add_space(4.0);
 
-                    // ----- PLOT AREA -----
-                    ui.label(egui::RichText::new("PLOT AREA").color(hdr_col).small());
+                    // ---- AREA & SCALE ----
+                    sh(ui, "Area & scale");
                     ui.horizontal(|ui| {
-                        ui.selectable_value(&mut self.plot_area_kind, 0u8, "Extents");
-                        ui.selectable_value(&mut self.plot_area_kind, 1u8, "Window");
-                        ui.selectable_value(&mut self.plot_area_kind, 2u8, "Display");
-                        if self.plot_area_kind == 1 {
-                            if ui.button("Pick window <").clicked() { pick_window = true; }
-                        }
+                        ui.label(egui::RichText::new("What to plot").color(tc::TEXT_MUTED));
+                        egui::ComboBox::from_id_source("plot_what").width(150.0)
+                            .selected_text(["Extents", "Window", "Display"][self.plot_area_kind.min(2) as usize])
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(&mut self.plot_area_kind, 0u8, "Extents");
+                                ui.selectable_value(&mut self.plot_area_kind, 1u8, "Window");
+                                ui.selectable_value(&mut self.plot_area_kind, 2u8, "Display");
+                            });
+                        if self.plot_area_kind == 1 && ui.button("Pick <").clicked() { pick_window = true; }
                     });
                     if self.plot_area_kind == 1 {
                         let txt = match self.plot_window {
-                            Some((mn, mx)) => format!("  window: ({:.1},{:.1}) – ({:.1},{:.1})", mn.x, mn.y, mx.x, mx.y),
-                            None => "  window: (not picked yet)".to_string(),
+                            Some((mn, mx)) => format!("window: ({:.1}, {:.1}) – ({:.1}, {:.1})", mn.x, mn.y, mx.x, mx.y),
+                            None => "window: not picked yet — click Pick <".to_string(),
                         };
                         ui.label(egui::RichText::new(txt).color(tc::TEXT_MUTED).small());
                     }
-                    ui.add_space(8.0);
-
-                    // ----- SCALE + OFFSET -----
-                    ui.label(egui::RichText::new("SCALE & OFFSET").color(hdr_col).small());
                     ui.horizontal(|ui| {
-                        ui.selectable_value(&mut self.plot_scale_fit, true, "Fit to paper");
-                        ui.selectable_value(&mut self.plot_scale_fit, false, "Scale 1:N");
-                        if !self.plot_scale_fit {
-                            ui.label("1 :");
-                            ui.add(egui::DragValue::new(&mut self.plot_scale_n).speed(1.0).clamp_range(0.01..=1_000_000.0));
+                        ui.checkbox(&mut self.plot_scale_fit, "Fit to paper");
+                        ui.add_space(8.0);
+                        ui.label(egui::RichText::new("1 mm =").color(tc::TEXT_MUTED).small());
+                        if self.plot_scale_fit {
+                            let t = fit_units.map(|u| format!("{:.3}", u)).unwrap_or_else(|| "—".into());
+                            field(ui, "", 64.0, &t, false, false);
+                        } else {
+                            ui.add(egui::DragValue::new(&mut self.plot_scale_n).speed(1.0).clamp_range(0.001..=1_000_000.0));
                         }
+                        ui.label(egui::RichText::new("units").color(tc::TEXT_MUTED).small());
                     });
-                    ui.checkbox(&mut self.plot_scale_lw, "Scale lineweights (off = physical mm on paper)");
                     ui.horizontal(|ui| {
-                        ui.checkbox(&mut self.plot_offset_center, "Center on paper");
+                        ui.checkbox(&mut self.plot_offset_center, "Center the plot");
                         if !self.plot_offset_center {
-                            ui.label("X");
-                            ui.add(egui::DragValue::new(&mut self.plot_offset_x).speed(0.5).suffix(" mm"));
-                            ui.label("Y");
-                            ui.add(egui::DragValue::new(&mut self.plot_offset_y).speed(0.5).suffix(" mm"));
+                            ui.add_space(6.0);
+                            ui.label("X"); ui.add(egui::DragValue::new(&mut self.plot_offset_x).speed(0.5).suffix(" mm"));
+                            ui.label("Y"); ui.add(egui::DragValue::new(&mut self.plot_offset_y).speed(0.5).suffix(" mm"));
                         }
                     });
-                    ui.add_space(8.0);
+                    ui.add_space(4.0);
 
-                    // ----- PLOT STYLE TABLE -----
-                    ui.label(egui::RichText::new("PLOT STYLE TABLE").color(hdr_col).small());
+                    // ---- PEN & QUALITY ----
+                    sh(ui, "Pen & quality");
                     ui.horizontal(|ui| {
-                        ui.label(egui::RichText::new(format!("Table: {}", table_name)).color(tc::TEXT_PRIMARY));
+                        ui.label(egui::RichText::new("Plot style").color(tc::TEXT_MUTED));
+                        egui::ComboBox::from_id_source("plot_table").width(180.0)
+                            .selected_text(table_name.clone())
+                            .show_ui(ui, |ui| {
+                                ui.selectable_label(true, format!("{} (document)", table_name));
+                                if ui.selectable_label(false, "Load .pst…").clicked() { load_pst = true; }
+                            });
                         if ui.button("Edit…").clicked() { open_editor = true; }
-                        if ui.button("Load .pst…").clicked() { self.plotstyle_pst_io = Some(false); self.open_file_dialog(FileDialogMode::Open, ".pst"); }
                     });
-                    ui.checkbox(&mut self.plot_with_styles, "Plot with plot styles (per-color pens)");
-                    ui.checkbox(&mut self.plot_object_lw, "Plot object lineweights");
+                    ui.add_enabled_ui(false, |ui| {
+                        ui.horizontal(|ui| {
+                            field(ui, "Quality", 150.0, "Vector (N/A)", false, true);
+                            field(ui, "DPI", 56.0, "—", false, false);
+                        });
+                        ui.horizontal(|ui| { field(ui, "Shade plot", 200.0, "As displayed (N/A)", false, true); });
+                    });
+                    ui.add_space(4.0);
+
+                    // ---- OPTIONS ----
+                    sh(ui, "Options");
+                    let mut off = false;
+                    egui::Grid::new("plot_opts").num_columns(2).spacing([28.0, 6.0]).show(ui, |ui| {
+                        ui.checkbox(&mut self.plot_object_lw, "Object lineweights");
+                        ui.checkbox(&mut self.plot_with_styles, "Plot styles");
+                        ui.end_row();
+                        ui.add_enabled(false, egui::Checkbox::new(&mut off, "Transparency"));
+                        ui.checkbox(&mut self.plot_scale_lw, "Scale lineweights");
+                        ui.end_row();
+                        ui.add_enabled(false, egui::Checkbox::new(&mut off, "Plot stamp"));
+                        ui.add_enabled(false, egui::Checkbox::new(&mut off, "Plot in background"));
+                        ui.end_row();
+                    });
+                });
+
+                // vertical divider
+                let (dv, _) = ui.allocate_exact_size(egui::vec2(1.0, area.height() - 92.0), egui::Sense::hover());
+                ui.painter().vline(dv.center().x, dv.y_range(), egui::Stroke::new(1.0, tc::BORDER));
+
+                // ===================== RIGHT column =====================
+                egui::Frame::none().inner_margin(egui::Margin { left: 14.0, right: 16.0, top: 6.0, bottom: 8.0 }).show(ui, |ui| {
+                    ui.set_width(234.0);
+                    let (pw, ph) = self.plot_paper.dims_mm();
+                    let (pw, ph) = if self.plot_landscape { (ph, pw) } else { (pw, ph) };
+                    sh(ui, &format!("Preview · {} · {:.0}×{:.0} mm", paper_label(self.plot_paper), pw, ph));
+                    // paper preview + dimensions
+                    let (pv, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 210.0), egui::Sense::hover());
+                    ui.painter().rect(pv, egui::Rounding::same(8.0), tc::SURFACE_2, egui::Stroke::new(1.0, tc::BORDER));
+                    self.plot_preview_paint(&ui.painter_at(pv), pv, cap.clone());
+
+                    // ---- Orientation ----
+                    sh(ui, "Orientation");
+                    ui.horizontal(|ui| {
+                        let bw = (ui.available_width() - 8.0) * 0.5;
+                        if ui.add_sized([bw, 32.0], egui::SelectableLabel::new(!self.plot_landscape, "Portrait")).clicked() { self.plot_landscape = false; }
+                        if ui.add_sized([bw, 32.0], egui::SelectableLabel::new(self.plot_landscape, "Landscape")).clicked() { self.plot_landscape = true; }
+                    });
+                    let mut off2 = false;
+                    ui.add_enabled(false, egui::Checkbox::new(&mut off2, "Upside-down"));
+                    ui.add_space(4.0);
+
+                    // ---- Copies (greyed) ----
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new("Copies").color(tc::TEXT_DISABLED).small());
+                        ui.add_space(8.0);
+                        ui.add_enabled_ui(false, |ui| {
+                            let mut one = 1i32;
+                            let _ = ui.button("−");
+                            ui.add(egui::DragValue::new(&mut one));
+                            let _ = ui.button("+");
+                        });
+                    });
+                    ui.add_space(4.0);
+
+                    // ---- Paper size ----
+                    sh(ui, "Paper size");
+                    egui::ComboBox::from_id_source("plot_paper").width(ui.available_width())
+                        .selected_text(paper_label(self.plot_paper))
+                        .show_ui(ui, |ui| {
+                            for p in [PaperSize::A4, PaperSize::A3, PaperSize::A2, PaperSize::A1, PaperSize::A0, PaperSize::Letter] {
+                                ui.selectable_value(&mut self.plot_paper, p, paper_label(p));
+                            }
+                        });
+                    ui.add_space(8.0);
+                    ui.add_enabled(false, egui::Button::new("  Preview  "))
+                        .on_disabled_hover_text("Live render into the pane — C-1b");
                 });
             });
 
-            // ----- footer: OK / Cancel -----
+            // ===== footer: Apply to layout (greyed) · Cancel · Plot =====
             ui.separator();
-            egui::Frame::none().inner_margin(egui::Margin::symmetric(14.0, 8.0)).show(ui, |ui| {
+            egui::Frame::none().inner_margin(egui::Margin::symmetric(16.0, 8.0)).show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    if ui.add(egui::Button::new("  Plot  ")).clicked() { do_ok = true; }
+                    ui.add_enabled(false, egui::Label::new(egui::RichText::new("Apply to layout").color(tc::TEXT_DISABLED)));
+                    ui.add_space(ui.available_width() - 150.0);
                     if ui.button("Cancel").clicked() { close_panel = true; }
+                    let plot_btn = egui::Button::new(egui::RichText::new("Plot").color(tc::ON_ACCENT).strong())
+                        .fill(tc::ACCENT);
+                    if ui.add_sized([70.0, 30.0], plot_btn).clicked() { do_ok = true; }
                 });
             });
         });
@@ -15406,7 +15508,6 @@ impl CadApp {
         let _ = resp;
 
         if pick_window {
-            // Park the dialog and pick two corners on the canvas.
             self.plot_win_pick = 1;
             self.plot_win_p1 = None;
             self.set_prompt("plot: click FIRST window corner  [Esc=cancel]");
@@ -15415,12 +15516,77 @@ impl CadApp {
             self.plot_pdf_browse = true;
             self.open_file_dialog(FileDialogMode::Save, ".pdf");
         }
+        if load_pst {
+            self.plotstyle_pst_io = Some(false);
+            self.open_file_dialog(FileDialogMode::Open, ".pst");
+        }
         if open_editor {
             self.plotstyle_open = true;
             if self.plotstyle_sel.is_empty() { self.plotstyle_sel = vec![1]; self.plotstyle_anchor = Some(1); }
         }
         if do_ok { self.run_plot(); }
         if close_panel { self.plot_dialog_open = false; self.clear_prompt(); }
+    }
+
+    /// Fit scale readout: model units per paper-mm (1 mm = N units) for the
+    /// current paper / orientation / area. None if there's nothing to fit.
+    fn plot_fit_units_per_mm(&self) -> Option<f64> {
+        let (mn, mx) = match self.plot_area_kind {
+            1 => self.plot_window?,
+            _ => self.doc_extents()?,
+        };
+        let (bw, bh) = ((mx.x - mn.x).max(1e-9), (mx.y - mn.y).max(1e-9));
+        let (pw, ph) = self.plot_paper.dims_mm();
+        let (pw, ph) = if self.plot_landscape { (ph as f64, pw as f64) } else { (pw as f64, ph as f64) };
+        let m = 5.0;
+        let (prw, prh) = ((pw - 2.0 * m).max(1.0), (ph - 2.0 * m).max(1.0));
+        // mm-on-paper per model-unit, then invert to model-units per paper-mm.
+        let s = (prw / bw).min(prh / bh);
+        if s <= 1e-12 { None } else { Some(1.0 / s) }
+    }
+
+    /// Paint the paper preview: the sheet (with its mm dimensions labelled), the
+    /// printable margin, and the drawing extents / picked window footprint.
+    fn plot_preview_paint(&self, p: &egui::Painter, box_rect: egui::Rect, cap: egui::FontId) {
+        use crate::theme::color as tc;
+        let (pw, ph) = self.plot_paper.dims_mm();
+        let (pw, ph) = if self.plot_landscape { (ph, pw) } else { (pw, ph) };
+        let pad = 20.0;
+        let avail = egui::vec2((box_rect.width() - 2.0 * pad).max(10.0),
+                               (box_rect.height() - 2.0 * pad - 12.0).max(10.0));
+        let s = (avail.x / pw).min(avail.y / ph);
+        let sheet = egui::vec2(pw * s, ph * s);
+        let sheet_rect = egui::Rect::from_center_size(
+            egui::pos2(box_rect.center().x, box_rect.top() + pad + sheet.y * 0.5), sheet);
+        // sheet
+        p.rect_filled(sheet_rect, 2.0, egui::Color32::from_rgb(0xE9, 0xE7, 0xE2));
+        p.rect_stroke(sheet_rect, 2.0, egui::Stroke::new(1.0, tc::BORDER));
+        // printable margin (5 mm inset)
+        let inner = sheet_rect.shrink(5.0 * s);
+        p.rect_stroke(inner, 0.0, egui::Stroke::new(0.8, egui::Color32::from_rgb(0x9A, 0xA4, 0xAD)));
+        // drawing extents footprint (fit into the printable area)
+        if let Some((mn, mx)) = self.doc_extents() {
+            let (bw, bh) = ((mx.x - mn.x).max(1e-9), (mx.y - mn.y).max(1e-9));
+            let es = (inner.width() as f64 / bw).min(inner.height() as f64 / bh) as f32;
+            let fp = egui::vec2((bw as f32) * es, (bh as f32) * es);
+            let fpr = egui::Rect::from_center_size(inner.center(), fp);
+            p.rect_stroke(fpr, 0.0, egui::Stroke::new(1.0, tc::TEXT_MUTED));
+            // picked window → red rect, mapped through the same extents fit.
+            if self.plot_area_kind == 1 {
+                if let Some((wmn, wmx)) = self.plot_window {
+                    let mapx = |x: f64| fpr.left() + ((x - mn.x) / bw) as f32 * fpr.width();
+                    let mapy = |y: f64| fpr.bottom() - ((y - mn.y) / bh) as f32 * fpr.height();
+                    let wr = egui::Rect::from_two_pos(
+                        egui::pos2(mapx(wmn.x), mapy(wmn.y)), egui::pos2(mapx(wmx.x), mapy(wmx.y)));
+                    p.rect_stroke(wr, 0.0, egui::Stroke::new(1.5, tc::DANGER));
+                }
+            }
+        }
+        // dimension labels: width under the sheet, height at the left.
+        p.text(egui::pos2(sheet_rect.center().x, sheet_rect.bottom() + 8.0),
+            egui::Align2::CENTER_CENTER, format!("{:.0} mm", pw), cap.clone(), tc::TEXT_SECONDARY);
+        p.text(egui::pos2(sheet_rect.left() - 6.0, sheet_rect.center().y),
+            egui::Align2::RIGHT_CENTER, format!("{:.0}", ph), cap, tc::TEXT_SECONDARY);
     }
 
     /// Build a `PlotConfig` from the Plot dialog and run `cad_plot::plot`.
@@ -34817,6 +34983,7 @@ impl eframe::App for CadApp {
                         (save_label.as_str(), RowT::Plain),
                         ("Save As .dxf…", RowT::Plain), ("Save As .rsm…", RowT::Plain),
                         ("Import", RowT::Arrow),
+                        ("Plot…", RowT::Plain),
                         ("Plot Style Table…", RowT::Plain),
                         ("New parametric sketch", RowT::Plain), ("Exit", RowT::Plain),
                     ]);
@@ -34836,6 +35003,9 @@ impl eframe::App for CadApp {
                     let (_ib, ia, irect) = paint_menu_row(ui, w, arrow_x, icon_for("file.import"), "Import", nc, RowT::Arrow);
                     if ia { self.open_flyout(FlyMenu::Import, irect); }
                     menu_divider(ui, w);
+                    // Plot → PDF (plot/print/Ctrl+P).
+                    if paint_menu_row(ui, w, arrow_x, MenuIcon::None, "Plot…", nc, RowT::Plain).0
+                        { self.run_command("plot"); ui.close_menu(); }
                     // Plot Style Table editor (CTB color→pen editor). Also on the
                     // `plotstyle` / `pst` command.
                     if paint_menu_row(ui, w, arrow_x, MenuIcon::None, "Plot Style Table…", nc, RowT::Plain).0
