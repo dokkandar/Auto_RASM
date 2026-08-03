@@ -1,5 +1,33 @@
 # PROJECT REVIEW — RUST-AutoRASM (for an incoming AI agent)
 
+> **2026-08-03 — SESSION END (LOCAL, NOT PUSHED) `825c8d7..6f47d5b`.** PRINT/PLOT
+> feature built end-to-end, local commits only (owner verifies before any push;
+> dokkandar/factory fetch-only). Landed this session:
+> - **Section A — Plot Style Table editor** (CTB): kernel 12-prop `PlotStyle` +
+>   table + ladder + serde (`1877560`); Form View + multi-select (`63ef9b8`);
+>   File-menu entry (`c055809`); Table View + General + Edit-Lineweights
+>   (`bd8a91f`); selection modifiers/keyboard (`6eea3d2`); `.pst` + RSM v12
+>   persistence (`9d14cd6`).
+> - **Section B — `cad_plot`** pipeline already existed (earlier); kernel model
+>   expanded to feed it.
+> - **Section C-1 — Plot dialog**: `plot`/`print`/Ctrl+P + File▸Plot… →
+>   `cad_plot::plot` PDF (`29a25d3`); redesigned to the owner-approved two-column
+>   UI (`1b7e631`/`c0caa2b`/`2665ec6`); fields matched to the Inspector 24px
+>   `pp_box` standard (`311e44d`); **Window pick = rubber-band, no selection**
+>   (`6f47d5b`).
+> - **Docs:** per-menu as-built MDs `LAYER_MENU / PLOT_MENU / ARRAY_MENU /
+>   DIVMEASURE_MENU.md` (`7ce4c9b`) — one MD per menu, update-in-place (memory
+>   `feedback_autorasm_per_menu_md`). `cad_cli` non-exhaustive match fixed
+>   (`013e195`) → `cargo build --workspace` green. KERNEL_EDITS #071 (plotstyle),
+>   #072 (plot).
+> - **NEXT (tomorrow):** C-1b = render the live drawing into the Plot preview
+>   pane (+ dashed margin / red window already stubbed); close the
+>   **dimensions-in-plot** gap (cad_plot currently skips dims); optionally sweep
+>   the plotstyle editor to the 24px `pp_box` standard + add its
+>   `PLOT_STYLE_EDITOR_MENU.md`. Then C-2 (printer/presets/copies/upside-down).
+>
+
+
 > **2026-08-03 — PUSHED `8e487fd..43d3321`** to `HSI-Lighting/RUST-AutoRASM`
 > (branch `windows-ui-session-2026-06-20`). Layer Manager owner-feedback rounds.
 > - **Rename fixed**: the row type-ahead was consuming the first keystroke each
