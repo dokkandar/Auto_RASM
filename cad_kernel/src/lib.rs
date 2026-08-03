@@ -29,6 +29,7 @@ pub mod modify;
 pub mod fillet;
 pub mod color;
 pub mod lineweight;
+pub mod plotstyle;
 pub mod linetype;
 pub mod layer;
 pub mod style;
@@ -69,6 +70,10 @@ pub use fillet::{
 };
 pub use color::{aci_palette, resolve_color, Color, TrueColorTable};
 pub use lineweight::{resolve_lineweight, Lineweight, DEFAULT_LINEWEIGHT_MM};
+pub use plotstyle::{
+    plot_width_mm, Offset, Orientation, PaperSize, PlotArea, PlotColor, PlotConfig,
+    PlotScale, PlotStyle, PlotStyleTable, PlotTarget, PlotWidth, PLOT_WIDTH_LADDER,
+};
 pub use linetype::{Linetype, LinetypeTable};
 pub use layer::{Layer, LayerId, LayerTable};
 pub use style::Style;
