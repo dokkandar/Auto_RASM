@@ -15516,7 +15516,7 @@ impl CadApp {
                         if r.clicked() { ui.memory_mut(|m| m.toggle_popup(pid)); }
                         egui::popup_below_widget(ui, pid, &r, egui::PopupCloseBehavior::CloseOnClick, |ui| {
                             ui.set_min_width(180.0);
-                            ui.selectable_label(true, format!("{} (document)", table_name));
+                            let _ = ui.selectable_label(true, format!("{} (document)", table_name));
                             if ui.selectable_label(false, "Load .pst…").clicked() { load_pst = true; }
                         });
                         ui.add_space(6.0);
