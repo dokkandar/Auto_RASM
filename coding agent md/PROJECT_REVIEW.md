@@ -1,5 +1,27 @@
 # PROJECT REVIEW — RUST-AutoRASM (for an incoming AI agent)
 
+> **2026-08-04 — PUSHED (plot-style editor + plot-dialog UX) `5be1f31..5a3227b`**
+> to `HSI-Lighting/RUST-AutoRASM` — owner-verified in-app. See
+> `PLOTSTYLE_EDITOR_MENU.md` + `PLOT_MENU.md §2`:
+> - **Menu-stack (no menu-on-menu):** the Plot Style editor **replaces** the Plot
+>   dialog (returns on close); Edit Lineweights / Load / Save .pst **replace** the
+>   editor (return on close). Ladder rendered from the update loop so it survives
+>   the editor hide.
+> - **Editor height = FIXED/computed** (12 property rows + 24px below Fill style),
+>   same for all 3 tabs, independent of the Plot dialog. ⚠ Do NOT measure content
+>   to size it (a measure-and-pad version fed back and ran the window off-screen).
+> - **Consistent positioning:** the Plot dialog + ALL its children (editor, ladder,
+>   .pst, colour chart, preview) open **CENTERED on the canvas** (`pivot(CENTER)` +
+>   `default_pos(canvas_screen_rect.center())`); movable after.
+> - **Edit Lineweights** rebuilt with our DIALOG_STANDARD header + Close-× + Save
+>   (Cancel removed). **Color swatch clickable** → ACI chart. **Save changes**
+>   button on all tabs. ACI-picker collapse arrow removed. Dialogs movable.
+> - **Verified in-app** via computer-use (centered dialogs, fixed height, no
+>   runaway). ⚠ Known nicety: after a dialog is moved, egui remembers its position
+>   (re-centers on a fresh session) — if the owner wants force-recenter-on-open,
+>   that's a follow-up.
+> - **★ NEXT (tomorrow):** continue from here per owner ("continue tom").
+
 > **2026-08-04 — PUSHED (rails + specs rail)** to
 > `HSI-Lighting/RUST-AutoRASM` — owner-verified. Rail/Specs-rail batch
 > (`RAILS_MENU.md`, `SPECS_RAIL_MENU.md`):
