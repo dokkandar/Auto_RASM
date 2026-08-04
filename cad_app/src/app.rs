@@ -2003,6 +2003,9 @@ pub struct CadApp {
     plot_pdf_browse:  bool,
     /// Paper-side scale/offset unit: false = mm (default), true = inch.
     plot_unit_inch:   bool,
+    /// When the Save dialog was opened by the Plot button (choose path → write
+    /// → open the PDF), not by a standalone Browse.
+    plot_run_after_save: bool,
     /// LayerId currently being renamed in the panel (click name to enter
     /// rename mode); None = no rename in progress.
     layer_rename: Option<LayerId>,
@@ -4269,6 +4272,7 @@ impl Default for CadApp {
             plot_win_p1:        None,
             plot_pdf_browse:    false,
             plot_unit_inch:     false,
+            plot_run_after_save: false,
             layer_rename:       None,
             layer_rename_buf:   String::new(),
             layer_selected:     None,
@@ -15282,7 +15286,6 @@ impl CadApp {
         let mut close_panel = false;
         let mut do_ok = false;
         let mut open_editor = false;
-        let mut browse = false;
         let mut pick_window = false;
         let mut load_pst = false;
         // Fit readout: model units per paper-mm (1 mm = N units), computed live.
@@ -15290,13 +15293,6 @@ impl CadApp {
         // Paper-side unit (mm default / inch) for the scale readout + offset.
         let unit_mm = if self.plot_unit_inch { 25.4_f64 } else { 1.0 };
         let unit_name = if self.plot_unit_inch { "inch" } else { "mm" };
-        // Output file name to surface next to Browse… (so the user sees the target).
-        let out_name = {
-            let p = self.plot_pdf_path.clone();
-            std::path::Path::new(&p).file_name()
-                .map(|s| s.to_string_lossy().to_string())
-                .unwrap_or_else(|| p.clone())
-        };
 
         let frame = egui::Frame::none()
             .fill(tc::SURFACE_1).rounding(egui::Rounding::same(12.0))
@@ -15444,10 +15440,8 @@ impl CadApp {
                     });
                     ui.horizontal(|ui| {
                         let _ = check(ui, 100.0, "Plot to file", true, true);
-                        if ui.add(egui::Label::new(egui::RichText::new("Browse…").color(tc::ACCENT)).sense(egui::Sense::click()))
-                            .on_hover_text("Choose the output folder and file name").clicked() { browse = true; }
-                        ui.add(egui::Label::new(egui::RichText::new(out_name.as_str()).color(tc::TEXT_MUTED).small())
-                            .truncate()).on_hover_text(out_name.as_str());
+                        ui.label(egui::RichText::new("choose folder + name on Plot")
+                            .color(tc::TEXT_MUTED).small());
                     });
 
                     // ---- AREA & SCALE ----
@@ -15607,10 +15601,6 @@ impl CadApp {
                             if ui.selectable_label(self.plot_paper == p, lab).clicked() { self.plot_paper = p; }
                         }
                     });
-                    ui.add_space(6.0);
-                    let w2 = ui.available_width();
-                    ui.add_enabled(false, egui::Button::new("Preview").min_size(egui::vec2(w2, 32.0)))
-                        .on_disabled_hover_text("Live render into the pane — C-1b");
                   });
                 });
             });
@@ -15638,10 +15628,6 @@ impl CadApp {
             self.plot_win_p1 = None;
             self.set_prompt("plot: drag a window rectangle on the drawing  [Esc=cancel]");
         }
-        if browse {
-            self.plot_pdf_browse = true;
-            self.open_file_dialog(FileDialogMode::Save, ".pdf");
-        }
         if load_pst {
             self.plotstyle_pst_io = Some(false);
             self.open_file_dialog(FileDialogMode::Open, ".pst");
@@ -15650,7 +15636,14 @@ impl CadApp {
             self.plotstyle_open = true;
             if self.plotstyle_sel.is_empty() { self.plotstyle_sel = vec![1]; self.plotstyle_anchor = Some(1); }
         }
-        if do_ok { self.run_plot(); }
+        if do_ok {
+            // Owner flow: pressing Plot asks the user for the output folder + file
+            // name (Save dialog), THEN writes the PDF and opens it (see the file-
+            // dialog confirm handler → run_plot). No standalone Browse.
+            self.plot_pdf_browse = true;
+            self.plot_run_after_save = true;
+            self.open_file_dialog(FileDialogMode::Save, ".pdf");
+        }
         if close_panel { self.plot_dialog_open = false; self.clear_prompt(); }
     }
 
@@ -15693,38 +15686,46 @@ impl CadApp {
         // printable margin (5 mm inset)
         let inner = sheet_rect.shrink(5.0 * s);
         p.rect_stroke(inner, 0.0, egui::Stroke::new(0.8, egui::Color32::from_rgb(0x9A, 0xA4, 0xAD)));
-        // Footprint of the PLOTTED area (extents, or the picked Window) placed +
-        // scaled EXACTLY as the real plot will — honouring Fit/Ratio scale and
-        // Centre/Offset, so those controls visibly "function" in the preview.
-        // `s` is preview px per paper-mm; the page origin is bottom-left.
-        let m = 5.0_f32;                                   // margins_mm (matches run_plot)
-        let prw = (pw - 2.0 * m).max(1.0);                 // printable mm
-        let prh = (ph - 2.0 * m).max(1.0);
-        let plotted = if self.plot_area_kind == 1 { self.plot_window } else { self.doc_extents() };
-        if let Some((mn, mx)) = plotted {
-            let (bw, bh) = ((mx.x - mn.x).max(1e-9), (mx.y - mn.y).max(1e-9));
-            let unit_mm = if self.plot_unit_inch { 25.4_f64 } else { 1.0 };
-            // mm-on-paper per model-unit (same rule as PageXform::build).
-            let ps = if self.plot_scale_fit {
-                (prw as f64 / bw).min(prh as f64 / bh)
-            } else {
-                unit_mm / (self.plot_scale_n.max(1e-6))
-            };
-            let cw = (bw * ps) as f32;                     // content size on paper (mm)
-            let ch = (bh * ps) as f32;
-            let (ox, oy) = if self.plot_offset_center {
-                (m + (prw - cw) * 0.5, m + (prh - ch) * 0.5)
-            } else {
-                (m + (self.plot_offset_x as f64 * unit_mm) as f32,
-                 m + (self.plot_offset_y as f64 * unit_mm) as f32)
-            };
-            let fpr = egui::Rect::from_min_size(
-                egui::pos2(sheet_rect.left() + ox * s, sheet_rect.bottom() - (oy + ch) * s),
-                egui::vec2(cw * s, ch * s));
-            let win_area = self.plot_area_kind == 1;
-            p.rect_stroke(fpr, 0.0, egui::Stroke::new(
-                if win_area { 1.5 } else { 1.0 },
-                if win_area { tc::DANGER } else { tc::TEXT_MUTED }));
+        // LIVE preview: build the REAL plot scene (same pipeline as run_plot) and
+        // draw it into the sheet, so the pane shows EXACTLY what will be plotted —
+        // honouring area / scale / centre / offset / unit / plot styles. `s` is
+        // preview px per paper-mm; the page origin is bottom-left.
+        let default_table;
+        let table: &cad_kernel::plotstyle::PlotStyleTable = if self.plot_with_styles {
+            &self.doc.plot_styles
+        } else {
+            default_table = cad_kernel::plotstyle::PlotStyleTable::default();
+            &default_table
+        };
+        let cfg = self.plot_config(cad_kernel::plotstyle::PlotTarget::PdfFile(std::path::PathBuf::new()));
+        let scene = cad_plot::build_scene(&self.doc, table, &cfg);
+        let map = |x: f64, y: f64| egui::pos2(
+            sheet_rect.left() + (x as f32) * s,
+            sheet_rect.bottom() - (y as f32) * s);
+        for prim in &scene.prims {
+            match prim {
+                cad_plot::Prim::Stroke { pts, closed, width_mm, rgb } => {
+                    let col = egui::Color32::from_rgb(rgb.0, rgb.1, rgb.2);
+                    let w = (*width_mm * s).max(0.6);      // floor so it's visible
+                    let mut pl: Vec<egui::Pos2> = pts.iter().map(|&(x, y)| map(x, y)).collect();
+                    if *closed { if let Some(&f) = pl.first() { pl.push(f); } }
+                    p.add(egui::Shape::line(pl, egui::Stroke::new(w, col)));
+                }
+                cad_plot::Prim::Fill { loops, rgb } => {
+                    let col = egui::Color32::from_rgb(rgb.0, rgb.1, rgb.2);
+                    if let Some(outer) = loops.first() {
+                        let poly: Vec<egui::Pos2> = outer.iter().map(|&(x, y)| map(x, y)).collect();
+                        p.add(egui::Shape::convex_polygon(poly, col, egui::Stroke::NONE));
+                    }
+                }
+                cad_plot::Prim::Tris { tris, rgb } => {
+                    let col = egui::Color32::from_rgb(rgb.0, rgb.1, rgb.2);
+                    for t in tris {
+                        let poly: Vec<egui::Pos2> = t.iter().map(|&(x, y)| map(x, y)).collect();
+                        p.add(egui::Shape::convex_polygon(poly, col, egui::Stroke::NONE));
+                    }
+                }
+            }
         }
         // dimension labels: width under the sheet (horizontal), height in the
         // left margin ROTATED 90° (reads bottom-to-top) with a mm suffix.
@@ -15740,29 +15741,19 @@ impl CadApp {
         p.add(egui::Shape::Text(ts));
     }
 
-    /// Build a `PlotConfig` from the Plot dialog and run `cad_plot::plot`.
-    /// Read-only on the doc; reports the written PDF path in history.
-    fn run_plot(&mut self) {
-        use cad_kernel::plotstyle::{Offset, Orientation, PlotArea, PlotConfig, PlotScale, PlotStyleTable, PlotTarget};
-        let raw = self.plot_pdf_path.trim().to_string();
-        if raw.is_empty() {
-            self.history.push("  ! plot: no output path — set one or Browse…".into());
-            return;
-        }
-        let mut path = std::path::PathBuf::from(&raw);
-        if path.extension().map(|e| e.to_ascii_lowercase() != "pdf").unwrap_or(true) {
-            path.set_extension("pdf");
-        }
+    /// The `PlotConfig` for the current dialog state — shared by the live preview
+    /// and `run_plot` so they can never diverge. `output` is the only per-caller
+    /// field (the preview passes a dummy; run_plot the real path). Honours the
+    /// mm/inch unit on the ratio's paper side and the X/Y offset.
+    fn plot_config(&self, output: cad_kernel::plotstyle::PlotTarget) -> cad_kernel::plotstyle::PlotConfig {
+        use cad_kernel::plotstyle::{Offset, Orientation, PlotArea, PlotConfig, PlotScale};
         let area = match self.plot_area_kind {
             1 => match self.plot_window {
                 Some((mn, mx)) => PlotArea::Window { min: mn, max: mx },
-                None => { self.history.push("  ! plot: pick the Window area first".into()); return; }
+                None => PlotArea::Extents,
             },
-            // Display has no view rect at the pipeline layer → treated as Extents.
-            _ => PlotArea::Extents,
+            _ => PlotArea::Extents, // Display has no view rect here → Extents.
         };
-        // Paper-side unit: mm (default) or inch. The ratio's paper side and the
-        // X/Y offset are both expressed in this unit.
         let unit_mm = if self.plot_unit_inch { 25.4_f64 } else { 1.0 };
         let scale = if self.plot_scale_fit {
             PlotScale::Fit
@@ -15778,22 +15769,51 @@ impl CadApp {
             }
         };
         // "Scale lineweights" OFF = physical mm (the ruling). ON = scale with the
-        // drawing (Ratio only; Fit's factor is internal → left physical). "Plot
-        // object lineweights" OFF forces hairline.
+        // drawing (Ratio only). "Plot object lineweights" OFF forces hairline.
         let mut lw_scale = if self.plot_scale_lw {
             match scale { PlotScale::Ratio { model, paper_mm } => (paper_mm / model) as f32, PlotScale::Fit => 1.0 }
         } else { 1.0 };
         if !self.plot_object_lw { lw_scale = 0.0; }
-
-        let cfg = PlotConfig {
-            output: PlotTarget::PdfFile(path.clone()),
+        PlotConfig {
+            output,
             paper: self.plot_paper,
             orientation: if self.plot_landscape { Orientation::Landscape } else { Orientation::Portrait },
-            area, scale, offset,
-            lw_scale,
+            area, scale, offset, lw_scale,
             monochrome: false,
             margins_mm: 5.0,
-        };
+        }
+    }
+
+    /// Open a written file with the OS default handler (the PDF viewer).
+    fn open_in_viewer(path: &std::path::Path) {
+        let p = path.to_string_lossy().to_string();
+        #[cfg(target_os = "windows")]
+        { let _ = std::process::Command::new("explorer").arg(&p).spawn(); }
+        #[cfg(target_os = "macos")]
+        { let _ = std::process::Command::new("open").arg(&p).spawn(); }
+        #[cfg(all(unix, not(target_os = "macos")))]
+        { let _ = std::process::Command::new("xdg-open").arg(&p).spawn(); }
+    }
+
+    /// Build a `PlotConfig` from the Plot dialog and run `cad_plot::plot`.
+    /// Read-only on the doc; reports the written PDF path in history, then opens
+    /// the PDF in the default viewer.
+    fn run_plot(&mut self) {
+        use cad_kernel::plotstyle::{PlotStyleTable, PlotTarget};
+        let raw = self.plot_pdf_path.trim().to_string();
+        if raw.is_empty() {
+            self.history.push("  ! plot: no output path — press Plot and choose a file.".into());
+            return;
+        }
+        let mut path = std::path::PathBuf::from(&raw);
+        if path.extension().map(|e| e.to_ascii_lowercase() != "pdf").unwrap_or(true) {
+            path.set_extension("pdf");
+        }
+        if self.plot_area_kind == 1 && self.plot_window.is_none() {
+            self.history.push("  ! plot: pick the Window area first".into());
+            return;
+        }
+        let cfg = self.plot_config(PlotTarget::PdfFile(path.clone()));
 
         // Table: with plot styles → the doc's table; without → a default table so
         // object lineweights drive.
@@ -15812,6 +15832,8 @@ impl CadApp {
                 } else { String::new() };
                 self.history.push(format!("  plot → {} ({} KB, {} prims{})",
                     out.path.display(), (out.bytes + 512) / 1024, out.prim_count, dims));
+                // Open the finished PDF in the default viewer (owner request).
+                Self::open_in_viewer(&out.path);
             }
             Err(e) => {
                 // A locked/read-only target (PDF open in a viewer) is the common
@@ -19655,8 +19677,16 @@ impl CadApp {
                                 FileDialogMode::Save => "Format",
                             });
                             let before = dlg.ext.clone();
-                            ui.selectable_value(&mut dlg.ext, ".dxf".to_string(), "DXF (*.dxf)");
-                            ui.selectable_value(&mut dlg.ext, ".rsm".to_string(), "Native (*.rsm)");
+                            // Format options depend on what the dialog is for:
+                            // PDF plot output, .pst plot-style table, or drawing I/O.
+                            if pdf_browse || dlg.ext == ".pdf" {
+                                ui.selectable_value(&mut dlg.ext, ".pdf".to_string(), "PDF (*.pdf)");
+                            } else if pst_io.is_some() || dlg.ext == ".pst" {
+                                ui.selectable_value(&mut dlg.ext, ".pst".to_string(), "Plot style (*.pst)");
+                            } else {
+                                ui.selectable_value(&mut dlg.ext, ".dxf".to_string(), "DXF (*.dxf)");
+                                ui.selectable_value(&mut dlg.ext, ".rsm".to_string(), "Native (*.rsm)");
+                            }
                             if dlg.mode == FileDialogMode::Open && dlg.ext != before
                                 && !dlg.filename.to_ascii_lowercase().ends_with(&dlg.ext)
                             {
@@ -19852,7 +19882,8 @@ impl CadApp {
                 self.file_dialog = Some(dlg);
                 return;
             }
-            // Plot dialog output-path picker: just capture the chosen path.
+            // Plot dialog output-path picker: capture the chosen path, and if it
+            // was launched by the Plot button, write the PDF now + open it.
             if self.plot_pdf_browse {
                 self.plot_pdf_browse = false;
                 let l = name.to_ascii_lowercase();
@@ -19860,6 +19891,10 @@ impl CadApp {
                 self.plot_pdf_path = dlg.dir.join(fname).to_string_lossy().to_string();
                 self.file_dialog_dir = Some(dlg.dir.clone());
                 self.file_preview = None;
+                if self.plot_run_after_save {
+                    self.plot_run_after_save = false;
+                    self.run_plot();   // writes the PDF, then opens it in the viewer
+                }
                 return;
             }
             // Plot-style .pst save/load intercepts the normal drawing I/O.

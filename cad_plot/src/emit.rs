@@ -12,6 +12,13 @@ use printpdf::{
 /// Millimetres → PDF points.
 const MM_TO_PT: f32 = 72.0 / 25.4;
 
+/// Minimum visible stroke on paper (mm). A plot width of 0 (the common case
+/// when layers default to lineweight 0 / "Default") would emit a PDF thickness
+/// of 0 — which many viewers render invisibly (→ a blank-looking plot). Floor it
+/// to a fine-but-visible line so geometry always shows. ~0.13 mm ≈ AutoCAD's
+/// thinnest real pen.
+const MIN_STROKE_MM: f32 = 0.13;
+
 fn rgb_color(rgb: (u8, u8, u8)) -> PdfCol {
     PdfCol::Rgb(Rgb::new(
         rgb.0 as f32 / 255.0,
@@ -41,7 +48,7 @@ pub fn scene_to_pdf_bytes(scene: &Scene, title: &str) -> Result<Vec<u8>, printpd
         match prim {
             Prim::Stroke { pts, closed, width_mm, rgb } => {
                 l.set_outline_color(rgb_color(*rgb));
-                l.set_outline_thickness((width_mm * MM_TO_PT).max(0.0));
+                l.set_outline_thickness(width_mm.max(MIN_STROKE_MM) * MM_TO_PT);
                 let points = pts.iter().map(|&(x, y)| pt(x, y)).collect();
                 l.add_line(Line { points, is_closed: *closed });
             }

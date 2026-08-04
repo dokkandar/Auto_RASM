@@ -19,6 +19,9 @@
 - Command `plot` / `print`; **Ctrl+P** (Ctrl+Shift+P is the command palette).
 - **File ▸ Plot…** menu row (next to Plot Style Table…).
 - Read-only on the doc: no mutation, no undo. Just writes a PDF.
+- **Flow (owner-set):** press **Plot** → the **Save dialog** opens (choose the
+  folder + file name, Format = **PDF (\*.pdf)**) → the PDF is written → it **opens
+  in the OS default viewer**. There is no standalone Browse button.
 
 ## 2. Window & chrome
 - Standalone floating `egui::Window`, DIALOG_STANDARD chrome (same as the Layer
@@ -48,9 +51,8 @@
 ## 4. LEFT column
 - **DESTINATION**: Printer `PDF (cad_plot)` (+ greyed sliders icon — printers =
   C-2); Preset `<None>` greyed (+ save icon, C-2); ☑ **Plot to file** (fixed on)
-  + cyan **Browse…** link → opens the Save file dialog (folder + file name), with
-  the **current target file name shown** (muted, truncated) next to it so the
-  user always sees where the PDF will go.
+  + muted hint "choose folder + name on Plot" (the folder/file name is chosen in
+  the Save dialog that opens when you press **Plot** — no standalone Browse).
 - **AREA & SCALE**: **What to plot** `Extents / Window / Display`; when Window →
   a **Pick window <** button parks the dialog and the user **drags a rubber-band**
   on the canvas (`plot_win_pick`). During the pick the canvas is **locked**
@@ -74,13 +76,14 @@
 
 ## 5. RIGHT column
 - **PREVIEW · A4 · W×H mm** — `plot_preview_paint`: the sheet, the printable
-  margin, and the **plotted-area footprint placed + scaled EXACTLY as the real
-  plot** (same rule as `PageXform::build`): honours Fit/Ratio scale AND
-  Centre/Offset, so those controls **visibly move/resize the footprint**. Area =
-  Window → the footprint is the picked window drawn in **red**; else the extents
-  in muted. Width label horizontal under the sheet; **height label rotated 90°
-  (reads bottom-to-top) with a `mm` suffix** (`epaint::TextShape` `angle`).
-  *C-1b:* render the actual geometry into the sheet.
+  margin, and a **LIVE render of the actual geometry**. It builds the REAL plot
+  scene (`cad_plot::build_scene` with the SAME `plot_config` run_plot uses) and
+  draws every `Prim` (Stroke / Fill / Tris) into the sheet — so the pane shows
+  exactly what will print, honouring area / scale / centre / offset / unit / plot
+  styles. Stroke widths are floored to ~0.6px so hairlines stay visible. Width
+  label horizontal under the sheet; **height label rotated 90° (reads
+  bottom-to-top) with a `mm` suffix** (`epaint::TextShape` `angle`). *(The
+  separate greyed "Preview" button is gone — the pane is always live.)*
 - **ORIENTATION** — big Portrait / Landscape buttons (accent when selected).
 - ☐ Upside-down (C-2). **COPIES** −/1/+ greyed (C-2).
 - **PAPER SIZE** — A4…A0 / Letter dropdown; **each entry shows its mm dimensions**
@@ -90,17 +93,25 @@
 ## 6. Footer
 Cyan **Apply to layout** link (C-2, no-op) · **Cancel** · accent **Plot**.
 
-## 7. Plot action (`run_plot`)
-Builds `PlotConfig` from the dialog (paper/orientation/area/scale/offset/
-margins). "Scale lineweights" off → `lw_scale = 1.0` (physical mm); on →
-`paper_mm/model` for Ratio. "Plot object lineweights" off → hairline. Table =
-`doc.plot_styles` if "Plot with plot styles", else a default table. The chosen
-**unit** (mm/inch) sets `Ratio.paper_mm` (1.0 / 25.4) and multiplies the X/Y
-offset. Calls `cad_plot::plot(&doc, table, &cfg)`; reports the written path +
-size + skipped-dim count in history. **On a write error where the target PDF is
-open in another program / read-only** (`PlotError::Io`, kind `PermissionDenied`
-or OS error 32/5) it prints a short, actionable line ("the PDF is open in another
-program — close it, or Browse… to a new file name.") instead of the raw OS error.
+## 7. Plot action (`plot_config` + `run_plot`)
+`plot_config(output)` builds the `PlotConfig` from the dialog (paper/orientation/
+area/scale/offset/lw_scale/margins) and is **shared by `run_plot` AND the live
+preview** so they can't diverge. "Scale lineweights" off → `lw_scale = 1.0`
+(physical mm); on → `paper_mm/model` for Ratio. "Plot object lineweights" off →
+hairline. Table = `doc.plot_styles` if "Plot with plot styles", else a default
+table. The chosen **unit** (mm/inch) sets `Ratio.paper_mm` (1.0 / 25.4) and
+multiplies the X/Y offset. `run_plot` calls `cad_plot::plot(&doc, table, &cfg)`;
+on success it reports the path + size + skipped-dim count **and opens the PDF in
+the OS default viewer** (`open_in_viewer`: `explorer` / `open` / `xdg-open`). **On
+a write error where the target PDF is open in another program / read-only**
+(`PlotError::Io`, kind `PermissionDenied` or OS error 32/5) it prints a short,
+actionable line instead of the raw OS error.
+
+> **Empty-PDF fix (cad_plot `emit.rs`):** a plot width of 0 (the common case when
+> layers default to lineweight 0 / "Default") used to emit PDF thickness 0, which
+> many viewers render invisibly → a blank-looking plot. The stroke is now floored
+> to **`MIN_STROKE_MM = 0.13`** (≈ AutoCAD's thinnest real pen) so geometry always
+> shows. The scene-level `width_mm` is unchanged (physical-mm invariant intact).
 
 > **Command-bar note (all commands):** the history log now truncates each line to
 > the bar width on ONE line (elided with `…`, `TextWrapMode::Truncate`) so a long
@@ -110,5 +121,8 @@ program — close it, or Browse… to a new file name.") instead of the raw OS e
 ## 8. Deferred / open
 - Dimensions are skipped by `cad_plot` (reported in the plot summary) — close in
   a later pass.
-- C-1b: live preview render + paper thumbnail into the PREVIEW pane.
+- ✅ C-1b live preview render — DONE (the pane renders the real scene, §5).
+- The preview rebuilds the scene each paint frame; fine for normal drawings, but
+  cache it (keyed on the dialog params + a doc revision) if it ever lags on very
+  large / text-heavy docs.
 - C-2: system printer target, page-setup presets, copies, upside-down.
