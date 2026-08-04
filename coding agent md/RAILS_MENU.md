@@ -24,13 +24,15 @@
   fill `#1A2430`, 1px `#34414B` border. Column width **48**. Rendered first
   (leftmost), Modify next.
 - **Header** (`SPECS_TRAY_H` 30, fill `#34414B`, depth = 5-step soft drop shadow,
-  no title/hairline): `+` add button left (20×20 hit, ~2.1 stroke, press-scale
-  0.96); grip right (5 bars 5×1.5px, 5px edge inset) → **click (or right-click)
-  opens the 3-row grip menu**: **Close rail** (owner close-× glyph, danger red),
-  **Add glyph** (filled 4-point sparkle → opens the add picker), **Reset**
-  (~270° circular arrow → default order). `render_rail_grip_menu`; Add/Reset
-  glyphs are crisp hand-drawn line-art (`draw_add_glyph` / `draw_reset_glyph`)
-  matching the owner's SVGs.
+  no title/hairline): **no `+` button** (removed — Add now lives in the grip
+  menu); grip right (5 bars 5×1.5px, 5px edge inset) → **click (or right-click)
+  opens the 3-row grip menu**: **Close rail**, **Add glyph** (→ opens the add
+  picker), **Reset** (→ default order). `render_rail_grip_menu`. All three glyphs
+  are the **owner's SVGs rasterised by resvg** and tinted at blit
+  (`layer_glyphs::SVG_CLOSE` / `SVG_GLYPHPICK` / `SVG_RESET`, keys
+  `close`/`gpick`/`reset` in `ensure_layer_glyph_textures`) — same pipeline as the
+  Layer-menu glyphs, NOT hand-drawn. The glyph-picker SVG's embedded JPG reference
+  is dropped; art cropped to its bbox with white fills for tinting.
 - **Glyph vertical spacing = 6px** — glyphs draw at r12 (24px) inside 30px bands
   (`BAND_H`), i.e. exactly **6px between adjacent glyph icons** (owner rule).
 - **Glyph bands:** `48×30` each, stroke 0.75, ink `#C2CAD2`. **Hover-only** fill

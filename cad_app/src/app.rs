@@ -14272,6 +14272,7 @@ impl CadApp {
             ("check", lg::SVG_CHECK), ("close", lg::SVG_CLOSE),
             ("stack", lg::SVG_STACK), ("spark", lg::SVG_SPARKLE),
             ("bcur", lg::SVG_BADGE_CUR), ("bdel", lg::SVG_BADGE_DEL),
+            ("reset", lg::SVG_RESET), ("gpick", lg::SVG_GLYPHPICK),
         ];
         for &(key, svg) in E {
             if !self.layer_glyph_tex.contains_key(key) {
@@ -17817,7 +17818,7 @@ impl CadApp {
         let mut drag_from: Option<usize> = None;
         let mut drag_release: Option<usize> = None;
         let mut reorder: Option<(usize, usize)> = None;
-        let mut toggle_add: Option<egui::Rect> = None;
+        let toggle_add: Option<egui::Rect> = None;   // `+` removed; Add is in the grip menu
         let mut header_bottom = 0.0_f32;   // header's bottom edge (§2 flyout anchor)
         let mut header_left = 0.0_f32;
         let mut rail_rect = egui::Rect::NOTHING;
@@ -17848,18 +17849,7 @@ impl CadApp {
                 header_bottom = hdr.bottom();   // §2 header flyouts drop from here
                 header_left = hdr.left();
                 rail_rect = full;               // §1 drop shadow (right full-height + bottom)
-                // `+` (left) — semi-bold, ~30% smaller than a glyph, press state.
-                let plus_c = pos2(hdr.left() + 13.0, hdr.center().y);
-                let plus_r = Rect::from_center_size(plus_c, vec2(20.0, 20.0));
-                let plus_resp = ui.interact(plus_r, ui.id().with("draw_rail_plus"), Sense::click());
-                if plus_resp.clicked() { toggle_add = Some(plus_r); }   // §9 Add picker
-                if plus_resp.hovered() { p.rect_filled(plus_r, 3.0, band_col); }
-                let pressed = plus_resp.is_pointer_button_down_on();
-                let sc = if pressed { 0.96 } else { 1.0 };
-                let pl = 5.0 * sc;
-                let pw = 2.1;
-                p.line_segment([plus_c - vec2(pl, 0.0), plus_c + vec2(pl, 0.0)], Stroke::new(pw, ink));
-                p.line_segment([plus_c - vec2(0.0, pl), plus_c + vec2(0.0, pl)], Stroke::new(pw, ink));
+                // `+` add button removed (owner) — Add glyph now lives in the grip menu.
                 // grip (right) — 5×(5×1.5px), 1.5 gap, surface-1, grip_edge 5.
                 let grip_w = 5.0;
                 let grip_x = hdr.right() - 5.0 - grip_w;
@@ -18321,6 +18311,8 @@ impl CadApp {
         use egui::{Color32, Stroke, Rounding, vec2, pos2, Sense, Align2, FontId};
         self.ensure_layer_glyph_textures(ctx);
         let gx_close = self.layer_glyph_tex.get("close").map(|t| (t.id(), t.size_vec2()));
+        let gx_gpick = self.layer_glyph_tex.get("gpick").map(|t| (t.id(), t.size_vec2()));
+        let gx_reset = self.layer_glyph_tex.get("reset").map(|t| (t.id(), t.size_vec2()));
         let surf = Color32::from_rgb(0x2A, 0x37, 0x44);
         let brd  = Color32::from_rgb(0x34, 0x41, 0x4B);
         let band = Color32::from_rgb(0x22, 0x2B, 0x34);
@@ -18352,12 +18344,9 @@ impl CadApp {
                         ui.painter().rect_filled(rr.shrink(1.0), Rounding::same(3.0), band);
                     }
                     let gc = pos2(rr.left() + 12.0 + 8.0, rr.center().y);
-                    match rid {
-                        0 => blit_layer_glyph(ui.painter(),
-                                egui::Rect::from_center_size(gc, vec2(16.0, 16.0)), gx_close, *col),
-                        1 => draw_add_glyph(ui.painter(), gc, 6.5, *col),
-                        _ => draw_reset_glyph(ui.painter(), gc, 6.2, Stroke::new(1.6, *col)),
-                    }
+                    let gr = egui::Rect::from_center_size(gc, vec2(16.0, 16.0));
+                    let tex = match rid { 0 => gx_close, 1 => gx_gpick, _ => gx_reset };
+                    blit_layer_glyph(ui.painter(), gr, tex, *col);   // owner SVGs, tinted
                     ui.painter().text(pos2(rr.left() + 12.0 + 16.0 + 8.0, rr.center().y),
                         Align2::LEFT_CENTER, *label, font.clone(), *col);
                     if resp.clicked() { clicked = Some(*rid); }
@@ -31075,47 +31064,6 @@ fn blit_layer_glyph(p: &egui::Painter, r: egui::Rect,
 
 /// PLOT / NO-PLOT — a printer, line-art (not an owner SVG). Plottable = INK body
 /// with a solid ink sheet feeding out the top; no-plot = MUTED, hollow, empty
-/// Add-glyph (rail grip menu): a filled 4-point sparkle (matches the owner's
-/// glyph-picker art). `s` = tip radius. Drawn as a centre quad + 4 convex spikes
-/// so it fills crisply (a 4-point star is concave).
-fn draw_add_glyph(p: &egui::Painter, c: egui::Pos2, s: f32, col: egui::Color32) {
-    use egui::{vec2, Shape, Stroke};
-    let d = s * 0.30;                                   // waist offset (diagonals)
-    let ne = c + vec2(d, -d); let se = c + vec2(d, d);
-    let sw = c + vec2(-d, d); let nw = c + vec2(-d, -d);
-    let n = c + vec2(0.0, -s); let e = c + vec2(s, 0.0);
-    let so = c + vec2(0.0, s); let w = c + vec2(-s, 0.0);
-    let fill = |v: Vec<egui::Pos2>| p.add(Shape::convex_polygon(v, col, Stroke::NONE));
-    fill(vec![nw, ne, se, sw]);   // centre
-    fill(vec![nw, n, ne]);        // N spike
-    fill(vec![ne, e, se]);        // E spike
-    fill(vec![se, so, sw]);       // S spike
-    fill(vec![sw, w, nw]);        // W spike
-}
-
-/// Reset-glyph (rail grip menu): a ~270° circular arrow (matches the owner's
-/// reset art). `r` = arc radius; `st` = the arc stroke.
-fn draw_reset_glyph(p: &egui::Painter, c: egui::Pos2, r: f32, st: egui::Stroke) {
-    use egui::{vec2, Shape, Stroke};
-    let (a0, a1) = (35.0_f32.to_radians(), 305.0_f32.to_radians()); // gap at top-right
-    let n = 22;
-    let pts: Vec<egui::Pos2> = (0..=n)
-        .map(|i| { let a = a0 + (a1 - a0) * (i as f32 / n as f32);
-                   c + vec2(a.cos() * r, a.sin() * r) })
-        .collect();
-    p.add(Shape::line(pts.clone(), st));
-    // Arrowhead at the a0 end, pointing back along the arc (CW opening).
-    let end = pts[0];
-    let tan = vec2((a0).sin(), -(a0).cos());           // tangent (CW) at a0
-    let perp = vec2(-tan.y, tan.x);
-    let ah = r * 0.62;
-    p.add(Shape::convex_polygon(
-        vec![end + tan * ah * 0.5,
-             end - tan * ah * 0.5 + perp * ah * 0.5,
-             end - tan * ah * 0.5 - perp * ah * 0.5],
-        st.color, Stroke::NONE));
-}
-
 /// (no sheet) — a clear shape difference, not just a tint. Centred, no slash.
 fn lyr_glyph_plot(p: &egui::Painter, r: egui::Rect, plot: bool) {
     let c = r.center();

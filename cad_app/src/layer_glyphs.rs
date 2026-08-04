@@ -107,3 +107,9 @@ pub const SVG_BADGE_DEL: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" view
 	c-1.2-1.1-1.8-2.6-1.8-4.1c0-0.7,0.1-1.3,0.4-2l0,0l2.1-5.6c0.2-0.5,0.7-0.9,1.3-0.9c0.4,0,0.8,0.2,1,0.5l0,0l12.8,14.1l15.6-14.4
 	c0.3-0.2,0.6-0.4,1-0.4c0.6,0,1.1,0.4,1.3,0.9l0,0l0.6,1.6c0.2,0.6,0.4,1.3,0.4,2c0,1.4-0.5,2.7-1.5,3.8l0,0l-11.6,12.8l11.5,12.7
 	c0.9,1,1.5,2.4,1.5,3.8C543.8,541.3,543.7,541.9,543.5,542.6L543.5,542.6z"/></svg>"##;
+
+// Owner rail-grip-menu glyphs (from reset copy.svg / glyph picker copy.svg),
+// cropped to the art bbox + fills → white so blit_layer_glyph tints them. The
+// glyph-picker's embedded JPG reference is intentionally dropped.
+pub const SVG_RESET: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="276 402 44 38"><polygon fill="#FFFFFF" stroke="#FFFFFF" stroke-width="1.6661" stroke-miterlimit="10" points="286.7,420.5 278,429.1 286.7,437.8 "/><path fill="#FFFFFF" stroke="#FFFFFF" stroke-width="1.6661" stroke-miterlimit="10" d="M304.7,404.1h-7.3l-4.7,4.7h11.7c5,0,9,4,9,9c0,5-4,9-9,9l0,0h-18v4.7h18c7.7,0,13.7-6,13.7-13.7C318.3,410.1,312.3,404.1,304.7,404.1L304.7,404.1z"/></svg>"##;
+pub const SVG_GLYPHPICK: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="255 376 74 88"><path fill="#FFFFFF" d="M320.7,377.9c-0.3,9.6-8.1,17.3-17.7,17.7v0c9.6,0.3,17.3,8.1,17.7,17.7h0c0.3-9.6,8.1-17.3,17.7-17.7v0C328.7,395.2,321,387.5,320.7,377.9L320.7,377.9z"/><rect x="315.2" y="448.1" transform="matrix(0.7177 -0.6964 0.6964 0.7177 -226.5754 352.055)" fill="#FFFFFF" width="11.3" height="14.8"/><polygon fill="#FFFFFF" points="304,429.9 302.2,431 303.6,445.8 311.7,454.1 319.8,446.2 "/><polygon fill="#FFFFFF" points="314.5,416.9 292.5,411.9 289.2,390.2 279.5,409.9 257,407.9 270.7,423.6 261.2,445.4 281.9,437 299.1,451.4 296.7,427.7 "/><path fill="#FFFFFF" d="M267.5,377.9c-0.2,4.8-4,8.7-8.8,8.8v0c4.8,0.2,8.7,4,8.8,8.8h0c0.2-4.8,4-8.7,8.8-8.8v0C271.5,386.6,267.7,382.7,267.5,377.9L267.5,377.9z"/></svg>"##;
