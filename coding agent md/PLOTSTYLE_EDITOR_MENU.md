@@ -24,6 +24,15 @@
 - Plot dialog's **[ Edit… ]** hook (pencil icon → opens the editor).
 
 ## 2. Window & chrome
+> **Layout (owner 2026-08-04):** the editor **docks next to the Plot dialog's
+> Edit pencil** (`plotstyle_edit_anchor.right() + 6px`, top = plot-dialog top) via
+> `fixed_rect`, with a **FIXED size** so the height is **unified across all 3
+> tabs** and **never exceeds the Plot dialog height** (`plot_dialog_rect.height()`,
+> capped to the viewport). The tab body is a **fixed-height `ScrollArea`
+> (`auto_shrink=false`)** and the footer (Edit Lineweights / Load / Save) shows on
+> **every** tab, so General / Table View / Form View are all the same height.
+> The **Color swatch is clickable** → opens the ACI picker (was hover-only).
+
 - `egui::Window` `"plot_style_editor"`, `title_bar(false)`, custom frame
   `SURFACE_1`/12px/`BORDER`, default 600×520 (min 560 / max 720), resizable +
   movable, dock-position aware. Custom **30px header band** (`BORDER`) titled

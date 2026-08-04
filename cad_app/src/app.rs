@@ -1965,6 +1965,11 @@ pub struct CadApp {
     /// Plot Style Table Editor (CTB editor) open flag — standalone floating
     /// window (like the Layer Manager). Edits `doc.plot_styles`.
     plotstyle_open: bool,
+    /// Screen rect of the Plot dialog's Edit-style pencil button + the Plot
+    /// dialog's own rect — so the editor can dock next to the pencil (6px) and
+    /// cap its height to the dialog.
+    plotstyle_edit_anchor: Option<egui::Rect>,
+    plot_dialog_rect: Option<egui::Rect>,
     /// Selected ACI colors (1..=255) in the editor's left list. Multi-select:
     /// edits in the property panel apply to all of these.
     plotstyle_sel: Vec<u8>,
@@ -3894,13 +3899,17 @@ fn plotprop_editor(
         PlotProp::Color => {
             let cc = plotstyle_common(sel, table, |s| s.plot_color);
             ui.horizontal(|ui| {
-                let (rect, _) = ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
+                // The swatch itself is clickable → opens the ACI colour picker.
+                let (rect, sresp) = ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::click());
                 if let Some(c) = cc {
                     if let (_, Some((r, g, b))) = lbl_plot_color(c) {
                         ui.painter().rect_filled(rect, 2.0, egui::Color32::from_rgb(r, g, b));
                     }
                 }
-                ui.painter().rect_stroke(rect, 2.0, egui::Stroke::new(1.0, tc::BORDER));
+                let sbrd = if sresp.hovered() { tc::ACCENT } else { tc::BORDER };
+                ui.painter().rect_stroke(rect, 2.0, egui::Stroke::new(1.0, sbrd));
+                if sresp.clicked() { *open_color_picker = true; }
+                if sresp.hovered() { ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
                 let txt = cc.map(|c| lbl_plot_color(c).0).unwrap_or_else(|| varies.into());
                 ui.menu_button(txt, |ui| {
                     if ui.button("Use object color").clicked() { edit.plot_color = Some(PlotColor::UseObject); ui.close_menu(); }
@@ -4252,6 +4261,8 @@ impl Default for CadApp {
             gpu_dirty:    true,
             layer_panel_open:   true,
             plotstyle_open:     false,
+            plotstyle_edit_anchor: None,
+            plot_dialog_rect:   None,
             plotstyle_sel:      vec![1],
             plotstyle_anchor:   Some(1),
             plotstyle_tab:      2,               // open on Form View
@@ -14983,15 +14994,22 @@ impl CadApp {
             .rounding(egui::Rounding::same(12.0))
             .stroke(egui::Stroke::new(1.0, tc::BORDER))
             .inner_margin(egui::Margin::ZERO);
+        // Dock next to the Plot dialog's Edit-style pencil (6px), FIXED size so
+        // the height is unified across the 3 tabs and never exceeds the Plot
+        // dialog. Falls back to a floating default when the dialog isn't open.
+        let ed_w = 600.0_f32;
+        let vh = ctx.screen_rect().height();
+        let target_h = self.plot_dialog_rect.map(|d| d.height()).unwrap_or(520.0).min(vh - 20.0);
+        let pos = match (self.plotstyle_edit_anchor, self.plot_dialog_rect) {
+            (Some(a), Some(d)) => egui::pos2(a.right() + 6.0, d.top()),
+            _ => egui::pos2(140.0, 90.0),
+        };
         let win = egui::Window::new("Plot Style Table Editor")
             .id(egui::Id::new("plot_style_editor"))
             .title_bar(false)
             .frame(frame)
-            .default_pos(egui::pos2(140.0, 90.0))
-            .default_size(egui::vec2(600.0, 520.0))
-            .min_width(560.0).max_width(720.0)
-            .resizable(true).movable(true);
-        let win = self.apply_dock_pos("PlotStyleEditor", ctx, win);
+            .fixed_rect(egui::Rect::from_min_size(pos, egui::vec2(ed_w, target_h)))
+            .resizable(false);
         let resp = win.show(ctx, |ui| {
             let area = ui.max_rect();
             let full_w = area.width();
@@ -15029,30 +15047,36 @@ impl CadApp {
             });
             ui.separator();
 
-            // ===== the active tab body =====
+            // ===== the active tab body — fixed-height scroll so the WINDOW
+            //       height is identical across the 3 tabs (unified). =====
+            let footer_h = 74.0;
+            let body_top = ui.cursor().top();
+            let body_h = (area.bottom() - body_top - footer_h).max(80.0);
             egui::Frame::none().inner_margin(egui::Margin::symmetric(14.0, 6.0)).show(ui, |ui| {
-                match self.plotstyle_tab {
-                    0 => self.plotstyle_general_body(ui),
-                    1 => self.plotstyle_table_body(ui, area, &ladder, &lt_list, &mut edit, &mut open_color_picker),
-                    _ => self.plotstyle_form_body(ui, area, &ladder, &lt_list, &mut edit, &mut open_color_picker),
-                }
+                egui::ScrollArea::vertical().auto_shrink([false, false]).max_height(body_h).show(ui, |ui| {
+                    match self.plotstyle_tab {
+                        0 => self.plotstyle_general_body(ui),
+                        1 => self.plotstyle_table_body(ui, area, &ladder, &lt_list, &mut edit, &mut open_color_picker),
+                        _ => self.plotstyle_form_body(ui, area, &ladder, &lt_list, &mut edit, &mut open_color_picker),
+                    }
+                });
             });
 
-            // ===== shared footer (Form + Table): store-only note + buttons =====
-            if self.plotstyle_tab != 0 {
-                ui.separator();
-                egui::Frame::none().inner_margin(egui::Margin::symmetric(14.0, 6.0)).show(ui, |ui| {
+            // ===== shared footer — shown for ALL tabs (keeps the height unified). =====
+            ui.separator();
+            egui::Frame::none().inner_margin(egui::Margin::symmetric(14.0, 6.0)).show(ui, |ui| {
+                if self.plotstyle_tab != 0 {
                     ui.label(egui::RichText::new(
                         "Dither · Pen # · Virtual pen · Adaptive · Fill (marked *) are stored for CTB fidelity — no PDF effect yet (§1a).")
                         .color(tc::TEXT_MUTED).small());
                     ui.add_space(6.0);
-                    ui.horizontal(|ui| {
-                        if ui.button("Edit Lineweights…").clicked() { open_ladder = true; }
-                        if ui.button("Load .pst…").clicked() { open_pst_load = true; }
-                        if ui.button("Save As .pst…").clicked() { open_pst_save = true; }
-                    });
+                }
+                ui.horizontal(|ui| {
+                    if ui.button("Edit Lineweights…").clicked() { open_ladder = true; }
+                    if ui.button("Load .pst…").clicked() { open_pst_load = true; }
+                    if ui.button("Save As .pst…").clicked() { open_pst_save = true; }
                 });
-            }
+            });
         });
         self.raise_after_show("PlotStyleEditor", ctx, &resp);
         let _ = resp;
@@ -15410,6 +15434,7 @@ impl CadApp {
         let mut pick_window = false;
         let mut load_pst = false;
         let mut open_preview = false;
+        let mut edit_anchor: Option<egui::Rect> = None;
         // Fit readout: model units per paper-mm (1 mm = N units), computed live.
         let fit_units = self.plot_fit_units_per_mm();
         // Paper-side unit (mm default / inch) for the scale readout + offset.
@@ -15652,7 +15677,9 @@ impl CadApp {
                             if ui.selectable_label(false, "Load .pst…").clicked() { load_pst = true; }
                         });
                         ui.add_space(6.0);
-                        if icon_btn(ui, "pencil", true).on_hover_text("Edit the plot style table").clicked() { open_editor = true; }
+                        let pencil = icon_btn(ui, "pencil", true).on_hover_text("Edit the plot style table");
+                        edit_anchor = Some(pencil.rect);
+                        if pencil.clicked() { open_editor = true; }
                     });
                     ui.horizontal(|ui| {
                         lbl(ui, "Quality", false);
@@ -15756,6 +15783,8 @@ impl CadApp {
                 });
             });
         });
+        self.plotstyle_edit_anchor = edit_anchor;
+        self.plot_dialog_rect = resp.as_ref().map(|r| r.response.rect);
         self.raise_after_show("PlotDialog", ctx, &resp);
         let _ = resp;
 
