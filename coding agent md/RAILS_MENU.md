@@ -32,7 +32,9 @@
   (`layer_glyphs::SVG_CLOSE` / `SVG_GLYPHPICK` / `SVG_RESET`, keys
   `close`/`gpick`/`reset` in `ensure_layer_glyph_textures`) — same pipeline as the
   Layer-menu glyphs, NOT hand-drawn. The glyph-picker SVG's embedded JPG reference
-  is dropped; art cropped to its bbox with white fills for tinting.
+  is dropped; art cropped to its bbox with white fills for tinting. **Sizes
+  (owner):** Close cell 16×0.85, Add-glyph 16×1.15, Reset 16. The Draw/Modify AND
+  the Zoom/Dimension canvas rails all use this one menu (`render_rail_grip_menu`).
 - **Glyph vertical spacing = 6px** — glyphs draw at r12 (24px) inside 30px bands
   (`BAND_H`), i.e. exactly **6px between adjacent glyph icons** (owner rule).
 - **Glyph bands:** `48×30` each, stroke 0.75, ink `#C2CAD2`. **Hover-only** fill
@@ -111,8 +113,12 @@
   `#3D4B57` fill + 2px cyan bar along the cell BOTTOM edge** (the draw-rail's
   vertical bar rotated horizontal).
 - **Interactions:** click → run; right-click icon → "Close" (removes just that
-  icon); right-click grip → "Close [rail] rail" + "Reset"; **whole-rail drag-
-  reorder** (no per-icon reorder).
+  icon); **grip click → the same styled 3-row menu as the Draw rail** (Close rail /
+  Add glyph / Reset). **Add glyph** opens a **canvas add-picker**
+  (`render_canvas_add_picker`) — a row of the rail's full icon set, present ones
+  greyed, click a missing one to add it back in default order; Reset restores the
+  default set. (Replaced the old plain right-click context menu.) **Whole-rail
+  drag-reorder** (no per-icon reorder).
 - **Zoom rail (6):** Extents, All, Window, Previous, Selected, Reset — lens
   accent cyan, no flyouts.
 - **Dimension rail (7):** Auto, Horizontal, Vertical, Aligned, Radius, Diameter,

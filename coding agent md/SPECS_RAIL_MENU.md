@@ -29,8 +29,9 @@
   toggles** in the Layer-menu order **On · Frz · Lck · Plot** (on/off · frozen/
   thawed · locked/unlocked from owner SVG textures; **Plot = the Layer-menu
   hand-drawn line-art via `lyr_glyph_plot`**), toggle spacing 28; ▼ → layer
-  picker. Box widened 208→**236** to fit the 4th toggle without shrinking the
-  name. **Live in both modes** (each toggle flips the shown layer's flag).
+  picker. The **Plot toggle sits 32px from the ▼ arrow** (`plot_c =
+  arrow.left() − 32`, owner); box width **252**. **Live in both modes** (each
+  toggle flips the shown layer's flag).
 - **Color:** round swatch + label (`By Layer`/`By Block`/`ACI n`/`#RRGGBB`); body
   click → ACI wheel; ▼ → popup ("By Layer" reset + "Pick ACI color…"). **Live
   (Phase 2 wired).**

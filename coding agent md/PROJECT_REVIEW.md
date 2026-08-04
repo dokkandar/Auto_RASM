@@ -1,5 +1,18 @@
 # PROJECT REVIEW — RUST-AutoRASM (for an incoming AI agent)
 
+> **2026-08-04 — PUSHED (rails + specs rail)** to
+> `HSI-Lighting/RUST-AutoRASM` — owner-verified. Rail/Specs-rail batch
+> (`RAILS_MENU.md`, `SPECS_RAIL_MENU.md`):
+> - **Specs-rail Layer box** — added the **Plot/no-plot toggle** (order
+>   On·Frz·Lck·Plot, `lyr_glyph_plot`); Plot sits **32px** from the ▼; box 208→252.
+> - **Draw/Modify + Canvas (Zoom/Dim) rail grip** → **styled 3-row menu**
+>   (`render_rail_grip_menu`): **Close rail · Add glyph · Reset**. Glyphs are the
+>   **owner's SVGs** rasterised by resvg (`SVG_CLOSE/SVG_GLYPHPICK/SVG_RESET`),
+>   tinted; Close 15% smaller, Add 15% bigger. **`+` header button removed** (Add
+>   is in the menu). Canvas rails got a **`render_canvas_add_picker`** (add back
+>   removed zoom/dim icons).
+> - Rail glyph vertical spacing confirmed **6px** (r12 glyph in 30px band).
+
 > **2026-08-04 — PUSHED (lock/freeze) `4f76faa..657f60e`** to
 > `HSI-Lighting/RUST-AutoRASM` (branch `windows-ui-session-2026-06-20`) —
 > owner-verified. **Layer lock/freeze semantics** (`LAYER_MENU.md §8b`):

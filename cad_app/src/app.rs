@@ -1453,6 +1453,9 @@ pub struct CadApp {
     dim_rail_open:       bool,
     dim_icons:           Vec<DimIcon>,
     canvas_rail_order:   Vec<CanvasRail>,
+    /// Canvas-rail grip menu (Close/Add/Reset) + its add-picker — (rail, anchor).
+    canvas_grip_menu:    Option<(CanvasRail, egui::Pos2)>,
+    canvas_add_picker:   Option<(CanvasRail, egui::Pos2)>,
     layers_window_open:  bool,
     pens_window_open:    bool,
     info_window_open:    bool,
@@ -4054,6 +4057,8 @@ impl Default for CadApp {
             dim_rail_open:       env.DmRail,
             dim_icons:           DimIcon::default_set(),
             canvas_rail_order:   canvas_rail_order_decode(&env.CnvRlO),
+            canvas_grip_menu:    None,
+            canvas_add_picker:   None,
             specs_rail_open:     true,
             specs_box_order:     vec![SpecsBox::Layer, SpecsBox::Linetype,
                                       SpecsBox::Color, SpecsBox::Pen],
@@ -10156,6 +10161,7 @@ impl CadApp {
         let mut close_rail: Option<CanvasRail> = None;
         let mut reset_rail: Option<CanvasRail> = None;
         let mut reorder:    Option<(usize, usize)> = None;
+        let mut open_grip:  Option<(CanvasRail, egui::Pos2)> = None;
 
         // RESERVED top dock above the canvas (§1) — the horizontal analog of the
         // left Draw rail. Rendered at this point in the panel order (after the
@@ -10175,7 +10181,7 @@ impl CadApp {
                 ui.horizontal(|ui| {
                     for (slot, rail) in open.iter().copied().enumerate() {
                         self.render_canvas_rail(ui, rail, slot, &mut run, &mut close_icon,
-                            &mut close_rail, &mut reset_rail, &mut reorder);
+                            &mut close_rail, &mut reset_rail, &mut reorder, &mut open_grip);
                     }
                 });
             });
@@ -10218,6 +10224,107 @@ impl CadApp {
                 }
             }
         }
+
+        // --- Grip menu (Close / Add / Reset) — the same styled flyout as the
+        //     Draw rail; opened by a grip click. ---
+        if let Some(g) = open_grip { self.canvas_grip_menu = Some(g); self.canvas_add_picker = None; }
+        if let Some((rail, anchor)) = self.canvas_grip_menu {
+            let (action, over) = self.render_rail_grip_menu(
+                ctx, egui::Id::new(("cr_grip_menu", rail as u8)), anchor);
+            match action {
+                Some(0) => {   // Close rail
+                    match rail {
+                        CanvasRail::Zoom => { self.zoom_rail_open = false; self.env.ZmRail = false; }
+                        CanvasRail::Dimension => { self.dim_rail_open = false; self.env.DmRail = false; }
+                    }
+                    let _ = self.env.save();
+                    self.canvas_grip_menu = None;
+                }
+                Some(1) => {   // Add → the canvas add picker
+                    self.canvas_add_picker = Some((rail, anchor));
+                    self.canvas_grip_menu = None;
+                }
+                Some(_) => {   // Reset → default icon set
+                    match rail {
+                        CanvasRail::Zoom => self.zoom_icons = ZoomIcon::default_set(),
+                        CanvasRail::Dimension => self.dim_icons = DimIcon::default_set(),
+                    }
+                    self.canvas_grip_menu = None;
+                }
+                None => {
+                    if ctx.input(|i| i.pointer.any_pressed()) && !over && open_grip.is_none() {
+                        self.canvas_grip_menu = None;
+                    }
+                }
+            }
+        }
+        if let Some((rail, anchor)) = self.canvas_add_picker {
+            self.render_canvas_add_picker(ctx, rail, anchor);
+        }
+    }
+
+    /// Canvas-rail Add picker — a row of the rail's full icon set; icons already
+    /// on the rail are greyed, clicking a missing one adds it back (in default
+    /// order). Reached from the grip menu's "Add glyph".
+    fn render_canvas_add_picker(&mut self, ctx: &egui::Context, rail: CanvasRail, anchor: egui::Pos2) {
+        use egui::{Color32, Stroke, Rounding, vec2, pos2, Sense};
+        let full: Vec<RailIcon> = match rail {
+            CanvasRail::Zoom => ZoomIcon::default_set().into_iter().map(RailIcon::Zoom).collect(),
+            CanvasRail::Dimension => DimIcon::default_set().into_iter().map(RailIcon::Dim).collect(),
+        };
+        let present: Vec<RailIcon> = rail.icons(self);
+        let is_here = |ic: RailIcon| present.iter().any(|p| p.key() == ic.key());
+        let surf = Color32::from_rgb(0x2A, 0x37, 0x44);
+        let brd  = Color32::from_rgb(0x34, 0x41, 0x4B);
+        let band = Color32::from_rgb(0x22, 0x2B, 0x34);
+        let ink  = Color32::from_rgb(0xC2, 0xCA, 0xD2);
+        let muted = Color32::from_rgb(0x5A, 0x66, 0x72);
+        let (cell, pad) = (30.0_f32, 6.0_f32);
+        let n = full.len();
+        let (w, h) = (pad * 2.0 + n as f32 * cell, pad * 2.0 + cell);
+        let mut add: Option<RailIcon> = None;
+        let mut over = false;
+        egui::Area::new(egui::Id::new(("cr_add_picker", rail as u8)))
+            .order(egui::Order::Foreground)
+            .fixed_pos(anchor + vec2(0.0, 26.0)).constrain(true)
+            .show(ctx, |ui| {
+                let (rect, _) = ui.allocate_exact_size(vec2(w, h), Sense::hover());
+                ui.painter().rect_filled(rect.translate(vec2(0.0, 2.0)).expand(1.5),
+                    Rounding::same(6.0), Color32::from_black_alpha(50));
+                ui.painter().rect(rect, Rounding::same(6.0), surf, Stroke::new(1.0, brd));
+                over = ui.rect_contains_pointer(rect);
+                let mut cx = rect.left() + pad;
+                for &ic in &full {
+                    let cr = egui::Rect::from_min_size(pos2(cx, rect.top() + pad), vec2(cell, cell));
+                    let here = is_here(ic);
+                    let resp = ui.interact(cr, ui.id().with(("cradd", ic.key())), Sense::click());
+                    if !here && resp.hovered() {
+                        ui.painter().rect_filled(cr.shrink(2.0), Rounding::same(4.0), band);
+                    }
+                    let tone = if here { muted } else if resp.hovered() { Color32::WHITE } else { ink };
+                    ic.paint(ui.painter(), egui::Rect::from_center_size(cr.center(), vec2(20.0, 20.0)), tone);
+                    if !here && resp.clicked() { add = Some(ic); }
+                    cx += cell;
+                }
+            });
+        if let Some(ic) = add {
+            match ic {
+                RailIcon::Zoom(z) => {
+                    let mut set = self.zoom_icons.clone();
+                    if !set.contains(&z) { set.push(z); }
+                    self.zoom_icons = ZoomIcon::default_set().into_iter().filter(|d| set.contains(d)).collect();
+                }
+                RailIcon::Dim(d0) => {
+                    let mut set = self.dim_icons.clone();
+                    if !set.contains(&d0) { set.push(d0); }
+                    self.dim_icons = DimIcon::default_set().into_iter().filter(|d| set.contains(d)).collect();
+                }
+            }
+        }
+        // Dismiss on an outside press.
+        if ctx.input(|i| i.pointer.any_pressed()) && !over && add.is_none() {
+            self.canvas_add_picker = None;
+        }
     }
 
     /// Render ONE canvas rail into the top-dock strip (CANVAS_RAIL §1/§2). Tray +
@@ -10230,7 +10337,9 @@ impl CadApp {
         run: &mut Option<RailIcon>, close_icon: &mut Option<RailIcon>,
         close_rail: &mut Option<CanvasRail>, reset_rail: &mut Option<CanvasRail>,
         reorder: &mut Option<(usize, usize)>,
+        open_grip: &mut Option<(CanvasRail, egui::Pos2)>,
     ) {
+        let _ = (&close_rail, &reset_rail);   // now driven via the grip menu
         use crate::theme::color as tc;
         let tray_h    = SPECS_TRAY_H;
         let icon_w    = 30.0_f32;   // §2 comfortable hit width per icon
@@ -10300,13 +10409,11 @@ impl CadApp {
         let gresp = ui.interact(grip, ui.id().with(("cr_grip", slot)), egui::Sense::click_and_drag());
         paint_rail_grip(&p, tray, grip_edge, ui.ctx().pixels_per_point());
         gresp.dnd_set_drag_payload(CanvasRailDnd { from: slot });
-        let railc = rail;
-        gresp.context_menu(|ui| {
-            if ui.button(format!("Close {} rail", railc.label())).clicked() {
-                *close_rail = Some(railc); ui.close_menu();
-            }
-            if ui.button("Reset").clicked() { *reset_rail = Some(railc); ui.close_menu(); }
-        });
+        // Grip click → the styled 3-row menu (Close / Add / Reset), like the Draw
+        // rail. Drops just under the grip.
+        if gresp.clicked() || gresp.secondary_clicked() {
+            *open_grip = Some((rail, egui::pos2(grip.left() - 8.0, grip.bottom() + 2.0)));
+        }
 
         // Drag a whole rail to reorder (§1): every surface (icons, grip, padding)
         // is a drag SOURCE carrying this rail's slot; the tray is the drop TARGET —
@@ -10476,7 +10583,8 @@ impl CadApp {
                     // 4 state toggles — On · Frz · Lck · Plot (same order as the
                     // Layer menu), doubled spacing (§4), 8px before them (fix 3).
                     let t_gap = 28.0;
-                    let plot_c = egui::pos2(arrow_rect.left() - 8.0 - 8.0, cy);
+                    // 32px from the print glyph to the ▼ arrow (owner).
+                    let plot_c = egui::pos2(arrow_rect.left() - 32.0, cy);
                     let lck_c = egui::pos2(plot_c.x - t_gap, cy);
                     let frz_c = egui::pos2(lck_c.x - t_gap, cy);
                     let vis_c = egui::pos2(frz_c.x - t_gap, cy);
@@ -18344,7 +18452,9 @@ impl CadApp {
                         ui.painter().rect_filled(rr.shrink(1.0), Rounding::same(3.0), band);
                     }
                     let gc = pos2(rr.left() + 12.0 + 8.0, rr.center().y);
-                    let gr = egui::Rect::from_center_size(gc, vec2(16.0, 16.0));
+                    // Close 15% smaller, Add-glyph 15% bigger (owner), Reset base.
+                    let sz = match rid { 0 => 16.0 * 0.85, 1 => 16.0 * 1.15, _ => 16.0 };
+                    let gr = egui::Rect::from_center_size(gc, vec2(sz, sz));
                     let tex = match rid { 0 => gx_close, 1 => gx_gpick, _ => gx_reset };
                     blit_layer_glyph(ui.painter(), gr, tex, *col);   // owner SVGs, tinted
                     ui.painter().text(pos2(rr.left() + 12.0 + 16.0 + 8.0, rr.center().y),
@@ -30854,7 +30964,7 @@ impl SpecsBox {
     }
     /// Recessed-field width on the tray (§3 — Layer is widest: swatch+name+3 toggles).
     fn width(self) -> f32 {
-        match self { SpecsBox::Layer => 236.0, SpecsBox::Linetype => 156.0,
+        match self { SpecsBox::Layer => 252.0, SpecsBox::Linetype => 156.0,
                      SpecsBox::Color => 138.0, SpecsBox::Pen => 140.0 }
     }
 }
