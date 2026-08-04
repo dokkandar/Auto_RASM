@@ -15466,11 +15466,25 @@ impl CadApp {
                         ui.horizontal(|ui| {
                             lbl(ui, "", true);
                             if ui.button("Pick window <").clicked() { pick_window = true; }
+                            // Full print preview (geometry + pens + linetypes +
+                            // Confirm), right next to the window pick (owner rule).
+                            if ui.button("Preview")
+                                .on_hover_text("Full preview of the plotted output, with a Confirm option")
+                                .clicked() { open_preview = true; }
                             let t = match self.plot_window {
                                 Some((mn, mx)) => format!("({:.0},{:.0})–({:.0},{:.0})", mn.x, mn.y, mx.x, mx.y),
                                 None => "not picked yet".to_string(),
                             };
                             ui.label(egui::RichText::new(t).color(tc::TEXT_MUTED).small());
+                        });
+                    } else {
+                        // Extents / Display have no Pick-window row → put Preview on
+                        // the What-to-plot line so it's always reachable.
+                        ui.horizontal(|ui| {
+                            lbl(ui, "", true);
+                            if ui.button("Preview")
+                                .on_hover_text("Full preview of the plotted output, with a Confirm option")
+                                .clicked() { open_preview = true; }
                         });
                     }
                     ui.horizontal(|ui| {
@@ -15605,14 +15619,6 @@ impl CadApp {
                             if ui.selectable_label(self.plot_paper == p, lab).clicked() { self.plot_paper = p; }
                         }
                     });
-                    ui.add_space(6.0);
-                    // Full print preview (renders geometry + pens + linetypes, with
-                    // a Confirm option) — opens the dedicated preview window.
-                    let w2 = ui.available_width();
-                    let pv_btn = egui::Button::new(egui::RichText::new("Preview").color(tc::TEXT_PRIMARY))
-                        .fill(tc::SURFACE_1).stroke(egui::Stroke::new(1.0, tc::BORDER)).rounding(egui::Rounding::same(6.0));
-                    if ui.add_sized([w2, 32.0], pv_btn)
-                        .on_hover_text("Full preview of the plotted output, with a Confirm option").clicked() { open_preview = true; }
                   });
                 });
             });

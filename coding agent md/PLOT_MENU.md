@@ -91,8 +91,9 @@
   window`): `plot_preview_paint(.., full=true)` renders the **real plotted output**
   — geometry with pens, **linetype dashes**, and the window clip — exactly as it
   will print, with a **Confirm — Plot** button (→ the Save+write+open flow) and
-  Close. This is the content preview the owner asked for (the small pane above is
-  only the paper-layout footprint).
+  Close. The button lives in **AREA & SCALE next to "Pick window <"** (owner rule);
+  for Extents/Display it sits on the row below What-to-plot. (The small pane in
+  the RIGHT column is only the paper-layout footprint.)
 
 ## 5b. Preview window (`render_plot_preview_window`)
 Standalone floating window (DIALOG_STANDARD chrome, "Print preview · <paper> ·
@@ -119,11 +120,20 @@ a write error where the target PDF is open in another program / read-only**
 (`PlotError::Io`, kind `PermissionDenied` or OS error 32/5) it prints a short,
 actionable line instead of the raw OS error.
 
-> **Empty-PDF fix (cad_plot `emit.rs`):** a plot width of 0 (the common case when
-> layers default to lineweight 0 / "Default") used to emit PDF thickness 0, which
-> many viewers render invisibly → a blank-looking plot. The stroke is now floored
-> to **`MIN_STROKE_MM = 0.13`** (≈ AutoCAD's thinnest real pen) so geometry always
-> shows. The scene-level `width_mm` is unchanged (physical-mm invariant intact).
+> **Lineweight accuracy / "0.00 == 0.25" survey (cad_plot `scene.rs`):** the
+> kernel resolves `Lineweight::Default` (and ByLayer→a non-Custom layer) to
+> `DEFAULT_LINEWEIGHT_MM = 0.25`, but the UI shows those as **0.00** — so a "0.00"
+> object and an explicit **0.25** object plotted at the SAME 0.25 mm. Fixed in the
+> plot's `width_mm`/`object_width_mm`: a **0.00 / Default width → a thin
+> `DEFAULT_PLOT_MM = 0.1 mm`** line (owner rule), while explicit `Custom` widths
+> print **exactly** (0.25 → 0.25, 0.50 → 0.50). Fixed-pen (`PlotWidth::Fixed`)
+> still wins. So 0.00 (0.1 mm) and 0.25 are now clearly distinct. Local to
+> cad_plot — the kernel `resolve_lineweight` / canvas are untouched (the
+> underlying kernel `DEFAULT_LINEWEIGHT_MM=0.25` vs UI-0.00 mismatch is noted for
+> the kernel mentor). Tests: `default_width_plots_thin_and_distinct_from_025`.
+> **Emit floor** (`emit.rs`): `MIN_STROKE_MM = 0.05` — below the 0.1 default so it
+> never lifts a real width; only keeps near-zero (hairline / scaled-down) strokes
+> visible. PDF thickness = `mm × 72/25.4` pt (the `w` operator, points).
 
 > **Linetype dashes (cad_plot `scene.rs` + `emit.rs`):** each `Prim::Stroke` now
 > carries a `dash_mm` pattern resolved from the object's linetype (falling back to

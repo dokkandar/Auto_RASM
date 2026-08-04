@@ -13,9 +13,9 @@
 use cad_kernel::block::BlockRef;
 use cad_kernel::color::{resolve_color, Color};
 use cad_kernel::geom::Geom;
-use cad_kernel::lineweight::resolve_lineweight;
+use cad_kernel::lineweight::Lineweight;
 use cad_kernel::math::Vec2;
-use cad_kernel::plotstyle::{plot_width_mm, PlotColor, PlotConfig, PlotStyleTable};
+use cad_kernel::plotstyle::{PlotColor, PlotConfig, PlotStyleTable, PlotWidth};
 use cad_kernel::{Document, Style};
 
 use crate::xform::PageXform;
@@ -44,6 +44,10 @@ pub struct Scene {
 
 /// Chord-error tolerance on paper (mm) for curve flattening.
 const CHORD_TOL_MM: f64 = 0.1;
+
+/// Plot width for a "0.00" / Default lineweight (owner rule): a thin 0.1 mm
+/// line, distinct from an explicit 0.25 mm.
+const DEFAULT_PLOT_MM: f32 = 0.1;
 
 /// Number of straight segments to approximate an arc of `sweep_abs` radians at
 /// world radius `r_world`, so the chord error on paper stays under CHORD_TOL_MM.
@@ -180,14 +184,37 @@ impl<'a> Builder<'a> {
     }
 
     /// The physical print width (mm) for this style/aci — `Fixed` pen wins, else
-    /// the object's own lineweight. Multiplied by the global `lw_scale` only.
+    /// the object's own lineweight. A "0.00"/Default width (the UI shows Default /
+    /// ByLayer / ByBlock as 0.00) plots as a thin **0.1 mm** line (owner rule) so
+    /// it is distinct from an explicit 0.25 mm; explicit Custom widths print
+    /// exactly. Multiplied by the global `lw_scale` only.
     fn width_mm(&self, style: &Style, aci: Option<u8>) -> f32 {
-        let base = match aci {
-            Some(a) => plot_width_mm(self.table, a, style.lineweight, style.layer, &self.doc.layers),
+        let base = if let Some(a) = aci {
+            match self.table.style(a).lineweight {
+                PlotWidth::Fixed(w) => w,
+                PlotWidth::UseObject => self.object_width_mm(style),
+            }
+        } else {
             // Truecolor → UseObject (never a silent hairline).
-            None => resolve_lineweight(style.lineweight, style.layer, &self.doc.layers),
+            self.object_width_mm(style)
         };
+        let base = if base > 0.0 { base } else { DEFAULT_PLOT_MM };
         base * self.cfg.lw_scale
+    }
+
+    /// The object's own lineweight in mm through the ByLayer/ByBlock chain.
+    /// Default / a non-Custom layer width return 0.0 (→ the 0.1 mm default above).
+    fn object_width_mm(&self, style: &Style) -> f32 {
+        match style.lineweight {
+            Lineweight::Custom(mm) => mm,
+            Lineweight::Default => 0.0,
+            Lineweight::ByLayer | Lineweight::ByBlock => {
+                match self.doc.layers.get(style.layer).map(|l| l.lineweight) {
+                    Some(Lineweight::Custom(mm)) => mm,
+                    _ => 0.0,
+                }
+            }
+        }
     }
 
     /// The plot color, honouring the §1a subset: per-color plot_color override,

@@ -13,12 +13,12 @@ use printpdf::{
 /// Millimetres → PDF points.
 const MM_TO_PT: f32 = 72.0 / 25.4;
 
-/// Minimum visible stroke on paper (mm). A plot width of 0 (the common case
-/// when layers default to lineweight 0 / "Default") would emit a PDF thickness
-/// of 0 — which many viewers render invisibly (→ a blank-looking plot). Floor it
-/// to a fine-but-visible line so geometry always shows. ~0.13 mm ≈ AutoCAD's
-/// thinnest real pen.
-const MIN_STROKE_MM: f32 = 0.13;
+/// Minimum visible stroke on paper (mm). A plot width of ~0 (e.g. the
+/// "scale lineweights" / hairline path) would emit PDF thickness 0, which many
+/// viewers render invisibly. Floor it to a fine-but-visible line. Kept BELOW the
+/// 0.1 mm default (scene.rs) so it never lifts a real width — a 0.1 mm default
+/// and a 0.25 mm object stay distinct, and explicit widths print exactly.
+const MIN_STROKE_MM: f32 = 0.05;
 
 fn rgb_color(rgb: (u8, u8, u8)) -> PdfCol {
     PdfCol::Rgb(Rgb::new(

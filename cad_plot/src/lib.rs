@@ -170,6 +170,20 @@ mod tests {
     }
 
     #[test]
+    fn default_width_plots_thin_and_distinct_from_025() {
+        // "0.00"/Default plots at the thin 0.1 mm default; an explicit 0.25 plots
+        // exactly — so the two are clearly different on paper (owner survey).
+        let table = PlotStyleTable::default();
+        let w0 = stroke_widths(&build_scene(
+            &doc_with_aci1_line(Lineweight::Default), &table, &cfg(PlotScale::Fit)));
+        let w25 = stroke_widths(&build_scene(
+            &doc_with_aci1_line(Lineweight::Custom(0.25)), &table, &cfg(PlotScale::Fit)));
+        assert_eq!(w0, vec![0.10], "default/0.00 → thin 0.1 mm");
+        assert_eq!(w25, vec![0.25], "explicit 0.25 → exactly 0.25 mm");
+        assert_ne!(w0, w25, "0.00 and 0.25 must NOT be the same width");
+    }
+
+    #[test]
     fn window_clips_geometry_to_the_rect() {
         // Line (0,0)–(100,50). Window (10,10)–(40,40): the visible part is the
         // (20,10)–(40,20) run → exactly one stroke. A window far away → nothing.
