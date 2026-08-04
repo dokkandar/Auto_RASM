@@ -1,112 +1,78 @@
-# UI-mentor handoff prompt — 2026-08-03 (PRINT/PLOT UI: Plot Style editor + Plot dialog, SHIPPED local)
+# UI-mentor handoff prompt — 2026-08-04 (COMPLETE handoff: all un-reconciled menus)
 
 Paste the block below into the **UI mentor** session (owner of `mentor MD/`). It
-frames this batch as **built + owner-verified UI** (local commits, not yet pushed —
-owner verifies before any push; dokkandar/factory fetch-only) and asks the UI
-mentor to **reconcile the `mentor MD/` design docs to it** — not to re-open the
-designs. The kernel/IO touches (kernel `plotstyle` model, RSM v12, parser
-commands) belong to the kernel/arch mentor, not you — see `MENTOR_HANDOFF_PROMPT.md`.
+hands over the single consolidated reconciliation doc + the full set of per-menu
+as-built MDs, and asks the mentor to **reconcile their `mentor MD/` specs to the
+shipped reality** — not to re-open the designs. Two owner-facing questions were
+already **resolved by the owner** (rail name-tip, Specs-rail Phase 2) and are
+baked into the ask. Kernel/IO touches belong to the kernel/arch mentor — see
+`MENTOR_HANDOFF_PROMPT.md`.
 
 ---
 
 You are the UI-design mentor for RUST-AutoRASM (you own the `mentor MD/`
-`*_MENTOR.md` docs). The coding-agent session has **built and owner-verified** the
-PRINT/PLOT UI below on branch `windows-ui-session-2026-06-20` (**local commits
-`825c8d7..6f47d5b`, intentionally UNPUSHED**). Treat it as **final/done, not a
-proposal** — reconcile your `mentor MD/` docs to the shipped reality.
+`*_MENTOR.md` docs). The coding-agent session has assembled a **complete
+reconciliation hand-off** for every menu that was built from your specs but never
+sent back for reconciliation. Everything below is **built + owner-verified UI** on
+branch `windows-ui-session-2026-06-20`, in **local commits, intentionally
+UNPUSHED** (owner verifies before any push; `dokkandar`/`factory` are fetch-only).
+Treat each menu as **final/done, not a proposal** — please **reconcile your
+`mentor MD/` docs to it**, not the other way around.
 
-**Read first (coding-agent side = source of truth for what shipped):**
-- **NEW per-menu as-built docs** — `coding agent md/PLOT_MENU.md`,
-  `LAYER_MENU.md`, `ARRAY_MENU.md`, `DIVMEASURE_MENU.md`. These are the ground
-  truth for each menu's shipped design.
-- `coding agent md/PROJECT_REVIEW.md` — top banner `2026-08-03 — SESSION END`.
-- Joint spec with the kernel mentor: `kernel mentor MD/PRINT_PLOT_MENTOR.md`
-  `§5` (Plot dialog) + `§8` (editor). The Layer/Text/Hatch dialogs already have
-  `*_MENTOR.md`.
+**Read first — the master doc:**
+- **`coding agent md/UI_MENTOR_HANDOFF_2026-08-04.md`** — one document indexing
+  every menu, its as-built `*_MENU.md`, its `*_MENTOR.md` spec, and a concise
+  **per-menu delta list**. Start here; it links out to the detail.
 
-**New process rule you should adopt (owner-set 2026-08-03):**
-> **One MD per menu.** Every menu/dialog now has ONE living as-built MD in
+**The per-menu as-built MDs (ground truth for each menu — the delta detail lives
+here):**
+- `LAYER_MENU.md`, `INSPECTOR_MENU.md`, `HATCH_MENU.md`, `RAILS_MENU.md`
+  (Draw/Modify/Canvas), `MENUS_MENU.md` (dropdowns + method-access + palette),
+  `SPECS_RAIL_MENU.md`, `POINT_STYLE_MENU.md`, `PLOTSTYLE_EDITOR_MENU.md`,
+  `PLOT_MENU.md`, `ARRAY_MENU.md`, `DIVMEASURE_MENU.md`.
+
+**Process rule to adopt (owner-set 2026-08-03):**
+> **One MD per menu.** Every menu/dialog has ONE living **as-built** MD in
 > `coding agent md/` (`<MENU>_MENU.md`). The coding agent updates that same file
-> on any change; it is the hand-off artifact for you. Please review each and
-> fold anything design-worthy into your `mentor MD/` authority.
-
----
-
-## Shipped UI — now the ground truth
-
-### 1. Plot Style Table Editor (CTB) — code `render_plot_style_editor`
-Standalone floating window on DIALOG_STANDARD chrome (header band + owner
-Close-× glyph, like the Layer Manager). **Three tabs: General · Table View ·
-Form View.**
-- **Form View** — left 255-color list (ACI swatches, **multi-select**: click /
-  Shift = add-range / Ctrl = toggle / Alt = deselect; Ctrl+A = all; Shift+End /
-  Home = extend); right = the **12 CTB properties** panel; edits apply to every
-  selected color; mixed = `*Varies*`; **store-only** fields (§1a: Dither / Pen# /
-  Virtual pen / Adaptive / Fill) tagged.
-- **Table View** — rows = the 12 properties, cols = 255 colors (virtualized
-  horizontal grid); pinned per-row editor sets the property across the selected
-  column range.
-- **Shared editor** — the 12 per-property controls are ONE helper
-  (`plotprop_editor`) used by BOTH views so they can't drift.
-- **General** — name / type / editable Description / global-LT-scale + percent.
-- **Edit Lineweights** — edits the mm ladder (list + Edit + Sort + mm/inch).
-- Opened by `plotstyle` / `pst` command and **File ▸ Plot Style Table…**.
-
-### 2. Plot dialog — `PLOT_MENU.md` (owner-approved mockup, iterated to match)
-Standalone floating window, DIALOG_STANDARD chrome, header **"Plot"** + Close-×.
-**Fixed 724px width, two columns** split by a vertical hairline. Opened by
-`plot` / `print` / **Ctrl+P** and **File ▸ Plot…**.
-- **UPPERCASE section headers** (DESTINATION / AREA & SCALE / PEN & QUALITY /
-  OPTIONS / PREVIEW / ORIENTATION / COPIES / PAPER SIZE), each with a **hairline
-  separation line above**.
-- **RIGHT = paper preview** (`plot_preview_paint`): the sheet with its mm
-  dimensions, printable margin, drawing-extents footprint, and the picked window
-  in red; big Portrait/Landscape buttons; paper-size dropdown.
-- Greyed-but-present (honest "not yet"): Printer settings, Preset, Quality/DPI,
-  Shade plot, Transparency, Plot stamp, Plot in background, Upside-down, Copies,
-  Preview button, Apply-to-layout. Live: area / scale / offset / table / options.
-
-### 3. ★ Field-box standard = Inspector parity (please codify in `DIALOG_STANDARD_MENTOR`)
-The owner flagged that dialog dropdowns must match the **Inspector's** field box.
-The Plot dialog now uses the SAME primitives everywhere:
-- **`pp_box`** — **24px tall** (`PP_ROW_H = theme::space::CONTROL_H`), radius 4
-  (`radius::SM`), surface-0 fill, 1px border (→ ACCENT on hover), **8px pad**
-  (`INPUT_PAD`), **`body()` 13px** text, `pp_arrow` chevron.
-- **`pp_num_field`** — the numeric variant (frameless **mono-12** DragValue).
-- **Rule to document:** every dialog field/dropdown uses `pp_box`/`pp_num_field`
-  (24px). Do NOT hand-roll a taller box (the first Plot pass shipped 32px and was
-  rejected) and do NOT mix egui `ComboBox` (inconsistent shape). Checkboxes =
-  cyan filled square + white check.
-
-### 4. Plot "Window" area pick = rubber-band, NOT a selection
-Picking the plot Window **drags a red rubber-band** on the canvas; the canvas is
-locked so it does **not** select dobjects; drag-release commits the region
-(shown red in the preview pane) and reopens the parked dialog. (Owner-reported:
-the old version selected objects and left the dialog stuck.)
-
----
+> on any change; it is your hand-off artifact. Please bless this convention.
 
 ## What we'd like from you
-1. **Reconcile** `PRINT_PLOT_MENTOR.md §5` (Plot dialog) + `§8` (editor) to the
-   shipped `PLOT_MENU.md` / editor — treat divergences as the design now.
-2. **Codify the 24px `pp_box` field standard** in `DIALOG_STANDARD_MENTOR` (or
-   wherever the shared dialog spec lives) so no future dialog drifts to a
-   different box height/font again.
-3. **Bless the "one MD per menu" convention** and skim `LAYER_MENU` /
-   `ARRAY_MENU` / `DIVMEASURE_MENU` for anything to lift into `mentor MD/`.
-4. Flag any spacing / label / hierarchy you'd change — the layout is owner-
-   approved but your polish pass is welcome before the C-1b preview work.
+1. **Reconcile** each `*_MENTOR.md` to its `*_MENU.md`. The handoff doc's §2–§10
+   list the concrete deltas per menu (Layer width/new-not-current/lineweight-0/
+   greyed-lock/snowflake; Inspector muted-token + Line/Circle-only geometry;
+   Hatch dropped-checkbox + removed-confirm-panel; rail tool-set additions;
+   menu-system anchor/raise + hover-sliver + un-unified rail flyout; Plot-Style
+   editor still on stock egui widgets; Plot dialog 724px two-column). Divergences
+   are the design now — adopt the owner-driven ones.
+2. **Adopt** the two coding-agent-originated dialogs that have **no** mentor spec
+   — `ARRAY_MENU.md` and `DIVMEASURE_MENU.md` — into `mentor MD/` (handoff §11).
+3. **Codify the 24px `pp_box` field standard** in `DIALOG_STANDARD_MENTOR` (§3
+   already says height 24 — please pin the shipped primitive **names** + the
+   rule): every dialog field = **`pp_box`** (24px, surface-0, radius 4, unclipped
+   1px border → accent on hover, 8px pad, 13px body, `pp_arrow`); numeric =
+   **`pp_num_field`** (frameless Mono 12); checkbox = cyan square + white check.
+   Never hand-roll a taller box; never mix egui `ComboBox` (both were real drift
+   bugs). **The Plot Style editor still violates this** and is the open exception
+   scheduled for a sweep.
 
-**Not for you this batch (kernel/arch mentor):** the 12-prop `PlotStyle` kernel
-model, `plot_width_mm`, `cad_plot::plot`, RSM v12 section, `.pst` I/O, and the
-`plot`/`plotstyle` parser commands (logged in `KERNEL_EDITS.md` #071/#072).
+## Two owner decisions to reconcile INTO your specs (already settled 2026-08-04)
+- **Draw/Modify rail name-tip = a tooltip BELOW the glyph** (inverted light
+  tooltip, anchored under the band). This is the owner's final call — your
+  2026-07-12 "keep the dark tip, right-anchored; inversion dropped" note is
+  **superseded**. Reconcile `DRAW_RAIL_MENTOR` + `MODIFY_RAIL_MENTOR` to it.
+- **Specs-rail, no selection: Linetype/Pen set the current-spec defaults, NOT the
+  active layer.** Owner: *"reject editing the layer; only new-draw dobjects adopt
+  the current specs."* The boxes will write `current_linetype`/`current_lineweight`
+  (mirroring the Color box's `current_color`). This **agrees with your
+  `SPEC_RAIL_MENTOR §11` Phase-2 intent** — keep §11, and note the
+  active-layer-editing as-built is a scheduled fix, not the target design.
 
----
+## Not for you this batch (kernel/arch mentor)
+The 12-prop `PlotStyle` kernel model, `plot_width_mm`, `cad_plot::plot`, RSM v12
+section, `.pst` I/O, and the `plot`/`plotstyle` parser commands (KERNEL_EDITS
+#071/#072). Those go to the kernel/arch mentor via `MENTOR_HANDOFF_PROMPT.md`.
 
-## Verify (owner-facing, already done this session)
-- `plotstyle` → editor opens; set Color 1 → 0.70mm + Black, Color 3 → 0.13mm;
-  multi-select 1..7 → 0.25mm in one action; Table View bulk-set a row; Edit
-  Lineweights adds a value; Save As `.pst` + reload identical; RSM round-trips.
-- `plot` / Ctrl+P → two-column dialog; paper A4, Extents, Fit → **Plot** writes a
-  PDF (red thick / green thin per pens; Fit vs 1:100 identical stroke mm);
-  Window pick drags a rubber-band (no selection) and previews the region.
+## Optional polish pass (welcome, not required)
+The layouts are owner-approved, but flag any spacing / label / hierarchy you'd
+refine — especially before the plot C-1b preview work and the Plot-Style-editor
+`pp_box` sweep.
