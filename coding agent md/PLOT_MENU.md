@@ -154,6 +154,12 @@ actionable line instead of the raw OS error.
 > multiple lines. Lives in `command_bar_body`.
 
 ## 8. Deferred / open
+> **Smooth curves (cad_plot `scene.rs`):** circles / arcs / ellipses are flattened
+> to line segments by `curve_segments`. The tolerance was too coarse (0.1 mm chord
+> error, min 4 segs) → visibly **polygonal** circles/arcs. Tightened to
+> **`CHORD_TOL_MM = 0.02`** plus a **`MIN_SEGS_PER_TURN = 96`** smoothness floor
+> (scaled by the arc's sweep), so curves read as smooth in print at any scale
+> (both the circle and the 1 mm arc). Applies to circle/arc/ellipse/elliptical-arc.
 - Dimensions are skipped by `cad_plot` (reported in the plot summary) — close in
   a later pass.
 - ✅ C-1b live preview render — DONE (the pane renders the real scene, §5).

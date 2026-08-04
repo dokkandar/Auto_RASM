@@ -42,26 +42,38 @@ pub struct Scene {
     pub skipped_dims: usize,
 }
 
-/// Chord-error tolerance on paper (mm) for curve flattening.
-const CHORD_TOL_MM: f64 = 0.1;
+/// Chord-error tolerance on paper (mm) for curve flattening. Tight enough that
+/// facets are imperceptible in print (was 0.1 mm → visibly polygonal circles).
+const CHORD_TOL_MM: f64 = 0.02;
+
+/// Minimum segments per FULL turn, so even a small / scaled-down circle still
+/// reads as round (the chord-error count can drop very low at tiny paper radii).
+const MIN_SEGS_PER_TURN: f64 = 96.0;
 
 /// Plot width for a "0.00" / Default lineweight (owner rule): a thin 0.1 mm
 /// line, distinct from an explicit 0.25 mm.
 const DEFAULT_PLOT_MM: f32 = 0.1;
 
 /// Number of straight segments to approximate an arc of `sweep_abs` radians at
-/// world radius `r_world`, so the chord error on paper stays under CHORD_TOL_MM.
+/// world radius `r_world` — the max of a chord-error count (≤ CHORD_TOL_MM on
+/// paper) and a per-turn smoothness floor, so curves read as smooth in print.
 fn curve_segments(r_world: f64, sweep_abs: f64, s: f64) -> usize {
-    let r_paper = (r_world * s).abs();
-    if r_paper <= 1e-6 || sweep_abs <= 1e-9 {
+    if sweep_abs <= 1e-9 {
         return 2;
     }
-    let ratio = (1.0 - CHORD_TOL_MM / r_paper).clamp(-1.0, 1.0);
-    let theta_max = 2.0 * ratio.acos(); // max radians per segment
-    if theta_max <= 1e-6 {
-        return 512;
-    }
-    ((sweep_abs / theta_max).ceil() as usize).clamp(4, 512)
+    let r_paper = (r_world * s).abs();
+    // Chord-error count.
+    let by_err = if r_paper <= 1e-6 {
+        8
+    } else {
+        let ratio = (1.0 - CHORD_TOL_MM / r_paper).clamp(-1.0, 1.0);
+        let theta_max = 2.0 * ratio.acos(); // max radians per segment
+        if theta_max <= 1e-6 { 4096 } else { (sweep_abs / theta_max).ceil() as usize }
+    };
+    // Smoothness floor: at least MIN_SEGS_PER_TURN over a full circle, scaled
+    // to this arc's sweep.
+    let by_min = ((sweep_abs / std::f64::consts::TAU) * MIN_SEGS_PER_TURN).ceil() as usize;
+    by_err.max(by_min).max(2).min(4096)
 }
 
 /// Build the paper-space scene from a document, plot table and config.
