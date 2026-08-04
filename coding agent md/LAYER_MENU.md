@@ -102,24 +102,29 @@ read AND write the **active layer's own** `linetype`/`lineweight` (not
 The kernel models both (`Layer.locked/frozen/visible/plottable`;
 `LayerTable.renders` = visible && !frozen; `selectable` = !locked && renders;
 `Document::is_selectable` = style.visible && selectable).
-- **Lock** — objects **stay visible, stay printable**, but are **NOT selectable /
-  editable**. On the canvas they are **faded ~55% toward the background**
-  (AutoCAD-style lock fade; `lock_fade` / `dobj_color32`, applied in the geometry
-  render's normal-colour branch — selection/snap highlights keep their colour).
-  The fade is **canvas-only**; `cad_plot` prints locked layers at full strength.
+- **Lock** — objects **stay visible + printable** and **ARE selectable** (click to
+  inspect their specs in the Inspector / Specs rail), but get **NO grips** and
+  **can't be edited**. On the canvas they are **faded ~55% toward the background**
+  (AutoCAD-style lock fade; `lock_fade` / `dobj_color32`; selection/snap
+  highlights keep their colour). The fade is **canvas-only**; `cad_plot` prints
+  locked layers at full strength.
 - **Freeze** — **not visible** (`renders` false → skipped in every render loop),
-  **not printed** (`cad_plot` gates on `is_visible`), **not editable** (not
-  selectable), **not regenerated** (skipped). Global (whole drawing).
-- **Selection enforcement (fixed 2026-08-04):** click (`nearest_entity_under`),
-  window (`add_window_selection`), and fence (`add_fence_selection`) now filter on
-  **`doc.is_selectable(i)`** (was `style.visible` only) — so locked- and
-  frozen-layer objects can no longer be picked/edited.
+  **not printed** (`cad_plot` gates on `is_visible`), **not selectable/editable**,
+  **not regenerated**. Global (whole drawing).
+- **Gating (2026-08-04):**
+  - **Selection** — click (`nearest_entity_under`), window (`add_window_selection`),
+    fence (`add_fence_selection`) filter on **`doc.is_visible(i)`** → hidden +
+    frozen excluded, **locked included** (selectable for inspection).
+  - **Grips / editing** — `editable_grip_targets()` = the selection minus any on a
+    **locked** layer (`is_selectable`); used at every grip draw + hit-test site, so
+    locked-layer objects show no grips and can't be grip-edited.
 
 | Feature | Locked | Frozen |
 |---|---|---|
 | Visible (canvas) | Yes (faded) | No |
 | Printable | **Yes** | No |
-| Selectable / editable | No | No |
+| **Selectable (inspect)** | **Yes** | No |
+| Grips / editable | **No** | No |
 | Regenerated / drawn | Yes | No |
 
 ## 9. Deferred / open

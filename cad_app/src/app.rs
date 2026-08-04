@@ -9829,12 +9829,12 @@ impl CadApp {
         let mut changed = 0usize;
         for i in &cands {
             let i = *i;
-            // Selection must match the model: hidden dobjects AND objects on a
-            // LOCKED or FROZEN layer are not selectable (is_selectable = visible
-            // && not-locked && renders). Locked layers still DRAW + PLOT — they
-            // just can't be picked/edited.
-            if !self.doc.is_selectable(i) {
-                if verdicts.len() < 20 { verdicts.push(format!("#{}: not selectable (hidden/locked/frozen) → skip", i)); }
+            // Selection tracks what's VISIBLE on screen: hidden dobjects and
+            // FROZEN-layer objects (both invisible) are not selectable. LOCKED
+            // layers ARE selectable — you can pick them to inspect their specs;
+            // they just get no grips and can't be edited (see editable_grip_targets).
+            if !self.doc.is_visible(i) {
+                if verdicts.len() < 20 { verdicts.push(format!("#{}: hidden/frozen → skip", i)); }
                 continue;
             }
             // BlockRefs resolve their real extent through the block table
@@ -9956,8 +9956,9 @@ impl CadApp {
             self.selection.iter().copied().collect();
         let mut changed = 0usize;
         for &i in &cands {
-            // Match window/click: hidden / locked-layer / frozen-layer → not pickable.
-            if !self.doc.is_selectable(i) { continue; }
+            // Match window/click: hidden / frozen (invisible) → not pickable.
+            // Locked IS selectable (inspect only, no grips).
+            if !self.doc.is_visible(i) { continue; }
             if !self.fence_hits(i, p, q, &fence) { continue; }
             if want_remove {
                 if in_basket.remove(&i) { changed += 1; }
@@ -18492,6 +18493,19 @@ impl CadApp {
         self.lock_fade(egui::Color32::from_rgb(r, g, b), e.style.layer)
     }
 
+    /// Selected dobjects that may show grips / be edited: the selection minus any
+    /// on a **LOCKED** layer. Locked objects stay SELECTABLE (so their specs show
+    /// in the Inspector / Specs rail) but get **no grips** and can't be edited.
+    /// Frozen/hidden are already excluded from selection.
+    fn editable_grip_targets(&self) -> Vec<usize> {
+        let mut t: Vec<usize> = self.selection.clone();
+        if let Some(s) = self.selected { t.push(s); }
+        t.sort_unstable();
+        t.dedup();
+        t.retain(|i| self.doc.is_selectable(*i));  // drop locked-layer objects
+        t
+    }
+
     /// given layer's colour). App-layer only — for the Properties swatches.
     fn resolve_color32(&self, c: Color, layer: LayerId) -> egui::Color32 {
         let tc = |idx: u16| -> (u8, u8, u8) {
@@ -26220,10 +26234,10 @@ impl CadApp {
         };
         let mut best: Option<(usize, f64)> = None;
         for i in &cands {
-            // Selection must match the model: hidden dobjects AND objects on a
-            // LOCKED or FROZEN layer are not pickable (is_selectable). A locked
-            // layer still renders + plots — it just can't be clicked/edited.
-            if !self.doc.is_selectable(*i) { continue; }
+            // Selection tracks visibility: hidden + FROZEN (invisible) are not
+            // pickable. LOCKED objects ARE pickable — click to inspect their specs
+            // (no grips, not editable — see editable_grip_targets).
+            if !self.doc.is_visible(*i) { continue; }
             let d = self.doc.dobjects[*i].distance_to_point(w);
             if d < tol_world {
                 if best.map_or(true, |(_, bd)| d < bd) {
@@ -26243,7 +26257,7 @@ impl CadApp {
         let mut hatch_best: Option<(usize, f64)> = None;
         for i in 0..self.doc.dobjects.len() {
             let Geom::Hatch(h) = &self.doc.dobjects[i].geom else { continue; };
-            if !self.doc.is_selectable(i) { continue; }   // hidden/locked/frozen → not pickable
+            if !self.doc.is_visible(i) { continue; }   // hidden/frozen → not pickable (locked ok)
             let loops = self.resolve_hatch_loops(h);
             if loops.is_empty() { continue; }
             let inside = loops.iter().fold(false,
@@ -37052,9 +37066,7 @@ impl eframe::App for CadApp {
             let press_on_grip = self.env.GrpEnb && pointer_mode_idle
                 && press_pos_this_frame.map(|(_, pw)| {
                     let tol = self.env.GrpHvR as f64 / self.scale as f64;
-                    let mut targets: Vec<usize> = self.selection.clone();
-                    if let Some(s) = self.selected { targets.push(s); }
-                    targets.sort_unstable(); targets.dedup();
+                    let targets = self.editable_grip_targets();  // no grips on locked
                     targets.iter().any(|&idx| self.doc.dobjects.get(idx)
                         .map(|d| d.geom.grip_points().iter()
                             .any(|(gp, _)| pw.dist(*gp) < tol))
@@ -37118,9 +37130,7 @@ impl eframe::App for CadApp {
                         // grip that looks lit-up actually grabs on click.
                         // GrpHvR is in screen pixels; convert to world.
                         let tol = self.env.GrpHvR as f64 / self.scale as f64;
-                        let mut targets: Vec<usize> = self.selection.clone();
-                        if let Some(s) = self.selected { targets.push(s); }
-                        targets.sort_unstable(); targets.dedup();
+                        let targets = self.editable_grip_targets();  // no grips on locked
                         'outer: for &idx in &targets {
                             let Some(d) = self.doc.dobjects.get(idx) else { continue; };
                             for (gp, role) in d.geom.grip_points() {
@@ -37575,9 +37585,7 @@ impl eframe::App for CadApp {
                         // FIRST click: on a grip of a selected dobject → make it
                         // hot (raw cursor test so snapping can't shift the pick).
                         let tol = self.env.GrpHvR as f64 / self.scale as f64;
-                        let mut targets: Vec<usize> = self.selection.clone();
-                        if let Some(s) = self.selected { targets.push(s); }
-                        targets.sort_unstable(); targets.dedup();
+                        let targets = self.editable_grip_targets();  // no grips on locked
                         for idx in targets {
                             let Some(d) = self.doc.dobjects.get(idx) else { continue };
                             if let Some((gp, role)) = d.geom.grip_points()
@@ -39852,9 +39860,7 @@ impl eframe::App for CadApp {
             // selected dobject when in pointer mode + GrpEnb is on. v1
             // semantic: dragging any grip translates the whole dobject.
             if self.env.GrpEnb && !in_click_only_phase && self.select_mode == SelectMode::Off {
-                let mut grip_targets: Vec<usize> = self.selection.clone();
-                if let Some(s) = self.selected { grip_targets.push(s); }
-                grip_targets.sort_unstable(); grip_targets.dedup();
+                let grip_targets: Vec<usize> = self.editable_grip_targets();
                 // Render preview translation if dragging.
                 let drag_delta: Option<Vec2> = self.grip_drag.and_then(|gd| {
                     let cur = resp.hover_pos()?;
