@@ -25,8 +25,14 @@
   (leftmost), Modify next.
 - **Header** (`SPECS_TRAY_H` 30, fill `#34414B`, depth = 5-step soft drop shadow,
   no title/hairline): `+` add button left (20×20 hit, ~2.1 stroke, press-scale
-  0.96); grip right (5 bars 5×1.5px, 5px edge inset) → right-click Close-rail
-  flyout.
+  0.96); grip right (5 bars 5×1.5px, 5px edge inset) → **click (or right-click)
+  opens the 3-row grip menu**: **Close rail** (owner close-× glyph, danger red),
+  **Add glyph** (filled 4-point sparkle → opens the add picker), **Reset**
+  (~270° circular arrow → default order). `render_rail_grip_menu`; Add/Reset
+  glyphs are crisp hand-drawn line-art (`draw_add_glyph` / `draw_reset_glyph`)
+  matching the owner's SVGs.
+- **Glyph vertical spacing = 6px** — glyphs draw at r12 (24px) inside 30px bands
+  (`BAND_H`), i.e. exactly **6px between adjacent glyph icons** (owner rule).
 - **Glyph bands:** `48×30` each, stroke 0.75, ink `#C2CAD2`. **Hover-only** fill
   `#2A3744` + **2px cyan left bar**; no persistent active band. Cyan pick-nodes
   = r1.5 accent dots.

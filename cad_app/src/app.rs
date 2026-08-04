@@ -10349,9 +10349,9 @@ impl CadApp {
                           self.resolve_color32(Color::ByLayer, lid)),
             None => ("Various".to_string(), tc::TEXT_MUTED),
         };
-        let (lvis, lfrz, llck) = match shown_layer.and_then(|lid| self.doc.layers.get(lid)) {
-            Some(l) => (l.visible, l.frozen, l.locked),
-            None => (true, false, false),
+        let (lvis, lfrz, llck, lplot) = match shown_layer.and_then(|lid| self.doc.layers.get(lid)) {
+            Some(l) => (l.visible, l.frozen, l.locked, l.plottable),
+            None => (true, false, false, true),
         };
         let toggles_on = shown_layer.is_some();   // Various → dim + disabled (§4)
 
@@ -10450,7 +10450,7 @@ impl CadApp {
         let mut set_color_bylayer = false;
         let mut apply_lt: Option<u32> = None;
         let mut apply_lw: Option<Lineweight> = None;
-        let (mut tog_vis, mut tog_frz, mut tog_lck) = (false, false, false);
+        let (mut tog_vis, mut tog_frz, mut tog_lck, mut tog_plot) = (false, false, false, false);
         let mut close_box:  Option<SpecsBox> = None;
         let mut reset_rail = false;
         let mut reorder:    Option<(usize, usize)> = None;
@@ -10473,9 +10473,11 @@ impl CadApp {
                     let sw = egui::pos2(inner_l + 6.5, cy);
                     p.circle_filled(sw, 6.5, lcolor);
                     p.circle_stroke(sw, 6.5, egui::Stroke::new(1.0, tc::BORDER));
-                    // 3 state toggles — doubled spacing (§4), 8px before them (fix 3)
+                    // 4 state toggles — On · Frz · Lck · Plot (same order as the
+                    // Layer menu), doubled spacing (§4), 8px before them (fix 3).
                     let t_gap = 28.0;
-                    let lck_c = egui::pos2(arrow_rect.left() - 8.0 - 8.0, cy);
+                    let plot_c = egui::pos2(arrow_rect.left() - 8.0 - 8.0, cy);
+                    let lck_c = egui::pos2(plot_c.x - t_gap, cy);
                     let frz_c = egui::pos2(lck_c.x - t_gap, cy);
                     let vis_c = egui::pos2(frz_c.x - t_gap, cy);
                     if toggles_on {
@@ -10483,6 +10485,8 @@ impl CadApp {
                         blit_layer_glyph(&p, cell(vis_c), if lvis { gx_on } else { gx_off }, egui::Color32::WHITE);
                         blit_layer_glyph(&p, cell(frz_c), if lfrz { gx_frozen } else { gx_thawed }, egui::Color32::WHITE);
                         blit_layer_glyph(&p, cell(lck_c), if llck { gx_locked } else { gx_unlocked }, egui::Color32::WHITE);
+                        // Plot = hand-drawn line-art, same as the Layer menu.
+                        lyr_glyph_plot(&p, cell(plot_c), lplot);
                     } else {
                         // Various → dim + disabled: faint outlines only
                         let dim = egui::Stroke::new(1.0, tc::BORDER);
@@ -10492,6 +10496,7 @@ impl CadApp {
                             p.line_segment([frz_c - d * 5.0, frz_c + d * 5.0], dim); }
                         p.rect_stroke(egui::Rect::from_min_max(lck_c + egui::vec2(-4.0, -1.0),
                             lck_c + egui::vec2(4.0, 5.5)), 1.0, dim);
+                        p.rect_stroke(egui::Rect::from_center_size(plot_c, egui::vec2(9.0, 7.0)), 1.0, dim);
                     }
                     // truncated name (≤8 letters, fix 3), 8px before the toggles
                     let name_col = if toggles_on { tc::TEXT_PRIMARY } else { tc::TEXT_MUTED };
@@ -10508,6 +10513,7 @@ impl CadApp {
                             } else if toggles_on && near(vis_c) { tog_vis = true; }
                             else if toggles_on && near(frz_c) { tog_frz = true; }
                             else if toggles_on && near(lck_c) { tog_lck = true; }
+                            else if toggles_on && near(plot_c) { tog_plot = true; }
                         }
                     }
                     egui::popup_below_widget(ui, egui::Id::new("specs_layer_popup"), &resp,
@@ -10669,12 +10675,13 @@ impl CadApp {
                 self.gpu_dirty = true;
             }
         }
-        if tog_vis || tog_frz || tog_lck {
+        if tog_vis || tog_frz || tog_lck || tog_plot {
             if let Some(lid) = shown_layer {
                 if let Some(l) = self.doc.layers.get_mut(lid) {
                     if tog_vis { l.visible = !l.visible; }
                     if tog_frz { l.frozen = !l.frozen; }
                     if tog_lck { l.locked = !l.locked; }
+                    if tog_plot { l.plottable = !l.plottable; }
                 }
             }
         }
@@ -17866,7 +17873,7 @@ impl CadApp {
                 let grip_r = Rect::from_min_size(pos2(grip_x - 2.0, hdr.top()), vec2(grip_w + 4.0, hdr_h));
                 let grip_resp = ui.interact(grip_r, ui.id().with("draw_rail_grip"), Sense::click());
                 grip_screen = Some(grip_r);
-                if grip_resp.secondary_clicked() { open_grip = true; }   // §2 → Close-rail flyout
+                if grip_resp.clicked() || grip_resp.secondary_clicked() { open_grip = true; }   // → grip menu (Close/Add/Reset)
 
                 // ---- Body: glyph bands (§3), laid out in `cols` columns (§8) ---
                 let body_top = hdr.bottom();
@@ -17986,24 +17993,44 @@ impl CadApp {
             if moved { self.persist_tool_rail(is_draw); }
         }
 
-        // Grip right-click → "Close rail" flyout (§2/§10 — unified single-line,
-        // danger red). Click it hides the rail; a click elsewhere dismisses.
+        // Grip click → the 3-row grip menu (Close rail / Add glyph / Reset).
+        // Drops UNDER the header band, left edge aligned to the grip glyph.
         if open_grip {
             if is_draw { self.draw_rail_grip_menu = true; } else { self.modify_rail_grip_menu = true; }
         }
         let grip_menu_on = if is_draw { self.draw_rail_grip_menu } else { self.modify_rail_grip_menu };
         if grip_menu_on {
             if let Some(gr) = grip_screen {
-                // §2: a HEADER flyout — drops UNDER the header band, left edge
-                // aligned to the grip glyph (owner).
                 let anchor = egui::pos2(gr.left(), header_bottom + 2.0);
-                let (clk, over) = self.flyout_single_line(
-                    ctx, egui::Id::new((salt, "grip_menu")), anchor, "Close rail", false, false);
-                if clk {
-                    if is_draw { self.draw_rail_open = false; self.draw_rail_grip_menu = false; }
-                    else       { self.modify_rail_open = false; self.modify_rail_grip_menu = false; }
-                } else if ctx.input(|i| i.pointer.any_pressed()) && !over && !open_grip {
-                    if is_draw { self.draw_rail_grip_menu = false; } else { self.modify_rail_grip_menu = false; }
+                let (action, over) = self.render_rail_grip_menu(
+                    ctx, egui::Id::new((salt, "grip_menu")), anchor);
+                let close_menu = |app: &mut Self| {
+                    if is_draw { app.draw_rail_grip_menu = false; } else { app.modify_rail_grip_menu = false; }
+                };
+                match action {
+                    Some(0) => {   // Close rail
+                        if is_draw { self.draw_rail_open = false; } else { self.modify_rail_open = false; }
+                        close_menu(self);
+                    }
+                    Some(1) => {   // Add glyph → open the add picker
+                        if is_draw { self.draw_rail_add_menu = Some(gr); } else { self.modify_rail_add_menu = Some(gr); }
+                        close_menu(self);
+                    }
+                    Some(_) => {   // Reset → default order for this rail
+                        let ids: Vec<String> = if is_draw {
+                            DRAW_RAIL_DEFAULT.iter().map(|s| s.to_string()).collect()
+                        } else {
+                            self.command_registry.by_category(crate::command::CommandCategory::Modify)
+                        };
+                        if is_draw { self.draw_items = ids; } else { self.modify_items = ids; }
+                        self.persist_tool_rail(is_draw);
+                        close_menu(self);
+                    }
+                    None => {
+                        if ctx.input(|i| i.pointer.any_pressed()) && !over && !open_grip {
+                            close_menu(self);
+                        }
+                    }
                 }
             } else if is_draw { self.draw_rail_grip_menu = false; } else { self.modify_rail_grip_menu = false; }
         }
@@ -18281,6 +18308,60 @@ impl CadApp {
                        label, font.clone(), txt);
                 clicked = resp.clicked();
                 over = ui.rect_contains_pointer(rect);
+            });
+        (clicked, over)
+    }
+
+    /// The rail grip menu — a 3-row flyout: **Close rail** (owner close-× glyph),
+    /// **Add glyph** (sparkle → the add picker), **Reset** (circular arrow →
+    /// default order). Returns `(Some(0=Close|1=Add|2=Reset), pointer_over)`.
+    fn render_rail_grip_menu(&mut self, ctx: &egui::Context, id: egui::Id, anchor: egui::Pos2)
+        -> (Option<u8>, bool)
+    {
+        use egui::{Color32, Stroke, Rounding, vec2, pos2, Sense, Align2, FontId};
+        self.ensure_layer_glyph_textures(ctx);
+        let gx_close = self.layer_glyph_tex.get("close").map(|t| (t.id(), t.size_vec2()));
+        let surf = Color32::from_rgb(0x2A, 0x37, 0x44);
+        let brd  = Color32::from_rgb(0x34, 0x41, 0x4B);
+        let band = Color32::from_rgb(0x22, 0x2B, 0x34);
+        let ink  = Color32::from_rgb(0xC2, 0xCA, 0xD2);
+        let danger = Color32::from_rgb(0xE5, 0x48, 0x4D);
+        let font = FontId::proportional(12.0);
+        let rows: [(u8, &str, Color32); 3] =
+            [(0, "Close rail", danger), (1, "Add glyph", ink), (2, "Reset", ink)];
+        let tw = rows.iter()
+            .map(|(_, l, _)| ctx.fonts(|f| f.layout_no_wrap(l.to_string(), font.clone(), ink).size().x))
+            .fold(0.0_f32, f32::max);
+        let rh = 24.0_f32;
+        let (w, h) = (12.0 + 16.0 + 8.0 + tw + 12.0, rh * rows.len() as f32);
+        let mut clicked: Option<u8> = None;
+        let mut over = false;
+        egui::Area::new(id).order(egui::Order::Foreground)
+            .fixed_pos(anchor).constrain(true)
+            .show(ctx, |ui| {
+                let (rect, _) = ui.allocate_exact_size(vec2(w, h), Sense::hover());
+                ui.painter().rect_filled(rect.translate(vec2(0.0, 2.0)).expand(1.5),
+                    Rounding::same(6.0), Color32::from_black_alpha(50));   // soft drop shadow
+                ui.painter().rect(rect, Rounding::same(4.0), surf, Stroke::new(1.0, brd));
+                over = ui.rect_contains_pointer(rect);
+                for (i, (rid, label, col)) in rows.iter().enumerate() {
+                    let rr = egui::Rect::from_min_size(
+                        pos2(rect.left(), rect.top() + i as f32 * rh), vec2(w, rh));
+                    let resp = ui.interact(rr, ui.id().with(("griprow", i)), Sense::click());
+                    if resp.hovered() {
+                        ui.painter().rect_filled(rr.shrink(1.0), Rounding::same(3.0), band);
+                    }
+                    let gc = pos2(rr.left() + 12.0 + 8.0, rr.center().y);
+                    match rid {
+                        0 => blit_layer_glyph(ui.painter(),
+                                egui::Rect::from_center_size(gc, vec2(16.0, 16.0)), gx_close, *col),
+                        1 => draw_add_glyph(ui.painter(), gc, 6.5, *col),
+                        _ => draw_reset_glyph(ui.painter(), gc, 6.2, Stroke::new(1.6, *col)),
+                    }
+                    ui.painter().text(pos2(rr.left() + 12.0 + 16.0 + 8.0, rr.center().y),
+                        Align2::LEFT_CENTER, *label, font.clone(), *col);
+                    if resp.clicked() { clicked = Some(*rid); }
+                }
             });
         (clicked, over)
     }
@@ -30784,7 +30865,7 @@ impl SpecsBox {
     }
     /// Recessed-field width on the tray (§3 — Layer is widest: swatch+name+3 toggles).
     fn width(self) -> f32 {
-        match self { SpecsBox::Layer => 208.0, SpecsBox::Linetype => 156.0,
+        match self { SpecsBox::Layer => 236.0, SpecsBox::Linetype => 156.0,
                      SpecsBox::Color => 138.0, SpecsBox::Pen => 140.0 }
     }
 }
@@ -30994,6 +31075,47 @@ fn blit_layer_glyph(p: &egui::Painter, r: egui::Rect,
 
 /// PLOT / NO-PLOT — a printer, line-art (not an owner SVG). Plottable = INK body
 /// with a solid ink sheet feeding out the top; no-plot = MUTED, hollow, empty
+/// Add-glyph (rail grip menu): a filled 4-point sparkle (matches the owner's
+/// glyph-picker art). `s` = tip radius. Drawn as a centre quad + 4 convex spikes
+/// so it fills crisply (a 4-point star is concave).
+fn draw_add_glyph(p: &egui::Painter, c: egui::Pos2, s: f32, col: egui::Color32) {
+    use egui::{vec2, Shape, Stroke};
+    let d = s * 0.30;                                   // waist offset (diagonals)
+    let ne = c + vec2(d, -d); let se = c + vec2(d, d);
+    let sw = c + vec2(-d, d); let nw = c + vec2(-d, -d);
+    let n = c + vec2(0.0, -s); let e = c + vec2(s, 0.0);
+    let so = c + vec2(0.0, s); let w = c + vec2(-s, 0.0);
+    let fill = |v: Vec<egui::Pos2>| p.add(Shape::convex_polygon(v, col, Stroke::NONE));
+    fill(vec![nw, ne, se, sw]);   // centre
+    fill(vec![nw, n, ne]);        // N spike
+    fill(vec![ne, e, se]);        // E spike
+    fill(vec![se, so, sw]);       // S spike
+    fill(vec![sw, w, nw]);        // W spike
+}
+
+/// Reset-glyph (rail grip menu): a ~270° circular arrow (matches the owner's
+/// reset art). `r` = arc radius; `st` = the arc stroke.
+fn draw_reset_glyph(p: &egui::Painter, c: egui::Pos2, r: f32, st: egui::Stroke) {
+    use egui::{vec2, Shape, Stroke};
+    let (a0, a1) = (35.0_f32.to_radians(), 305.0_f32.to_radians()); // gap at top-right
+    let n = 22;
+    let pts: Vec<egui::Pos2> = (0..=n)
+        .map(|i| { let a = a0 + (a1 - a0) * (i as f32 / n as f32);
+                   c + vec2(a.cos() * r, a.sin() * r) })
+        .collect();
+    p.add(Shape::line(pts.clone(), st));
+    // Arrowhead at the a0 end, pointing back along the arc (CW opening).
+    let end = pts[0];
+    let tan = vec2((a0).sin(), -(a0).cos());           // tangent (CW) at a0
+    let perp = vec2(-tan.y, tan.x);
+    let ah = r * 0.62;
+    p.add(Shape::convex_polygon(
+        vec![end + tan * ah * 0.5,
+             end - tan * ah * 0.5 + perp * ah * 0.5,
+             end - tan * ah * 0.5 - perp * ah * 0.5],
+        st.color, Stroke::NONE));
+}
+
 /// (no sheet) — a clear shape difference, not just a tint. Centred, no slash.
 fn lyr_glyph_plot(p: &egui::Painter, r: egui::Rect, plot: bool) {
     let c = r.center();

@@ -25,9 +25,12 @@
   stroke; unified solid `pp_arrow` ▼. Matched preview length **28px** shared by
   Linetype + Pen. Widths: Layer 208 · Linetype 156 · Color 138 · Pen 140.
 - **Drag-reorderable** (`SpecsDnd`) and each **right-click-closable**.
-- **Layer:** round colour swatch (r6.5), truncated name (≤8 + `…`), **3 state
-  toggles** from owner SVG textures (on/off · frozen/thawed · locked/unlocked),
-  toggle spacing 28; ▼ → layer picker. **Live in both modes.**
+- **Layer:** round colour swatch (r6.5), truncated name (≤8 + `…`), **4 state
+  toggles** in the Layer-menu order **On · Frz · Lck · Plot** (on/off · frozen/
+  thawed · locked/unlocked from owner SVG textures; **Plot = the Layer-menu
+  hand-drawn line-art via `lyr_glyph_plot`**), toggle spacing 28; ▼ → layer
+  picker. Box widened 208→**236** to fit the 4th toggle without shrinking the
+  name. **Live in both modes** (each toggle flips the shown layer's flag).
 - **Color:** round swatch + label (`By Layer`/`By Block`/`ACI n`/`#RRGGBB`); body
   click → ACI wheel; ▼ → popup ("By Layer" reset + "Pick ACI color…"). **Live
   (Phase 2 wired).**
