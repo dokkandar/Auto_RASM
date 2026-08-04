@@ -33,11 +33,15 @@
 >   .pst** hide the editor (`plotstyle_return_after_sub`) and open over the footer
 >   button; closing them reopens the editor. The ladder is now rendered from the
 >   update loop (not inside the editor) so it survives the editor hide.
-> - **Unified height** (§1, revised 2026-08-04): the body measures each tab's
->   **NATURAL content** (`min_rect`, not a filled scroll area — the earlier filled
->   measure ran away to the Plot-dialog cap) and pads every tab to the **tallest
->   tab (Table View) + 24px**. Height is **NOT linked to the Plot dialog** and the
->   window **auto-fits** (fixed width 600, `movable`). Footer on every tab.
+> - **Unified height** (§1, FINAL 2026-08-04): **FULLY FIXED** window size
+>   (`fixed_size`, `movable`) — NO measurement/auto-fit. `body_h` is **computed**
+>   from Table View's structure (12 property rows @24 + the "Set" corner + caption
+>   + **24px** below Fill style); the window = header + tabs + body_h + footer,
+>   identical for all 3 tabs and **independent of the Plot dialog**. (A prior
+>   "measure the content and pad" version formed a feedback loop — the padding fed
+>   back into the next frame's measurement and grew the window off-screen; a
+>   monotonic max locked it huge. Do NOT measure content to size this window.)
+>   Footer on every tab. Verified in-app: fixed ~330px body, no runaway.
 > - **Movable** (§3): the editor is `movable(true)` with `default_pos` at the Plot
 >   dialog's spot — it opens in the dialog's place but can be dragged (was
 >   `fixed_rect`). The Edit Lineweights dialog is likewise movable.

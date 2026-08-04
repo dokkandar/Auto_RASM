@@ -15011,18 +15011,24 @@ impl CadApp {
             .rounding(egui::Rounding::same(12.0))
             .stroke(egui::Stroke::new(1.0, tc::BORDER))
             .inner_margin(egui::Margin::ZERO);
-        // §5: the editor REPLACES the Plot dialog (opens in its place), but is
-        // MOVABLE (§3). Height auto-fits its own content — NOT linked to the Plot
-        // dialog; the body pads every tab to the tallest tab (§1/§2 below).
+        // §1/§2: FULLY FIXED size (NO auto-fit). body_h = Table View's 12 property
+        // rows + the "Set" corner + caption + 24px below Fill style. The window is
+        // header + tabs + body_h + footer — the SAME for all 3 tabs, and NOT linked
+        // to the Plot dialog. §5 opens in the dialog's place; §3 MOVABLE.
         let ed_w = 600.0_f32;
+        let body_h = 24.0                    // "Set →" corner row
+            + 12.0 * 24.0 + 11.0 * 2.0       // 12 property rows @24 + 2px spacing
+            + 20.0                           // wrapped instruction caption + gap
+            + 24.0;                          // 24px below Fill style (owner)
+        let target_h = 30.0 + 34.0 + body_h + 78.0;   // header + tabs + body + footer
         let pos = self.plot_dialog_rect.map(|d| d.min).unwrap_or(egui::pos2(140.0, 90.0));
         let win = egui::Window::new("Plot Style Table Editor")
             .id(egui::Id::new("plot_style_editor"))
             .title_bar(false)
             .frame(frame)
             .default_pos(pos)
-            .min_width(ed_w).max_width(ed_w)
-            .resizable(false).movable(true);
+            .fixed_size(egui::vec2(ed_w, target_h))
+            .movable(true);
         let resp = win.show(ctx, |ui| {
             let area = ui.max_rect();
             let full_w = area.width();
@@ -15062,19 +15068,17 @@ impl CadApp {
 
             // ===== the active tab body — fixed-height scroll so the WINDOW
             //       height is identical across the 3 tabs (unified). =====
+            // The body fills the fixed `body_h` (computed above) — same for every
+            // tab; a tab that overflows scrolls. No measurement, so no runaway.
+            let _ = self.plotstyle_body_h;
             egui::Frame::none().inner_margin(egui::Margin::symmetric(14.0, 6.0)).show(ui, |ui| {
-                match self.plotstyle_tab {
-                    0 => self.plotstyle_general_body(ui),
-                    1 => self.plotstyle_table_body(ui, area, &ladder, &lt_list, &mut edit, &mut open_color_picker),
-                    _ => self.plotstyle_form_body(ui, area, &ladder, &lt_list, &mut edit, &mut open_color_picker),
-                }
-                // §1/§2: the body height = the TALLEST tab's NATURAL content
-                // (Table View) + 24px, shared by every tab. Measured from the
-                // real content (not a filled scroll area), so no runaway/blank.
-                let content_h = ui.min_rect().height();
-                self.plotstyle_body_h = self.plotstyle_body_h.max(content_h);
-                let want = self.plotstyle_body_h + 24.0;
-                if content_h < want { ui.add_space(want - content_h); }
+                egui::ScrollArea::vertical().auto_shrink([false, false]).max_height(body_h).show(ui, |ui| {
+                    match self.plotstyle_tab {
+                        0 => self.plotstyle_general_body(ui),
+                        1 => self.plotstyle_table_body(ui, area, &ladder, &lt_list, &mut edit, &mut open_color_picker),
+                        _ => self.plotstyle_form_body(ui, area, &ladder, &lt_list, &mut edit, &mut open_color_picker),
+                    }
+                });
             });
 
             // ===== shared footer — shown for ALL tabs (keeps the height unified). =====
