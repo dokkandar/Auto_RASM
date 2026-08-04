@@ -1,5 +1,19 @@
 # PROJECT REVIEW — RUST-AutoRASM (for an incoming AI agent)
 
+> **2026-08-04 — PUSHED (lock/freeze) `4f76faa..657f60e`** to
+> `HSI-Lighting/RUST-AutoRASM` (branch `windows-ui-session-2026-06-20`) —
+> owner-verified. **Layer lock/freeze semantics** (`LAYER_MENU.md §8b`):
+> - **Lock** — objects stay **visible + printable** and **ARE selectable** (click
+>   to inspect specs in the Inspector / Specs rail) but get **NO grips** and can't
+>   be edited. Canvas **fade ~55%** toward the background (`lock_fade` /
+>   `dobj_color32`); `cad_plot` prints locked layers at full strength.
+> - **Freeze** — not visible / not printed / not selectable / not regenerated.
+> - Selection filters on `is_visible` (locked selectable, frozen/hidden out);
+>   grips/editing filter on `editable_grip_targets()` (locked out).
+> - **Item 2 (edit selection ≠ change current) — verified already correct:** all
+>   apply paths (Specs rail, Inspector, ACI wheel) edit only the selection; the
+>   current defaults are untouched.
+
 > **2026-08-04 — PUSHED `fe8b36a..ee847fa`** to `HSI-Lighting/RUST-AutoRASM`
 > (branch `windows-ui-session-2026-06-20`) — owner-verified the PRINT/PLOT feature
 > and authorised the push. This flushes the whole session's local backlog:
