@@ -1970,6 +1970,15 @@ pub struct CadApp {
     /// cap its height to the dialog.
     plotstyle_edit_anchor: Option<egui::Rect>,
     plot_dialog_rect: Option<egui::Rect>,
+    /// Consistent editor body height — tracks the tallest tab (Table View) so all
+    /// 3 tabs share one window height (no blank in Table View).
+    plotstyle_body_h: f32,
+    /// Menu-stack returns (avoid menu-on-menu): reopen the Plot dialog when the
+    /// editor closes; reopen the editor when a sub-dialog (ladder / .pst) closes.
+    plotstyle_return_to_plot: bool,
+    plotstyle_return_after_sub: bool,
+    /// Screen rect of the editor's footer button row (anchor for sub-dialogs).
+    plotstyle_footer_rect: Option<egui::Rect>,
     /// Selected ACI colors (1..=255) in the editor's left list. Multi-select:
     /// edits in the property panel apply to all of these.
     plotstyle_sel: Vec<u8>,
@@ -3908,7 +3917,11 @@ fn plotprop_editor(
                 }
                 let sbrd = if sresp.hovered() { tc::ACCENT } else { tc::BORDER };
                 ui.painter().rect_stroke(rect, 2.0, egui::Stroke::new(1.0, sbrd));
-                if sresp.clicked() { *open_color_picker = true; }
+                if sresp.clicked() {
+                    *open_color_picker = true;
+                    // Remember the swatch rect so the colour chart opens at its right (§2).
+                    ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("plotstyle_color_anchor"), rect));
+                }
                 if sresp.hovered() { ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
                 let txt = cc.map(|c| lbl_plot_color(c).0).unwrap_or_else(|| varies.into());
                 ui.menu_button(txt, |ui| {
@@ -4263,6 +4276,10 @@ impl Default for CadApp {
             plotstyle_open:     false,
             plotstyle_edit_anchor: None,
             plot_dialog_rect:   None,
+            plotstyle_body_h:   320.0,
+            plotstyle_return_to_plot: false,
+            plotstyle_return_after_sub: false,
+            plotstyle_footer_rect: None,
             plotstyle_sel:      vec![1],
             plotstyle_anchor:   Some(1),
             plotstyle_tab:      2,               // open on Form View
@@ -14994,16 +15011,16 @@ impl CadApp {
             .rounding(egui::Rounding::same(12.0))
             .stroke(egui::Stroke::new(1.0, tc::BORDER))
             .inner_margin(egui::Margin::ZERO);
-        // Dock next to the Plot dialog's Edit-style pencil (6px), FIXED size so
-        // the height is unified across the 3 tabs and never exceeds the Plot
-        // dialog. Falls back to a floating default when the dialog isn't open.
+        // §5: the editor REPLACES the Plot dialog (opens in its place). FIXED size;
+        // height = chrome + the tallest tab's content (`plotstyle_body_h`, tracks
+        // Table View) so all 3 tabs share ONE height with no blank — capped to the
+        // Plot dialog height (never exceeds it) and the viewport.
         let ed_w = 600.0_f32;
         let vh = ctx.screen_rect().height();
-        let target_h = self.plot_dialog_rect.map(|d| d.height()).unwrap_or(520.0).min(vh - 20.0);
-        let pos = match (self.plotstyle_edit_anchor, self.plot_dialog_rect) {
-            (Some(a), Some(d)) => egui::pos2(a.right() + 6.0, d.top()),
-            _ => egui::pos2(140.0, 90.0),
-        };
+        let chrome = 150.0_f32;
+        let cap = self.plot_dialog_rect.map(|d| d.height()).unwrap_or(vh - 20.0).min(vh - 20.0);
+        let target_h = (self.plotstyle_body_h + chrome).clamp(240.0, cap);
+        let pos = self.plot_dialog_rect.map(|d| d.min).unwrap_or(egui::pos2(140.0, 90.0));
         let win = egui::Window::new("Plot Style Table Editor")
             .id(egui::Id::new("plot_style_editor"))
             .title_bar(false)
@@ -15052,6 +15069,7 @@ impl CadApp {
             let footer_h = 74.0;
             let body_top = ui.cursor().top();
             let body_h = (area.bottom() - body_top - footer_h).max(80.0);
+            let vh_max = vh;
             egui::Frame::none().inner_margin(egui::Margin::symmetric(14.0, 6.0)).show(ui, |ui| {
                 egui::ScrollArea::vertical().auto_shrink([false, false]).max_height(body_h).show(ui, |ui| {
                     match self.plotstyle_tab {
@@ -15059,6 +15077,9 @@ impl CadApp {
                         1 => self.plotstyle_table_body(ui, area, &ladder, &lt_list, &mut edit, &mut open_color_picker),
                         _ => self.plotstyle_form_body(ui, area, &ladder, &lt_list, &mut edit, &mut open_color_picker),
                     }
+                    // Track the tallest tab's content → the shared window height (§1).
+                    let used = ui.min_rect().height();
+                    self.plotstyle_body_h = self.plotstyle_body_h.max(used).min(vh_max);
                 });
             });
 
@@ -15075,7 +15096,15 @@ impl CadApp {
                     if ui.button("Edit Lineweights…").clicked() { open_ladder = true; }
                     if ui.button("Load .pst…").clicked() { open_pst_load = true; }
                     if ui.button("Save As .pst…").clicked() { open_pst_save = true; }
+                    // Save changes — edits already apply live to doc.plot_styles, so
+                    // this confirms + closes (returns to the Plot dialog, §5).
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let save = egui::Button::new(egui::RichText::new("Save changes").color(tc::ON_ACCENT).strong())
+                            .fill(tc::ACCENT).rounding(egui::Rounding::same(6.0));
+                        if ui.add(save).clicked() { close_panel = true; }
+                    });
                 });
+                self.plotstyle_footer_rect = Some(ui.min_rect());
             });
         });
         self.raise_after_show("PlotStyleEditor", ctx, &resp);
@@ -15088,25 +15117,39 @@ impl CadApp {
         let sel = self.plotstyle_sel.clone();
         apply_plot_edit(&mut self.doc.plot_styles, &sel, &edit);
 
-        // Edit Lineweights sub-dialog — seed the working copy on open, then render.
+        // Edit Lineweights / .pst — each REPLACES the editor (§6 menu-stack): hide
+        // the editor now, mark it to return, and open the sub-dialog. The sub-
+        // dialog is rendered from the update loop, so it survives the editor hide;
+        // its own close handler reopens the editor (see render_plot_ladder_dialog
+        // and the file-dialog .pst completion).
         if open_ladder {
             self.plotstyle_ladder_open = true;
             self.plotstyle_ladder_work = self.doc.plot_styles.lineweight_ladder.clone();
             self.plotstyle_ladder_sel = None;
+            self.plotstyle_open = false;
+            self.plotstyle_return_after_sub = true;
         }
-        self.render_plot_ladder_dialog(ctx);
-
-        // .pst save/load — open the shared file dialog, targeted at the plot table.
         if open_pst_save {
             self.plotstyle_pst_io = Some(true);
             self.open_file_dialog(FileDialogMode::Save, ".pst");
+            self.plotstyle_open = false;
+            self.plotstyle_return_after_sub = true;
         }
         if open_pst_load {
             self.plotstyle_pst_io = Some(false);
             self.open_file_dialog(FileDialogMode::Open, ".pst");
+            self.plotstyle_open = false;
+            self.plotstyle_return_after_sub = true;
         }
 
-        if close_panel { self.plotstyle_open = false; }
+        if close_panel {
+            self.plotstyle_open = false;
+            // §5: return to the Plot dialog if the editor replaced it.
+            if self.plotstyle_return_to_plot {
+                self.plot_dialog_open = true;
+                self.plotstyle_return_to_plot = false;
+            }
+        }
     }
 
     /// Form View body — left color list + description; right = the 12 shared
@@ -15331,11 +15374,14 @@ impl CadApp {
         if !self.plotstyle_ladder_open { return; }
         let mut commit = false;
         let mut cancel = false;
-        egui::Window::new("Edit Lineweights")
+        // §6: open over the editor footer button that launched it.
+        let lpos = self.plotstyle_footer_rect.map(|r| r.left_top());
+        let mut lwin = egui::Window::new("Edit Lineweights")
             .id(egui::Id::new("plot_ladder_dialog"))
             .collapsible(false).resizable(true)
-            .default_size(egui::vec2(300.0, 440.0))
-            .show(ctx, |ui| {
+            .default_size(egui::vec2(300.0, 440.0));
+        if let Some(p) = lpos { lwin = lwin.current_pos(p); }
+        lwin.show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     ui.label("Units:");
                     ui.selectable_value(&mut self.plotstyle_ladder_inch, false, "mm");
@@ -15399,6 +15445,11 @@ impl CadApp {
             self.plotstyle_ladder_open = false;
         }
         if cancel { self.plotstyle_ladder_open = false; }
+        // §6: when the ladder closes, reopen the editor it replaced.
+        if !self.plotstyle_ladder_open && self.plotstyle_return_after_sub {
+            self.plotstyle_open = true;
+            self.plotstyle_return_after_sub = false;
+        }
     }
 
     /// A sensible default PDF output path: the drawing's name with `.pdf`, else
@@ -15800,6 +15851,10 @@ impl CadApp {
         if open_editor {
             self.plotstyle_open = true;
             if self.plotstyle_sel.is_empty() { self.plotstyle_sel = vec![1]; self.plotstyle_anchor = Some(1); }
+            // Replace the Plot dialog with the editor (no menu-on-menu); the Plot
+            // dialog reappears when the editor closes.
+            self.plot_dialog_open = false;
+            self.plotstyle_return_to_plot = true;
         }
         if open_preview { self.plot_preview_open = true; }
         if do_ok {
@@ -16198,13 +16253,19 @@ impl CadApp {
         // rows write to it as the cursor moves over them.
         self.aci_picker.hovered_aci = None;
 
-        egui::Window::new(title)
+        // §2: the plot-style colour chart opens to the RIGHT of the clicked swatch.
+        let anchor_pos = if matches!(target, AciPickRequest::PlotStyleColor) {
+            ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::new("plotstyle_color_anchor")))
+                .map(|r| egui::pos2(r.right() + 6.0, r.top()))
+        } else { None };
+        let mut win = egui::Window::new(title)
             .id(egui::Id::new("aci_picker_window"))
             .open(&mut open)
             .default_size(egui::vec2(440.0, 640.0))
             .resizable(true)
-            .collapsible(true)
-            .show(ctx, |ui| {
+            .collapsible(false);   // §3: no left-side collapse arrow
+        if let Some(p) = anchor_pos { win = win.current_pos(p); }
+        win.show(ctx, |ui| {
                 // Top control row — swap / reset / save.
                 ui.horizontal(|ui| {
                     let swap_label = if self.aci_picker.swap_mode {
@@ -20257,6 +20318,11 @@ impl CadApp {
             self.file_preview = None;   // drop cached preview doc
             self.plotstyle_pst_io = None;   // clear any .pst targeting
             self.plot_pdf_browse = false;   // clear any PDF-path targeting
+            // §6: a .pst dialog launched from the editor → reopen the editor.
+            if self.plotstyle_return_after_sub {
+                self.plotstyle_open = true;
+                self.plotstyle_return_after_sub = false;
+            }
             self.history.push("  file: cancelled".into());
             return;
         }
@@ -20304,6 +20370,11 @@ impl CadApp {
                 }
                 self.file_dialog_dir = Some(dlg.dir.clone());
                 self.file_preview = None;
+                // §6: .pst launched from the editor → reopen the editor.
+                if self.plotstyle_return_after_sub {
+                    self.plotstyle_open = true;
+                    self.plotstyle_return_after_sub = false;
+                }
                 return;
             }
             match dlg.mode {
@@ -36179,6 +36250,9 @@ impl eframe::App for CadApp {
         if self.plotstyle_open {
             self.render_plot_style_editor(ctx);
         }
+        // Rendered independently of the editor's open state so it can REPLACE the
+        // editor (the editor hides while the ladder is up; §6 menu-stack).
+        self.render_plot_ladder_dialog(ctx);
         if self.plot_dialog_open {
             self.render_plot_dialog(ctx);
         }

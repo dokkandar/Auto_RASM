@@ -24,14 +24,24 @@
 - Plot dialog's **[ Edit… ]** hook (pencil icon → opens the editor).
 
 ## 2. Window & chrome
-> **Layout (owner 2026-08-04):** the editor **docks next to the Plot dialog's
-> Edit pencil** (`plotstyle_edit_anchor.right() + 6px`, top = plot-dialog top) via
-> `fixed_rect`, with a **FIXED size** so the height is **unified across all 3
-> tabs** and **never exceeds the Plot dialog height** (`plot_dialog_rect.height()`,
-> capped to the viewport). The tab body is a **fixed-height `ScrollArea`
-> (`auto_shrink=false`)** and the footer (Edit Lineweights / Load / Save) shows on
-> **every** tab, so General / Table View / Form View are all the same height.
-> The **Color swatch is clickable** → opens the ACI picker (was hover-only).
+> **Layout + menu-stack (owner 2026-08-04):**
+> - **Replaces the Plot dialog** (§5): opening the editor from the Plot dialog's
+>   Edit pencil **hides the Plot dialog** (`plotstyle_return_to_plot`) and opens
+>   the editor **in its place** (`plot_dialog_rect.min`); closing the editor
+>   **reopens the Plot dialog**. No menu-on-menu.
+> - **Sub-dialogs replace the editor** (§6): **Edit Lineweights** and **Load/Save
+>   .pst** hide the editor (`plotstyle_return_after_sub`) and open over the footer
+>   button; closing them reopens the editor. The ladder is now rendered from the
+>   update loop (not inside the editor) so it survives the editor hide.
+> - **Unified height** (§1): FIXED size = chrome + `plotstyle_body_h` (tracks the
+>   TALLEST tab = Table View, measured from `min_rect`), so all 3 tabs share one
+>   height with **no blank in Table View**; capped to the Plot dialog height + the
+>   viewport. Footer shows on every tab.
+> - **Save changes** button (accent, §4) in the footer of all 3 tabs — edits apply
+>   live, so it confirms + closes (→ Plot dialog).
+> - **Color swatch clickable** (§2): click → ACI picker, opened **to the RIGHT of
+>   the swatch** (`plotstyle_color_anchor` in ctx memory → `current_pos`).
+> - ACI picker **collapse arrow removed** (§3, `collapsible(false)`).
 
 - `egui::Window` `"plot_style_editor"`, `title_bar(false)`, custom frame
   `SURFACE_1`/12px/`BORDER`, default 600×520 (min 560 / max 720), resizable +
