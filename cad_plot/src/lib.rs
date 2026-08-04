@@ -170,6 +170,24 @@ mod tests {
     }
 
     #[test]
+    fn window_clips_geometry_to_the_rect() {
+        // Line (0,0)–(100,50). Window (10,10)–(40,40): the visible part is the
+        // (20,10)–(40,20) run → exactly one stroke. A window far away → nothing.
+        let doc = doc_with_aci1_line(Lineweight::Custom(0.50));
+        let table = PlotStyleTable::default();
+
+        let mut c = cfg(PlotScale::Fit);
+        c.area = PlotArea::Window { min: Vec2::new(10.0, 10.0), max: Vec2::new(40.0, 40.0) };
+        let inside = build_scene(&doc, &table, &c);
+        assert_eq!(inside.prims.len(), 1, "a crossing line clips to one stroke");
+
+        let mut c2 = cfg(PlotScale::Fit);
+        c2.area = PlotArea::Window { min: Vec2::new(200.0, 200.0), max: Vec2::new(300.0, 300.0) };
+        let outside = build_scene(&doc, &table, &c2);
+        assert_eq!(outside.prims.len(), 0, "a line outside the window is fully clipped");
+    }
+
+    #[test]
     fn fixed_pen_overrides_object_width() {
         // ACI-1 pen = 0.70 mm forces 0.70 regardless of the object's 0.25.
         let doc = doc_with_aci1_line(Lineweight::Custom(0.25));

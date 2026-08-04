@@ -2006,6 +2006,8 @@ pub struct CadApp {
     /// When the Save dialog was opened by the Plot button (choose path → write
     /// → open the PDF), not by a standalone Browse.
     plot_run_after_save: bool,
+    /// The full print-preview window (renders the real output + Confirm) is open.
+    plot_preview_open: bool,
     /// LayerId currently being renamed in the panel (click name to enter
     /// rename mode); None = no rename in progress.
     layer_rename: Option<LayerId>,
@@ -4273,6 +4275,7 @@ impl Default for CadApp {
             plot_pdf_browse:    false,
             plot_unit_inch:     false,
             plot_run_after_save: false,
+            plot_preview_open:  false,
             layer_rename:       None,
             layer_rename_buf:   String::new(),
             layer_selected:     None,
@@ -15288,6 +15291,7 @@ impl CadApp {
         let mut open_editor = false;
         let mut pick_window = false;
         let mut load_pst = false;
+        let mut open_preview = false;
         // Fit readout: model units per paper-mm (1 mm = N units), computed live.
         let fit_units = self.plot_fit_units_per_mm();
         // Paper-side unit (mm default / inch) for the scale readout + offset.
@@ -15561,7 +15565,7 @@ impl CadApp {
                     sh(ui, &format!("PREVIEW · {} · {:.0}×{:.0} mm", paper_label(self.plot_paper), pw, ph), true);
                     let (pv, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 208.0), egui::Sense::hover());
                     ui.painter().rect(pv, egui::Rounding::same(8.0), tc::SURFACE_2, egui::Stroke::new(1.0, tc::BORDER));
-                    self.plot_preview_paint(&ui.painter_at(pv), pv, cap.clone());
+                    self.plot_preview_paint(&ui.painter_at(pv), pv, cap.clone(), false);
 
                     // ---- ORIENTATION ----
                     sh(ui, "ORIENTATION", false);
@@ -15601,6 +15605,14 @@ impl CadApp {
                             if ui.selectable_label(self.plot_paper == p, lab).clicked() { self.plot_paper = p; }
                         }
                     });
+                    ui.add_space(6.0);
+                    // Full print preview (renders geometry + pens + linetypes, with
+                    // a Confirm option) — opens the dedicated preview window.
+                    let w2 = ui.available_width();
+                    let pv_btn = egui::Button::new(egui::RichText::new("Preview").color(tc::TEXT_PRIMARY))
+                        .fill(tc::SURFACE_1).stroke(egui::Stroke::new(1.0, tc::BORDER)).rounding(egui::Rounding::same(6.0));
+                    if ui.add_sized([w2, 32.0], pv_btn)
+                        .on_hover_text("Full preview of the plotted output, with a Confirm option").clicked() { open_preview = true; }
                   });
                 });
             });
@@ -15636,6 +15648,7 @@ impl CadApp {
             self.plotstyle_open = true;
             if self.plotstyle_sel.is_empty() { self.plotstyle_sel = vec![1]; self.plotstyle_anchor = Some(1); }
         }
+        if open_preview { self.plot_preview_open = true; }
         if do_ok {
             // Owner flow: pressing Plot asks the user for the output folder + file
             // name (Save dialog), THEN writes the PDF and opens it (see the file-
@@ -15645,6 +15658,83 @@ impl CadApp {
             self.open_file_dialog(FileDialogMode::Save, ".pdf");
         }
         if close_panel { self.plot_dialog_open = false; self.clear_prompt(); }
+    }
+
+    /// The full print-preview window: renders the real plotted output (geometry,
+    /// pens, linetype dashes, window clip) at a large size, with a **Confirm →
+    /// Plot** button that proceeds to the Save+write+open flow.
+    fn render_plot_preview_window(&mut self, ctx: &egui::Context) {
+        if !self.plot_preview_open { return; }
+        use crate::theme::color as tc;
+        self.ensure_layer_glyph_textures(ctx);
+        let gx_close = self.layer_glyph_tex.get("close").map(|t| (t.id(), t.size_vec2()));
+        let cap = crate::theme::typ::caption();
+        let (pw0, ph0) = self.plot_paper.dims_mm();
+        let (pw, ph) = if self.plot_landscape { (ph0, pw0) } else { (pw0, ph0) };
+        let title = format!("Print preview · {} · {:.0}×{:.0} mm", paper_label(self.plot_paper), pw, ph);
+        let mut close = false;
+        let mut confirm = false;
+        let frame = egui::Frame::none().fill(tc::SURFACE_1).rounding(egui::Rounding::same(12.0))
+            .stroke(egui::Stroke::new(1.0, tc::BORDER)).inner_margin(egui::Margin::ZERO);
+        let win = egui::Window::new("Plot preview").id(egui::Id::new("plot_preview_win"))
+            .title_bar(false).frame(frame).default_pos(egui::pos2(220.0, 120.0))
+            .default_size(egui::vec2(620.0, 520.0)).resizable(true).movable(true);
+        let win = self.apply_dock_pos("PlotPreview", ctx, win);
+        let resp = win.show(ctx, |ui| {
+            let area = ui.max_rect();
+            let full_w = area.width();
+            let hdr_font = egui::TextStyle::Button.resolve(ui.style());
+            let (hdr, _) = ui.allocate_exact_size(egui::vec2(full_w, 30.0), egui::Sense::hover());
+            {
+                let hp = ui.painter_at(hdr);
+                hp.rect_filled(hdr, egui::Rounding { nw: 12.0, ne: 12.0, sw: 0.0, se: 0.0 }, tc::BORDER);
+                hp.text(egui::pos2(area.left() + 14.0, hdr.center().y), egui::Align2::LEFT_CENTER,
+                    &title, hdr_font, tc::TEXT_PRIMARY);
+            }
+            let xr = egui::Rect::from_center_size(egui::pos2(area.right() - 13.0, hdr.center().y), egui::vec2(13.5, 13.5));
+            let xresp = ui.interact(xr, egui::Id::new("plot_preview_close"), egui::Sense::click());
+            {
+                let hp = ui.painter_at(hdr);
+                let xcol = if xresp.hovered() {
+                    hp.rect_filled(xr.expand(3.0), 4.0, egui::Color32::from_rgba_unmultiplied(0xE5, 0x48, 0x4D, 45));
+                    LYR_DANGER
+                } else { LYR_MUTED };
+                blit_layer_glyph(&hp, xr, gx_close, xcol);
+            }
+            if xresp.clicked() { close = true; }
+
+            egui::Frame::none().inner_margin(egui::Margin::same(12.0)).show(ui, |ui| {
+                ui.vertical(|ui| {
+                    let avail = ui.available_size();
+                    let box_h = (avail.y - 46.0).max(160.0);
+                    let (pv, _) = ui.allocate_exact_size(egui::vec2(avail.x, box_h), egui::Sense::hover());
+                    ui.painter().rect(pv, egui::Rounding::same(8.0), tc::SURFACE_2, egui::Stroke::new(1.0, tc::BORDER));
+                    self.plot_preview_paint(&ui.painter_at(pv), pv, cap.clone(), true);
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new("This is exactly what will print.").color(tc::TEXT_MUTED).small());
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let plot = egui::Button::new(egui::RichText::new("Confirm — Plot").color(tc::ON_ACCENT).strong())
+                                .min_size(egui::vec2(122.0, 30.0)).fill(tc::ACCENT).rounding(egui::Rounding::same(6.0));
+                            if ui.add(plot).clicked() { confirm = true; }
+                            let cancel = egui::Button::new("Close").min_size(egui::vec2(74.0, 30.0))
+                                .fill(tc::SURFACE_1).stroke(egui::Stroke::new(1.0, tc::BORDER)).rounding(egui::Rounding::same(6.0));
+                            if ui.add(cancel).clicked() { close = true; }
+                        });
+                    });
+                });
+            });
+        });
+        self.raise_after_show("PlotPreview", ctx, &resp);
+
+        if confirm {
+            self.plot_preview_open = false;
+            // Proceed to the plot flow: choose file → write → open.
+            self.plot_pdf_browse = true;
+            self.plot_run_after_save = true;
+            self.open_file_dialog(FileDialogMode::Save, ".pdf");
+        }
+        if close { self.plot_preview_open = false; }
     }
 
     /// Fit scale readout: model units per paper-mm (1 mm = N units) for the
@@ -15664,9 +15754,12 @@ impl CadApp {
         if s <= 1e-12 { None } else { Some(1.0 / s) }
     }
 
-    /// Paint the paper preview: the sheet (with its mm dimensions labelled), the
-    /// printable margin, and the drawing extents / picked window footprint.
-    fn plot_preview_paint(&self, p: &egui::Painter, box_rect: egui::Rect, cap: egui::FontId) {
+    /// Paint the paper preview. `full = false` (the dialog's small pane) draws the
+    /// sheet + a single **red footprint rectangle** = the plotted area's
+    /// proportion + position on the paper (nothing inside). `full = true` (the
+    /// Preview window) renders the **real geometry** — pens, linetypes, window
+    /// clip — exactly as it will print.
+    fn plot_preview_paint(&self, p: &egui::Painter, box_rect: egui::Rect, cap: egui::FontId, full: bool) {
         use crate::theme::color as tc;
         let (pw, ph) = self.plot_paper.dims_mm();
         let (pw, ph) = if self.plot_landscape { (ph, pw) } else { (pw, ph) };
@@ -15686,45 +15779,84 @@ impl CadApp {
         // printable margin (5 mm inset)
         let inner = sheet_rect.shrink(5.0 * s);
         p.rect_stroke(inner, 0.0, egui::Stroke::new(0.8, egui::Color32::from_rgb(0x9A, 0xA4, 0xAD)));
-        // LIVE preview: build the REAL plot scene (same pipeline as run_plot) and
-        // draw it into the sheet, so the pane shows EXACTLY what will be plotted —
-        // honouring area / scale / centre / offset / unit / plot styles. `s` is
-        // preview px per paper-mm; the page origin is bottom-left.
-        let default_table;
-        let table: &cad_kernel::plotstyle::PlotStyleTable = if self.plot_with_styles {
-            &self.doc.plot_styles
+        if full {
+            // FULL render: build the REAL plot scene (same pipeline as run_plot)
+            // and draw it into the sheet — pens, linetype dashes, window clip. `s`
+            // is preview px per paper-mm; the page origin is bottom-left.
+            let default_table;
+            let table: &cad_kernel::plotstyle::PlotStyleTable = if self.plot_with_styles {
+                &self.doc.plot_styles
+            } else {
+                default_table = cad_kernel::plotstyle::PlotStyleTable::default();
+                &default_table
+            };
+            let cfg = self.plot_config(cad_kernel::plotstyle::PlotTarget::PdfFile(std::path::PathBuf::new()));
+            let scene = cad_plot::build_scene(&self.doc, table, &cfg);
+            let map = |x: f64, y: f64| egui::pos2(
+                sheet_rect.left() + (x as f32) * s,
+                sheet_rect.bottom() - (y as f32) * s);
+            for prim in &scene.prims {
+                match prim {
+                    cad_plot::Prim::Stroke { pts, closed, width_mm, rgb, dash_mm } => {
+                        let col = egui::Color32::from_rgb(rgb.0, rgb.1, rgb.2);
+                        let w = (*width_mm * s).max(0.6);      // floor so it's visible
+                        let mut pl: Vec<egui::Pos2> = pts.iter().map(|&(x, y)| map(x, y)).collect();
+                        if *closed { if let Some(&f) = pl.first() { pl.push(f); } }
+                        if dash_mm.is_empty() {
+                            p.add(egui::Shape::line(pl, egui::Stroke::new(w, col)));
+                        } else {
+                            let d = (dash_mm.first().copied().unwrap_or(1.0) * s).max(1.0);
+                            let g = (dash_mm.get(1).copied().unwrap_or(dash_mm[0]) * s).max(1.0);
+                            for seg in pl.windows(2) {
+                                for sh in egui::Shape::dashed_line(&[seg[0], seg[1]], egui::Stroke::new(w, col), d, g) {
+                                    p.add(sh);
+                                }
+                            }
+                        }
+                    }
+                    cad_plot::Prim::Fill { loops, rgb } => {
+                        let col = egui::Color32::from_rgb(rgb.0, rgb.1, rgb.2);
+                        if let Some(outer) = loops.first() {
+                            let poly: Vec<egui::Pos2> = outer.iter().map(|&(x, y)| map(x, y)).collect();
+                            p.add(egui::Shape::convex_polygon(poly, col, egui::Stroke::NONE));
+                        }
+                    }
+                    cad_plot::Prim::Tris { tris, rgb } => {
+                        let col = egui::Color32::from_rgb(rgb.0, rgb.1, rgb.2);
+                        for t in tris {
+                            let poly: Vec<egui::Pos2> = t.iter().map(|&(x, y)| map(x, y)).collect();
+                            p.add(egui::Shape::convex_polygon(poly, col, egui::Stroke::NONE));
+                        }
+                    }
+                }
+            }
         } else {
-            default_table = cad_kernel::plotstyle::PlotStyleTable::default();
-            &default_table
-        };
-        let cfg = self.plot_config(cad_kernel::plotstyle::PlotTarget::PdfFile(std::path::PathBuf::new()));
-        let scene = cad_plot::build_scene(&self.doc, table, &cfg);
-        let map = |x: f64, y: f64| egui::pos2(
-            sheet_rect.left() + (x as f32) * s,
-            sheet_rect.bottom() - (y as f32) * s);
-        for prim in &scene.prims {
-            match prim {
-                cad_plot::Prim::Stroke { pts, closed, width_mm, rgb } => {
-                    let col = egui::Color32::from_rgb(rgb.0, rgb.1, rgb.2);
-                    let w = (*width_mm * s).max(0.6);      // floor so it's visible
-                    let mut pl: Vec<egui::Pos2> = pts.iter().map(|&(x, y)| map(x, y)).collect();
-                    if *closed { if let Some(&f) = pl.first() { pl.push(f); } }
-                    p.add(egui::Shape::line(pl, egui::Stroke::new(w, col)));
-                }
-                cad_plot::Prim::Fill { loops, rgb } => {
-                    let col = egui::Color32::from_rgb(rgb.0, rgb.1, rgb.2);
-                    if let Some(outer) = loops.first() {
-                        let poly: Vec<egui::Pos2> = outer.iter().map(|&(x, y)| map(x, y)).collect();
-                        p.add(egui::Shape::convex_polygon(poly, col, egui::Stroke::NONE));
-                    }
-                }
-                cad_plot::Prim::Tris { tris, rgb } => {
-                    let col = egui::Color32::from_rgb(rgb.0, rgb.1, rgb.2);
-                    for t in tris {
-                        let poly: Vec<egui::Pos2> = t.iter().map(|&(x, y)| map(x, y)).collect();
-                        p.add(egui::Shape::convex_polygon(poly, col, egui::Stroke::NONE));
-                    }
-                }
+            // SMALL pane: just the plotted-area footprint = its proportion +
+            // position on the paper (placed like the real plot; nothing inside).
+            let m = 5.0_f32;
+            let prw = (pw - 2.0 * m).max(1.0);
+            let prh = (ph - 2.0 * m).max(1.0);
+            let plotted = if self.plot_area_kind == 1 { self.plot_window } else { self.doc_extents() };
+            if let Some((mn, mx)) = plotted {
+                let (bw, bh) = ((mx.x - mn.x).max(1e-9), (mx.y - mn.y).max(1e-9));
+                let unit_mm = if self.plot_unit_inch { 25.4_f64 } else { 1.0 };
+                let ps = if self.plot_scale_fit {
+                    (prw as f64 / bw).min(prh as f64 / bh)
+                } else {
+                    unit_mm / (self.plot_scale_n.max(1e-6))
+                };
+                let cw = (bw * ps) as f32;
+                let ch = (bh * ps) as f32;
+                let (ox, oy) = if self.plot_offset_center {
+                    (m + (prw - cw) * 0.5, m + (prh - ch) * 0.5)
+                } else {
+                    (m + (self.plot_offset_x as f64 * unit_mm) as f32,
+                     m + (self.plot_offset_y as f64 * unit_mm) as f32)
+                };
+                let fpr = egui::Rect::from_min_size(
+                    egui::pos2(sheet_rect.left() + ox * s, sheet_rect.bottom() - (oy + ch) * s),
+                    egui::vec2(cw * s, ch * s));
+                p.rect_stroke(fpr, 0.0, egui::Stroke::new(1.5, tc::DANGER));
             }
         }
         // dimension labels: width under the sheet (horizontal), height in the
@@ -35797,6 +35929,9 @@ impl eframe::App for CadApp {
         if self.plot_dialog_open {
             self.render_plot_dialog(ctx);
         }
+        if self.plot_preview_open {
+            self.render_plot_preview_window(ctx);
+        }
 
         // ---- left panel (further left): Pen palette (Slice C) -----------
         if self.pen_panel_open {
@@ -39817,6 +39952,7 @@ impl eframe::App for CadApp {
             // gets discarded as a click on release.
             let preview_pointer_mode_idle = !in_click_only_phase && !in_select;
             if resp.dragged()
+                && self.plot_win_pick == 0   // plot Window pick draws its OWN red band
                 && !rt_zoom    // a real-time-zoom drag is not a selection marquee
                 && !press_on_grip   // a grip drag is not a window marquee
                 && self.grip_drag.is_none()

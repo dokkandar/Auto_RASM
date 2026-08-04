@@ -6,7 +6,8 @@
 
 use crate::scene::{Prim, Scene};
 use printpdf::{
-    Color as PdfCol, Line, LineCapStyle, LineJoinStyle, Mm, PdfDocument, Point, Polygon, Rgb,
+    Color as PdfCol, Line, LineCapStyle, LineDashPattern, LineJoinStyle, Mm, PdfDocument, Point,
+    Polygon, Rgb,
 };
 
 /// Millimetres → PDF points.
@@ -32,6 +33,21 @@ fn pt(x: f64, y: f64) -> (Point, bool) {
     (Point::new(Mm(x as f32), Mm(y as f32)), false)
 }
 
+/// Build a printpdf dash pattern from a paper-mm [dash, gap, …] list (empty =
+/// solid). PDF dash lengths are integer points; each is floored to ≥1.
+fn dash_pattern(dash_mm: &[f32]) -> LineDashPattern {
+    let to_pt = |i: usize| dash_mm.get(i).map(|&v| ((v * MM_TO_PT).round() as i64).max(1));
+    LineDashPattern {
+        offset: 0,
+        dash_1: to_pt(0),
+        gap_1: to_pt(1),
+        dash_2: to_pt(2),
+        gap_2: to_pt(3),
+        dash_3: to_pt(4),
+        gap_3: to_pt(5),
+    }
+}
+
 /// Render a scene to PDF bytes.
 pub fn scene_to_pdf_bytes(scene: &Scene, title: &str) -> Result<Vec<u8>, printpdf::Error> {
     let (doc, page, layer) = PdfDocument::new(
@@ -46,9 +62,11 @@ pub fn scene_to_pdf_bytes(scene: &Scene, title: &str) -> Result<Vec<u8>, printpd
 
     for prim in &scene.prims {
         match prim {
-            Prim::Stroke { pts, closed, width_mm, rgb } => {
+            Prim::Stroke { pts, closed, width_mm, rgb, dash_mm } => {
                 l.set_outline_color(rgb_color(*rgb));
                 l.set_outline_thickness(width_mm.max(MIN_STROKE_MM) * MM_TO_PT);
+                // Per-stroke dash (empty → solid, which also resets any prior dash).
+                l.set_line_dash_pattern(dash_pattern(dash_mm));
                 let points = pts.iter().map(|&(x, y)| pt(x, y)).collect();
                 l.add_line(Line { points, is_closed: *closed });
             }

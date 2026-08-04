@@ -56,11 +56,13 @@
 - **AREA & SCALE**: **What to plot** `Extents / Window / Display`; when Window →
   a **Pick window <** button parks the dialog and the user **drags a rubber-band**
   on the canvas (`plot_win_pick`). During the pick the canvas is **locked**
-  (`canvas_locked |= plot_win_pick != 0`) so it does NOT select dobjects; a red
-  rubber-band previews the region, drag-release commits `plot_window` + sets area
-  = Window + unparks the dialog. The window shows as a **red rect in the preview
-  pane**. (Re-running `plot` and Esc both reset `plot_win_pick` so it can never
-  stay parked.) **☑ Fit to paper** shows a live `1 <unit> = N units` readout
+  (`canvas_locked |= plot_win_pick != 0`) so it does NOT select dobjects; **only
+  the red plot rubber-band shows** — the normal blue/green selection marquee is
+  suppressed while `plot_win_pick != 0` (was drawing both). Drag-release commits
+  `plot_window` + sets area = Window + unparks the dialog. (Re-running `plot` and
+  Esc both reset `plot_win_pick` so it can never stay parked.) **Only geometry
+  INSIDE the window is plotted** — `cad_plot` clips every primitive to the window
+  rect (Liang-Barsky strokes, Sutherland-Hodgman fills). **☑ Fit to paper** shows a live `1 <unit> = N units` readout
   (`plot_fit_units_per_mm × unit`); unchecked → editable ratio. **Unit selector
   (mm / inch, default mm)** — a dropdown on the paper side of the scale
   (`plot_unit_inch`); it drives the Fit readout, the ratio's paper side
@@ -75,20 +77,30 @@
   Plot in background greyed (C-2).
 
 ## 5. RIGHT column
-- **PREVIEW · A4 · W×H mm** — `plot_preview_paint`: the sheet, the printable
-  margin, and a **LIVE render of the actual geometry**. It builds the REAL plot
-  scene (`cad_plot::build_scene` with the SAME `plot_config` run_plot uses) and
-  draws every `Prim` (Stroke / Fill / Tris) into the sheet — so the pane shows
-  exactly what will print, honouring area / scale / centre / offset / unit / plot
-  styles. Stroke widths are floored to ~0.6px so hairlines stay visible. Width
-  label horizontal under the sheet; **height label rotated 90° (reads
-  bottom-to-top) with a `mm` suffix** (`epaint::TextShape` `angle`). *(The
-  separate greyed "Preview" button is gone — the pane is always live.)*
+- **PREVIEW · A4 · W×H mm** — `plot_preview_paint(.., full=false)`: the sheet, the
+  printable margin, and a **single red footprint rectangle** = the plotted area's
+  proportion + position on the paper (placed like the real plot; **nothing
+  rendered inside** — this pane is the paper-layout indicator, not the content
+  preview). Width label horizontal under the sheet; **height label rotated 90°
+  (reads bottom-to-top) with a `mm` suffix** (`epaint::TextShape` `angle`).
 - **ORIENTATION** — big Portrait / Landscape buttons (accent when selected).
 - ☐ Upside-down (C-2). **COPIES** −/1/+ greyed (C-2).
 - **PAPER SIZE** — A4…A0 / Letter dropdown; **each entry shows its mm dimensions**
   (`A4    210 × 297 mm`).
-- **Preview** button greyed (C-1b).
+- **Preview** button → opens the **Print-preview window** (`render_plot_preview_
+  window`): `plot_preview_paint(.., full=true)` renders the **real plotted output**
+  — geometry with pens, **linetype dashes**, and the window clip — exactly as it
+  will print, with a **Confirm — Plot** button (→ the Save+write+open flow) and
+  Close. This is the content preview the owner asked for (the small pane above is
+  only the paper-layout footprint).
+
+## 5b. Preview window (`render_plot_preview_window`)
+Standalone floating window (DIALOG_STANDARD chrome, "Print preview · <paper> ·
+W×H mm" + Close-×). Large resizable preview box drawn by
+`plot_preview_paint(full=true)` — the SAME `cad_plot::build_scene` the PDF uses,
+so what you see is what prints (pens, dashed linetypes, window clip). Footer:
+muted "This is exactly what will print." + **Close** + accent **Confirm — Plot**.
+Confirm closes the window and runs the plot flow (choose file → write → open).
 
 ## 6. Footer
 Cyan **Apply to layout** link (C-2, no-op) · **Cancel** · accent **Plot**.
@@ -112,6 +124,19 @@ actionable line instead of the raw OS error.
 > many viewers render invisibly → a blank-looking plot. The stroke is now floored
 > to **`MIN_STROKE_MM = 0.13`** (≈ AutoCAD's thinnest real pen) so geometry always
 > shows. The scene-level `width_mm` is unchanged (physical-mm invariant intact).
+
+> **Linetype dashes (cad_plot `scene.rs` + `emit.rs`):** each `Prim::Stroke` now
+> carries a `dash_mm` pattern resolved from the object's linetype (falling back to
+> the layer's), in paper mm = world dash × plot-scale × the object's
+> `linetype_scale`. `emit` sets a printpdf `LineDashPattern` per stroke (empty =
+> solid, which also resets any prior dash); the preview uses `Shape::dashed_line`.
+> So a dashed linetype prints/previews dashed (was solid).
+
+> **Window clip (cad_plot `scene.rs`):** for `PlotArea::Window`, every primitive
+> is clipped to the picked rectangle — strokes via Liang-Barsky (each inside run
+> becomes its own open stroke), Solid fills via Sutherland-Hodgman, glyph
+> triangles kept if fully inside. So only the parts INSIDE the window are plotted.
+> Covered by `window_clips_geometry_to_the_rect` (cad_plot tests).
 
 > **Command-bar note (all commands):** the history log now truncates each line to
 > the bar width on ONE line (elided with `…`, `TextWrapMode::Truncate`) so a long

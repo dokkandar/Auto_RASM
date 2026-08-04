@@ -24,7 +24,8 @@ use crate::xform::PageXform;
 #[derive(Clone, Debug, PartialEq)]
 pub enum Prim {
     /// A stroked polyline. `width_mm` is physical paper width (scale-independent).
-    Stroke { pts: Vec<(f64, f64)>, closed: bool, width_mm: f32, rgb: (u8, u8, u8) },
+    /// `dash_mm` is the paper-space [dash, gap, …] linetype pattern (empty = solid).
+    Stroke { pts: Vec<(f64, f64)>, closed: bool, width_mm: f32, rgb: (u8, u8, u8), dash_mm: Vec<f32> },
     /// A filled region (even-odd): outer loop first, successive loops are holes.
     Fill { loops: Vec<Vec<(f64, f64)>>, rgb: (u8, u8, u8) },
     /// A triangle soup fill (text glyphs).
@@ -66,6 +67,13 @@ pub fn build_scene(doc: &Document, table: &PlotStyleTable, cfg: &PlotConfig) -> 
     let (mn, mx) = resolve_extents(doc, cfg);
     let xform = PageXform::build(cfg, mn, mx);
     let bbox_diag = ((mx.x - mn.x).powi(2) + (mx.y - mn.y).powi(2)).sqrt().max(1.0);
+    // Window area → clip every primitive to the picked rectangle (only the parts
+    // INSIDE the window are plotted). Extents/Display → no clip.
+    let clip = if let cad_kernel::plotstyle::PlotArea::Window { min, max } = cfg.area {
+        Some((min, max))
+    } else {
+        None
+    };
 
     let mut b = Builder {
         doc,
@@ -73,6 +81,8 @@ pub fn build_scene(doc: &Document, table: &PlotStyleTable, cfg: &PlotConfig) -> 
         cfg,
         xform,
         bbox_diag,
+        clip,
+        cur_dash: Vec::new(),
         scene: Scene {
             page_w_mm: xform.page_w_mm,
             page_h_mm: xform.page_h_mm,
@@ -133,6 +143,10 @@ struct Builder<'a> {
     cfg:   &'a PlotConfig,
     xform: PageXform,
     bbox_diag: f64,
+    /// Window clip rectangle (world space), or None for Extents/Display.
+    clip: Option<(Vec2, Vec2)>,
+    /// The current entity's linetype dash pattern in PAPER mm (empty = solid).
+    cur_dash: Vec<f32>,
     scene: Scene,
     fonts: Option<cad_text::FontManager>,
 }
@@ -222,8 +236,40 @@ impl<'a> Builder<'a> {
         if world.len() < 2 {
             return;
         }
-        let pts: Vec<(f64, f64)> = world.iter().map(|&p| self.tf(p)).collect();
-        self.scene.prims.push(Prim::Stroke { pts, closed, width_mm, rgb });
+        let dash = self.cur_dash.clone();
+        match self.clip {
+            Some((mn, mx)) => {
+                // Clip to the window; each inside run becomes its own open stroke.
+                for run in clip_polyline_rect(world, closed, mn, mx) {
+                    if run.len() >= 2 {
+                        let pts: Vec<(f64, f64)> = run.iter().map(|&p| self.tf(p)).collect();
+                        self.scene.prims.push(Prim::Stroke {
+                            pts, closed: false, width_mm, rgb, dash_mm: dash.clone(),
+                        });
+                    }
+                }
+            }
+            None => {
+                let pts: Vec<(f64, f64)> = world.iter().map(|&p| self.tf(p)).collect();
+                self.scene.prims.push(Prim::Stroke { pts, closed, width_mm, rgb, dash_mm: dash });
+            }
+        }
+    }
+
+    /// The entity's linetype dash pattern converted to PAPER millimetres:
+    /// world dash/gap lengths × the plot scale × the object's linetype scale.
+    /// Resolves the style's own linetype, falling back to the layer's. Empty =
+    /// solid (continuous).
+    fn linetype_dash_mm(&self, style: &Style) -> Vec<f32> {
+        let lt = self.doc.linetypes.get(style.linetype).or_else(|| {
+            self.doc.layers.get(style.layer).and_then(|l| self.doc.linetypes.get(l.linetype))
+        });
+        let Some(lt) = lt else { return Vec::new() };
+        if lt.pattern.is_empty() {
+            return Vec::new();
+        }
+        let sc = (style.linetype_scale.max(1e-4)) as f64 * self.xform.s;
+        lt.pattern.iter().map(|&seg| ((seg.abs() as f64) * sc) as f32).collect()
     }
 
     /// Flatten + emit one entity. `byblock` supplies the ByBlock color substitute
@@ -239,6 +285,8 @@ impl<'a> Builder<'a> {
         let rgb = self.plot_rgb(aci, rgb0);
         let w = self.width_mm(style, aci);
         let s = self.s();
+        // Resolve this entity's linetype dash once; push_stroke applies it.
+        self.cur_dash = self.linetype_dash_mm(style);
 
         match g {
             Geom::Line(l) => self.push_stroke(&[l.a, l.b], false, w, rgb),
@@ -312,9 +360,22 @@ impl<'a> Builder<'a> {
                     cad_kernel::geom::HatchPattern::Solid => {
                         let mapped: Vec<Vec<(f64, f64)>> = loops
                             .iter()
-                            .map(|lp| lp.iter().map(|&p| self.tf(p)).collect())
+                            .filter_map(|lp| {
+                                // Window clip → Sutherland-Hodgman against the rect.
+                                let lp2 = match self.clip {
+                                    Some((mn, mx)) => {
+                                        let c = clip_polygon_rect(lp, mn, mx);
+                                        if c.len() < 3 { return None; }
+                                        c
+                                    }
+                                    None => lp.clone(),
+                                };
+                                Some(lp2.iter().map(|&p| self.tf(p)).collect())
+                            })
                             .collect();
-                        self.scene.prims.push(Prim::Fill { loops: mapped, rgb });
+                        if !mapped.is_empty() {
+                            self.scene.prims.push(Prim::Fill { loops: mapped, rgb });
+                        }
                     }
                     // Pattern hatches: MVP strokes the boundary loops (no line-fill
                     // clipping yet — that's P2). Avoids a wrong solid blob.
@@ -391,6 +452,13 @@ impl<'a> Builder<'a> {
         let tris: Vec<[(f64, f64); 3]> = glyphs
             .fills
             .iter()
+            // Window clip: keep glyph triangles fully inside the rect (approx).
+            .filter(|tri| match self.clip {
+                Some((mn, mx)) => tri.iter().all(|p| {
+                    p.x >= mn.x && p.x <= mx.x && p.y >= mn.y && p.y <= mx.y
+                }),
+                None => true,
+            })
             .map(|tri| [self.tf(tri[0]), self.tf(tri[1]), self.tf(tri[2])])
             .collect();
         if !tris.is_empty() {
@@ -418,6 +486,130 @@ fn sample_arc(center: Vec2, radius: f64, start: f64, sweep: f64, n: usize) -> Ve
             Vec2::new(center.x + radius * a.cos(), center.y + radius * a.sin())
         })
         .collect()
+}
+
+// ---- window clipping (world space) ----
+
+/// Clip a segment to an axis-aligned rect (Liang-Barsky). Returns the visible
+/// sub-segment, or None if fully outside.
+fn clip_seg(a: Vec2, b: Vec2, mn: Vec2, mx: Vec2) -> Option<(Vec2, Vec2)> {
+    let (mut t0, mut t1) = (0.0_f64, 1.0_f64);
+    let dx = b.x - a.x;
+    let dy = b.y - a.y;
+    let p = [-dx, dx, -dy, dy];
+    let q = [a.x - mn.x, mx.x - a.x, a.y - mn.y, mx.y - a.y];
+    for i in 0..4 {
+        if p[i].abs() < 1e-12 {
+            if q[i] < 0.0 {
+                return None; // parallel to this edge and outside it
+            }
+        } else {
+            let r = q[i] / p[i];
+            if p[i] < 0.0 {
+                if r > t1 { return None; }
+                if r > t0 { t0 = r; }
+            } else {
+                if r < t0 { return None; }
+                if r < t1 { t1 = r; }
+            }
+        }
+    }
+    Some((
+        Vec2::new(a.x + t0 * dx, a.y + t0 * dy),
+        Vec2::new(a.x + t1 * dx, a.y + t1 * dy),
+    ))
+}
+
+/// Clip a polyline to a rect, returning the visible runs (each an open polyline).
+fn clip_polyline_rect(pts: &[Vec2], closed: bool, mn: Vec2, mx: Vec2) -> Vec<Vec<Vec2>> {
+    let n = pts.len();
+    if n < 2 {
+        return Vec::new();
+    }
+    let mut segs: Vec<(Vec2, Vec2)> = Vec::with_capacity(n);
+    for i in 0..n - 1 {
+        segs.push((pts[i], pts[i + 1]));
+    }
+    if closed {
+        segs.push((pts[n - 1], pts[0]));
+    }
+    let mut runs: Vec<Vec<Vec2>> = Vec::new();
+    let mut cur: Vec<Vec2> = Vec::new();
+    for (a, b) in segs {
+        match clip_seg(a, b, mn, mx) {
+            Some((ca, cb)) => {
+                if cur.is_empty() {
+                    cur.push(ca);
+                    cur.push(cb);
+                } else if (*cur.last().unwrap() - ca).len() < 1e-7 {
+                    cur.push(cb); // contiguous → extend the run
+                } else {
+                    runs.push(std::mem::take(&mut cur));
+                    cur.push(ca);
+                    cur.push(cb);
+                }
+            }
+            None => {
+                if !cur.is_empty() {
+                    runs.push(std::mem::take(&mut cur));
+                }
+            }
+        }
+    }
+    if !cur.is_empty() {
+        runs.push(cur);
+    }
+    runs
+}
+
+/// Clip a polygon to an axis-aligned rect (Sutherland-Hodgman).
+fn clip_polygon_rect(poly: &[Vec2], mn: Vec2, mx: Vec2) -> Vec<Vec2> {
+    if poly.len() < 3 {
+        return Vec::new();
+    }
+    // (axis-kind, boundary value): 0 = x≥mn.x, 1 = x≤mx.x, 2 = y≥mn.y, 3 = y≤mx.y.
+    let planes: [(u8, f64); 4] = [(0, mn.x), (1, mx.x), (2, mn.y), (3, mx.y)];
+    let mut out = poly.to_vec();
+    for (kind, val) in planes {
+        if out.is_empty() {
+            break;
+        }
+        let inp = std::mem::take(&mut out);
+        let inside = |p: Vec2| match kind {
+            0 => p.x >= val,
+            1 => p.x <= val,
+            2 => p.y >= val,
+            _ => p.y <= val,
+        };
+        let intersect = |a: Vec2, b: Vec2| {
+            let t = match kind {
+                0 | 1 => {
+                    let d = b.x - a.x;
+                    if d.abs() < 1e-12 { 0.0 } else { (val - a.x) / d }
+                }
+                _ => {
+                    let d = b.y - a.y;
+                    if d.abs() < 1e-12 { 0.0 } else { (val - a.y) / d }
+                }
+            };
+            Vec2::new(a.x + t * (b.x - a.x), a.y + t * (b.y - a.y))
+        };
+        let m = inp.len();
+        for i in 0..m {
+            let cur = inp[i];
+            let prev = inp[(i + m - 1) % m];
+            let (ci, pi) = (inside(cur), inside(prev));
+            if ci {
+                if !pi {
+                    out.push(intersect(prev, cur));
+                }
+                out.push(cur);
+            } else if pi {
+                out.push(intersect(prev, cur));
+            }
+        }
+    }
+    out
 }
 
 /// Flatten a polyline (with DXF bulges) into a single world point list.
