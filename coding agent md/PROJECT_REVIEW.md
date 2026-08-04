@@ -1,5 +1,25 @@
 # PROJECT REVIEW — RUST-AutoRASM (for an incoming AI agent)
 
+> **2026-08-04 — PUSHED `fe8b36a..ee847fa`** to `HSI-Lighting/RUST-AutoRASM`
+> (branch `windows-ui-session-2026-06-20`) — owner-verified the PRINT/PLOT feature
+> and authorised the push. This flushes the whole session's local backlog:
+> - **PRINT/PLOT feature** end-to-end — kernel `plotstyle` (12 CTB props + table +
+>   ladder), `cad_plot` PDF pipeline, RSM v12 + `.pst` I/O, the Plot Style editor,
+>   and the Plot dialog.
+> - **Plot dialog fixes** (owner rounds): mm/inch unit, paper dims in the dropdown,
+>   rotated height label, Plot→Save→auto-open flow, **empty-PDF fix** (0-width
+>   floor), **window clip** (only geometry inside the window plots), **linetype
+>   dashes**, the **Print-preview window** (real output + Confirm) next to Pick
+>   window, **lineweight accuracy** (0.00/Default → thin 0.1 mm, distinct from
+>   0.25; explicit widths exact), and **smooth curve tessellation** (circles/arcs
+>   no longer polygonal). `cad_plot` 15 tests pass.
+> - **UI-mentor handoff** — `UI_MENTOR_HANDOFF_2026-08-04.md` + the 7 per-menu
+>   as-built MDs + the paste prompt; two owner decisions recorded (rail name-tip
+>   below the glyph; Specs-rail no-selection → current-* Phase 2).
+> - Note for the kernel mentor: the plot treats "0.00"/Default as thin locally;
+>   the kernel `DEFAULT_LINEWEIGHT_MM = 0.25` vs the UI's 0.00 is left to reconcile
+>   app-wide. `mentor MD/` + `kernel mentor MD/` were NOT touched or pushed.
+
 > **2026-08-04 — COMPLETE UI-MENTOR HANDOFF DOCUMENT (LOCAL, NOT PUSHED).** Built
 > the single consolidated hand-off the owner asked for:
 > **`UI_MENTOR_HANDOFF_2026-08-04.md`** — indexes every un-reconciled menu, its
