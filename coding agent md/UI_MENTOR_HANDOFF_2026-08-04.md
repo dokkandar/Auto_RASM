@@ -94,10 +94,10 @@ each MD.
 
 ## 5. Rails — deltas vs DRAW_/MODIFY_/CANVAS_RAIL_MENTOR.md
 - **Draw:** method flyouts wired only for **circle + arc**; the **Point** triangle
-  opens a point-style + Size% picker (owner addition). ⚠ **Name-tip contradicts
-  the reconciled spec:** shipped is the **inverted light tooltip below** the
-  glyph; the 2026-07-12 note said keep the dark right-anchored tip ("inversion
-  dropped, owner: no change"). **Flag for owner.**
+  opens a point-style + Size% picker (owner addition). **Name-tip = tooltip BELOW
+  the glyph — ✅ owner-confirmed final (2026-08-04);** the 2026-07-12 "keep dark,
+  right-anchored" note is superseded — reconcile `DRAW_/MODIFY_RAIL_MENTOR` to the
+  shipped tooltip-below.
 - **Modify:** **25 tools vs 23 specified** — **Divide + Measure added**. **Array
   Path method shipped, not deferred**; Polar coded "P"/"Polar" vs spec "PO".
   **Fillet method list (F/PL/×N)** is an owner addition. `Lengthen` dispatches
@@ -126,10 +126,13 @@ each MD.
 ## 7. Specs rail — deltas vs SPEC_RAIL_MENTOR.md
 - **Linetype element order:** shipped **name→preview** (owner tweak) vs mentor's
   **preview→value**.
-- ⚠ **No-selection Linetype/Pen edit the ACTIVE LAYER**, not `current_linetype`/
-  `current_pen` — the mentor **explicitly rejects** this (Phase 2 wants them to
-  set the current-* like Color does). Only **Color** writes `doc.current_color`.
-  **Biggest deviation — owner decision pending on Phase 2 completion.**
+- **No-selection Linetype/Pen — ✅ owner-DECIDED 2026-08-04: do Phase 2.** Owner:
+  *"reject editing the layer; only new-draw dobjects adopt the current specs."*
+  The boxes must write `current_linetype`/`current_lineweight` (like Color's
+  `current_color`), NOT the active layer. The shipped as-built (edits the active
+  layer) is now a **confirmed fix, scheduled** (small — the creation seam already
+  reads `current_*`). This now **agrees with the mentor's Phase 2 intent** —
+  reconcile §11 to it.
 - Layer toggles rendered from **SVG textures** (shared with the Layer menu) vs
   §4's vector art — verify the textures encode the amber-bulb/cyan-snowflake
   states. Everything else matches.
@@ -188,9 +191,10 @@ Known gap: **Ellipse break not implemented** (circle/line/arc/polyline are).
    the design now; adopt owner-driven ones.
 2. **Adopt** the two coding-agent-originated dialogs (§11) into `mentor MD/`.
 3. **Codify** the 24px `pp_box` field standard (§12).
-4. **Decide/flag** the two owner-facing open questions: the **rail name-tip
-   inversion** (§5) and the **Specs-rail no-selection Linetype/Pen semantics**
-   (§7, Phase 2).
+4. **The two owner-facing questions are now RESOLVED (2026-08-04):** rail
+   name-tip = **tooltip below the glyph** (§5); Specs-rail no-selection
+   Linetype/Pen = **set current-\*, do Phase 2** (§7). Reconcile
+   `DRAW_/MODIFY_RAIL_MENTOR` and `SPEC_RAIL_MENTOR §11` accordingly.
 5. **Bless "one MD per menu"** (§0).
 
 **Not for you (kernel/arch mentor):** the 12-prop `PlotStyle` model,

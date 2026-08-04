@@ -10,13 +10,16 @@
 > `POINT_STYLE_MENU.md`, `PLOTSTYLE_EDITOR_MENU.md` — plus the pre-existing
 > `LAYER_/PLOT_/ARRAY_/DIVMEASURE_MENU.md`. As-built facts gathered by 6 read-only
 > passes over `app.rs` + the mentor specs (no code changed — docs only).
-> **Two owner-facing open questions surfaced for decision:** (1) the Draw/Modify
-> **rail name-tip inversion** (shipped inverted-light-below vs the reconciled spec
-> "keep dark, right-anchored"); (2) the **Specs-rail no-selection Linetype/Pen
-> semantics** (shipped = edit active layer; mentor Phase 2 wants current-* like
-> Color). Both flagged in the handoff §5/§7.
-> - **★ NEXT — resume plot work:** C-1b = render the live drawing into the Plot
->   preview pane; close the **dimensions-in-plot** gap (cad_plot skips dims);
+> **Two owner-facing questions RESOLVED by owner 2026-08-04:** (1) Draw/Modify
+> **rail name-tip = tooltip BELOW the glyph** (as-built confirmed final; mentor
+> reconciles the spec to it); (2) **Specs-rail no-selection Linetype/Pen = do
+> Phase 2** — reject editing the layer; the boxes set `current_linetype`/
+> `current_lineweight` so only newly-drawn dobjects adopt them (mirror the Color
+> box). The shipped as-built (edits active layer) is now a scheduled small fix.
+> - **★ NEXT — (a) Specs-rail Phase 2** (small: change no-selection Linetype/Pen
+>   write-path `active_layer.*` → `doc.current_*`; creation seam already reads
+>   `current_*`). **(b) Resume plot work:** C-1b render the live drawing into the
+>   Plot preview pane; close the **dimensions-in-plot** gap (cad_plot skips dims);
 >   **sweep the Plot Style editor fields to the 24px `pp_box` standard** (the one
 >   dialog still on stock egui widgets — handoff §9/§12). Then C-2 (printer/
 >   presets/copies/upside-down).

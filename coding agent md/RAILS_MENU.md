@@ -56,10 +56,11 @@
   ellipse/rectangle/polygon etc. carry no triangle.
 - **Point triangle repurposed** to open the point-style + Size% picker (owner
   addition, not in the Draw mentor).
-- **Name-tip contradicts the reconciled spec:** shipped is the **inverted
-  light tooltip below** the glyph; the spec (2026-07-12) says keep the dark
-  surface-3 tip, right-anchored — "inversion proposed then dropped, owner: no
-  change." Shipped kept the inversion. ⚠ **Flag for owner.**
+- **Name-tip = tooltip BELOW the glyph — ✅ owner-confirmed final (2026-08-04).**
+  Shipped is the **inverted light tooltip below** the glyph. The mentor's
+  2026-07-12 note ("keep the dark surface-3 tip, right-anchored; inversion
+  dropped") is **superseded** — owner confirmed the tooltip-below-the-glyph is
+  the design. Mentor reconciles `DRAW_/MODIFY_RAIL_MENTOR` to the as-built.
 - Method-triangle 10% smaller + shifted 2px left (owner tweak).
 
 ## 2. MODIFY RAIL (left SidePanel)

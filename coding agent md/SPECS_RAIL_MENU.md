@@ -50,13 +50,15 @@
    first, matching Pen + Inspector); as-built is **name first, then dash preview**
    (explicit owner-request comment). Intentional owner deviation, but breaks the
    "same element order as the Pen box" rule.
-2. **No-selection Linetype/Pen semantics:** mentor §0/§11 (Phase 2) wants these
-   to set `current_linetype`/`current_pen` for new dobjects, and **explicitly
-   rejects** editing the active layer from these boxes. As-built, only **Color**
-   writes `doc.current_color`; **Linetype/Pen edit the active layer** instead.
-   `doc.current_linetype`/`current_lineweight` exist and are read at the creation
-   seam, but the rail's no-selection Linetype/Pen boxes don't write them.
-   ⚠ **The largest deviation — flag for owner (Phase 2 completion).**
+2. **No-selection Linetype/Pen semantics — ✅ owner-DECIDED 2026-08-04: do
+   Phase 2.** Owner: *"reject editing the layer; only new-draw dobjects adopt the
+   current specs."* So the no-selection Linetype/Pen boxes MUST write
+   `doc.current_linetype` / `doc.current_lineweight` (exactly like Color already
+   writes `doc.current_color`) — new dobjects pick them up at the creation seam
+   (`stamp_fresh_style`). **The current as-built (editing the active layer) is now
+   a confirmed bug to fix** — plumbing already exists (`current_linetype`/
+   `current_lineweight` are read at the seam), only the rail write-path changes.
+   ⏳ **Implementation pending (small, scheduled) — see §5.**
 3. **Layer toggles rendered from SVG textures** (shared with the Layer menu)
    rather than the amber-bulb/cyan-snowflake vector art in §4 — appearance lives
    in the texture assets; verify they encode the §4 states.
@@ -66,7 +68,12 @@
   `props_apply`.
 
 ## 5. Deferred / open
-- **Phase 2 completion:** make no-selection Linetype/Pen write
-  `current_linetype`/`current_lineweight` (like Color), per mentor §11 — instead
-  of editing the active layer. Owner decision pending.
+- **★ Phase 2 (owner-decided 2026-08-04, do next):** change the no-selection
+  Linetype/Pen write-path from `active_layer.linetype/lineweight` →
+  `doc.current_linetype`/`doc.current_lineweight` (mirror the Color box). Reject
+  editing the layer; only newly-drawn dobjects adopt the current specs. Small
+  change — the read side (`stamp_fresh_style` creation seam) already consumes
+  `current_*`.
+- Also update the mentor's §11 as reconciled (this now matches the mentor's
+  Phase 2 intent).
 - Confirm Layer-toggle textures encode the §4 amber-bulb / cyan-snowflake states.
