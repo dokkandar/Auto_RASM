@@ -24,6 +24,14 @@
   in the OS default viewer**. There is no standalone Browse button.
 
 ## 2. Window & chrome
+> **Consistent positioning (owner 2026-08-04):** the Plot dialog AND all its
+> menu-stack children — the Plot Style editor, Edit Lineweights, .pst Save/Load,
+> the colour chart, and the Print-preview window — open **CENTERED on the canvas**
+> (`pivot(Align2::CENTER_CENTER)` + `default_pos(canvas_screen_rect.center())`), so
+> nothing scatters to the left / right / bottom. They replace each other (menu-
+> stack), so only one shows at a time — always in the same centre spot. Movable
+> after (egui remembers within the session). Verified in-app.
+
 - Standalone floating `egui::Window`, DIALOG_STANDARD chrome (same as the Layer
   menu / plotstyle editor): `title_bar(false)`, `SURFACE_1`/12px/`BORDER` frame,
   header band titled **"Plot"** + owner Close-× glyph.

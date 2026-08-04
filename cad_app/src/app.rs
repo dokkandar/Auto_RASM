@@ -15021,12 +15021,15 @@ impl CadApp {
             + 20.0                           // wrapped instruction caption + gap
             + 24.0;                          // 24px below Fill style (owner)
         let target_h = 30.0 + 34.0 + body_h + 78.0;   // header + tabs + body + footer
-        let pos = self.plot_dialog_rect.map(|d| d.min).unwrap_or(egui::pos2(140.0, 90.0));
+        // Centered on the canvas — same spot as the Plot dialog it replaces (§5).
+        let center = self.canvas_screen_rect.map(|r| r.center())
+            .unwrap_or_else(|| ctx.screen_rect().center());
         let win = egui::Window::new("Plot Style Table Editor")
             .id(egui::Id::new("plot_style_editor"))
             .title_bar(false)
             .frame(frame)
-            .default_pos(pos)
+            .pivot(egui::Align2::CENTER_CENTER)
+            .default_pos(center)
             .fixed_size(egui::vec2(ed_w, target_h))
             .movable(true);
         let resp = win.show(ctx, |ui| {
@@ -15375,14 +15378,17 @@ impl CadApp {
         let gx_close = self.layer_glyph_tex.get("close").map(|t| (t.id(), t.size_vec2()));
         let mut commit = false;
         let mut cancel = false;
-        // §6 open over the editor footer button; §3 MOVABLE; §1 DIALOG_STANDARD header.
-        let lpos = self.plotstyle_footer_rect.map(|r| r.left_top()).unwrap_or(egui::pos2(200.0, 120.0));
+        // Centered on the canvas (same spot as the editor it replaces); §3 MOVABLE;
+        // §1 DIALOG_STANDARD header.
+        let lcenter = self.canvas_screen_rect.map(|r| r.center())
+            .unwrap_or_else(|| ctx.screen_rect().center());
         let lframe = egui::Frame::none().fill(tc::SURFACE_1).rounding(egui::Rounding::same(12.0))
             .stroke(egui::Stroke::new(1.0, tc::BORDER)).inner_margin(egui::Margin::ZERO);
         egui::Window::new("Edit Lineweights")
             .id(egui::Id::new("plot_ladder_dialog"))
             .title_bar(false).frame(lframe)
-            .default_pos(lpos).default_size(egui::vec2(300.0, 440.0))
+            .pivot(egui::Align2::CENTER_CENTER)
+            .default_pos(lcenter).default_size(egui::vec2(300.0, 440.0))
             .resizable(false).movable(true)
             .show(ctx, |ui| {
                 // ===== header band (#34414B, title + Close ×) — our design =====
@@ -15523,13 +15529,18 @@ impl CadApp {
         let frame = egui::Frame::none()
             .fill(tc::SURFACE_1).rounding(egui::Rounding::same(12.0))
             .stroke(egui::Stroke::new(1.0, tc::BORDER)).inner_margin(egui::Margin::ZERO);
+        // CONSISTENT positioning: the Plot dialog + all its menu-stack children
+        // (editor, ladder, .pst, colour chart) open CENTERED on the canvas, so
+        // nothing jumps around the screen.
+        let center = self.canvas_screen_rect.map(|r| r.center())
+            .unwrap_or_else(|| ctx.screen_rect().center());
         let win = egui::Window::new("Plot")
             .id(egui::Id::new("plot_dialog"))
             .title_bar(false).frame(frame)
-            .default_pos(egui::pos2(140.0, 90.0))
+            .pivot(egui::Align2::CENTER_CENTER)
+            .default_pos(center)
             .min_width(724.0).max_width(724.0)
             .resizable(false).movable(true);
-        let win = self.apply_dock_pos("PlotDialog", ctx, win);
         let resp = win.show(ctx, |ui| {
             let area = ui.max_rect();
             let full_w = area.width();
@@ -15912,10 +15923,12 @@ impl CadApp {
         let mut confirm = false;
         let frame = egui::Frame::none().fill(tc::SURFACE_1).rounding(egui::Rounding::same(12.0))
             .stroke(egui::Stroke::new(1.0, tc::BORDER)).inner_margin(egui::Margin::ZERO);
+        let pv_center = self.canvas_screen_rect.map(|r| r.center())
+            .unwrap_or_else(|| ctx.screen_rect().center());
         let win = egui::Window::new("Plot preview").id(egui::Id::new("plot_preview_win"))
-            .title_bar(false).frame(frame).default_pos(egui::pos2(220.0, 120.0))
+            .title_bar(false).frame(frame)
+            .pivot(egui::Align2::CENTER_CENTER).default_pos(pv_center)
             .default_size(egui::vec2(620.0, 520.0)).resizable(true).movable(true);
-        let win = self.apply_dock_pos("PlotPreview", ctx, win);
         let resp = win.show(ctx, |ui| {
             let area = ui.max_rect();
             let full_w = area.width();
@@ -16281,18 +16294,18 @@ impl CadApp {
         // rows write to it as the cursor moves over them.
         self.aci_picker.hovered_aci = None;
 
-        // §2: the plot-style colour chart opens to the RIGHT of the clicked swatch.
-        let anchor_pos = if matches!(target, AciPickRequest::PlotStyleColor) {
-            ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::new("plotstyle_color_anchor")))
-                .map(|r| egui::pos2(r.right() + 6.0, r.top()))
-        } else { None };
+        // The plot-style colour chart opens CENTERED on the canvas — same spot as
+        // the editor (consistent positioning; no jumping around the screen).
+        let is_plot = matches!(target, AciPickRequest::PlotStyleColor);
+        let center = self.canvas_screen_rect.map(|r| r.center())
+            .unwrap_or_else(|| ctx.screen_rect().center());
         let mut win = egui::Window::new(title)
             .id(egui::Id::new("aci_picker_window"))
             .open(&mut open)
             .default_size(egui::vec2(440.0, 640.0))
             .resizable(true)
-            .collapsible(false);   // §3: no left-side collapse arrow
-        if let Some(p) = anchor_pos { win = win.current_pos(p); }
+            .collapsible(false);   // no left-side collapse arrow
+        if is_plot { win = win.pivot(egui::Align2::CENTER_CENTER).default_pos(center); }
         win.show(ctx, |ui| {
                 // Top control row — swap / reset / save.
                 ui.horizontal(|ui| {
@@ -20073,6 +20086,8 @@ impl CadApp {
         let screen = ctx.screen_rect();
         let max_h = (screen.height() - 80.0).max(320.0);
         let max_w = (screen.width()  - 80.0).max(420.0);
+        let fd_center = self.canvas_screen_rect.map(|r| r.center())
+            .unwrap_or_else(|| ctx.screen_rect().center());
         egui::Window::new(title)
             .id(egui::Id::new("file_dialog"))
             .open(&mut open)
@@ -20081,7 +20096,8 @@ impl CadApp {
             .default_size(egui::vec2(880.0_f32.min(max_w), 520.0_f32.min(max_h)))
             .max_height(max_h)
             .max_width(max_w)
-            .default_pos(egui::pos2(160.0, 60.0))
+            .pivot(egui::Align2::CENTER_CENTER)
+            .default_pos(fd_center)
             .show(ctx, |ui| {
                 // Layout = pinned TOP (path bar) + pinned BOTTOM (type/file/
                 // buttons) + filling CENTER (list + preview). Panels keep the
