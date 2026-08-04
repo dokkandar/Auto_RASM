@@ -1,5 +1,27 @@
 # PROJECT REVIEW — RUST-AutoRASM (for an incoming AI agent)
 
+> **2026-08-04 — COMPLETE UI-MENTOR HANDOFF DOCUMENT (LOCAL, NOT PUSHED).** Built
+> the single consolidated hand-off the owner asked for:
+> **`UI_MENTOR_HANDOFF_2026-08-04.md`** — indexes every un-reconciled menu, its
+> as-built `*_MENU.md`, its `*_MENTOR.md` spec, and a concise **delta list** per
+> menu. Wrote the **6 missing per-menu as-built MDs**: `INSPECTOR_MENU.md`,
+> `HATCH_MENU.md`, `RAILS_MENU.md` (Draw/Modify/Canvas), `MENUS_MENU.md`
+> (dropdowns + method-access + palette), `SPECS_RAIL_MENU.md`,
+> `POINT_STYLE_MENU.md`, `PLOTSTYLE_EDITOR_MENU.md` — plus the pre-existing
+> `LAYER_/PLOT_/ARRAY_/DIVMEASURE_MENU.md`. As-built facts gathered by 6 read-only
+> passes over `app.rs` + the mentor specs (no code changed — docs only).
+> **Two owner-facing open questions surfaced for decision:** (1) the Draw/Modify
+> **rail name-tip inversion** (shipped inverted-light-below vs the reconciled spec
+> "keep dark, right-anchored"); (2) the **Specs-rail no-selection Linetype/Pen
+> semantics** (shipped = edit active layer; mentor Phase 2 wants current-* like
+> Color). Both flagged in the handoff §5/§7.
+> - **★ NEXT — resume plot work:** C-1b = render the live drawing into the Plot
+>   preview pane; close the **dimensions-in-plot** gap (cad_plot skips dims);
+>   **sweep the Plot Style editor fields to the 24px `pp_box` standard** (the one
+>   dialog still on stock egui widgets — handoff §9/§12). Then C-2 (printer/
+>   presets/copies/upside-down).
+>
+
 > **2026-08-03 — SESSION END (LOCAL, NOT PUSHED) `825c8d7..6f47d5b`.** PRINT/PLOT
 > feature built end-to-end, local commits only (owner verifies before any push;
 > dokkandar/factory fetch-only). Landed this session:
@@ -20,22 +42,12 @@
 >   `feedback_autorasm_per_menu_md`). `cad_cli` non-exhaustive match fixed
 >   (`013e195`) → `cargo build --workspace` green. KERNEL_EDITS #071 (plotstyle),
 >   #072 (plot).
-> - **★ NEXT (tomorrow) — FIRST TASK: COMPLETE UI-MENTOR HANDOFF DOCUMENT.**
->   Build ONE complete handoff doc for the UI mentor covering everything NOT yet
->   reconciled. Handed off already (skip): Text dialog, File/Edit glyphs, View/
->   Zoom glyphs, ACI-picker/command-pill (2026-07-24), transform-prompts/title-
->   bar/file-dialog, PRINT/PLOT. **NOT handed off (do these):** Layer Manager
->   (`LAYER_DIALOG_MENTOR`), Divide/Measure + Point styles (`POINT_STYLE_MENTOR`),
->   Array (path-array), Hatch dialog (`HATCH_DIALOG_MENTOR`), Inspector
->   (`INSPECTOR_DESIGN_MENTOR`), Draw/Modify/Canvas rails
->   (`DRAW_/MODIFY_/CANVAS_RAIL_MENTOR`), dropdown menus + method-access/palette
->   (`MENU_DROPDOWN_MENTOR`, `METHOD_ACCESS_MENTOR`), Specs rail
->   (`SPEC_RAIL_MENTOR`), Plot Style editor, and the **DIALOG_STANDARD 24px
->   `pp_box` field rule**. Two parts: (a) write the MISSING per-menu as-built MDs
->   (Hatch, Inspector, the 3 rails, menu/method-access, Specs rail, Point styles,
->   Plot Style editor) per the one-MD-per-menu rule; (b) a consolidated
->   "previously-unreconciled menus" handoff listing each menu's concrete as-built
->   deltas vs its `*_MENTOR.md` spec. Then continue plot work.
+> - **★ FIRST TASK — COMPLETE UI-MENTOR HANDOFF DOCUMENT → ✅ DONE 2026-08-04.**
+>   Delivered as `UI_MENTOR_HANDOFF_2026-08-04.md` + the 6 missing per-menu MDs
+>   (see the 2026-08-04 banner above). Covered: Layer, Inspector, Hatch, the 3
+>   rails, menu/method-access/palette, Specs rail, Point styles, Plot Style
+>   editor, Plot dialog, Array, Divide/Measure, and the DIALOG_STANDARD 24px
+>   `pp_box` field rule.
 > - **THEN:** C-1b = render the live drawing into the Plot preview pane; close the
 >   **dimensions-in-plot** gap (cad_plot skips dims); sweep the plotstyle editor
 >   to the 24px `pp_box` standard. Then C-2 (printer/presets/copies/upside-down).
