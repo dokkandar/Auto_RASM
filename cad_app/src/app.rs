@@ -15011,22 +15011,18 @@ impl CadApp {
             .rounding(egui::Rounding::same(12.0))
             .stroke(egui::Stroke::new(1.0, tc::BORDER))
             .inner_margin(egui::Margin::ZERO);
-        // §5: the editor REPLACES the Plot dialog (opens in its place). FIXED size;
-        // height = chrome + the tallest tab's content (`plotstyle_body_h`, tracks
-        // Table View) so all 3 tabs share ONE height with no blank — capped to the
-        // Plot dialog height (never exceeds it) and the viewport.
+        // §5: the editor REPLACES the Plot dialog (opens in its place), but is
+        // MOVABLE (§3). Height auto-fits its own content — NOT linked to the Plot
+        // dialog; the body pads every tab to the tallest tab (§1/§2 below).
         let ed_w = 600.0_f32;
-        let vh = ctx.screen_rect().height();
-        let chrome = 150.0_f32;
-        let cap = self.plot_dialog_rect.map(|d| d.height()).unwrap_or(vh - 20.0).min(vh - 20.0);
-        let target_h = (self.plotstyle_body_h + chrome).clamp(240.0, cap);
         let pos = self.plot_dialog_rect.map(|d| d.min).unwrap_or(egui::pos2(140.0, 90.0));
         let win = egui::Window::new("Plot Style Table Editor")
             .id(egui::Id::new("plot_style_editor"))
             .title_bar(false)
             .frame(frame)
-            .fixed_rect(egui::Rect::from_min_size(pos, egui::vec2(ed_w, target_h)))
-            .resizable(false);
+            .default_pos(pos)
+            .min_width(ed_w).max_width(ed_w)
+            .resizable(false).movable(true);
         let resp = win.show(ctx, |ui| {
             let area = ui.max_rect();
             let full_w = area.width();
@@ -15066,21 +15062,19 @@ impl CadApp {
 
             // ===== the active tab body — fixed-height scroll so the WINDOW
             //       height is identical across the 3 tabs (unified). =====
-            let footer_h = 74.0;
-            let body_top = ui.cursor().top();
-            let body_h = (area.bottom() - body_top - footer_h).max(80.0);
-            let vh_max = vh;
             egui::Frame::none().inner_margin(egui::Margin::symmetric(14.0, 6.0)).show(ui, |ui| {
-                egui::ScrollArea::vertical().auto_shrink([false, false]).max_height(body_h).show(ui, |ui| {
-                    match self.plotstyle_tab {
-                        0 => self.plotstyle_general_body(ui),
-                        1 => self.plotstyle_table_body(ui, area, &ladder, &lt_list, &mut edit, &mut open_color_picker),
-                        _ => self.plotstyle_form_body(ui, area, &ladder, &lt_list, &mut edit, &mut open_color_picker),
-                    }
-                    // Track the tallest tab's content → the shared window height (§1).
-                    let used = ui.min_rect().height();
-                    self.plotstyle_body_h = self.plotstyle_body_h.max(used).min(vh_max);
-                });
+                match self.plotstyle_tab {
+                    0 => self.plotstyle_general_body(ui),
+                    1 => self.plotstyle_table_body(ui, area, &ladder, &lt_list, &mut edit, &mut open_color_picker),
+                    _ => self.plotstyle_form_body(ui, area, &ladder, &lt_list, &mut edit, &mut open_color_picker),
+                }
+                // §1/§2: the body height = the TALLEST tab's NATURAL content
+                // (Table View) + 24px, shared by every tab. Measured from the
+                // real content (not a filled scroll area), so no runaway/blank.
+                let content_h = ui.min_rect().height();
+                self.plotstyle_body_h = self.plotstyle_body_h.max(content_h);
+                let want = self.plotstyle_body_h + 24.0;
+                if content_h < want { ui.add_space(want - content_h); }
             });
 
             // ===== shared footer — shown for ALL tabs (keeps the height unified). =====
@@ -15372,67 +15366,97 @@ impl CadApp {
     /// back to the table.
     fn render_plot_ladder_dialog(&mut self, ctx: &egui::Context) {
         if !self.plotstyle_ladder_open { return; }
+        use crate::theme::color as tc;
+        self.ensure_layer_glyph_textures(ctx);
+        let gx_close = self.layer_glyph_tex.get("close").map(|t| (t.id(), t.size_vec2()));
         let mut commit = false;
         let mut cancel = false;
-        // §6: open over the editor footer button that launched it.
-        let lpos = self.plotstyle_footer_rect.map(|r| r.left_top());
-        let mut lwin = egui::Window::new("Edit Lineweights")
+        // §6 open over the editor footer button; §3 MOVABLE; §1 DIALOG_STANDARD header.
+        let lpos = self.plotstyle_footer_rect.map(|r| r.left_top()).unwrap_or(egui::pos2(200.0, 120.0));
+        let lframe = egui::Frame::none().fill(tc::SURFACE_1).rounding(egui::Rounding::same(12.0))
+            .stroke(egui::Stroke::new(1.0, tc::BORDER)).inner_margin(egui::Margin::ZERO);
+        egui::Window::new("Edit Lineweights")
             .id(egui::Id::new("plot_ladder_dialog"))
-            .collapsible(false).resizable(true)
-            .default_size(egui::vec2(300.0, 440.0));
-        if let Some(p) = lpos { lwin = lwin.current_pos(p); }
-        lwin.show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label("Units:");
-                    ui.selectable_value(&mut self.plotstyle_ladder_inch, false, "mm");
-                    ui.selectable_value(&mut self.plotstyle_ladder_inch, true, "inch");
-                });
-                ui.separator();
-                let inch = self.plotstyle_ladder_inch;
-                egui::ScrollArea::vertical().max_height(300.0).auto_shrink([false, false]).show(ui, |ui| {
-                    let mut del: Option<usize> = None;
-                    for i in 0..self.plotstyle_ladder_work.len() {
-                        ui.horizontal(|ui| {
-                            let is_sel = self.plotstyle_ladder_sel == Some(i);
-                            if ui.selectable_label(is_sel, format!("{:>2}", i + 1)).clicked() {
-                                self.plotstyle_ladder_sel = Some(i);
-                            }
-                            let (suffix, speed) = if inch { (" in", 0.001) } else { (" mm", 0.01) };
-                            let mut disp = if inch {
-                                (self.plotstyle_ladder_work[i] / 25.4) as f64
-                            } else {
-                                self.plotstyle_ladder_work[i] as f64
-                            };
-                            if ui.add(egui::DragValue::new(&mut disp).speed(speed)
-                                .clamp_range(0.0..=100.0).suffix(suffix)).changed() {
-                                self.plotstyle_ladder_work[i] =
-                                    if inch { (disp * 25.4) as f32 } else { disp as f32 };
-                            }
-                            if ui.small_button("✕").on_hover_text("Remove").clicked() { del = Some(i); }
-                        });
-                    }
-                    if let Some(i) = del {
-                        if self.plotstyle_ladder_work.len() > 1 {
-                            self.plotstyle_ladder_work.remove(i);
-                            self.plotstyle_ladder_sel = None;
+            .title_bar(false).frame(lframe)
+            .default_pos(lpos).default_size(egui::vec2(300.0, 440.0))
+            .resizable(false).movable(true)
+            .show(ctx, |ui| {
+                // ===== header band (#34414B, title + Close ×) — our design =====
+                let larea = ui.max_rect();
+                let lhf = egui::TextStyle::Button.resolve(ui.style());
+                let (lhdr, _) = ui.allocate_exact_size(egui::vec2(larea.width(), 30.0), egui::Sense::hover());
+                {
+                    let hp = ui.painter_at(lhdr);
+                    hp.rect_filled(lhdr, egui::Rounding { nw: 12.0, ne: 12.0, sw: 0.0, se: 0.0 }, tc::BORDER);
+                    hp.text(egui::pos2(larea.left() + 14.0, lhdr.center().y), egui::Align2::LEFT_CENTER,
+                        "Edit Lineweights", lhf, tc::TEXT_PRIMARY);
+                }
+                let lxr = egui::Rect::from_center_size(egui::pos2(larea.right() - 13.0, lhdr.center().y), egui::vec2(13.5, 13.5));
+                let lxresp = ui.interact(lxr, egui::Id::new("ladder_close"), egui::Sense::click());
+                {
+                    let hp = ui.painter_at(lhdr);
+                    let xcol = if lxresp.hovered() {
+                        hp.rect_filled(lxr.expand(3.0), 4.0, egui::Color32::from_rgba_unmultiplied(0xE5, 0x48, 0x4D, 45));
+                        LYR_DANGER
+                    } else { LYR_MUTED };
+                    blit_layer_glyph(&hp, lxr, gx_close, xcol);
+                }
+                if lxresp.clicked() { cancel = true; }   // × = close (discard)
+
+                egui::Frame::none().inner_margin(egui::Margin::symmetric(12.0, 8.0)).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label("Units:");
+                        ui.selectable_value(&mut self.plotstyle_ladder_inch, false, "mm");
+                        ui.selectable_value(&mut self.plotstyle_ladder_inch, true, "inch");
+                    });
+                    ui.separator();
+                    let inch = self.plotstyle_ladder_inch;
+                    egui::ScrollArea::vertical().max_height(300.0).auto_shrink([false, false]).show(ui, |ui| {
+                        let mut del: Option<usize> = None;
+                        for i in 0..self.plotstyle_ladder_work.len() {
+                            ui.horizontal(|ui| {
+                                let is_sel = self.plotstyle_ladder_sel == Some(i);
+                                if ui.selectable_label(is_sel, format!("{:>2}", i + 1)).clicked() {
+                                    self.plotstyle_ladder_sel = Some(i);
+                                }
+                                let (suffix, speed) = if inch { (" in", 0.001) } else { (" mm", 0.01) };
+                                let mut disp = if inch {
+                                    (self.plotstyle_ladder_work[i] / 25.4) as f64
+                                } else {
+                                    self.plotstyle_ladder_work[i] as f64
+                                };
+                                if ui.add(egui::DragValue::new(&mut disp).speed(speed)
+                                    .clamp_range(0.0..=100.0).suffix(suffix)).changed() {
+                                    self.plotstyle_ladder_work[i] =
+                                        if inch { (disp * 25.4) as f32 } else { disp as f32 };
+                                }
+                                if ui.small_button("✕").on_hover_text("Remove").clicked() { del = Some(i); }
+                            });
                         }
-                    }
-                });
-                ui.separator();
-                ui.horizontal(|ui| {
-                    if ui.button("Add").clicked() {
-                        self.plotstyle_ladder_work.push(0.0);
-                        self.plotstyle_ladder_sel = Some(self.plotstyle_ladder_work.len() - 1);
-                    }
-                    if ui.button("Sort").clicked() {
-                        self.plotstyle_ladder_work
-                            .sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-                    }
-                });
-                ui.separator();
-                ui.horizontal(|ui| {
-                    if ui.button("OK").clicked() { commit = true; }
-                    if ui.button("Cancel").clicked() { cancel = true; }
+                        if let Some(i) = del {
+                            if self.plotstyle_ladder_work.len() > 1 {
+                                self.plotstyle_ladder_work.remove(i);
+                                self.plotstyle_ladder_sel = None;
+                            }
+                        }
+                    });
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        if ui.button("Add").clicked() {
+                            self.plotstyle_ladder_work.push(0.0);
+                            self.plotstyle_ladder_sel = Some(self.plotstyle_ladder_work.len() - 1);
+                        }
+                        if ui.button("Sort").clicked() {
+                            self.plotstyle_ladder_work
+                                .sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+                        }
+                        // §1: replace OK with a Save button; Cancel removed (× = close).
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let save = egui::Button::new(egui::RichText::new("Save").color(tc::ON_ACCENT).strong())
+                                .fill(tc::ACCENT).rounding(egui::Rounding::same(6.0));
+                            if ui.add(save).clicked() { commit = true; }
+                        });
+                    });
                 });
             });
         if commit {

@@ -33,10 +33,17 @@
 >   .pst** hide the editor (`plotstyle_return_after_sub`) and open over the footer
 >   button; closing them reopens the editor. The ladder is now rendered from the
 >   update loop (not inside the editor) so it survives the editor hide.
-> - **Unified height** (§1): FIXED size = chrome + `plotstyle_body_h` (tracks the
->   TALLEST tab = Table View, measured from `min_rect`), so all 3 tabs share one
->   height with **no blank in Table View**; capped to the Plot dialog height + the
->   viewport. Footer shows on every tab.
+> - **Unified height** (§1, revised 2026-08-04): the body measures each tab's
+>   **NATURAL content** (`min_rect`, not a filled scroll area — the earlier filled
+>   measure ran away to the Plot-dialog cap) and pads every tab to the **tallest
+>   tab (Table View) + 24px**. Height is **NOT linked to the Plot dialog** and the
+>   window **auto-fits** (fixed width 600, `movable`). Footer on every tab.
+> - **Movable** (§3): the editor is `movable(true)` with `default_pos` at the Plot
+>   dialog's spot — it opens in the dialog's place but can be dragged (was
+>   `fixed_rect`). The Edit Lineweights dialog is likewise movable.
+> - **Edit Lineweights redesign** (§1): now uses the DIALOG_STANDARD **header band
+>   + Close-× glyph** (was egui's title bar); footer = Add / Sort / **Save** (accent);
+>   Cancel removed (× discards).
 > - **Save changes** button (accent, §4) in the footer of all 3 tabs — edits apply
 >   live, so it confirms + closes (→ Plot dialog).
 > - **Color swatch clickable** (§2): click → ACI picker, opened **to the RIGHT of
