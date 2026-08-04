@@ -48,7 +48,9 @@
 ## 4. LEFT column
 - **DESTINATION**: Printer `PDF (cad_plot)` (+ greyed sliders icon — printers =
   C-2); Preset `<None>` greyed (+ save icon, C-2); ☑ **Plot to file** (fixed on)
-  + cyan **PDF options…** link → opens the output-path file dialog.
+  + cyan **Browse…** link → opens the Save file dialog (folder + file name), with
+  the **current target file name shown** (muted, truncated) next to it so the
+  user always sees where the PDF will go.
 - **AREA & SCALE**: **What to plot** `Extents / Window / Display`; when Window →
   a **Pick window <** button parks the dialog and the user **drags a rubber-band**
   on the canvas (`plot_win_pick`). During the pick the canvas is **locked**
@@ -56,9 +58,13 @@
   rubber-band previews the region, drag-release commits `plot_window` + sets area
   = Window + unparks the dialog. The window shows as a **red rect in the preview
   pane**. (Re-running `plot` and Esc both reset `plot_win_pick` so it can never
-  stay parked.) **☑ Fit to paper** shows a live
-  `1 mm = N units` readout (`plot_fit_units_per_mm`); unchecked → editable 1:N.
-  **☐ Center the plot** + X/Y mm boxes (greyed when centred).
+  stay parked.) **☑ Fit to paper** shows a live `1 <unit> = N units` readout
+  (`plot_fit_units_per_mm × unit`); unchecked → editable ratio. **Unit selector
+  (mm / inch, default mm)** — a dropdown on the paper side of the scale
+  (`plot_unit_inch`); it drives the Fit readout, the ratio's paper side
+  (`PlotScale::Ratio.paper_mm`), and the X/Y offset units (× 25.4 when inch).
+  **☐ Center the plot** + X/Y offset boxes (in the chosen unit; greyed when
+  centred).
 - **PEN & QUALITY**: **Plot style** = the doc's `PlotStyleTable` (popup with
   "Load .pst…") + pencil icon → opens the Plot Style Table editor. **Quality /
   DPI / Shade plot** greyed (N/A for vector PDF).
@@ -67,12 +73,18 @@
   Plot in background greyed (C-2).
 
 ## 5. RIGHT column
-- **PREVIEW · A4 · W×H mm** — `plot_preview_paint`: the sheet (with mm dimension
-  labels), the printable margin, the drawing-extents footprint, and the picked
-  window (red). *C-1b:* render the actual geometry into the sheet.
+- **PREVIEW · A4 · W×H mm** — `plot_preview_paint`: the sheet, the printable
+  margin, and the **plotted-area footprint placed + scaled EXACTLY as the real
+  plot** (same rule as `PageXform::build`): honours Fit/Ratio scale AND
+  Centre/Offset, so those controls **visibly move/resize the footprint**. Area =
+  Window → the footprint is the picked window drawn in **red**; else the extents
+  in muted. Width label horizontal under the sheet; **height label rotated 90°
+  (reads bottom-to-top) with a `mm` suffix** (`epaint::TextShape` `angle`).
+  *C-1b:* render the actual geometry into the sheet.
 - **ORIENTATION** — big Portrait / Landscape buttons (accent when selected).
 - ☐ Upside-down (C-2). **COPIES** −/1/+ greyed (C-2).
-- **PAPER SIZE** — A4…A0 / Letter dropdown.
+- **PAPER SIZE** — A4…A0 / Letter dropdown; **each entry shows its mm dimensions**
+  (`A4    210 × 297 mm`).
 - **Preview** button greyed (C-1b).
 
 ## 6. Footer
@@ -82,9 +94,18 @@ Cyan **Apply to layout** link (C-2, no-op) · **Cancel** · accent **Plot**.
 Builds `PlotConfig` from the dialog (paper/orientation/area/scale/offset/
 margins). "Scale lineweights" off → `lw_scale = 1.0` (physical mm); on →
 `paper_mm/model` for Ratio. "Plot object lineweights" off → hairline. Table =
-`doc.plot_styles` if "Plot with plot styles", else a default table. Calls
-`cad_plot::plot(&doc, table, &cfg)`; reports the written path + size + skipped-
-dim count in history.
+`doc.plot_styles` if "Plot with plot styles", else a default table. The chosen
+**unit** (mm/inch) sets `Ratio.paper_mm` (1.0 / 25.4) and multiplies the X/Y
+offset. Calls `cad_plot::plot(&doc, table, &cfg)`; reports the written path +
+size + skipped-dim count in history. **On a write error where the target PDF is
+open in another program / read-only** (`PlotError::Io`, kind `PermissionDenied`
+or OS error 32/5) it prints a short, actionable line ("the PDF is open in another
+program — close it, or Browse… to a new file name.") instead of the raw OS error.
+
+> **Command-bar note (all commands):** the history log now truncates each line to
+> the bar width on ONE line (elided with `…`, `TextWrapMode::Truncate`) so a long
+> reject line (e.g. a plot write error) can never overrun the box or wrap to
+> multiple lines. Lives in `command_bar_body`.
 
 ## 8. Deferred / open
 - Dimensions are skipped by `cad_plot` (reported in the plot summary) — close in

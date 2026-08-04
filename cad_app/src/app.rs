@@ -2001,6 +2001,8 @@ pub struct CadApp {
     plot_win_p1:      Option<Vec2>,
     /// When set, the shared file dialog is choosing the output PDF path.
     plot_pdf_browse:  bool,
+    /// Paper-side scale/offset unit: false = mm (default), true = inch.
+    plot_unit_inch:   bool,
     /// LayerId currently being renamed in the panel (click name to enter
     /// rename mode); None = no rename in progress.
     layer_rename: Option<LayerId>,
@@ -4266,6 +4268,7 @@ impl Default for CadApp {
             plot_win_pick:      0,
             plot_win_p1:        None,
             plot_pdf_browse:    false,
+            plot_unit_inch:     false,
             layer_rename:       None,
             layer_rename_buf:   String::new(),
             layer_selected:     None,
@@ -15284,6 +15287,16 @@ impl CadApp {
         let mut load_pst = false;
         // Fit readout: model units per paper-mm (1 mm = N units), computed live.
         let fit_units = self.plot_fit_units_per_mm();
+        // Paper-side unit (mm default / inch) for the scale readout + offset.
+        let unit_mm = if self.plot_unit_inch { 25.4_f64 } else { 1.0 };
+        let unit_name = if self.plot_unit_inch { "inch" } else { "mm" };
+        // Output file name to surface next to Browse… (so the user sees the target).
+        let out_name = {
+            let p = self.plot_pdf_path.clone();
+            std::path::Path::new(&p).file_name()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_else(|| p.clone())
+        };
 
         let frame = egui::Frame::none()
             .fill(tc::SURFACE_1).rounding(egui::Rounding::same(12.0))
@@ -15431,8 +15444,10 @@ impl CadApp {
                     });
                     ui.horizontal(|ui| {
                         let _ = check(ui, 100.0, "Plot to file", true, true);
-                        if ui.add(egui::Label::new(egui::RichText::new("PDF options…").color(tc::ACCENT)).sense(egui::Sense::click()))
-                            .on_hover_text("Choose the output PDF path").clicked() { browse = true; }
+                        if ui.add(egui::Label::new(egui::RichText::new("Browse…").color(tc::ACCENT)).sense(egui::Sense::click()))
+                            .on_hover_text("Choose the output folder and file name").clicked() { browse = true; }
+                        ui.add(egui::Label::new(egui::RichText::new(out_name.as_str()).color(tc::TEXT_MUTED).small())
+                            .truncate()).on_hover_text(out_name.as_str());
                     });
 
                     // ---- AREA & SCALE ----
@@ -15462,9 +15477,19 @@ impl CadApp {
                     }
                     ui.horizontal(|ui| {
                         if check(ui, 110.0, "Fit to paper", self.plot_scale_fit, true) { self.plot_scale_fit = !self.plot_scale_fit; }
-                        ui.label(egui::RichText::new("1 mm =").color(tc::TEXT_MUTED).small());
+                        ui.label(egui::RichText::new("1").color(tc::TEXT_MUTED).small());
+                        // mm / inch unit selector (paper side of the scale; default mm).
+                        let ur = field_box(ui, 58.0, unit_name, true, true);
+                        let uid = egui::Id::new("plot_unit_pop");
+                        if ur.clicked() { ui.memory_mut(|m| m.toggle_popup(uid)); }
+                        egui::popup_below_widget(ui, uid, &ur, egui::PopupCloseBehavior::CloseOnClick, |ui| {
+                            ui.set_min_width(80.0);
+                            if ui.selectable_label(!self.plot_unit_inch, "mm").clicked() { self.plot_unit_inch = false; }
+                            if ui.selectable_label(self.plot_unit_inch, "inch").clicked() { self.plot_unit_inch = true; }
+                        });
+                        ui.label(egui::RichText::new("=").color(tc::TEXT_MUTED).small());
                         if self.plot_scale_fit {
-                            let t = fit_units.map(|u| format!("{:.3}", u)).unwrap_or_else(|| "—".into());
+                            let t = fit_units.map(|u| format!("{:.3}", u * unit_mm)).unwrap_or_else(|| "—".into());
                             field_box(ui, 64.0, &t, false, false);
                         } else {
                             let mut n = self.plot_scale_n;
@@ -15575,9 +15600,11 @@ impl CadApp {
                     let pid = egui::Id::new("plot_paper_pop");
                     if r.clicked() { ui.memory_mut(|m| m.toggle_popup(pid)); }
                     egui::popup_below_widget(ui, pid, &r, egui::PopupCloseBehavior::CloseOnClick, |ui| {
-                        ui.set_min_width(180.0);
+                        ui.set_min_width(200.0);
                         for p in [PaperSize::A4, PaperSize::A3, PaperSize::A2, PaperSize::A1, PaperSize::A0, PaperSize::Letter] {
-                            if ui.selectable_label(self.plot_paper == p, paper_label(p)).clicked() { self.plot_paper = p; }
+                            let (w, h) = p.dims_mm();
+                            let lab = format!("{}    {:.0} × {:.0} mm", paper_label(p), w, h);
+                            if ui.selectable_label(self.plot_paper == p, lab).clicked() { self.plot_paper = p; }
                         }
                     });
                     ui.add_space(6.0);
@@ -15666,29 +15693,51 @@ impl CadApp {
         // printable margin (5 mm inset)
         let inner = sheet_rect.shrink(5.0 * s);
         p.rect_stroke(inner, 0.0, egui::Stroke::new(0.8, egui::Color32::from_rgb(0x9A, 0xA4, 0xAD)));
-        // drawing extents footprint (fit into the printable area)
-        if let Some((mn, mx)) = self.doc_extents() {
+        // Footprint of the PLOTTED area (extents, or the picked Window) placed +
+        // scaled EXACTLY as the real plot will — honouring Fit/Ratio scale and
+        // Centre/Offset, so those controls visibly "function" in the preview.
+        // `s` is preview px per paper-mm; the page origin is bottom-left.
+        let m = 5.0_f32;                                   // margins_mm (matches run_plot)
+        let prw = (pw - 2.0 * m).max(1.0);                 // printable mm
+        let prh = (ph - 2.0 * m).max(1.0);
+        let plotted = if self.plot_area_kind == 1 { self.plot_window } else { self.doc_extents() };
+        if let Some((mn, mx)) = plotted {
             let (bw, bh) = ((mx.x - mn.x).max(1e-9), (mx.y - mn.y).max(1e-9));
-            let es = (inner.width() as f64 / bw).min(inner.height() as f64 / bh) as f32;
-            let fp = egui::vec2((bw as f32) * es, (bh as f32) * es);
-            let fpr = egui::Rect::from_center_size(inner.center(), fp);
-            p.rect_stroke(fpr, 0.0, egui::Stroke::new(1.0, tc::TEXT_MUTED));
-            // picked window → red rect, mapped through the same extents fit.
-            if self.plot_area_kind == 1 {
-                if let Some((wmn, wmx)) = self.plot_window {
-                    let mapx = |x: f64| fpr.left() + ((x - mn.x) / bw) as f32 * fpr.width();
-                    let mapy = |y: f64| fpr.bottom() - ((y - mn.y) / bh) as f32 * fpr.height();
-                    let wr = egui::Rect::from_two_pos(
-                        egui::pos2(mapx(wmn.x), mapy(wmn.y)), egui::pos2(mapx(wmx.x), mapy(wmx.y)));
-                    p.rect_stroke(wr, 0.0, egui::Stroke::new(1.5, tc::DANGER));
-                }
-            }
+            let unit_mm = if self.plot_unit_inch { 25.4_f64 } else { 1.0 };
+            // mm-on-paper per model-unit (same rule as PageXform::build).
+            let ps = if self.plot_scale_fit {
+                (prw as f64 / bw).min(prh as f64 / bh)
+            } else {
+                unit_mm / (self.plot_scale_n.max(1e-6))
+            };
+            let cw = (bw * ps) as f32;                     // content size on paper (mm)
+            let ch = (bh * ps) as f32;
+            let (ox, oy) = if self.plot_offset_center {
+                (m + (prw - cw) * 0.5, m + (prh - ch) * 0.5)
+            } else {
+                (m + (self.plot_offset_x as f64 * unit_mm) as f32,
+                 m + (self.plot_offset_y as f64 * unit_mm) as f32)
+            };
+            let fpr = egui::Rect::from_min_size(
+                egui::pos2(sheet_rect.left() + ox * s, sheet_rect.bottom() - (oy + ch) * s),
+                egui::vec2(cw * s, ch * s));
+            let win_area = self.plot_area_kind == 1;
+            p.rect_stroke(fpr, 0.0, egui::Stroke::new(
+                if win_area { 1.5 } else { 1.0 },
+                if win_area { tc::DANGER } else { tc::TEXT_MUTED }));
         }
-        // dimension labels: width under the sheet, height in the left margin.
+        // dimension labels: width under the sheet (horizontal), height in the
+        // left margin ROTATED 90° (reads bottom-to-top) with a mm suffix.
         p.text(egui::pos2(sheet_rect.center().x, sheet_rect.bottom() + 8.0),
             egui::Align2::CENTER_CENTER, format!("{:.0} mm", pw), cap.clone(), tc::TEXT_SECONDARY);
-        p.text(egui::pos2(box_rect.left() + lm - 8.0, sheet_rect.center().y),
-            egui::Align2::RIGHT_CENTER, format!("{:.0}", ph), cap, tc::TEXT_SECONDARY);
+        let galley = p.layout_no_wrap(format!("{:.0} mm", ph), cap.clone(), tc::TEXT_SECONDARY);
+        let (gw, gh) = (galley.size().x, galley.size().y);
+        let gx = sheet_rect.left() - 10.0;                 // just left of the sheet
+        let cy = sheet_rect.center().y;
+        let mut ts = egui::epaint::TextShape::new(
+            egui::pos2(gx - gh * 0.5, cy + gw * 0.5), galley, tc::TEXT_SECONDARY);
+        ts.angle = -std::f32::consts::FRAC_PI_2;           // −90° → reads upward
+        p.add(egui::Shape::Text(ts));
     }
 
     /// Build a `PlotConfig` from the Plot dialog and run `cad_plot::plot`.
@@ -15712,15 +15761,21 @@ impl CadApp {
             // Display has no view rect at the pipeline layer → treated as Extents.
             _ => PlotArea::Extents,
         };
+        // Paper-side unit: mm (default) or inch. The ratio's paper side and the
+        // X/Y offset are both expressed in this unit.
+        let unit_mm = if self.plot_unit_inch { 25.4_f64 } else { 1.0 };
         let scale = if self.plot_scale_fit {
             PlotScale::Fit
         } else {
-            PlotScale::Ratio { model: self.plot_scale_n.max(1e-6), paper_mm: 1.0 }
+            PlotScale::Ratio { model: self.plot_scale_n.max(1e-6), paper_mm: unit_mm }
         };
         let offset = if self.plot_offset_center {
             Offset::Center
         } else {
-            Offset::Xy { x_mm: self.plot_offset_x, y_mm: self.plot_offset_y }
+            Offset::Xy {
+                x_mm: (self.plot_offset_x as f64 * unit_mm) as f32,
+                y_mm: (self.plot_offset_y as f64 * unit_mm) as f32,
+            }
         };
         // "Scale lineweights" OFF = physical mm (the ruling). ON = scale with the
         // drawing (Ratio only; Fit's factor is internal → left physical). "Plot
@@ -15758,7 +15813,20 @@ impl CadApp {
                 self.history.push(format!("  plot → {} ({} KB, {} prims{})",
                     out.path.display(), (out.bytes + 512) / 1024, out.prim_count, dims));
             }
-            Err(e) => self.history.push(format!("  ! plot failed: {}", e)),
+            Err(e) => {
+                // A locked/read-only target (PDF open in a viewer) is the common
+                // case — give a short, actionable line instead of the raw OS error.
+                let locked = if let cad_plot::PlotError::Io(io) = &e {
+                    let raw = io.raw_os_error();
+                    io.kind() == std::io::ErrorKind::PermissionDenied
+                        || raw == Some(32) || raw == Some(5)
+                } else { false };
+                if locked {
+                    self.history.push("  ! plot: the PDF is open in another program — close it, or Browse… to a new file name.".into());
+                } else {
+                    self.history.push(format!("  ! plot failed: {}", e));
+                }
+            }
         }
         self.plot_dialog_open = false;
         self.clear_prompt();
@@ -17191,9 +17259,13 @@ impl CadApp {
             // Left-top aligned child ui (ui.put centers — we want left align, as
             // the old direct-paint did).
             ui.allocate_ui_at_rect(block_rect, |ui| {
+                ui.set_max_width(block_rect.width());
+                // TRUNCATE (not Extend): a long line (e.g. a plot write error)
+                // stays on ONE line and is elided with … at the column width, so
+                // it can never overrun the command-bar box or wrap to 2+ lines.
                 ui.add(egui::Label::new(job)
                     .selectable(true)
-                    .wrap_mode(egui::TextWrapMode::Extend));
+                    .wrap_mode(egui::TextWrapMode::Truncate));
             });
         }
 
