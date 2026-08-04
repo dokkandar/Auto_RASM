@@ -9829,11 +9829,12 @@ impl CadApp {
         let mut changed = 0usize;
         for i in &cands {
             let i = *i;
-            // Match the render loop: an individually-hidden dobject (e.g. a
-            // synthetic hatch-boundary polyline) is invisible, so it must not be
-            // window-selectable either.
-            if !self.doc.dobjects[i].style.visible {
-                if verdicts.len() < 20 { verdicts.push(format!("#{}: hidden → skip", i)); }
+            // Selection must match the model: hidden dobjects AND objects on a
+            // LOCKED or FROZEN layer are not selectable (is_selectable = visible
+            // && not-locked && renders). Locked layers still DRAW + PLOT — they
+            // just can't be picked/edited.
+            if !self.doc.is_selectable(i) {
+                if verdicts.len() < 20 { verdicts.push(format!("#{}: not selectable (hidden/locked/frozen) → skip", i)); }
                 continue;
             }
             // BlockRefs resolve their real extent through the block table
@@ -9955,8 +9956,8 @@ impl CadApp {
             self.selection.iter().copied().collect();
         let mut changed = 0usize;
         for &i in &cands {
-            // Match render/window: an individually-hidden dobject isn't pickable.
-            if !self.doc.dobjects[i].style.visible { continue; }
+            // Match window/click: hidden / locked-layer / frozen-layer → not pickable.
+            if !self.doc.is_selectable(i) { continue; }
             if !self.fence_hits(i, p, q, &fence) { continue; }
             if want_remove {
                 if in_basket.remove(&i) { changed += 1; }
@@ -18467,6 +18468,30 @@ impl CadApp {
     /// lineweight / visible). Each control shows the shared value or
     /// `*VARIES*`; editing writes to EVERY target with one undo step.
     /// Resolve a `Color` to an on-screen swatch colour (ByLayer follows the
+    /// Fade an object's canvas colour toward the canvas background when its
+    /// layer is **locked** (AutoCAD-style lock fade). Locked layers stay visible
+    /// and print at full strength — this is a CANVAS-ONLY dim so the user reads
+    /// them as "there but not editable". No-op for unlocked layers.
+    fn lock_fade(&self, c: egui::Color32, layer: LayerId) -> egui::Color32 {
+        if self.doc.layers.get(layer).map(|l| l.locked).unwrap_or(false) {
+            const BG: egui::Color32 = egui::Color32::from_rgb(18, 22, 28); // canvas bg
+            let t = 0.55_f32; // blend toward the background
+            let mix = |a: u8, b: u8| (a as f32 + (b as f32 - a as f32) * t).round() as u8;
+            egui::Color32::from_rgb(mix(c.r(), BG.r()), mix(c.g(), BG.g()), mix(c.b(), BG.b()))
+        } else {
+            c
+        }
+    }
+
+    /// Concrete canvas colour for a dobject: resolve ByLayer/ByBlock → RGB, then
+    /// apply the locked-layer fade. Use in the render loops' normal-colour branch
+    /// (NOT for selection/snap highlights, which keep their own colour).
+    fn dobj_color32(&self, e: &DObject) -> egui::Color32 {
+        let (r, g, b) = resolve_color(
+            e.style.color, e.style.layer, &self.doc.layers, &self.doc.truecolors);
+        self.lock_fade(egui::Color32::from_rgb(r, g, b), e.style.layer)
+    }
+
     /// given layer's colour). App-layer only — for the Properties swatches.
     fn resolve_color32(&self, c: Color, layer: LayerId) -> egui::Color32 {
         let tc = |idx: u16| -> (u8, u8, u8) {
@@ -26195,11 +26220,10 @@ impl CadApp {
         };
         let mut best: Option<(usize, f64)> = None;
         for i in &cands {
-            // Selection must match what's rendered: an individually-hidden
-            // dobject (`style.visible == false`, e.g. a synthetic hatch-boundary
-            // polyline) is skipped by the render loop, so it must NOT be pickable
-            // either — you can't select what you can't see.
-            if !self.doc.dobjects[*i].style.visible { continue; }
+            // Selection must match the model: hidden dobjects AND objects on a
+            // LOCKED or FROZEN layer are not pickable (is_selectable). A locked
+            // layer still renders + plots — it just can't be clicked/edited.
+            if !self.doc.is_selectable(*i) { continue; }
             let d = self.doc.dobjects[*i].distance_to_point(w);
             if d < tol_world {
                 if best.map_or(true, |(_, bd)| d < bd) {
@@ -26219,7 +26243,7 @@ impl CadApp {
         let mut hatch_best: Option<(usize, f64)> = None;
         for i in 0..self.doc.dobjects.len() {
             let Geom::Hatch(h) = &self.doc.dobjects[i].geom else { continue; };
-            if !self.doc.dobjects[i].style.visible { continue; }   // hidden → not pickable
+            if !self.doc.is_selectable(i) { continue; }   // hidden/locked/frozen → not pickable
             let loops = self.resolve_hatch_loops(h);
             if loops.is_empty() { continue; }
             let inside = loops.iter().fold(false,
@@ -38874,10 +38898,7 @@ impl eframe::App for CadApp {
                             } else if snap_source == Some(i) {
                                 egui::Color32::from_rgb(120, 240, 255)
                             } else {
-                                let (r, g, b) = resolve_color(
-                                    e.style.color, e.style.layer,
-                                    &self.doc.layers, &self.doc.truecolors);
-                                egui::Color32::from_rgb(r, g, b)
+                                self.dobj_color32(e)
                             };
                             // Cached geometry (built once per doc change). Pattern
                             // → line/circle strokes; solid → a triangle mesh
@@ -39039,12 +39060,9 @@ impl eframe::App for CadApp {
                         } else if snap_source == Some(i) {
                             egui::Color32::from_rgb(120, 240, 255)
                         } else {
-                            // Resolve through ByLayer / ByBlock to a concrete RGB.
-                            let (r, g, b) = resolve_color(
-                                e.style.color, e.style.layer, &self.doc.layers,
-                                &self.doc.truecolors,
-                            );
-                            egui::Color32::from_rgb(r, g, b)
+                            // Resolve through ByLayer / ByBlock to a concrete RGB
+                            // (with the locked-layer fade).
+                            self.dobj_color32(e)
                         };
                         // Hatch needs Document access (to resolve its
                         // boundary-handle references) — short-circuit to
@@ -39161,10 +39179,7 @@ impl eframe::App for CadApp {
                         let color = if self.selected == Some(i) || in_selection {
                             sel_col
                         } else {
-                            let (r, g, b) = resolve_color(
-                                e.style.color, e.style.layer,
-                                &self.doc.layers, &self.doc.truecolors);
-                            egui::Color32::from_rgb(r, g, b)
+                            self.dobj_color32(e)
                         };
                         let packed: u32 =
                               ((color.r() as u32) << 24)
@@ -39281,7 +39296,7 @@ impl eframe::App for CadApp {
                                 let face_col = match wstyle {
                                     Some(s) if s.face_color != 0 => {
                                         let (r, g, b) = aci_palette(s.face_color.min(255) as u8);
-                                        egui::Color32::from_rgb(r, g, b)
+                                        self.lock_fade(egui::Color32::from_rgb(r, g, b), e.style.layer)
                                     }
                                     _ => color,
                                 };

@@ -98,6 +98,30 @@ glyph textures; its Linetype + Line-width boxes, in the no-selection case,
 read AND write the **active layer's own** `linetype`/`lineweight` (not
 `doc.current_*`) so the rail and the Layer menu never diverge.
 
+## 8b. Lock / Freeze semantics (canvas + selection + plot)
+The kernel models both (`Layer.locked/frozen/visible/plottable`;
+`LayerTable.renders` = visible && !frozen; `selectable` = !locked && renders;
+`Document::is_selectable` = style.visible && selectable).
+- **Lock** — objects **stay visible, stay printable**, but are **NOT selectable /
+  editable**. On the canvas they are **faded ~55% toward the background**
+  (AutoCAD-style lock fade; `lock_fade` / `dobj_color32`, applied in the geometry
+  render's normal-colour branch — selection/snap highlights keep their colour).
+  The fade is **canvas-only**; `cad_plot` prints locked layers at full strength.
+- **Freeze** — **not visible** (`renders` false → skipped in every render loop),
+  **not printed** (`cad_plot` gates on `is_visible`), **not editable** (not
+  selectable), **not regenerated** (skipped). Global (whole drawing).
+- **Selection enforcement (fixed 2026-08-04):** click (`nearest_entity_under`),
+  window (`add_window_selection`), and fence (`add_fence_selection`) now filter on
+  **`doc.is_selectable(i)`** (was `style.visible` only) — so locked- and
+  frozen-layer objects can no longer be picked/edited.
+
+| Feature | Locked | Frozen |
+|---|---|---|
+| Visible (canvas) | Yes (faded) | No |
+| Printable | **Yes** | No |
+| Selectable / editable | No | No |
+| Regenerated / drawn | Yes | No |
+
 ## 9. Deferred / open
 - Point size/style don't persist across app restarts (needs an env var).
 - Ellipse `break` not implemented (circle is) — unrelated, tracked elsewhere.
