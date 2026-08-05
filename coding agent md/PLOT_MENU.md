@@ -25,23 +25,27 @@
 
 ## 2. Window & chrome
 > **Parent-linked positioning (owner 2026-08-05):** two rules —
-> - **§2a — main Plot dialog:** opens at the **canvas centre, CLAMPED so the whole
->   724×H box stays inside the canvas** (never over the rails / off-screen). Helper
->   `clamp_center_in(canvas_rect, canvas_center, box_size)`; box height from the
->   previous frame's `plot_dialog_rect` (fallback 560). Draggable; remembers a
->   dragged position within the session.
-> - **§2b — every sub-menu centres on its PARENT's *current* rect, not the canvas:**
->   the **Plot Style editor** + **Print-preview** centre on the **Plot dialog**
->   (`plot_dialog_rect`); **Edit Lineweights** centres on the **editor**
->   (`plotstyle_editor_rect`). Because parents are draggable, the position is
->   **forced on the frame the child opens** (`Window::current_pos` via the
->   `place_child(win, parent_center, just_opened)` helper) so a **moved parent
->   carries its children**; after that frame the child is freely draggable
+> - **§2a — main Plot dialog:** opens at the **canvas centre, fully INSIDE the
+>   canvas** (never over the category bar / rails). If the box is **taller than the
+>   canvas its height is CAPPED to the canvas** (`max_height = canvas_h − 20`) and
+>   the **body SCROLLS** (`Window::vscroll(true)`) — this is what keeps it off the
+>   category bar (a too-tall box used to overflow upward, and the always-on-top
+>   rail then showed through, reading as "transparent"). `clamp_center_in` uses the
+>   **capped** height so the whole box fits. Draggable; remembers a dragged
+>   position within the session.
+> - **§2b — every sub-menu LOCKS to its PARENT's exact top-left (opens in the SAME
+>   position as the current menu), not the canvas centre:** the **Plot Style
+>   editor** + **Print-preview** lock to the **Plot dialog** (`plot_dialog_rect`);
+>   **Edit Lineweights** locks to the **editor** (`plotstyle_editor_rect`). Because
+>   parents are draggable, the position is **forced on the frame the child opens**
+>   (`Window::current_pos` at the parent's `.min`, `LEFT_TOP` pivot, via
+>   `place_child(win, parent_rect, canvas, just_opened)`) so a **moved parent
+>   carries its children exactly**; after that frame the child is freely draggable
 >   (`default_pos` alone can't do this — it only fires on a window's first-ever
->   open). Open-transition is detected by `prev_*_open` trackers (no need to touch
->   the ~5 open triggers). Each dialog captures its rendered rect from its response
->   (`plot_dialog_rect` / `plotstyle_editor_rect`) so the next child in the stack
->   can centre on it. Menu-stack still means one shows at a time.
+>   open). With no parent (opened straight from a menu) the child centres on the
+>   canvas. Open-transition is detected by `prev_*_open` trackers. Each dialog
+>   captures its rendered rect from its response so the next child in the stack can
+>   lock to it. Menu-stack still means one shows at a time.
 > - **Not yet parent-linked (shared components, follow-up):** the `.pst` Save/Load
 >   file dialog (generic `render_file_dialog`) and the ACI colour picker (its own
 >   next-to-swatch rule) still centre on the canvas — flag if they should follow §2b.

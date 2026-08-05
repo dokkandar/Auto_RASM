@@ -14999,14 +14999,24 @@ impl CadApp {
     /// Standalone floating window with DIALOG_STANDARD chrome (like the Layer
     /// Manager). Left = 255-color list (multi-select); right = the 12 CTB
     /// properties, applied to every selected color. Edits `doc.plot_styles`.
-    /// Centre a child dialog on its parent's last rect. On the frame it opens,
-    /// FORCE the position (`current_pos`) so a dragged parent carries the child;
+    /// Open a child dialog LOCKED to its parent's exact top-left, so it appears
+    /// in the SAME position as the current menu (owner §2b). On the frame it opens
+    /// the position is FORCED (`current_pos`) so a dragged parent carries the child;
     /// afterwards it's freely draggable (`default_pos` is ignored once egui
-    /// remembers a position). Positioning §2b — sub-menus follow their parent.
-    fn place_child<'a>(win: egui::Window<'a>, parent_center: egui::Pos2,
-                       just_opened: bool) -> egui::Window<'a> {
-        let win = win.pivot(egui::Align2::CENTER_CENTER);
-        if just_opened { win.current_pos(parent_center) } else { win.default_pos(parent_center) }
+    /// remembers a position). With no parent (opened straight from a menu), it
+    /// centres on the canvas instead.
+    fn place_child<'a>(win: egui::Window<'a>, parent: Option<egui::Rect>,
+                       canvas: egui::Rect, just_opened: bool) -> egui::Window<'a> {
+        match parent {
+            Some(p) => {
+                let win = win.pivot(egui::Align2::LEFT_TOP);
+                if just_opened { win.current_pos(p.min) } else { win.default_pos(p.min) }
+            }
+            None => {
+                let win = win.pivot(egui::Align2::CENTER_CENTER);
+                if just_opened { win.current_pos(canvas.center()) } else { win.default_pos(canvas.center()) }
+            }
+        }
     }
 
     /// Clamp a desired centre so a `size`-big CENTER_CENTER-pivoted window sits
@@ -15056,18 +15066,16 @@ impl CadApp {
             + 20.0                           // wrapped instruction caption + gap
             + 24.0;                          // 24px below Fill style (owner)
         let target_h = 30.0 + 34.0 + body_h + 78.0;   // header + tabs + body + footer
-        // §2b: open centred on the PARENT (the Plot dialog it replaces), forced on
-        // the opening frame so a dragged parent carries the editor; then draggable.
-        let parent_c = self.plot_dialog_rect.map(|r| r.center())
-            .or_else(|| self.canvas_screen_rect.map(|r| r.center()))
-            .unwrap_or_else(|| ctx.screen_rect().center());
+        // §2b: open LOCKED to the PARENT's top-left (the Plot dialog it replaces),
+        // forced on the opening frame so a dragged parent carries the editor.
+        let cr = self.canvas_screen_rect.unwrap_or_else(|| ctx.screen_rect());
         let win = egui::Window::new("Plot Style Table Editor")
             .id(egui::Id::new("plot_style_editor"))
             .title_bar(false)
             .frame(frame)
             .fixed_size(egui::vec2(ed_w, target_h))
             .movable(true);
-        let win = Self::place_child(win, parent_c, ed_just_opened);
+        let win = Self::place_child(win, self.plot_dialog_rect, cr, ed_just_opened);
         let resp = win.show(ctx, |ui| {
             let area = ui.max_rect();
             let full_w = area.width();
@@ -15204,7 +15212,7 @@ impl CadApp {
                 ui.set_width(188.0);
                 ui.label(egui::RichText::new("Plot styles").color(tc::COLUMN_HEADER).small());
                 // Show ~9 colors, then a scroll bar (owner). Row = 18px.
-                let list_h = 9.0 * 18.0;
+                let list_h = 12.0 * 18.0;
                 let out = egui::ScrollArea::vertical().id_source("pse_list")
                     .max_height(list_h).auto_shrink([false, false]).show(ui, |ui| {
                     let row_w = ui.available_width();
@@ -15417,11 +15425,9 @@ impl CadApp {
         let gx_close = self.layer_glyph_tex.get("close").map(|t| (t.id(), t.size_vec2()));
         let mut commit = false;
         let mut cancel = false;
-        // §2b: centre on the PARENT (the editor it replaces), forced on the opening
-        // frame so a dragged editor carries the ladder; §3 MOVABLE.
-        let lcenter = self.plotstyle_editor_rect.map(|r| r.center())
-            .or_else(|| self.canvas_screen_rect.map(|r| r.center()))
-            .unwrap_or_else(|| ctx.screen_rect().center());
+        // §2b: LOCK to the PARENT's top-left (the editor it replaces), forced on
+        // the opening frame so a dragged editor carries the ladder; §3 MOVABLE.
+        let lcr = self.canvas_screen_rect.unwrap_or_else(|| ctx.screen_rect());
         let lframe = egui::Frame::none().fill(tc::SURFACE_1).rounding(egui::Rounding::same(12.0))
             .stroke(egui::Stroke::new(1.0, tc::BORDER)).inner_margin(egui::Margin::ZERO);
         let lwin = egui::Window::new("Edit Lineweights")
@@ -15429,7 +15435,7 @@ impl CadApp {
             .title_bar(false).frame(lframe)
             .default_size(egui::vec2(300.0, 440.0))
             .resizable(false).movable(true);
-        Self::place_child(lwin, lcenter, lad_just_opened)
+        Self::place_child(lwin, self.plotstyle_editor_rect, lcr, lad_just_opened)
             .show(ctx, |ui| {
                 // ===== header band (#34414B, title + Close ×) — our design =====
                 let larea = ui.max_rect();
@@ -15569,18 +15575,23 @@ impl CadApp {
         let frame = egui::Frame::none()
             .fill(tc::SURFACE_1).rounding(egui::Rounding::same(12.0))
             .stroke(egui::Stroke::new(1.0, tc::BORDER)).inner_margin(egui::Margin::ZERO);
-        // §2a: the main Plot dialog opens at the canvas centre, CLAMPED so the
-        // whole box stays inside the canvas (never over the rails / off-screen).
-        // Its menu-stack children then centre on IT (§2b), not the canvas.
+        // §2a: the main Plot dialog opens at the canvas centre, fully INSIDE the
+        // canvas — never over the category bar / rails. If the box is taller than
+        // the canvas, its height is CAPPED to the canvas and the body SCROLLS
+        // (owner). Its menu-stack children then lock to IT (§2b), not the canvas.
         let cr = self.canvas_screen_rect.unwrap_or_else(|| ctx.screen_rect());
-        let box_sz = egui::vec2(724.0, self.plot_dialog_rect.map(|r| r.height()).unwrap_or(560.0));
-        let center = Self::clamp_center_in(cr, cr.center(), box_sz);
+        let vmargin = 10.0;
+        let max_h = (cr.height() - 2.0 * vmargin).max(220.0);
+        // Clamp the centre using the CAPPED height so the whole box fits in-canvas.
+        let box_h = self.plot_dialog_rect.map(|r| r.height()).unwrap_or(560.0).min(max_h);
+        let center = Self::clamp_center_in(cr, cr.center(), egui::vec2(724.0, box_h));
         let win = egui::Window::new("Plot")
             .id(egui::Id::new("plot_dialog"))
             .title_bar(false).frame(frame)
             .pivot(egui::Align2::CENTER_CENTER)
             .default_pos(center)
             .min_width(724.0).max_width(724.0)
+            .max_height(max_h).vscroll(true)
             .resizable(false).movable(true);
         let resp = win.show(ctx, |ui| {
             let area = ui.max_rect();
@@ -15966,15 +15977,13 @@ impl CadApp {
         let mut confirm = false;
         let frame = egui::Frame::none().fill(tc::SURFACE_1).rounding(egui::Rounding::same(12.0))
             .stroke(egui::Stroke::new(1.0, tc::BORDER)).inner_margin(egui::Margin::ZERO);
-        // §2b: centre on the PARENT (the Plot dialog that spawned it), forced on
-        // the opening frame so a dragged Plot dialog carries the preview.
-        let pv_center = self.plot_dialog_rect.map(|r| r.center())
-            .or_else(|| self.canvas_screen_rect.map(|r| r.center()))
-            .unwrap_or_else(|| ctx.screen_rect().center());
+        // §2b: LOCK to the PARENT's top-left (the Plot dialog that spawned it),
+        // forced on the opening frame so a dragged Plot dialog carries the preview.
+        let pvcr = self.canvas_screen_rect.unwrap_or_else(|| ctx.screen_rect());
         let win = egui::Window::new("Plot preview").id(egui::Id::new("plot_preview_win"))
             .title_bar(false).frame(frame)
             .default_size(egui::vec2(620.0, 520.0)).resizable(true).movable(true);
-        let win = Self::place_child(win, pv_center, pv_just_opened);
+        let win = Self::place_child(win, self.plot_dialog_rect, pvcr, pv_just_opened);
         let resp = win.show(ctx, |ui| {
             let area = ui.max_rect();
             let full_w = area.width();

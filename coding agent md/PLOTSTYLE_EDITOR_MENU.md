@@ -63,7 +63,8 @@
   **Edit Lineweights… · Load .pst… · Save As .pst…**.
 
 ## 3. Form View
-- **Left (188px):** "Plot styles" list, scroll height ~9 rows × 18px, all 255
+- **Left (188px):** "Plot styles" list, scroll height **12 rows × 18px** (owner
+  2026-08-05, was 9), all 255
   colors `[12px ACI swatch] Color {n}`; selected = `SURFACE_3`, hover
   `SURFACE_2`. Description multiline (`doc.plot_styles.description`). **Add/Delete
   Style disabled** ("Color-dependent table — the 255 colors are fixed").
