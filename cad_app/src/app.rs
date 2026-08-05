@@ -14495,13 +14495,30 @@ impl CadApp {
             .rounding(egui::Rounding::same(12.0))
             .stroke(egui::Stroke::new(1.0, tc::BORDER))
             .inner_margin(egui::Margin::ZERO);
+        // Open fully INSIDE the canvas — never over the left rails / category bar
+        // (those draw on top, so an overlapping panel reads as "transparent"). The
+        // height is capped to the canvas and the layer list scrolls past 12 rows
+        // (below). Still freely draggable/resizable.
+        let cr_opt = self.canvas_screen_rect;
+        let cr = cr_opt.unwrap_or_else(|| ctx.screen_rect());
+        let vmargin = 10.0;
+        let max_h = (cr.height() - 2.0 * vmargin).max(220.0);
+        let box_sz = egui::vec2(672.0, 460.0_f32.min(max_h));
+        let open_pos = match cr_opt {
+            Some(c) => egui::pos2(
+                (c.center().x - box_sz.x * 0.5).clamp(c.min.x, (c.max.x - box_sz.x).max(c.min.x)),
+                (c.center().y - box_sz.y * 0.5).clamp(c.min.y, (c.max.y - box_sz.y).max(c.min.y)),
+            ),
+            None => egui::pos2(170.0, 120.0),   // startup frame (canvas rect not yet known)
+        };
         let win = egui::Window::new("Layers")
             .id(egui::Id::new("layer_manager_panel"))
             .title_bar(false)
             .frame(frame)
-            .default_pos(egui::pos2(10.0, 70.0))
-            .default_size(egui::vec2(672.0, 460.0))
+            .default_pos(open_pos)
+            .default_size(box_sz)
             .min_width(672.0).max_width(672.0)      // fixed length (width), height resizes
+            .max_height(max_h)
             .resizable(true)
             .movable(true);
         let win = self.apply_dock_pos("Layers", ctx, win);
@@ -14677,7 +14694,10 @@ impl CadApp {
                     .map(|l| l.name.to_ascii_lowercase().starts_with(ch)).unwrap_or(false))
             });
             if let Some(t) = jump_target { set_selected = Some(t); }
-            egui::ScrollArea::vertical().auto_shrink([false; 2]).show(ui, |ui| {
+            // Show up to 12 rows, then a scroll bar; hug the content below 12 so
+            // the panel doesn't stretch with empty space (owner).
+            egui::ScrollArea::vertical().auto_shrink([false, true])
+                .max_height(12.0 * 22.0).show(ui, |ui| {
                 let rowh = 22.0_f32;
                 for &id in &order {
                     let (lname, rgb, is_aci, lvis, lfrz, llck, lplot, l_lt, l_lw) = {

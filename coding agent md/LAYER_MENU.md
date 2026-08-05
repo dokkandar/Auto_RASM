@@ -27,6 +27,15 @@
   `SURFACE_1` fill, 12px rounding, `BORDER` stroke, zero inner margin.
 - **Fixed width 672px, resizable height**, movable. Position saved via
   `apply_dock_pos("Layers", …)` + `raise_after_show`.
+- **Opens fully INSIDE the canvas (owner 2026-08-05):** default position =
+  centred in `canvas_screen_rect`, clamped so the whole box stays inside — never
+  over the left rails / category bar (which draw on top, so an overlapping panel
+  read as "transparent"). Startup frame (canvas rect not yet set) falls back to a
+  safe inset `pos2(170,120)`. Height **capped to the canvas** (`max_height =
+  canvas_h − 20`). Still draggable/resizable.
+- **Layer list scroll (owner 2026-08-05):** the rows' `ScrollArea` shows **up to
+  12 rows (12×22px) then a scroll bar**, and hugs content below 12 (was
+  `auto_shrink[false;2]` → filled a fixed 460px window with empty space).
 - **Header band** (30px, `#34414B`/`BORDER`): title "Layers" left; **Close-×**
   right (owner `close- delete.svg` glyph via `blit_layer_glyph`, danger-tinted
   hover). No chevron, no grip.
