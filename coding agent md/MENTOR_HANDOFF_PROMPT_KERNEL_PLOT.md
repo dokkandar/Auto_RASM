@@ -29,6 +29,11 @@ touches, and rule on the two open semantics questions below.
   architecture questions** — should the array/divide/measure geometry generation
   migrate from `cad_app` into `cad_kernel` (so `cad_cli`/headless/tests can run it),
   and should `array` become a real `Command`. Please rule on §4 there too.
+- ★ `coding agent md/KERNEL_SURFACE_FILLET_CHAMFER_OFFSET.md` — **real `cad_kernel`
+  geometry** shipped this branch (fillet/chamfer corner-selection rewrite in
+  `fillet.rs`, self-crossing rejection + spline offset in `modify.rs`; KERNEL_EDITS
+  #055/#056/#057/#058/#060). Surfaced by the handoff audit — these were logged but
+  never packaged for you. Reconcile + rule on §3.
 - `coding agent md/PROJECT_REVIEW.md` — top banner **`2026-08-04 — PUSHED`**.
 - `coding agent md/KERNEL_EDITS.md` — **#071** (plotstyle model), **#072** (plot
   command + Ctrl+P; the command-line exception logged there — please note/accept).
