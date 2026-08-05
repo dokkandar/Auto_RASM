@@ -30113,10 +30113,9 @@ fn qat_button(ui: &mut egui::Ui, act: QatAction,
         painter.rect(rect, 4.0, egui::Color32::from_rgb(48, 58, 72), egui::Stroke::NONE);
     }
     let icol = if resp.hovered() { egui::Color32::from_rgb(225, 235, 245) } else { col };
-    // Category bar: the identity element carries ACCENT (accent = true). Glyph box
-    // = 20px, matching the Zoom / Dimension canvas-rail icons (render_canvas_rail
-    // uses a 20×20 `gr`), so File glyphs read the same size as the rail glyphs.
-    let gbox = egui::Rect::from_center_size(rect.center(), egui::vec2(20.0, 20.0));
+    // Category bar glyph box. 23px = the base 20px + 15% (owner: the File glyphs
+    // above the category bar looked small). Still fits the 28px button tile.
+    let gbox = egui::Rect::from_center_size(rect.center(), egui::vec2(23.0, 23.0));
     // Owner-supplied SVG glyphs (Save / Save As) are rasterised and blitted with a
     // WHITE tint (keeps their multi-tone body+accent colours); the rest are the
     // built-in line-art. FILE_GLYPHS_MENTOR.
