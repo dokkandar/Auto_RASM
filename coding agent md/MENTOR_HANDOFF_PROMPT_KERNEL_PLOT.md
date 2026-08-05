@@ -19,6 +19,10 @@ not a proposal** — reconcile your authoritative docs to it, confirm the kernel
 touches, and rule on the two open semantics questions below.
 
 **Read first (coding-agent side = source of truth):**
+- ★ `coding agent md/CAD_PLOT_PIPELINE.md` — the **living as-built** for the whole
+  model + pipeline + I/O (the pipeline-side counterpart of the UI per-menu MDs;
+  reconcile `PRINT_PLOT_MENTOR.md` to it). **Nothing in `cad_kernel` / `cad_io` /
+  `cad_plot` has changed since this prompt** — that doc is the current state.
 - `coding agent md/PROJECT_REVIEW.md` — top banner **`2026-08-04 — PUSHED`**.
 - `coding agent md/KERNEL_EDITS.md` — **#071** (plotstyle model), **#072** (plot
   command + Ctrl+P; the command-line exception logged there — please note/accept).
