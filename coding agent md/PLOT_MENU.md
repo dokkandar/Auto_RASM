@@ -37,15 +37,19 @@
 >   position as the current menu), not the canvas centre:** the **Plot Style
 >   editor** + **Print-preview** lock to the **Plot dialog** (`plot_dialog_rect`);
 >   **Edit Lineweights** locks to the **editor** (`plotstyle_editor_rect`). Because
->   parents are draggable, the position is **forced on the frame the child opens**
->   (`Window::current_pos` at the parent's `.min`, `LEFT_TOP` pivot, via
->   `place_child(win, parent_rect, canvas, just_opened)`) so a **moved parent
->   carries its children exactly**; after that frame the child is freely draggable
->   (`default_pos` alone can't do this — it only fires on a window's first-ever
->   open). With no parent (opened straight from a menu) the child centres on the
->   canvas. Open-transition is detected by `prev_*_open` trackers. Each dialog
->   captures its rendered rect from its response so the next child in the stack can
->   lock to it. Menu-stack still means one shows at a time.
+>   parents are draggable, the child gets a **FRESH egui window Id on every open**
+>   (`Id::new((base_id, open_seq))`, seq bumped once per open) so egui holds **no
+>   remembered position** and `default_pos(parent.min)` (LEFT_TOP pivot) **always
+>   wins**; within one open the Id is stable so the child stays freely draggable.
+>   `place_child(win, base_id, seq, parent_rect, canvas)`. **NB — `Window::current_pos`
+>   was tried first and does NOT override a stale remembered position (a reopened
+>   editor kept its old spot); the fresh-Id approach is the fix.** Side effect:
+>   transient egui widget state in the child (scroll offset, focus) resets per open
+>   — fine; the tab (`plotstyle_tab`), selection, and description live in self/doc,
+>   so they persist. With no parent (opened straight from a menu) the child centres
+>   on the canvas. Open-transition detected by `prev_*_open` trackers; each dialog
+>   captures its rendered rect (`plot_dialog_rect` / `plotstyle_editor_rect`) for
+>   the next child in the stack. Menu-stack still means one shows at a time.
 > - **Not yet parent-linked (shared components, follow-up):** the `.pst` Save/Load
 >   file dialog (generic `render_file_dialog`) and the ACI colour picker (its own
 >   next-to-swatch rule) still centre on the canvas — flag if they should follow §2b.

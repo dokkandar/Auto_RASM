@@ -1979,6 +1979,13 @@ pub struct CadApp {
     prev_plotstyle_open: bool,
     prev_plot_ladder_open: bool,
     prev_plot_preview_open: bool,
+    /// Open-counters. Bumped once per open → the child window gets a FRESH egui Id
+    /// each open, so egui has no remembered position and `default_pos(parent)`
+    /// always wins (a stale remembered spot can't hijack it); dragging still works
+    /// because the Id is stable for the whole open. Positioning §2b.
+    plotstyle_open_seq: u64,
+    plot_ladder_open_seq: u64,
+    plot_preview_open_seq: u64,
     /// Consistent editor body height — tracks the tallest tab (Table View) so all
     /// 3 tabs share one window height (no blank in Table View).
     plotstyle_body_h: f32,
@@ -4289,6 +4296,9 @@ impl Default for CadApp {
             prev_plotstyle_open:    false,
             prev_plot_ladder_open:  false,
             prev_plot_preview_open: false,
+            plotstyle_open_seq:    0,
+            plot_ladder_open_seq:  0,
+            plot_preview_open_seq: 0,
             plotstyle_body_h:   320.0,
             plotstyle_return_to_plot: false,
             plotstyle_return_after_sub: false,
@@ -14999,23 +15009,19 @@ impl CadApp {
     /// Standalone floating window with DIALOG_STANDARD chrome (like the Layer
     /// Manager). Left = 255-color list (multi-select); right = the 12 CTB
     /// properties, applied to every selected color. Edits `doc.plot_styles`.
-    /// Open a child dialog LOCKED to its parent's exact top-left, so it appears
-    /// in the SAME position as the current menu (owner §2b). On the frame it opens
-    /// the position is FORCED (`current_pos`) so a dragged parent carries the child;
-    /// afterwards it's freely draggable (`default_pos` is ignored once egui
-    /// remembers a position). With no parent (opened straight from a menu), it
-    /// centres on the canvas instead.
-    fn place_child<'a>(win: egui::Window<'a>, parent: Option<egui::Rect>,
-                       canvas: egui::Rect, just_opened: bool) -> egui::Window<'a> {
+    /// Open a child dialog LOCKED to its parent's exact top-left, so it appears in
+    /// the SAME position as the current menu (owner §2b). The window gets a FRESH
+    /// Id per open (`base_id` + `seq`) so egui holds NO remembered position and
+    /// `default_pos(parent.min)` always wins — a stale remembered spot can't
+    /// hijack it (the reason `current_pos` alone failed). Within one open the Id is
+    /// stable, so the child stays freely draggable. No parent (opened straight from
+    /// a menu) → centre on the canvas.
+    fn place_child<'a>(win: egui::Window<'a>, base_id: &str, seq: u64,
+                       parent: Option<egui::Rect>, canvas: egui::Rect) -> egui::Window<'a> {
+        let win = win.id(egui::Id::new((base_id, seq)));
         match parent {
-            Some(p) => {
-                let win = win.pivot(egui::Align2::LEFT_TOP);
-                if just_opened { win.current_pos(p.min) } else { win.default_pos(p.min) }
-            }
-            None => {
-                let win = win.pivot(egui::Align2::CENTER_CENTER);
-                if just_opened { win.current_pos(canvas.center()) } else { win.default_pos(canvas.center()) }
-            }
+            Some(p) => win.pivot(egui::Align2::LEFT_TOP).default_pos(p.min),
+            None     => win.pivot(egui::Align2::CENTER_CENTER).default_pos(canvas.center()),
         }
     }
 
@@ -15033,6 +15039,7 @@ impl CadApp {
         if !self.plotstyle_open { self.prev_plotstyle_open = false; return; }
         let ed_just_opened = !self.prev_plotstyle_open;
         self.prev_plotstyle_open = true;
+        if ed_just_opened { self.plotstyle_open_seq = self.plotstyle_open_seq.wrapping_add(1); }
         self.ensure_layer_glyph_textures(ctx);
         let gx_close = self.layer_glyph_tex.get("close").map(|t| (t.id(), t.size_vec2()));
         use crate::theme::color as tc;
@@ -15070,12 +15077,12 @@ impl CadApp {
         // forced on the opening frame so a dragged parent carries the editor.
         let cr = self.canvas_screen_rect.unwrap_or_else(|| ctx.screen_rect());
         let win = egui::Window::new("Plot Style Table Editor")
-            .id(egui::Id::new("plot_style_editor"))
             .title_bar(false)
             .frame(frame)
             .fixed_size(egui::vec2(ed_w, target_h))
             .movable(true);
-        let win = Self::place_child(win, self.plot_dialog_rect, cr, ed_just_opened);
+        let win = Self::place_child(win, "plot_style_editor", self.plotstyle_open_seq,
+                                    self.plot_dialog_rect, cr);
         let resp = win.show(ctx, |ui| {
             let area = ui.max_rect();
             let full_w = area.width();
@@ -15420,6 +15427,7 @@ impl CadApp {
         if !self.plotstyle_ladder_open { self.prev_plot_ladder_open = false; return; }
         let lad_just_opened = !self.prev_plot_ladder_open;
         self.prev_plot_ladder_open = true;
+        if lad_just_opened { self.plot_ladder_open_seq = self.plot_ladder_open_seq.wrapping_add(1); }
         use crate::theme::color as tc;
         self.ensure_layer_glyph_textures(ctx);
         let gx_close = self.layer_glyph_tex.get("close").map(|t| (t.id(), t.size_vec2()));
@@ -15431,11 +15439,11 @@ impl CadApp {
         let lframe = egui::Frame::none().fill(tc::SURFACE_1).rounding(egui::Rounding::same(12.0))
             .stroke(egui::Stroke::new(1.0, tc::BORDER)).inner_margin(egui::Margin::ZERO);
         let lwin = egui::Window::new("Edit Lineweights")
-            .id(egui::Id::new("plot_ladder_dialog"))
             .title_bar(false).frame(lframe)
             .default_size(egui::vec2(300.0, 440.0))
             .resizable(false).movable(true);
-        Self::place_child(lwin, self.plotstyle_editor_rect, lcr, lad_just_opened)
+        Self::place_child(lwin, "plot_ladder_dialog", self.plot_ladder_open_seq,
+                          self.plotstyle_editor_rect, lcr)
             .show(ctx, |ui| {
                 // ===== header band (#34414B, title + Close ×) — our design =====
                 let larea = ui.max_rect();
@@ -15966,6 +15974,7 @@ impl CadApp {
         if !self.plot_preview_open { self.prev_plot_preview_open = false; return; }
         let pv_just_opened = !self.prev_plot_preview_open;
         self.prev_plot_preview_open = true;
+        if pv_just_opened { self.plot_preview_open_seq = self.plot_preview_open_seq.wrapping_add(1); }
         use crate::theme::color as tc;
         self.ensure_layer_glyph_textures(ctx);
         let gx_close = self.layer_glyph_tex.get("close").map(|t| (t.id(), t.size_vec2()));
@@ -15980,10 +15989,11 @@ impl CadApp {
         // §2b: LOCK to the PARENT's top-left (the Plot dialog that spawned it),
         // forced on the opening frame so a dragged Plot dialog carries the preview.
         let pvcr = self.canvas_screen_rect.unwrap_or_else(|| ctx.screen_rect());
-        let win = egui::Window::new("Plot preview").id(egui::Id::new("plot_preview_win"))
+        let win = egui::Window::new("Plot preview")
             .title_bar(false).frame(frame)
             .default_size(egui::vec2(620.0, 520.0)).resizable(true).movable(true);
-        let win = Self::place_child(win, self.plot_dialog_rect, pvcr, pv_just_opened);
+        let win = Self::place_child(win, "plot_preview_win", self.plot_preview_open_seq,
+                                    self.plot_dialog_rect, pvcr);
         let resp = win.show(ctx, |ui| {
             let area = ui.max_rect();
             let full_w = area.width();
