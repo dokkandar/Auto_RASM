@@ -23,6 +23,12 @@ touches, and rule on the two open semantics questions below.
   model + pipeline + I/O (the pipeline-side counterpart of the UI per-menu MDs;
   reconcile `PRINT_PLOT_MENTOR.md` to it). **Nothing in `cad_kernel` / `cad_io` /
   `cad_plot` has changed since this prompt** — that doc is the current state.
+- ★ `coding agent md/KERNEL_SURFACE_ARRAY_DIVMEASURE_LAYER.md` — the **kernel/CLI
+  surface** of the Array, Divide/Measure, and Layer features (mostly app-layer;
+  small kernel touch already in KERNEL_EDITS #064/#065/#066/#070) **plus two
+  architecture questions** — should the array/divide/measure geometry generation
+  migrate from `cad_app` into `cad_kernel` (so `cad_cli`/headless/tests can run it),
+  and should `array` become a real `Command`. Please rule on §4 there too.
 - `coding agent md/PROJECT_REVIEW.md` — top banner **`2026-08-04 — PUSHED`**.
 - `coding agent md/KERNEL_EDITS.md` — **#071** (plotstyle model), **#072** (plot
   command + Ctrl+P; the command-line exception logged there — please note/accept).
