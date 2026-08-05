@@ -14433,6 +14433,8 @@ impl CadApp {
             ("bcur", lg::SVG_BADGE_CUR), ("bdel", lg::SVG_BADGE_DEL),
             ("reset", lg::SVG_RESET), ("gpick", lg::SVG_GLYPHPICK),
             ("save", lg::SVG_SAVE), ("saveas", lg::SVG_SAVEAS),
+            ("new", lg::SVG_NEW), ("open", lg::SVG_OPEN),
+            ("import", lg::SVG_IMPORT), ("export", lg::SVG_EXPORT),
         ];
         for &(key, svg) in E {
             if !self.layer_glyph_tex.contains_key(key) {
@@ -35738,14 +35740,19 @@ impl eframe::App for CadApp {
                     // --- line 1: customizable Quick Access shortcuts ---
                     ui.horizontal(|ui| {
                         self.ensure_layer_glyph_textures(ctx);
-                        let g_save = self.layer_glyph_tex.get("save").map(|t| (t.id(), t.size_vec2()));
-                        let g_saveas = self.layer_glyph_tex.get("saveas").map(|t| (t.id(), t.size_vec2()));
+                        let tx = |k: &str| self.layer_glyph_tex.get(k).map(|t| (t.id(), t.size_vec2()));
+                        // Owner SVG rasters replace the built-in File line-art (Undo /
+                        // Redo keep the built-in arrows).
+                        let (g_new, g_open, g_save, g_saveas, g_import) =
+                            (tx("new"), tx("open"), tx("save"), tx("saveas"), tx("import"));
                         let actions = self.qat_actions.clone();
                         for act in actions {
-                            // Owner SVG rasters replace the built-in Save / Save As line-art.
                             let glyph = match act {
+                                QatAction::New    => g_new,
+                                QatAction::Open   => g_open,
                                 QatAction::Save   => g_save,
                                 QatAction::SaveAs => g_saveas,
+                                QatAction::Import => g_import,
                                 _ => None,
                             };
                             if qat_button(ui, act, glyph) { self.run_qat_action(act); }
@@ -35815,7 +35822,7 @@ impl eframe::App for CadApp {
                         ("New", RowT::Plain), ("Open .rsm / .dxf…", RowT::Plain),
                         (save_label.as_str(), RowT::Plain),
                         ("Save As .dxf…", RowT::Plain), ("Save As .rsm…", RowT::Plain),
-                        ("Import", RowT::Arrow),
+                        ("Import", RowT::Arrow), ("Export", RowT::Plain),
                         ("Plot…", RowT::Plain),
                         ("Plot Style Table…", RowT::Plain),
                         ("New parametric sketch", RowT::Plain), ("Exit", RowT::Plain),
@@ -35835,6 +35842,15 @@ impl eframe::App for CadApp {
                     // Import ▸ — generalized flyout (raster / vector).
                     let (_ib, ia, irect) = paint_menu_row(ui, w, arrow_x, icon_for("file.import"), "Import", nc, RowT::Arrow);
                     if ia { self.open_flyout(FlyMenu::Import, irect); }
+                    // Export — placeholder row (functionality later, owner request);
+                    // shows the owner's export SVG glyph, blitted over the icon slot.
+                    let g_export = self.layer_glyph_tex.get("export").map(|t| (t.id(), t.size_vec2()));
+                    let (eb, _ea, erect) = paint_menu_row(ui, w, arrow_x, MenuIcon::None, "Export", nc, RowT::Plain);
+                    let egc = egui::pos2(erect.left() + MENU_PAD + MENU_ICON / 2.0, erect.center().y);
+                    blit_layer_glyph(ui.painter(),
+                        egui::Rect::from_center_size(egc, egui::vec2(MENU_ROW_H - 6.0, MENU_ROW_H - 6.0)),
+                        g_export, egui::Color32::WHITE);
+                    if eb { self.history.push("Export — coming soon".into()); ui.close_menu(); }
                     menu_divider(ui, w);
                     // Plot → PDF (plot/print/Ctrl+P).
                     if paint_menu_row(ui, w, arrow_x, MenuIcon::None, "Plot…", nc, RowT::Plain).0
