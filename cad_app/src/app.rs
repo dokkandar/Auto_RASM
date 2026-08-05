@@ -14701,12 +14701,15 @@ impl CadApp {
                     .map(|l| l.name.to_ascii_lowercase().starts_with(ch)).unwrap_or(false))
             });
             if let Some(t) = jump_target { set_selected = Some(t); }
-            // The list FILLS the box (auto_shrink=false) so the window keeps its
-            // resizable height and few layers leave empty space below. The 12px
-            // bottom padding is added INSIDE the scroll after the last row (below),
-            // NOT as an outer spacer — an outer spacer pinned the content to exactly
-            // the window height, which broke grab-to-resize (window snapped back).
-            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            // Cap the viewport to WHOLE 22px rows (leaving ≥12px) so at ANY resize
+            // height the last visible row is fully shown with clean bottom padding —
+            // never a cropped partial row. This is a `max_height` CAP only (the
+            // ScrollArea still auto_shrink=false so the window keeps its resizable
+            // height); do NOT reserve the pad with an outer `add_space` — a fixed
+            // outer spacer pins content to the window height and breaks resize.
+            let avail = ui.available_height();
+            let vp = (((avail - 12.0) / 22.0).floor().max(1.0)) * 22.0;
+            egui::ScrollArea::vertical().auto_shrink([false, false]).max_height(vp).show(ui, |ui| {
                 let rowh = 22.0_f32;
                 for &id in &order {
                     let (lname, rgb, is_aci, lvis, lfrz, llck, lplot, l_lt, l_lw) = {
@@ -14880,10 +14883,6 @@ impl CadApp {
                         }
                     });
                 }
-                // 12px trailing padding INSIDE the scroll → when scrolled to the
-                // bottom the last row sits 12px above the box edge (never cropped);
-                // with few rows it's just a gap before the empty fill area.
-                ui.add_space(12.0);
             });
 
             // ===== apply deferred mutations =====
@@ -14979,6 +14978,15 @@ impl CadApp {
             if let Some(id) = color_pick { self.aci_pick_request = Some(AciPickRequest::Layer(id)); }
         });
         self.raise_after_show("Layers", ctx, &resp);
+        // Keep the panel ABOVE the rail/command-bar drop-shadows (those paint on a
+        // Middle-order layer so they fall onto the canvas; without this the shadow
+        // bleeds over the panel when it's dragged onto a rail, looking transparent).
+        // Raise it to the top of its layer whenever the user is interacting with it.
+        if let Some(r) = &resp {
+            if r.response.hovered() || r.response.dragged() {
+                ctx.move_to_top(r.response.layer_id);
+            }
+        }
         let _ = resp;
         if close_panel { self.layer_panel_open = false; }
     }
