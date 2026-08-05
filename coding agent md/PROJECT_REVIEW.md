@@ -1,5 +1,25 @@
 # PROJECT REVIEW — RUST-AutoRASM (for an incoming AI agent)
 
+> **2026-08-05 (c) — PUSHED (File/QAT glyphs → owner SVG art)** to
+> `HSI-Lighting/RUST-AutoRASM` (branch `windows-ui-session-2026-06-20`). The
+> Quick-Access toolbar (above the category bar) now uses the owner's rasterised
+> SVGs instead of the built-in line-art:
+> - **New / Open / Save / Save As / Import** glyphs = owner SVGs (`layer_glyphs.rs`
+>   `SVG_NEW/OPEN/SAVE/SAVEAS/IMPORT/EXPORT`), rasterised via resvg and blitted
+>   **WHITE-tint** in `qat_button` (preserves the two-tone #C4C4C4/#34414B body +
+>   cyan accent). Undo/Redo keep the built-in arrows. viewBoxes cropped so disks &
+>   folders read a consistent size.
+> - **QAT glyphs +15%** — glyph box 20px→23px (owner: looked small).
+> - **Export** — no Export feature exists yet, so a **placeholder "Export" row was
+>   added to the File menu after Import** (shows the export glyph, logs "coming
+>   soon"); wire the real export later.
+> - Designs went through 2 owner revisions (save 2 / save as 2 / new file 2 /
+>   open file 3). Verified in-app each round (computer-use).
+> - ⚠ **Open follow-ups:** (1) the **File dropdown menu** rows still use the muted
+>   built-in line-art icons (only the QAT toolbar + the Export row use the SVGs) —
+>   owner to decide whether to convert the whole menu. (2) Import/Export SVGs not
+>   yet revised by the owner.
+
 > **2026-08-05 (b) — PUSHED (Layer Manager: in-canvas, fixed height, scroll, opacity)**
 > to `HSI-Lighting/RUST-AutoRASM` (branch `windows-ui-session-2026-06-20`). See
 > `LAYER_MENU.md §2`:
