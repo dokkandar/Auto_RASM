@@ -14701,16 +14701,12 @@ impl CadApp {
                     .map(|l| l.name.to_ascii_lowercase().starts_with(ch)).unwrap_or(false))
             });
             if let Some(t) = jump_target { set_selected = Some(t); }
-            // FILL the box (auto_shrink=false so the window keeps its 360px height
-            // instead of shrinking to content). Show as many WHOLE 22px rows as fit
-            // and always leave ≥12px between the last visible row and the box bottom
-            // (owner — rows were cut by the box edge). More rows than fit → scroll
-            // bar; fewer layers → the leftover becomes bottom padding.
-            let avail = ui.available_height();
-            let rows_fit = ((avail - 12.0) / 22.0).floor().max(1.0);
-            let list_h = rows_fit * 22.0;
-            egui::ScrollArea::vertical().auto_shrink([false, false])
-                .max_height(list_h).show(ui, |ui| {
+            // The list FILLS the box (auto_shrink=false) so the window keeps its
+            // resizable height and few layers leave empty space below. The 12px
+            // bottom padding is added INSIDE the scroll after the last row (below),
+            // NOT as an outer spacer — an outer spacer pinned the content to exactly
+            // the window height, which broke grab-to-resize (window snapped back).
+            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                 let rowh = 22.0_f32;
                 for &id in &order {
                     let (lname, rgb, is_aci, lvis, lfrz, llck, lplot, l_lt, l_lw) = {
@@ -14884,10 +14880,11 @@ impl CadApp {
                         }
                     });
                 }
+                // 12px trailing padding INSIDE the scroll → when scrolled to the
+                // bottom the last row sits 12px above the box edge (never cropped);
+                // with few rows it's just a gap before the empty fill area.
+                ui.add_space(12.0);
             });
-            // Bottom padding: fills from the last row to the box bottom (≥12px), so
-            // the window keeps its full height and the last row is never cut.
-            ui.add_space((avail - list_h).max(12.0));
 
             // ===== apply deferred mutations =====
             if let Some(id) = set_active {

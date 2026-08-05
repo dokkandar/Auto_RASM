@@ -36,12 +36,15 @@
 - **Default 360px height, RESIZABLE, guaranteed ≥12px bottom padding (owner
   2026-08-05):** window `default_size(672 × 360)`, `resizable(true)` (grab the
   bottom), `min_height 150`, `max_height = canvas`. The list **FILLS** the box
-  (`ScrollArea auto_shrink([false,false])`) so with few layers the extra becomes
-  **bottom padding** instead of the window shrinking to content. The list height =
-  **whole rows only** (`rows_fit = floor((available − 12)/22)`, `list_h =
-  rows_fit × 22`) and an explicit `add_space(avail − list_h)` (≥12px) fills to the
-  box bottom, so the **last visible row is never cut**. More rows than fit → scroll
-  bar. ~11 rows fit at 360px before scrolling.
+  (`ScrollArea auto_shrink([false,false])`, no `max_height`) so with few layers the
+  extra becomes **bottom padding** and the window stays **freely resizable**. The
+  12px bottom padding is a trailing **`add_space(12.0)` INSIDE the scroll** (after
+  the last row) → scrolled to the bottom, the last row sits 12px above the box edge
+  (never cropped). ⚠ **Do NOT reserve the padding with an OUTER spacer**
+  (`add_space(avail - list_h)` after the scroll) + a `max_height` cap: that pins the
+  content to exactly the window height, which **broke grab-to-resize (window snapped
+  back) AND cropped the last row** — the two owner-reported bugs. More rows than fit
+  → scroll bar. ~11 rows fit at 360px before scrolling.
   - **★ `id = "layer_manager_panel_v2"`** — the Id was bumped once to **discard the
     stale persisted window size** from earlier builds (egui persists per-Id window
     geometry; the old size was overriding `default_size` and letting the panel grow
