@@ -33,9 +33,14 @@
   read as "transparent"). Startup frame (canvas rect not yet set) falls back to a
   safe inset `pos2(170,120)`. Height **capped to the canvas** (`max_height =
   canvas_h − 20`). Still draggable/resizable.
-- **Layer list scroll (owner 2026-08-05):** the rows' `ScrollArea` shows **up to
-  12 rows (12×22px) then a scroll bar**, and hugs content below 12 (was
-  `auto_shrink[false;2]` → filled a fixed 460px window with empty space).
+- **Fixed 360px height + guaranteed 12px bottom padding (owner 2026-08-05):** the
+  window is **`fixed_size(672 × 360)`** (movable, not resizable; clamped shorter
+  only if the canvas is <360). The rows' `ScrollArea` is sized from the **real
+  remaining height** (`rows_fit = floor((available − 12) / 22)`, `list_h =
+  rows_fit × 22`) so it shows only **WHOLE 22px rows** and always leaves **≥12px**
+  between the last visible row and the box bottom (rows were being cut by the box
+  edge). **More rows than fit → scroll bar;** fewer layers → the leftover becomes
+  bottom padding (box stays 360px). ~11 rows fit at 360px before scrolling.
 - **Header band** (30px, `#34414B`/`BORDER`): title "Layers" left; **Close-×**
   right (owner `close- delete.svg` glyph via `blit_layer_glyph`, danger-tinted
   hover). No chevron, no grip.

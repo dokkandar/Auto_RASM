@@ -14502,8 +14502,10 @@ impl CadApp {
         let cr_opt = self.canvas_screen_rect;
         let cr = cr_opt.unwrap_or_else(|| ctx.screen_rect());
         let vmargin = 10.0;
-        let max_h = (cr.height() - 2.0 * vmargin).max(220.0);
-        let box_sz = egui::vec2(672.0, 460.0_f32.min(max_h));
+        // FIXED box height = 360px (owner) — the list fills it, extra space becomes
+        // bottom padding. Clamped to the canvas if it's shorter than 360.
+        let target_h = 360.0_f32.min((cr.height() - 2.0 * vmargin).max(220.0));
+        let box_sz = egui::vec2(672.0, target_h);
         let open_pos = match cr_opt {
             Some(c) => egui::pos2(
                 (c.center().x - box_sz.x * 0.5).clamp(c.min.x, (c.max.x - box_sz.x).max(c.min.x)),
@@ -14516,10 +14518,7 @@ impl CadApp {
             .title_bar(false)
             .frame(frame)
             .default_pos(open_pos)
-            .default_size(box_sz)
-            .min_width(672.0).max_width(672.0)      // fixed length (width), height resizes
-            .max_height(max_h)
-            .resizable(true)
+            .fixed_size(box_sz)                      // fixed 672×360; movable, not resizable
             .movable(true);
         let win = self.apply_dock_pos("Layers", ctx, win);
         let resp = win.show(ctx, |ui| {
@@ -14694,10 +14693,15 @@ impl CadApp {
                     .map(|l| l.name.to_ascii_lowercase().starts_with(ch)).unwrap_or(false))
             });
             if let Some(t) = jump_target { set_selected = Some(t); }
-            // Show up to 12 rows, then a scroll bar; hug the content below 12 so
-            // the panel doesn't stretch with empty space (owner).
+            // Fill the fixed-height box: show as many WHOLE 22px rows as fit while
+            // always leaving ≥12px between the last visible row and the box bottom
+            // (owner — rows were being cut by the box edge). More rows than fit →
+            // scroll bar; fewer layers → the leftover becomes bottom padding.
+            let avail = ui.available_height();
+            let rows_fit = ((avail - 12.0) / 22.0).floor().max(1.0);
+            let list_h = rows_fit * 22.0;
             egui::ScrollArea::vertical().auto_shrink([false, true])
-                .max_height(12.0 * 22.0).show(ui, |ui| {
+                .max_height(list_h).show(ui, |ui| {
                 let rowh = 22.0_f32;
                 for &id in &order {
                     let (lname, rgb, is_aci, lvis, lfrz, llck, lplot, l_lt, l_lw) = {
