@@ -1,5 +1,23 @@
 # PROJECT REVIEW — RUST-AutoRASM (for an incoming AI agent)
 
+> **2026-08-05 (b) — PUSHED (Layer Manager: in-canvas, fixed height, scroll, opacity)**
+> to `HSI-Lighting/RUST-AutoRASM` (branch `windows-ui-session-2026-06-20`). See
+> `LAYER_MENU.md §2`:
+> - **Opens INSIDE the canvas** (centred, clamped) — no longer over the rails /
+>   category bar. **Default 360px, RESIZABLE**; the list FILLS the box so few layers
+>   leave bottom padding (not a shrunk window). **Window Id bumped → `_v2`** to drop
+>   the stale egui-persisted size that was overriding `default_size`.
+> - **Whole-row viewport** (`max_height = floor((available−12)/22)×22`) → the last
+>   row is never cropped and always has ≥12px bottom padding, at any resize height.
+>   ⚠ Do NOT reserve the pad with an OUTER `add_space` spacer — it pins the height
+>   and breaks grab-to-resize (learned the hard way).
+> - **Opaque over the rails**: rail/command-bar drop-shadows are `Order::Middle`
+>   (fall onto the canvas) and bled over the panel; fixed with
+>   `ctx.move_to_top(resp.layer_id)` while hovered/dragged.
+> - **Verified in-app** (computer-use): in-canvas open, fixed 360 box + padding,
+>   opaque over the left rail. ⚠ **Owner to confirm resize-drag + crop-during-resize
+>   locally** (remote drag testing was unreliable — the OS window kept maximizing).
+
 > **2026-08-05 — PUSHED (kernel-mentor handoff coverage + Plot dialog positioning)**
 > to `HSI-Lighting/RUST-AutoRASM` (branch `windows-ui-session-2026-06-20`).
 > - **Kernel-mentor handoff now covers 100% of pushed kernel work.** Audited every
