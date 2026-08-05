@@ -24,13 +24,27 @@
   in the OS default viewer**. There is no standalone Browse button.
 
 ## 2. Window & chrome
-> **Consistent positioning (owner 2026-08-04):** the Plot dialog AND all its
-> menu-stack children — the Plot Style editor, Edit Lineweights, .pst Save/Load,
-> the colour chart, and the Print-preview window — open **CENTERED on the canvas**
-> (`pivot(Align2::CENTER_CENTER)` + `default_pos(canvas_screen_rect.center())`), so
-> nothing scatters to the left / right / bottom. They replace each other (menu-
-> stack), so only one shows at a time — always in the same centre spot. Movable
-> after (egui remembers within the session). Verified in-app.
+> **Parent-linked positioning (owner 2026-08-05):** two rules —
+> - **§2a — main Plot dialog:** opens at the **canvas centre, CLAMPED so the whole
+>   724×H box stays inside the canvas** (never over the rails / off-screen). Helper
+>   `clamp_center_in(canvas_rect, canvas_center, box_size)`; box height from the
+>   previous frame's `plot_dialog_rect` (fallback 560). Draggable; remembers a
+>   dragged position within the session.
+> - **§2b — every sub-menu centres on its PARENT's *current* rect, not the canvas:**
+>   the **Plot Style editor** + **Print-preview** centre on the **Plot dialog**
+>   (`plot_dialog_rect`); **Edit Lineweights** centres on the **editor**
+>   (`plotstyle_editor_rect`). Because parents are draggable, the position is
+>   **forced on the frame the child opens** (`Window::current_pos` via the
+>   `place_child(win, parent_center, just_opened)` helper) so a **moved parent
+>   carries its children**; after that frame the child is freely draggable
+>   (`default_pos` alone can't do this — it only fires on a window's first-ever
+>   open). Open-transition is detected by `prev_*_open` trackers (no need to touch
+>   the ~5 open triggers). Each dialog captures its rendered rect from its response
+>   (`plot_dialog_rect` / `plotstyle_editor_rect`) so the next child in the stack
+>   can centre on it. Menu-stack still means one shows at a time.
+> - **Not yet parent-linked (shared components, follow-up):** the `.pst` Save/Load
+>   file dialog (generic `render_file_dialog`) and the ACI colour picker (its own
+>   next-to-swatch rule) still centre on the canvas — flag if they should follow §2b.
 
 - Standalone floating `egui::Window`, DIALOG_STANDARD chrome (same as the Layer
   menu / plotstyle editor): `title_bar(false)`, `SURFACE_1`/12px/`BORDER` frame,
