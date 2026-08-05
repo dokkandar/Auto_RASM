@@ -14502,10 +14502,12 @@ impl CadApp {
         let cr_opt = self.canvas_screen_rect;
         let cr = cr_opt.unwrap_or_else(|| ctx.screen_rect());
         let vmargin = 10.0;
-        // FIXED box height = 360px (owner) — the list fills it, extra space becomes
-        // bottom padding. Clamped to the canvas if it's shorter than 360.
-        let target_h = 360.0_f32.min((cr.height() - 2.0 * vmargin).max(220.0));
-        let box_sz = egui::vec2(672.0, target_h);
+        // DEFAULT box height = 360px (owner) but RESIZABLE (grab the bottom). The
+        // list FILLS the box, so with few layers the extra becomes bottom padding
+        // instead of the window shrinking to content. Height capped to the canvas.
+        let canvas_cap = (cr.height() - 2.0 * vmargin).max(220.0);
+        let def_h = 360.0_f32.min(canvas_cap);
+        let box_sz = egui::vec2(672.0, def_h);
         let open_pos = match cr_opt {
             Some(c) => egui::pos2(
                 (c.center().x - box_sz.x * 0.5).clamp(c.min.x, (c.max.x - box_sz.x).max(c.min.x)),
@@ -14514,11 +14516,17 @@ impl CadApp {
             None => egui::pos2(170.0, 120.0),   // startup frame (canvas rect not yet known)
         };
         let win = egui::Window::new("Layers")
-            .id(egui::Id::new("layer_manager_panel"))
+            // v2 Id: discards the stale persisted window size from earlier builds
+            // (which was overriding default_size and letting the panel grow to fit
+            // all rows). Fresh Id → default_size(360) applies; user resizes persist.
+            .id(egui::Id::new("layer_manager_panel_v2"))
             .title_bar(false)
             .frame(frame)
             .default_pos(open_pos)
-            .fixed_size(box_sz)                      // fixed 672×360; movable, not resizable
+            .default_size(box_sz)                    // 360px default, resizable below
+            .min_width(672.0).max_width(672.0)       // width fixed 672
+            .min_height(150.0).max_height(canvas_cap)
+            .resizable(true)
             .movable(true);
         let win = self.apply_dock_pos("Layers", ctx, win);
         let resp = win.show(ctx, |ui| {
@@ -14693,14 +14701,15 @@ impl CadApp {
                     .map(|l| l.name.to_ascii_lowercase().starts_with(ch)).unwrap_or(false))
             });
             if let Some(t) = jump_target { set_selected = Some(t); }
-            // Fill the fixed-height box: show as many WHOLE 22px rows as fit while
-            // always leaving ≥12px between the last visible row and the box bottom
-            // (owner — rows were being cut by the box edge). More rows than fit →
-            // scroll bar; fewer layers → the leftover becomes bottom padding.
+            // FILL the box (auto_shrink=false so the window keeps its 360px height
+            // instead of shrinking to content). Show as many WHOLE 22px rows as fit
+            // and always leave ≥12px between the last visible row and the box bottom
+            // (owner — rows were cut by the box edge). More rows than fit → scroll
+            // bar; fewer layers → the leftover becomes bottom padding.
             let avail = ui.available_height();
             let rows_fit = ((avail - 12.0) / 22.0).floor().max(1.0);
             let list_h = rows_fit * 22.0;
-            egui::ScrollArea::vertical().auto_shrink([false, true])
+            egui::ScrollArea::vertical().auto_shrink([false, false])
                 .max_height(list_h).show(ui, |ui| {
                 let rowh = 22.0_f32;
                 for &id in &order {
@@ -14876,6 +14885,9 @@ impl CadApp {
                     });
                 }
             });
+            // Bottom padding: fills from the last row to the box bottom (≥12px), so
+            // the window keeps its full height and the last row is never cut.
+            ui.add_space((avail - list_h).max(12.0));
 
             // ===== apply deferred mutations =====
             if let Some(id) = set_active {

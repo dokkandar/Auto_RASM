@@ -33,14 +33,20 @@
   read as "transparent"). Startup frame (canvas rect not yet set) falls back to a
   safe inset `pos2(170,120)`. Height **capped to the canvas** (`max_height =
   canvas_h − 20`). Still draggable/resizable.
-- **Fixed 360px height + guaranteed 12px bottom padding (owner 2026-08-05):** the
-  window is **`fixed_size(672 × 360)`** (movable, not resizable; clamped shorter
-  only if the canvas is <360). The rows' `ScrollArea` is sized from the **real
-  remaining height** (`rows_fit = floor((available − 12) / 22)`, `list_h =
-  rows_fit × 22`) so it shows only **WHOLE 22px rows** and always leaves **≥12px**
-  between the last visible row and the box bottom (rows were being cut by the box
-  edge). **More rows than fit → scroll bar;** fewer layers → the leftover becomes
-  bottom padding (box stays 360px). ~11 rows fit at 360px before scrolling.
+- **Default 360px height, RESIZABLE, guaranteed ≥12px bottom padding (owner
+  2026-08-05):** window `default_size(672 × 360)`, `resizable(true)` (grab the
+  bottom), `min_height 150`, `max_height = canvas`. The list **FILLS** the box
+  (`ScrollArea auto_shrink([false,false])`) so with few layers the extra becomes
+  **bottom padding** instead of the window shrinking to content. The list height =
+  **whole rows only** (`rows_fit = floor((available − 12)/22)`, `list_h =
+  rows_fit × 22`) and an explicit `add_space(avail − list_h)` (≥12px) fills to the
+  box bottom, so the **last visible row is never cut**. More rows than fit → scroll
+  bar. ~11 rows fit at 360px before scrolling.
+  - **★ `id = "layer_manager_panel_v2"`** — the Id was bumped once to **discard the
+    stale persisted window size** from earlier builds (egui persists per-Id window
+    geometry; the old size was overriding `default_size` and letting the panel grow
+    to fit ALL rows with no scroll). Fresh Id → `default_size(360)` applies; user
+    resizes persist under v2. Verified in-app (fixed 360 box, padding, resize grip).
 - **Header band** (30px, `#34414B`/`BORDER`): title "Layers" left; **Close-×**
   right (owner `close- delete.svg` glyph via `blit_layer_glyph`, danger-tinted
   hover). No chevron, no grip.
