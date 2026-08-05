@@ -14432,6 +14432,7 @@ impl CadApp {
             ("stack", lg::SVG_STACK), ("spark", lg::SVG_SPARKLE),
             ("bcur", lg::SVG_BADGE_CUR), ("bdel", lg::SVG_BADGE_DEL),
             ("reset", lg::SVG_RESET), ("gpick", lg::SVG_GLYPHPICK),
+            ("save", lg::SVG_SAVE), ("saveas", lg::SVG_SAVEAS),
         ];
         for &(key, svg) in E {
             if !self.layer_glyph_tex.contains_key(key) {
@@ -30100,7 +30101,8 @@ fn draw_logo_placeholder(p: &egui::Painter, rect: egui::Rect) {
 
 /// One Quick Access shortcut button — a small flat icon tile. Icon stroke
 /// uses the same colour as the menu-category text so the bar reads uniform.
-fn qat_button(ui: &mut egui::Ui, act: QatAction) -> bool {
+fn qat_button(ui: &mut egui::Ui, act: QatAction,
+              glyph: Option<(egui::TextureId, egui::Vec2)>) -> bool {
     let col = ui.visuals().widgets.inactive.fg_stroke.color;
     let size = egui::vec2(28.0, 28.0);
     let (resp, painter) = ui.allocate_painter(size, egui::Sense::click());
@@ -30113,7 +30115,14 @@ fn qat_button(ui: &mut egui::Ui, act: QatAction) -> bool {
     // = 20px, matching the Zoom / Dimension canvas-rail icons (render_canvas_rail
     // uses a 20×20 `gr`), so File glyphs read the same size as the rail glyphs.
     let gbox = egui::Rect::from_center_size(rect.center(), egui::vec2(20.0, 20.0));
-    paint_qat_icon(&painter, gbox, act, icol, true);
+    // Owner-supplied SVG glyphs (Save / Save As) are rasterised and blitted with a
+    // WHITE tint (keeps their multi-tone body+accent colours); the rest are the
+    // built-in line-art. FILE_GLYPHS_MENTOR.
+    if let Some(t) = glyph {
+        blit_layer_glyph(&painter, gbox, Some(t), egui::Color32::WHITE);
+    } else {
+        paint_qat_icon(&painter, gbox, act, icol, true);
+    }
     resp.on_hover_text(act.label()).clicked()
 }
 
@@ -35728,9 +35737,18 @@ impl eframe::App for CadApp {
                     ui.add_space(2.0);
                     // --- line 1: customizable Quick Access shortcuts ---
                     ui.horizontal(|ui| {
+                        self.ensure_layer_glyph_textures(ctx);
+                        let g_save = self.layer_glyph_tex.get("save").map(|t| (t.id(), t.size_vec2()));
+                        let g_saveas = self.layer_glyph_tex.get("saveas").map(|t| (t.id(), t.size_vec2()));
                         let actions = self.qat_actions.clone();
                         for act in actions {
-                            if qat_button(ui, act) { self.run_qat_action(act); }
+                            // Owner SVG rasters replace the built-in Save / Save As line-art.
+                            let glyph = match act {
+                                QatAction::Save   => g_save,
+                                QatAction::SaveAs => g_saveas,
+                                _ => None,
+                            };
+                            if qat_button(ui, act, glyph) { self.run_qat_action(act); }
                         }
                         ui.add_space(2.0);
                         let chev = qat_customize_button(ui, self.qat_customize_open);
