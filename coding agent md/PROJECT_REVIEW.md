@@ -1,5 +1,23 @@
 # PROJECT REVIEW — RUST-AutoRASM (for an incoming AI agent)
 
+> **2026-08-05 — PUSHED (kernel-mentor handoff coverage + Plot dialog positioning)**
+> to `HSI-Lighting/RUST-AutoRASM` (branch `windows-ui-session-2026-06-20`).
+> - **Kernel-mentor handoff now covers 100% of pushed kernel work.** Audited every
+>   kernel-crate commit since the last kernel sync (`a4f91de`); found two gaps that
+>   had shipped real `cad_kernel` geometry but were only in KERNEL_EDITS. New living
+>   as-built docs (all wired into `MENTOR_HANDOFF_PROMPT_KERNEL_PLOT.md`):
+>   `CAD_PLOT_PIPELINE.md` (plot model + pipeline + I/O), `KERNEL_SURFACE_ARRAY_
+>   DIVMEASURE_LAYER.md` (mostly app-layer + arch Qs), `KERNEL_SURFACE_FILLET_
+>   CHAMFER_OFFSET.md` (fillet/chamfer corner-selection + offset self-cross/spline).
+> - **Plot dialog positioning (PLOT_MENU §2a/§2b):** main dialog opens at canvas
+>   centre, **capped to canvas height + body scroll** so it never covers the
+>   category bar (was overflowing up → rail showed through = "transparent"). Every
+>   **sub-menu locks to its parent's top-left** via a **fresh egui window Id per
+>   open** (`current_pos` did NOT override a remembered position — the real bug).
+>   Form View color list → **12 rows**. ⚠ **Owner says still some confusion in the
+>   sub-menu positioning — REVISIT** (owner: "we will comeback to this later").
+> - **★ NEXT:** revisit the sub-menu positioning confusion with the owner.
+
 > **2026-08-04 — PUSHED (plot-style editor + plot-dialog UX) `5be1f31..5a3227b`**
 > to `HSI-Lighting/RUST-AutoRASM` — owner-verified in-app. See
 > `PLOTSTYLE_EDITOR_MENU.md` + `PLOT_MENU.md §2`:
