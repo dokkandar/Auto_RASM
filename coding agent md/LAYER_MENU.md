@@ -36,15 +36,21 @@
 - **Default 360px height, RESIZABLE, guaranteed ≥12px bottom padding (owner
   2026-08-05):** window `default_size(672 × 360)`, `resizable(true)` (grab the
   bottom), `min_height 150`, `max_height = canvas`. The list **FILLS** the box
-  (`ScrollArea auto_shrink([false,false])`, no `max_height`) so with few layers the
-  extra becomes **bottom padding** and the window stays **freely resizable**. The
-  12px bottom padding is a trailing **`add_space(12.0)` INSIDE the scroll** (after
-  the last row) → scrolled to the bottom, the last row sits 12px above the box edge
-  (never cropped). ⚠ **Do NOT reserve the padding with an OUTER spacer**
-  (`add_space(avail - list_h)` after the scroll) + a `max_height` cap: that pins the
-  content to exactly the window height, which **broke grab-to-resize (window snapped
-  back) AND cropped the last row** — the two owner-reported bugs. More rows than fit
-  → scroll bar. ~11 rows fit at 360px before scrolling.
+  (`ScrollArea auto_shrink([false,false])`) so with few layers the extra becomes
+  **bottom padding** and the window stays **freely resizable**. The list viewport is
+  capped to **WHOLE 22px rows** (`max_height = floor((available − 12)/22) × 22`) so
+  at ANY resize height the last visible row is fully shown with clean bottom padding
+  — never a cropped partial row. ⚠ The cap is a **`max_height` only** — do NOT also
+  add an OUTER `add_space(avail − list_h)` spacer after the scroll: a fixed outer
+  spacer pins content to the window height and **broke grab-to-resize (snap-back)**.
+  Confirmed the cap still keeps the window at its resize size (opens 360 with padding,
+  not hugging). More rows than fit → scroll bar. ~11 rows fit at 360px.
+- **Opaque over the rails while dragging (owner 2026-08-05):** the rail / command-bar
+  drop-shadows paint on a **`Order::Middle`** layer (so they fall onto the
+  `Background` canvas) — that let them bleed over the panel when it was dragged onto
+  a rail, looking "transparent". Fix: `ctx.move_to_top(resp.layer_id)` while the
+  panel is **hovered/dragged**, raising it above those shadow layers. Verified in-app
+  (panel body opaque over the left rail).
   - **★ `id = "layer_manager_panel_v2"`** — the Id was bumped once to **discard the
     stale persisted window size** from earlier builds (egui persists per-Id window
     geometry; the old size was overriding `default_size` and letting the panel grow
