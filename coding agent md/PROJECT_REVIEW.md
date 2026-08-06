@@ -1,5 +1,28 @@
 # PROJECT REVIEW — RUST-AutoRASM (for an incoming AI agent)
 
+> **2026-08-06 (b) — PUSHED (Layer multi-select + specs-rail current-spec model)**
+> to `HSI-Lighting/RUST-AutoRASM` (branch `windows-ui-session-2026-06-20`).
+> - **Layer multi-select** (`LAYER_MENU`): `layer_selection: Vec<LayerId>` +
+>   `layer_sel_anchor`. Row-click modifiers — plain=replace, Shift=range (anchor→id
+>   in sorted order), Ctrl/Cmd=toggle one, Alt=remove one, Shift+End/Home=extend to
+>   last/first. Batch status ops (on/off, freeze, lock, plot, linetype, width) apply
+>   to ALL selected; the CURRENT layer can't be turned OFF or FROZEN (skipped +
+>   message). Set-current/delete act on the anchor. ⚠ Modifier combos verified only
+>   by code (Ctrl/Shift unreliable via remote input) — owner to keyboard-test.
+> - **Specs-rail = CURRENT spec, not the layer** (the big fix): the linetype & width
+>   rails used to EDIT the active layer (wrong); now they set `doc.current_linetype`
+>   / `doc.current_lineweight` for NEW dobjects, like colour (`current_color`) — the
+>   rail never changes the layer.
+> - **Linetype ByLayer**: `LinetypeTable::BYLAYER` sentinel (`u32::MAX`; no ByLayer
+>   variant on the u32 id) — resolved to the layer's linetype in `stamp_current_style`.
+>   All three rails (colour/linetype/width) now DEFAULT to by-layer and show the
+>   resolved value + "(B.L)": "ACI 1 (B.L)" · "Contin (B.L)" · "0.10 (B.L)".
+> - **Rail polish**: dropdown shows real dash-pattern previews per linetype; current
+>   row = ACCENT colour; box = `[preview] [compact name]` (name ≤6 letters,
+>   parenthetical→first letter e.g. "Dot(S)"); linetype & pen previews equal length;
+>   **default lineweight = 0.10 mm** (was 0.00) in the rail.
+> - Verified in-app each step (computer-use).
+
 > **2026-08-06 — PUSHED (Layer list viewport — whole-row, no clip)** to
 > `HSI-Lighting/RUST-AutoRASM` (branch `windows-ui-session-2026-06-20`). Fixes the
 > owner-reported bug where the last layer row was **clipped / spilled outside** the
