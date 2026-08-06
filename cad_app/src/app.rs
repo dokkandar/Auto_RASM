@@ -10557,7 +10557,7 @@ impl CadApp {
 
         let (lt_label, lt_pattern, lt_edit) = if has_sel {
             match self.shared_style(&targets, |s| s.linetype) {
-                Some(id) => (self.doc.linetypes.get(id).map(|l| trunc8(&l.name)).unwrap_or_else(|| "Continuous".into()),
+                Some(id) => (self.doc.linetypes.get(id).map(|l| compact_lt_name(&l.name)).unwrap_or_else(|| "Continuous".into()),
                              self.doc.linetypes.get(id).map(|l| l.pattern.clone()).unwrap_or_default(), true),
                 None => ("Various".to_string(), Vec::new(), true),
             }
@@ -10571,10 +10571,10 @@ impl CadApp {
                 self.doc.layers.get(active).map(|l| l.linetype).unwrap_or(0)
             } else { clt };
             let full = self.doc.linetypes.get(id).map(|l| l.name.clone()).unwrap_or_else(|| "Continuous".into());
-            // By layer → 6-letter name + "(B.L)" (preview is drawn in the box; owner).
+            // Compact name ("Dot (small)" → "Dot(S)", §3); by layer → + "(B.L)".
             let label = if clt == Self::LT_BYLAYER {
-                format!("{} (B.L)", full.chars().take(6).collect::<String>())
-            } else { trunc8(&full) };
+                format!("{} (B.L)", compact_lt_name(&full))
+            } else { compact_lt_name(&full) };
             (label, self.doc.linetypes.get(id).map(|l| l.pattern.clone()).unwrap_or_default(), true)
         };
 
@@ -10582,8 +10582,8 @@ impl CadApp {
             match self.shared_style(&targets, |s| s.lineweight) {
                 Some(Lineweight::ByLayer)    => ("By Layer".to_string(), 0.25, true),
                 Some(Lineweight::ByBlock)    => ("By Block".to_string(), 0.25, true),
-                // Default → 0.00 mm (owner: default width = 0), synced with the menu.
-                Some(Lineweight::Default)    => ("0.00 mm".to_string(), 0.0, true),
+                // Default → 0.10 mm (owner: default line width = 0.1 mm).
+                Some(Lineweight::Default)    => ("0.10 mm".to_string(), 0.1, true),
                 Some(Lineweight::Custom(mm)) => (format!("{:.2} mm", mm), mm, true),
                 None => ("Various".to_string(), 0.25, true),
             }
@@ -10592,15 +10592,17 @@ impl CadApp {
             // NOT the active layer (owner). Only dobjects drawn after this adopt it.
             match self.doc.current_lineweight {
                 // By Layer → preview (resolved layer width) + width value + "(B.L)".
+                // The layer's Default resolves to 0.10 mm (owner: default = 0.1).
                 Lineweight::ByLayer    => {
                     let mm = match self.doc.layers.get(active).map(|l| l.lineweight) {
                         Some(Lineweight::Custom(m)) => m,
+                        Some(Lineweight::Default)   => 0.1,
                         _ => 0.0,
                     };
                     (format!("{:.2} (B.L)", mm), mm, true)
                 }
                 Lineweight::ByBlock    => ("By Block".to_string(), 0.25, true),
-                Lineweight::Default    => ("0.00 mm".to_string(), 0.0, true),
+                Lineweight::Default    => ("0.10 mm".to_string(), 0.1, true),
                 Lineweight::Custom(mm) => (format!("{:.2} mm", mm), mm, true),
             }
         };
@@ -10755,34 +10757,15 @@ impl CadApp {
                 }
                 SpecsBox::Linetype => {
                     let name_col = if lt_label == "Various" || !lt_edit { tc::TEXT_MUTED } else { tc::TEXT_PRIMARY };
-                    let is_bl = lt_label.ends_with("(B.L)");
-                    if is_bl {
-                        // By layer: [preview] [name(≤6) (B.L)] (owner). The preview
-                        // shows the resolved layer pattern; the label already carries
-                        // the 6-letter name + "(B.L)".
-                        let prev = egui::Rect::from_min_max(
-                            egui::pos2(inner_l, cy - 2.0), egui::pos2(inner_l + PREVIEW_LEN, cy + 2.0));
-                        paint_linetype_sample(&p, prev, &lt_pattern, tc::TEXT_PRIMARY);
-                        p.text(egui::pos2(inner_l + PREVIEW_LEN + 8.0, cy), egui::Align2::LEFT_CENTER,
-                            &lt_label, crate::theme::typ::body(), name_col);
-                    } else {
-                        // 60px name column + the dash preview after it.
-                        ui.painter_at(egui::Rect::from_x_y_ranges(inner_l..=(inner_l + 60.0), brect.y_range()))
-                            .text(egui::pos2(inner_l, cy), egui::Align2::LEFT_CENTER, &lt_label,
-                                  crate::theme::typ::body(), name_col);
-                        let name_w = ui.fonts(|f| f.layout_no_wrap(
-                            lt_label.clone(), crate::theme::typ::body(), name_col).size().x);
-                        let dl = inner_l + name_w + 8.0;
-                        let dr = dl + PREVIEW_LEN;
-                        let st = egui::Stroke::new(1.5, tc::TEXT_PRIMARY);
-                        if lt_pattern.is_empty() {
-                            p.line_segment([egui::pos2(dl, cy), egui::pos2(dr, cy)], st);
-                        } else {
-                            let mut dx = dl;
-                            while dx < dr { let e = (dx + 5.0).min(dr);
-                                p.line_segment([egui::pos2(dx, cy), egui::pos2(e, cy)], st); dx += 8.0; }
-                        }
-                    }
+                    // ALWAYS [preview] [name] (owner §2 — same order in every state).
+                    // The preview spans inner_l..inner_l+PREVIEW_LEN — the SAME length
+                    // as the pen-weight preview (§1). Then the name (compact, §3),
+                    // clipped to the box so "(B.L)" fits.
+                    paint_lt_preview(&p, inner_l, inner_l + PREVIEW_LEN, cy, &lt_pattern, tc::TEXT_PRIMARY);
+                    let nx = inner_l + PREVIEW_LEN + 8.0;
+                    ui.painter_at(egui::Rect::from_x_y_ranges(nx..=(brect.right() - 16.0), brect.y_range()))
+                        .text(egui::pos2(nx, cy), egui::Align2::LEFT_CENTER, &lt_label,
+                              crate::theme::typ::body(), name_col);
                     if lt_edit {
                         if resp.clicked() { ui.memory_mut(|m| m.toggle_popup(egui::Id::new("specs_lt_popup"))); }
                         egui::popup_below_widget(ui, egui::Id::new("specs_lt_popup"), &resp,
@@ -43311,6 +43294,34 @@ fn paint_pattern_polyline(
 /// graphical picker). The pattern is normalised so ~2.2 cycles span the
 /// width, so every linetype shows its character regardless of its world
 /// magnitudes. Continuous draws a plain line.
+/// Compact a linetype name for the specs box: a parenthetical part is reduced to
+/// its first letter, uppercased — "Dot (small)" → "Dot(S)" (owner). No paren →
+/// the name unchanged.
+fn compact_lt_name(name: &str) -> String {
+    match name.find('(') {
+        Some(op) => {
+            let head = name[..op].trim_end();
+            match name[op + 1..].chars().find(|c| c.is_alphanumeric()) {
+                Some(c) => format!("{}({})", head, c.to_ascii_uppercase()),
+                None => head.to_string(),
+            }
+        }
+        None => name.to_string(),
+    }
+}
+
+/// Draw a linetype preview across the FULL `x0..x1` span (no inset) so it matches
+/// the pen-weight preview length exactly (owner #1). Solid when the pattern is
+/// empty, else the real dash pattern scaled to fit.
+fn paint_lt_preview(p: &egui::Painter, x0: f32, x1: f32, cy: f32, pattern: &[f32], color: egui::Color32) {
+    let stroke = egui::Stroke::new(1.5, color);
+    let pts = [egui::pos2(x0, cy), egui::pos2(x1, cy)];
+    if pattern.is_empty() { p.line_segment(pts, stroke); return; }
+    let total: f32 = pattern.iter().map(|v| v.abs()).sum();
+    let scale = if total > 1e-6 { ((x1 - x0) / total) / 2.2 } else { 1.0 };
+    paint_pattern_polyline(p, &pts, pattern, scale, stroke);
+}
+
 fn paint_linetype_sample(
     painter: &egui::Painter,
     rect: egui::Rect,
