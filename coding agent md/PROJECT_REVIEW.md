@@ -1,5 +1,24 @@
 # PROJECT REVIEW — RUST-AutoRASM (for an incoming AI agent)
 
+> **2026-08-06 — PUSHED (Layer list viewport — whole-row, no clip)** to
+> `HSI-Lighting/RUST-AutoRASM` (branch `windows-ui-session-2026-06-20`). Fixes the
+> owner-reported bug where the last layer row was **clipped / spilled outside** the
+> dialog at intermediate resize heights. See `LAYER_MENU.md §2`:
+> - **Root cause:** the list viewport was a multiple of the **22px row BAND**, but
+>   egui inserts `item_spacing.y` (~3px) between rows → true per-row **PITCH = 25px**.
+>   A viewport of N×22 fell mid-row and clipped the last one.
+> - **Fix:** `ROW_PITCH` (band + separator) is the single source of truth; egui's
+>   inter-row spacing is zeroed and the 3px separator is drawn manually, so pitch is
+>   exactly 25. `viewport_h = floor((client − 24)/ROW_PITCH) × ROW_PITCH` (from the
+>   live client area) → always ends on a whole-row boundary, ≥24px bottom gap by
+>   construction. No filler spacer (that made content == window and egui refused to
+>   shrink → snap-back). Window id → `_v3` (dropped stale persisted size).
+> - ⚠ **Owner to CONFIRM live resize** — I could not reliably drag-resize remotely
+>   (the OS kept maximizing the window / re-using a persisted size), so the whole-
+>   row + ≥24px-gap + free-shrink behavior needs a real drag test on the owner's
+>   machine. If it still snaps/hugs, the egui Resize content-vs-size interaction may
+>   need a different construction (e.g. measured window height).
+
 > **2026-08-05 (c) — PUSHED (File/QAT glyphs → owner SVG art)** to
 > `HSI-Lighting/RUST-AutoRASM` (branch `windows-ui-session-2026-06-20`). The
 > Quick-Access toolbar (above the category bar) now uses the owner's rasterised
