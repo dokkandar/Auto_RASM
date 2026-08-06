@@ -2055,7 +2055,11 @@ pub struct CadApp {
     layer_name_counter: u32,
     /// Layer Manager: the row the user has SELECTED (for Set-current / Delete
     /// toolbar buttons + the surface-3 row tint). None = nothing selected.
-    layer_selected: Option<LayerId>,
+    /// Multi-selection of layer rows (empty = none). Batch status ops (on/off,
+    /// freeze, lock, plot, linetype, width) apply to ALL of these at once.
+    layer_selection: Vec<LayerId>,
+    /// Anchor row for Shift range-selection (set by a plain / Ctrl click).
+    layer_sel_anchor: Option<LayerId>,
     /// Layer Manager: the toolbar search / filter text (case-insensitive name
     /// substring); empty = show all rows.
     layer_search: String,
@@ -4334,7 +4338,8 @@ impl Default for CadApp {
             plot_preview_open:  false,
             layer_rename:       None,
             layer_rename_buf:   String::new(),
-            layer_selected:     None,
+            layer_selection:    Vec::new(),
+            layer_sel_anchor:   None,
             layer_search:       String::new(),
             layer_glyph_tex:    std::collections::HashMap::new(),
             layer_rename_focus_pending: false,
@@ -14468,7 +14473,10 @@ impl CadApp {
         let mut do_delete = false;
         let mut do_setcurrent = false;
         let mut set_active: Option<LayerId> = None;
-        let mut set_selected: Option<LayerId> = None;
+        // A row click that changes the selection, deferred with its modifiers so the
+        // range/toggle/remove logic runs after the borrow-heavy loop. NONE mods =
+        // plain single-select (also used by type-ahead).
+        let mut sel_click: Option<(LayerId, egui::Modifiers)> = None;
         let mut toggle_change: Option<(LayerId, u8, bool)> = None;
         let mut color_pick: Option<LayerId> = None;
         let mut linetype_change: Vec<(LayerId, u32)> = Vec::new();
@@ -14584,7 +14592,7 @@ impl CadApp {
             ui.add_space(6.0);
 
             // ===== TOOLBAR — borderless hover-only New / Set-current / Delete + search =====
-            let has_sel = self.layer_selected.is_some();
+            let has_sel = !self.layer_selection.is_empty();
             {
                 let (tbar, _) = ui.allocate_exact_size(egui::vec2(full_w, 30.0), egui::Sense::hover());
                 let mut bx = name_x;   // toolbar left-aligned with the Name column
@@ -14659,7 +14667,7 @@ impl CadApp {
 
             // ===== ROWS =====
             let active = self.doc.layers.active;
-            let selected = self.layer_selected;
+            let selection = self.layer_selection.clone();
             let search = self.layer_search.to_ascii_lowercase();
             let n = self.doc.layers.len();
             // Alphabetical order, with the default layer 0 ("LAYER B") pinned top.
@@ -14703,7 +14711,16 @@ impl CadApp {
                 order.iter().copied().find(|&id| self.doc.layers.get(id)
                     .map(|l| l.name.to_ascii_lowercase().starts_with(ch)).unwrap_or(false))
             });
-            if let Some(t) = jump_target { set_selected = Some(t); }
+            if let Some(t) = jump_target { sel_click = Some((t, egui::Modifiers::NONE)); }
+            // Shift+End / Shift+Home while hovering the rows → range-extend the
+            // selection from the anchor to the last / first layer (owner req #2).
+            if over_rows {
+                let (shift_end, shift_home) = ui.input(|i| (
+                    i.modifiers.shift && i.key_pressed(egui::Key::End),
+                    i.modifiers.shift && i.key_pressed(egui::Key::Home)));
+                if shift_end { if let Some(&t) = order.last()  { sel_click = Some((t, egui::Modifiers { shift: true, ..Default::default() })); } }
+                if shift_home { if let Some(&t) = order.first() { sel_click = Some((t, egui::Modifiers { shift: true, ..Default::default() })); } }
+            }
             // ── List viewport sizing (owner spec — ROOT-CAUSE FIX) ───────────
             // The viewport MUST always end on a whole-row boundary (never clip the
             // last row), with ≥24px of empty space below it. Previous bug: the
@@ -14751,7 +14768,7 @@ impl CadApp {
                          ly.plottable, ly.linetype, ly.lineweight)
                     };
                     let is_current = id == active;
-                    let is_selected = selected == Some(id);
+                    let is_selected = selection.contains(&id);
                     let (row, row_resp) = ui.allocate_exact_size(
                         egui::vec2(ui.available_width(), rowh), egui::Sense::hover());
                     if jump_target == Some(id) { row_resp.scroll_to_me(Some(egui::Align::Center)); }
@@ -14803,7 +14820,7 @@ impl CadApp {
                         // glyph cluster (keeps the ≥8px gap before the On glyph).
                         ui.painter_at(name_rect).text(egui::pos2(name_rect.left(), cy),
                             egui::Align2::LEFT_CENTER, &lname, name_font.clone(), name_col);
-                        if nr.clicked() { set_selected = Some(id); }
+                        if nr.clicked() { sel_click = Some((id, ui.input(|i| i.modifiers))); }
                         if nr.double_clicked() && id != LayerTable::LAYER_ZERO {
                             self.layer_rename = Some(id);
                             self.layer_rename_focus_pending = true;
@@ -14927,7 +14944,36 @@ impl CadApp {
                 self.doc.layers.active = id;
                 self.history.push(format!("  active layer → #{}", id));
             }
-            if let Some(id) = set_selected { self.layer_selected = Some(id); }
+            // ── Multi-select (owner req #1–5) ────────────────────────────────
+            // Plain = replace + set anchor · Shift = range anchor→id in `order`
+            // (inclusive) · Ctrl/Cmd = toggle one + set anchor · Alt = remove one.
+            if let Some((id, m)) = sel_click {
+                if m.shift {
+                    let anchor = self.layer_sel_anchor.unwrap_or(id);
+                    let ai = order.iter().position(|&x| x == anchor);
+                    let bi = order.iter().position(|&x| x == id);
+                    if let (Some(a), Some(b)) = (ai, bi) {
+                        let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+                        self.layer_selection = order[lo..=hi].to_vec();
+                    } else {
+                        self.layer_selection = vec![id];
+                        self.layer_sel_anchor = Some(id);
+                    }
+                } else if m.command || m.ctrl {
+                    match self.layer_selection.iter().position(|&x| x == id) {
+                        Some(p) => { self.layer_selection.remove(p); }
+                        None => self.layer_selection.push(id),
+                    }
+                    self.layer_sel_anchor = Some(id);
+                } else if m.alt {
+                    if let Some(p) = self.layer_selection.iter().position(|&x| x == id) {
+                        self.layer_selection.remove(p);
+                    }
+                } else {
+                    self.layer_selection = vec![id];
+                    self.layer_sel_anchor = Some(id);
+                }
+            }
             if do_new {
                 self.layer_name_counter += 1;
                 let mut name = format!("Layer{}", self.layer_name_counter);
@@ -14950,17 +14996,26 @@ impl CadApp {
                 });
                 // New layer is SELECTED (ready to rename/set-current) but does NOT
                 // become the current layer — owner request.
-                self.layer_selected = Some(id);
+                self.layer_selection = vec![id];
+                self.layer_sel_anchor = Some(id);
                 self.history.push(format!("  + layer #{}", id));
             }
             if do_setcurrent {
-                if let Some(id) = self.layer_selected {
+                // Set-current takes ONE layer — the anchor (last clicked), else the
+                // first selected.
+                let target = self.layer_sel_anchor
+                    .filter(|a| self.layer_selection.contains(a))
+                    .or_else(|| self.layer_selection.first().copied());
+                if let Some(id) = target {
                     self.doc.layers.active = id;
                     self.history.push(format!("  active layer → #{}", id));
                 }
             }
             if do_delete {
-                if let Some(del) = self.layer_selected {
+                let del = self.layer_sel_anchor
+                    .filter(|a| self.layer_selection.contains(a))
+                    .or_else(|| self.layer_selection.first().copied());
+                if let Some(del) = del {
                     if del != LayerTable::LAYER_ZERO {
                         let name = self.doc.layers.get(del).map(|l| l.name.clone()).unwrap_or_default();
                         self.snapshot_doc();
@@ -14971,31 +15026,59 @@ impl CadApp {
                                 else if d.style.layer > del { d.style.layer -= 1; }
                             }
                         }
-                        self.layer_selected = None;
+                        self.layer_selection.clear();
+                        self.layer_sel_anchor = None;
                         self.gpu_dirty = true;
                     }
                 }
             }
-            if let Some((id, which, val)) = toggle_change {
+            // Batch status toggle (owner): a toggle clicked on a row that's part of
+            // a multi-selection applies to ALL selected layers; otherwise just that
+            // row. The CURRENT layer can't be turned OFF or FROZEN — those are
+            // skipped for it and a message is logged; on/thaw/lock/plot are fine.
+            if let Some((clicked, which, val)) = toggle_change {
+                let targets: Vec<LayerId> =
+                    if self.layer_selection.contains(&clicked) && self.layer_selection.len() > 1 {
+                        self.layer_selection.clone()
+                    } else { vec![clicked] };
+                let current = self.doc.layers.active;
+                let restricted = (which == 0 && !val) || (which == 1 && val); // OFF or FREEZE
+                let mut skipped_current = false;
                 self.snapshot_doc();
-                if let Some(layer) = self.doc.layers.get_mut(id) {
-                    match which {
-                        0 => layer.visible = val,
-                        1 => layer.frozen = val,
-                        2 => layer.locked = val,
-                        _ => layer.plottable = val,
+                for &lid in &targets {
+                    if restricted && lid == current { skipped_current = true; continue; }
+                    if let Some(layer) = self.doc.layers.get_mut(lid) {
+                        match which {
+                            0 => layer.visible = val,
+                            1 => layer.frozen = val,
+                            2 => layer.locked = val,
+                            _ => layer.plottable = val,
+                        }
                     }
+                }
+                if skipped_current {
+                    let what = if which == 0 { "turned off" } else { "frozen" };
+                    self.history.push(format!(
+                        "! the current layer can't be {what} — applied to the other selected layer(s)"));
                 }
                 self.gpu_dirty = true;
             }
+            // Linetype / width (lineweight) also batch across the selection when the
+            // edited row is part of a multi-selection (owner req).
             if !linetype_change.is_empty() { self.snapshot_doc(); }
             for (id, lt_id) in linetype_change.drain(..) {
-                if let Some(l) = self.doc.layers.get_mut(id) { l.linetype = lt_id; }
+                let targets: Vec<LayerId> =
+                    if self.layer_selection.contains(&id) && self.layer_selection.len() > 1 {
+                        self.layer_selection.clone() } else { vec![id] };
+                for lid in targets { if let Some(l) = self.doc.layers.get_mut(lid) { l.linetype = lt_id; } }
                 self.gpu_dirty = true;
             }
             if !lineweight_change.is_empty() { self.snapshot_doc(); }
             for (id, lw) in lineweight_change.drain(..) {
-                if let Some(l) = self.doc.layers.get_mut(id) { l.lineweight = lw; }
+                let targets: Vec<LayerId> =
+                    if self.layer_selection.contains(&id) && self.layer_selection.len() > 1 {
+                        self.layer_selection.clone() } else { vec![id] };
+                for lid in targets { if let Some(l) = self.doc.layers.get_mut(lid) { l.lineweight = lw; } }
                 self.gpu_dirty = true;
             }
             if let Some((id, new_name)) = rename_commit {
