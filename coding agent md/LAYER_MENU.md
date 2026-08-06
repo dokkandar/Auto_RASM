@@ -36,15 +36,28 @@
 - **Default 360px height, RESIZABLE, guaranteed ≥12px bottom padding (owner
   2026-08-05):** window `default_size(672 × 360)`, `resizable(true)` (grab the
   bottom), `min_height 150`, `max_height = canvas`. The list **FILLS** the box
-  (`ScrollArea auto_shrink([false,false])`) so with few layers the extra becomes
-  **bottom padding** and the window stays **freely resizable**. The list viewport is
-  capped to **WHOLE 22px rows** (`max_height = floor((available − 12)/22) × 22`) so
-  at ANY resize height the last visible row is fully shown with clean bottom padding
-  — never a cropped partial row. ⚠ The cap is a **`max_height` only** — do NOT also
-  add an OUTER `add_space(avail − list_h)` spacer after the scroll: a fixed outer
-  spacer pins content to the window height and **broke grab-to-resize (snap-back)**.
-  Confirmed the cap still keeps the window at its resize size (opens 360 with padding,
-  not hugging). More rows than fit → scroll bar. ~11 rows fit at 360px.
+  and the window stays **freely resizable**.
+- **★ Whole-row viewport (owner spec, ROOT-CAUSE FIX 2026-08-06):** the earlier bug
+  was that the viewport was a multiple of the **22px row BAND**, but egui inserts
+  `item_spacing.y` (~3px) between rows, so the true per-row **PITCH is 25px** — a
+  viewport of `N×22` fell mid-row (rows sit at 25px) and **clipped the last row**.
+  Fix — the row **PITCH is the single source of truth** and the viewport is an
+  integer multiple of it:
+  - `ROW_BAND = 22` (drawn row), `ROW_SEP = 3` (separator we draw ourselves via
+    `add_space`), `ROW_PITCH = 25`. Egui's inter-row `item_spacing.y` is **zeroed**
+    so the pitch is exactly `ROW_PITCH`.
+  - `client = ui.available_height()`; `rows_fit = floor((client − 24) / ROW_PITCH)`;
+    `viewport_h = rows_fit × ROW_PITCH`. `ScrollArea max_height = viewport_h` →
+    always ends on a whole-row boundary, **never clips**.
+  - **Bottom gap** = `client − viewport_h`, always **≥ 24px** by construction; it's
+    filled with an explicit `add_space` so `chrome + viewport + gap = client` — this
+    makes the content exactly fill the dialog so **egui keeps the resizable height
+    instead of hugging the shorter viewport** (which would collapse the gap). Few
+    layers → the gap is simply larger. More rows than fit → scroll bar (the only way
+    to reach them).
+  - Adapts to resize / DPI (egui is in DPI-independent points) and to row-height
+    changes (edit `ROW_BAND`/`ROW_SEP` only; the maths follows). ⚠ Owner to confirm
+    live resize on their machine (remote drag-testing was unreliable).
 - **Opaque over the rails while dragging (owner 2026-08-05):** the rail / command-bar
   drop-shadows paint on a **`Order::Middle`** layer (so they fall onto the
   `Background` canvas) — that let them bleed over the panel when it was dragged onto

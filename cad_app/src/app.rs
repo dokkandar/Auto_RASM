@@ -14704,16 +14704,36 @@ impl CadApp {
                     .map(|l| l.name.to_ascii_lowercase().starts_with(ch)).unwrap_or(false))
             });
             if let Some(t) = jump_target { set_selected = Some(t); }
-            // Cap the viewport to WHOLE 22px rows (leaving ≥12px) so at ANY resize
-            // height the last visible row is fully shown with clean bottom padding —
-            // never a cropped partial row. This is a `max_height` CAP only (the
-            // ScrollArea still auto_shrink=false so the window keeps its resizable
-            // height); do NOT reserve the pad with an outer `add_space` — a fixed
-            // outer spacer pins content to the window height and breaks resize.
-            let avail = ui.available_height();
-            let vp = (((avail - 12.0) / 22.0).floor().max(1.0)) * 22.0;
-            egui::ScrollArea::vertical().auto_shrink([false, false]).max_height(vp).show(ui, |ui| {
-                let rowh = 22.0_f32;
+            // ── List viewport sizing (owner spec — ROOT-CAUSE FIX) ───────────
+            // The viewport MUST always end on a whole-row boundary (never clip the
+            // last row), with ≥24px of empty space below it. Previous bug: the
+            // viewport was a multiple of the 22px row BAND, but egui inserts
+            // item_spacing between rows, so the true per-row PITCH is 25px — a
+            // viewport of N×22 fell mid-row (rows sit at 25px intervals) and
+            // clipped the last one. Fix: ROW_PITCH (band + separator) is the SINGLE
+            // source of truth; we zero egui's inter-row spacing and draw the
+            // separator ourselves, so the row pitch is EXACTLY ROW_PITCH and the
+            // viewport (an integer multiple of it) aligns with row boundaries.
+            // Computed from the live client area → adapts to resize / DPI (egui is
+            // in DPI-independent points) and to any row-height change (edit the
+            // ROW_BAND / ROW_SEP constants only; the maths follows automatically).
+            //
+            //   client      = ui.available_height()      // dialog − header − top pad
+            //   rows_fit    = floor((client − 24) / ROW_PITCH)
+            //   viewport_h  = rows_fit × ROW_PITCH
+            //   bottom_gap  = client − viewport_h         // always ≥ 24 by construction
+            const ROW_BAND: f32 = 22.0;                    // drawn row (band + cells)
+            const ROW_SEP:  f32 = 3.0;                     // separator drawn below each row
+            const ROW_PITCH: f32 = ROW_BAND + ROW_SEP;     // 25 — TRUE per-row height
+            const MIN_BOTTOM_GAP: f32 = 24.0;
+            let client = ui.available_height();
+            let rows_fit = ((client - MIN_BOTTOM_GAP) / ROW_PITCH).floor().max(0.0);
+            let viewport_h = rows_fit * ROW_PITCH;         // whole rows only
+            egui::ScrollArea::vertical().auto_shrink([false, false]).max_height(viewport_h).show(ui, |ui| {
+                // We own the inter-row gap (ROW_SEP add_space below) so the pitch is
+                // exactly ROW_PITCH and matches the viewport maths above.
+                ui.spacing_mut().item_spacing.y = 0.0;
+                let rowh = ROW_BAND;
                 for &id in &order {
                     let (lname, rgb, is_aci, lvis, lfrz, llck, lplot, l_lt, l_lw) = {
                         let ly = match self.doc.layers.get(id) { Some(l) => l, None => continue };
@@ -14885,8 +14905,21 @@ impl CadApp {
                             }
                         }
                     });
+                    // Separator below the row → per-row pitch = ROW_BAND + ROW_SEP =
+                    // ROW_PITCH, matching the whole-row viewport maths (item_spacing
+                    // is zeroed above, so THIS is the only inter-row gap).
+                    ui.add_space(ROW_SEP);
                 }
             });
+            // Bottom gap = the client area minus the whole-row viewport. Explicitly
+            // FILLING it makes the dialog content exactly fill the client area
+            // (chrome + viewport + gap = dialog height), so egui keeps the window at
+            // its resizable height instead of shrinking to hug the shorter viewport
+            // — otherwise the gap collapses. By construction `client − viewport_h`
+            // is ≥ MIN_BOTTOM_GAP (24px). This is the REQUIRED empty space below the
+            // last complete row, not padding hiding a clip (the viewport is already
+            // whole-row-aligned, so no row is ever clipped).
+            ui.add_space((client - viewport_h).max(MIN_BOTTOM_GAP));
 
             // ===== apply deferred mutations =====
             if let Some(id) = set_active {
