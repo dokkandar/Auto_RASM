@@ -10480,6 +10480,12 @@ impl CadApp {
         }
     }
 
+    /// Sentinel for "By Layer" in the CURRENT linetype spec — `current_linetype`
+    /// is a plain `u32` (no ByLayer variant like colour/lineweight have), so this
+    /// marks "follow the active layer's linetype". New dobjects resolve it to the
+    /// layer's linetype at draw time (see `stamp_current_style`).
+    const LT_BYLAYER: u32 = u32::MAX;
+
     fn specs_rail(&mut self, ui: &mut egui::Ui) {
         use crate::theme::color as tc;
         use cad_kernel::Color;
@@ -10549,9 +10555,14 @@ impl CadApp {
         } else {
             // No selection → the CURRENT linetype for NEW dobjects (like `color` uses
             // current_color). NOT the active layer — the rail must not edit the layer
-            // (owner). Only dobjects drawn after this adopt it.
-            let id = self.doc.current_linetype;
-            let label = self.doc.linetypes.get(id).map(|l| trunc8(&l.name)).unwrap_or_else(|| "Continuous".into());
+            // (owner). LT_BYLAYER → follow the active layer's linetype, labelled
+            // "(B.L)" so the user knows it's by-layer (owner req #2).
+            let clt = self.doc.current_linetype;
+            let id = if clt == Self::LT_BYLAYER {
+                self.doc.layers.get(active).map(|l| l.linetype).unwrap_or(0)
+            } else { clt };
+            let name = self.doc.linetypes.get(id).map(|l| trunc8(&l.name)).unwrap_or_else(|| "Continuous".into());
+            let label = if clt == Self::LT_BYLAYER { format!("{} (B.L)", name) } else { name };
             (label, self.doc.linetypes.get(id).map(|l| l.pattern.clone()).unwrap_or_default(), true)
         };
 
@@ -10568,7 +10579,15 @@ impl CadApp {
             // No selection → the CURRENT lineweight for NEW dobjects (like `color`).
             // NOT the active layer (owner). Only dobjects drawn after this adopt it.
             match self.doc.current_lineweight {
-                Lineweight::ByLayer    => ("By Layer".to_string(), 0.25, true),
+                // By Layer → still render the width preview, using the RESOLVED
+                // active-layer width so the thickness reflects reality (owner #5).
+                Lineweight::ByLayer    => {
+                    let mm = match self.doc.layers.get(active).map(|l| l.lineweight) {
+                        Some(Lineweight::Custom(m)) => m,
+                        _ => 0.0,
+                    };
+                    ("By Layer".to_string(), mm, true)
+                }
                 Lineweight::ByBlock    => ("By Block".to_string(), 0.25, true),
                 Lineweight::Default    => ("0.00 mm".to_string(), 0.0, true),
                 Lineweight::Custom(mm) => (format!("{:.2} mm", mm), mm, true),
@@ -10578,8 +10597,13 @@ impl CadApp {
         // snapshots for popups
         let layer_names: Vec<(u32, String)> = self.doc.layers.layers.iter().enumerate()
             .map(|(i, l)| (i as u32, l.name.clone())).collect();
-        let lt_list: Vec<(u32, String)> = self.doc.linetypes.linetypes.iter().enumerate()
-            .map(|(i, l)| (i as u32, l.name.clone())).collect();
+        // (id, dash pattern, name) — the pattern drives the dropdown preview (§1).
+        let lt_list: Vec<(u32, Vec<f32>, String)> = self.doc.linetypes.linetypes.iter().enumerate()
+            .map(|(i, l)| (i as u32, l.pattern.clone(), l.name.clone())).collect();
+        // Pattern the "By Layer" entry resolves to (the active layer's linetype).
+        let bl_pat: Vec<f32> = self.doc.layers.get(active)
+            .and_then(|l| self.doc.linetypes.get(l.linetype)).map(|lt| lt.pattern.clone()).unwrap_or_default();
+        let cur_lt = self.doc.current_linetype;
         let lw_presets: [f32; 10] = [0.05, 0.13, 0.18, 0.25, 0.35, 0.5, 0.7, 1.0, 1.4, 2.0];
 
         let order: Vec<SpecsBox> = self.specs_box_order.iter().copied()
@@ -10720,32 +10744,61 @@ impl CadApp {
                 }
                 SpecsBox::Linetype => {
                     let name_col = if lt_label == "Various" || !lt_edit { tc::TEXT_MUTED } else { tc::TEXT_PRIMARY };
-                    ui.painter_at(egui::Rect::from_x_y_ranges(inner_l..=(inner_l + 60.0), brect.y_range()))
+                    // By-layer label ("… (B.L)") is longer → give it the full box width
+                    // and skip the redundant dash preview (the dropdown shows the
+                    // patterns; the box just needs to say it's by-layer). Otherwise:
+                    // 60px name column + the dash preview after it.
+                    let is_bl = lt_label.ends_with("(B.L)");
+                    let clip_r = if is_bl { brect.right() - 16.0 } else { inner_l + 60.0 };
+                    ui.painter_at(egui::Rect::from_x_y_ranges(inner_l..=clip_r, brect.y_range()))
                         .text(egui::pos2(inner_l, cy), egui::Align2::LEFT_CENTER, &lt_label,
                               crate::theme::typ::body(), name_col);
-                    // dash preview — 8px after the actual name text (owner request),
-                    // box length unchanged (preview only shifts left, never widens).
-                    let name_w = ui.fonts(|f| f.layout_no_wrap(
-                        lt_label.clone(), crate::theme::typ::body(), name_col).size().x);
-                    let dl = inner_l + name_w + 8.0;
-                    let dr = dl + PREVIEW_LEN;
-                    let st = egui::Stroke::new(1.5, tc::TEXT_PRIMARY);
-                    if lt_pattern.is_empty() {
-                        p.line_segment([egui::pos2(dl, cy), egui::pos2(dr, cy)], st);
-                    } else {
-                        let mut dx = dl;
-                        while dx < dr { let e = (dx + 5.0).min(dr);
-                            p.line_segment([egui::pos2(dx, cy), egui::pos2(e, cy)], st); dx += 8.0; }
+                    if !is_bl {
+                        // dash preview — 8px after the actual name text.
+                        let name_w = ui.fonts(|f| f.layout_no_wrap(
+                            lt_label.clone(), crate::theme::typ::body(), name_col).size().x);
+                        let dl = inner_l + name_w + 8.0;
+                        let dr = dl + PREVIEW_LEN;
+                        let st = egui::Stroke::new(1.5, tc::TEXT_PRIMARY);
+                        if lt_pattern.is_empty() {
+                            p.line_segment([egui::pos2(dl, cy), egui::pos2(dr, cy)], st);
+                        } else {
+                            let mut dx = dl;
+                            while dx < dr { let e = (dx + 5.0).min(dr);
+                                p.line_segment([egui::pos2(dx, cy), egui::pos2(e, cy)], st); dx += 8.0; }
+                        }
                     }
                     if lt_edit {
                         if resp.clicked() { ui.memory_mut(|m| m.toggle_popup(egui::Id::new("specs_lt_popup"))); }
                         egui::popup_below_widget(ui, egui::Id::new("specs_lt_popup"), &resp,
                             egui::PopupCloseBehavior::CloseOnClick, |ui| {
-                                ui.set_min_width(150.0);
-                                if ui.selectable_label(false, "By Layer").clicked() { apply_lt = Some(0); }
+                                ui.set_min_width(210.0);
+                                ui.spacing_mut().item_spacing.y = 1.0;
+                                // One dropdown row: a dash-pattern PREVIEW (§1) then the
+                                // name; the CURRENT linetype row is highlighted (§3).
+                                let mut lt_row = |ui: &mut egui::Ui, pat: &[f32], name: &str, sel: bool| -> bool {
+                                    let (rr, rp) = ui.allocate_exact_size(
+                                        egui::vec2(ui.available_width().max(200.0), 20.0), egui::Sense::click());
+                                    if sel { ui.painter().rect_filled(rr, 3.0, tc::SURFACE_3); }
+                                    else if rp.hovered() { ui.painter().rect_filled(rr, 3.0, tc::SURFACE_2); }
+                                    let cy = rr.center().y;
+                                    // Actual rendered pattern (scaled to fit) so each
+                                    // linetype is visually distinct (§1).
+                                    let dr = rr.left() + 8.0 + 42.0;
+                                    let prev = egui::Rect::from_min_max(
+                                        egui::pos2(rr.left() + 8.0, cy - 2.0), egui::pos2(dr, cy + 2.0));
+                                    paint_linetype_sample(ui.painter(), prev, pat, tc::TEXT_PRIMARY);
+                                    ui.painter().text(egui::pos2(dr + 12.0, cy), egui::Align2::LEFT_CENTER,
+                                        name, crate::theme::typ::body(),
+                                        if sel { tc::TEXT_PRIMARY } else { tc::TEXT_SECONDARY });
+                                    rp.clicked()
+                                };
+                                if lt_row(ui, &bl_pat, "By Layer", cur_lt == Self::LT_BYLAYER) {
+                                    apply_lt = Some(Self::LT_BYLAYER);
+                                }
                                 ui.separator();
-                                for (id, nm) in &lt_list {
-                                    if ui.selectable_label(false, nm).clicked() { apply_lt = Some(*id); }
+                                for (id, pat, nm) in &lt_list {
+                                    if lt_row(ui, pat, nm, cur_lt == *id) { apply_lt = Some(*id); }
                                 }
                             });
                     }
@@ -25917,7 +25970,12 @@ impl CadApp {
             && style.visible;
         if fresh_default {
             style.color      = self.doc.current_color;
-            style.linetype   = self.doc.current_linetype;
+            // LT_BYLAYER (u32::MAX) → follow the active layer's linetype at draw
+            // time (linetype has no ByLayer variant); else the current linetype.
+            style.linetype   = if self.doc.current_linetype == Self::LT_BYLAYER {
+                self.doc.layers.get(self.doc.layers.active).map(|l| l.linetype)
+                    .unwrap_or(cad_kernel::LinetypeTable::CONTINUOUS)
+            } else { self.doc.current_linetype };
             style.lineweight = self.doc.current_lineweight;
         }
         if style.layer == cad_kernel::LayerTable::LAYER_ZERO
