@@ -10547,8 +10547,10 @@ impl CadApp {
                 None => ("Various".to_string(), Vec::new(), true),
             }
         } else {
-            // No selection → mirror the Layer Manager: the ACTIVE LAYER's own linetype.
-            let id = self.doc.layers.get(active).map(|l| l.linetype).unwrap_or(0);
+            // No selection → the CURRENT linetype for NEW dobjects (like `color` uses
+            // current_color). NOT the active layer — the rail must not edit the layer
+            // (owner). Only dobjects drawn after this adopt it.
+            let id = self.doc.current_linetype;
             let label = self.doc.linetypes.get(id).map(|l| trunc8(&l.name)).unwrap_or_else(|| "Continuous".into());
             (label, self.doc.linetypes.get(id).map(|l| l.pattern.clone()).unwrap_or_default(), true)
         };
@@ -10563,8 +10565,9 @@ impl CadApp {
                 None => ("Various".to_string(), 0.25, true),
             }
         } else {
-            // No selection → mirror the Layer Manager: the ACTIVE LAYER's own lineweight.
-            match self.doc.layers.get(active).map(|l| l.lineweight).unwrap_or(Lineweight::Default) {
+            // No selection → the CURRENT lineweight for NEW dobjects (like `color`).
+            // NOT the active layer (owner). Only dobjects drawn after this adopt it.
+            match self.doc.current_lineweight {
                 Lineweight::ByLayer    => ("By Layer".to_string(), 0.25, true),
                 Lineweight::ByBlock    => ("By Block".to_string(), 0.25, true),
                 Lineweight::Default    => ("0.00 mm".to_string(), 0.0, true),
@@ -10824,20 +10827,15 @@ impl CadApp {
         }
         if let Some(id) = apply_lt {
             if has_sel { self.props_apply(&targets, true, |d| d.style.linetype = id); }
-            else {
-                // No selection → edit the ACTIVE LAYER (in sync with the Layer Manager).
-                self.snapshot_doc();
-                if let Some(l) = self.doc.layers.get_mut(active) { l.linetype = id; }
-                self.gpu_dirty = true;
-            }
+            // No selection → set the CURRENT linetype for NEW dobjects; do NOT touch
+            // the active layer (owner: rail must not change the layer's specs).
+            else { self.doc.current_linetype = id; }
         }
         if let Some(lw) = apply_lw {
             if has_sel { self.props_apply(&targets, true, |d| d.style.lineweight = lw); }
-            else {
-                self.snapshot_doc();
-                if let Some(l) = self.doc.layers.get_mut(active) { l.lineweight = lw; }
-                self.gpu_dirty = true;
-            }
+            // No selection → set the CURRENT lineweight for NEW dobjects; do NOT
+            // touch the active layer.
+            else { self.doc.current_lineweight = lw; }
         }
         if tog_vis || tog_frz || tog_lck || tog_plot {
             if let Some(lid) = shown_layer {
