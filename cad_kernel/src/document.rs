@@ -92,7 +92,7 @@ impl Default for Document {
             raster_images: Vec::new(),
             plot_styles: crate::plotstyle::PlotStyleTable::default(),
             current_color:      Color::ByLayer,
-            current_linetype:   LinetypeTable::CONTINUOUS,
+            current_linetype:   LinetypeTable::BYLAYER,
             current_lineweight: Lineweight::ByLayer,
         }
     }

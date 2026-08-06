@@ -10484,7 +10484,7 @@ impl CadApp {
     /// is a plain `u32` (no ByLayer variant like colour/lineweight have), so this
     /// marks "follow the active layer's linetype". New dobjects resolve it to the
     /// layer's linetype at draw time (see `stamp_current_style`).
-    const LT_BYLAYER: u32 = u32::MAX;
+    const LT_BYLAYER: u32 = cad_kernel::LinetypeTable::BYLAYER;
 
     fn specs_rail(&mut self, ui: &mut egui::Ui) {
         use crate::theme::color as tc;
@@ -43294,19 +43294,19 @@ fn paint_pattern_polyline(
 /// graphical picker). The pattern is normalised so ~2.2 cycles span the
 /// width, so every linetype shows its character regardless of its world
 /// magnitudes. Continuous draws a plain line.
-/// Compact a linetype name for the specs box: a parenthetical part is reduced to
-/// its first letter, uppercased — "Dot (small)" → "Dot(S)" (owner). No paren →
-/// the name unchanged.
+/// Compact a linetype name for the specs box: the base name is capped at 6
+/// letters, and any parenthetical part is reduced to its first letter, uppercased
+/// — "Continuous" → "Contin", "Dot (small)" → "Dot(S)" (owner).
 fn compact_lt_name(name: &str) -> String {
-    match name.find('(') {
-        Some(op) => {
-            let head = name[..op].trim_end();
-            match name[op + 1..].chars().find(|c| c.is_alphanumeric()) {
-                Some(c) => format!("{}({})", head, c.to_ascii_uppercase()),
-                None => head.to_string(),
-            }
-        }
-        None => name.to_string(),
+    let (head, paren) = match name.find('(') {
+        Some(op) => (name[..op].trim_end(),
+                     name[op + 1..].chars().find(|c| c.is_alphanumeric())),
+        None => (name.trim(), None),
+    };
+    let head6: String = head.chars().take(6).collect();
+    match paren {
+        Some(c) => format!("{}({})", head6, c.to_ascii_uppercase()),
+        None => head6,
     }
 }
 
