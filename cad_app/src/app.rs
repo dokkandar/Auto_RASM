@@ -10538,7 +10538,16 @@ impl CadApp {
         } else {
             // §11 no-selection: the CURRENT color for new dobjects (live).
             match self.doc.current_color {
-                Color::ByLayer => ("By Layer".to_string(), self.resolve_color32(Color::ByLayer, active), true),
+                // By Layer → resolved swatch + the layer's ACI number + "(B.L)" (owner).
+                Color::ByLayer => {
+                    let cc = self.resolve_color32(Color::ByLayer, active);
+                    let lbl = match self.doc.layers.get(active).map(|l| l.color) {
+                        Some(Color::Aci(i)) => format!("ACI {} (B.L)", i),
+                        Some(Color::TrueColorRef(_)) => format!("#{:02X}{:02X}{:02X} (B.L)", cc.r(), cc.g(), cc.b()),
+                        _ => "By Layer (B.L)".to_string(),
+                    };
+                    (lbl, cc, true)
+                }
                 Color::ByBlock => ("By Block".to_string(), egui::Color32::from_rgb(140,140,160), true),
                 Color::Aci(i)  => (format!("ACI {}", i), self.resolve_color32(Color::Aci(i), active), true),
                 c @ Color::TrueColorRef(_) => { let cc = self.resolve_color32(c, active);
@@ -10561,8 +10570,11 @@ impl CadApp {
             let id = if clt == Self::LT_BYLAYER {
                 self.doc.layers.get(active).map(|l| l.linetype).unwrap_or(0)
             } else { clt };
-            let name = self.doc.linetypes.get(id).map(|l| trunc8(&l.name)).unwrap_or_else(|| "Continuous".into());
-            let label = if clt == Self::LT_BYLAYER { format!("{} (B.L)", name) } else { name };
+            let full = self.doc.linetypes.get(id).map(|l| l.name.clone()).unwrap_or_else(|| "Continuous".into());
+            // By layer → 6-letter name + "(B.L)" (preview is drawn in the box; owner).
+            let label = if clt == Self::LT_BYLAYER {
+                format!("{} (B.L)", full.chars().take(6).collect::<String>())
+            } else { trunc8(&full) };
             (label, self.doc.linetypes.get(id).map(|l| l.pattern.clone()).unwrap_or_default(), true)
         };
 
@@ -10579,14 +10591,13 @@ impl CadApp {
             // No selection → the CURRENT lineweight for NEW dobjects (like `color`).
             // NOT the active layer (owner). Only dobjects drawn after this adopt it.
             match self.doc.current_lineweight {
-                // By Layer → still render the width preview, using the RESOLVED
-                // active-layer width so the thickness reflects reality (owner #5).
+                // By Layer → preview (resolved layer width) + width value + "(B.L)".
                 Lineweight::ByLayer    => {
                     let mm = match self.doc.layers.get(active).map(|l| l.lineweight) {
                         Some(Lineweight::Custom(m)) => m,
                         _ => 0.0,
                     };
-                    ("By Layer".to_string(), mm, true)
+                    (format!("{:.2} (B.L)", mm), mm, true)
                 }
                 Lineweight::ByBlock    => ("By Block".to_string(), 0.25, true),
                 Lineweight::Default    => ("0.00 mm".to_string(), 0.0, true),
@@ -10744,17 +10755,21 @@ impl CadApp {
                 }
                 SpecsBox::Linetype => {
                     let name_col = if lt_label == "Various" || !lt_edit { tc::TEXT_MUTED } else { tc::TEXT_PRIMARY };
-                    // By-layer label ("… (B.L)") is longer → give it the full box width
-                    // and skip the redundant dash preview (the dropdown shows the
-                    // patterns; the box just needs to say it's by-layer). Otherwise:
-                    // 60px name column + the dash preview after it.
                     let is_bl = lt_label.ends_with("(B.L)");
-                    let clip_r = if is_bl { brect.right() - 16.0 } else { inner_l + 60.0 };
-                    ui.painter_at(egui::Rect::from_x_y_ranges(inner_l..=clip_r, brect.y_range()))
-                        .text(egui::pos2(inner_l, cy), egui::Align2::LEFT_CENTER, &lt_label,
-                              crate::theme::typ::body(), name_col);
-                    if !is_bl {
-                        // dash preview — 8px after the actual name text.
+                    if is_bl {
+                        // By layer: [preview] [name(≤6) (B.L)] (owner). The preview
+                        // shows the resolved layer pattern; the label already carries
+                        // the 6-letter name + "(B.L)".
+                        let prev = egui::Rect::from_min_max(
+                            egui::pos2(inner_l, cy - 2.0), egui::pos2(inner_l + PREVIEW_LEN, cy + 2.0));
+                        paint_linetype_sample(&p, prev, &lt_pattern, tc::TEXT_PRIMARY);
+                        p.text(egui::pos2(inner_l + PREVIEW_LEN + 8.0, cy), egui::Align2::LEFT_CENTER,
+                            &lt_label, crate::theme::typ::body(), name_col);
+                    } else {
+                        // 60px name column + the dash preview after it.
+                        ui.painter_at(egui::Rect::from_x_y_ranges(inner_l..=(inner_l + 60.0), brect.y_range()))
+                            .text(egui::pos2(inner_l, cy), egui::Align2::LEFT_CENTER, &lt_label,
+                                  crate::theme::typ::body(), name_col);
                         let name_w = ui.fonts(|f| f.layout_no_wrap(
                             lt_label.clone(), crate::theme::typ::body(), name_col).size().x);
                         let dl = inner_l + name_w + 8.0;
@@ -10787,10 +10802,13 @@ impl CadApp {
                                     let dr = rr.left() + 8.0 + 42.0;
                                     let prev = egui::Rect::from_min_max(
                                         egui::pos2(rr.left() + 8.0, cy - 2.0), egui::pos2(dr, cy + 2.0));
-                                    paint_linetype_sample(ui.painter(), prev, pat, tc::TEXT_PRIMARY);
+                                    // Preview + name; the CURRENT row is ACCENT-coloured
+                                    // (same weight, more notable than bold — owner #1).
+                                    paint_linetype_sample(ui.painter(), prev,
+                                        pat, if sel { tc::ACCENT } else { tc::TEXT_PRIMARY });
                                     ui.painter().text(egui::pos2(dr + 12.0, cy), egui::Align2::LEFT_CENTER,
                                         name, crate::theme::typ::body(),
-                                        if sel { tc::TEXT_PRIMARY } else { tc::TEXT_SECONDARY });
+                                        if sel { tc::ACCENT } else { tc::TEXT_SECONDARY });
                                     rp.clicked()
                                 };
                                 if lt_row(ui, &bl_pat, "By Layer", cur_lt == Self::LT_BYLAYER) {
