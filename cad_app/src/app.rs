@@ -14522,7 +14522,7 @@ impl CadApp {
             // v2 Id: discards the stale persisted window size from earlier builds
             // (which was overriding default_size and letting the panel grow to fit
             // all rows). Fresh Id → default_size(360) applies; user resizes persist.
-            .id(egui::Id::new("layer_manager_panel_v2"))
+            .id(egui::Id::new("layer_manager_panel_v3"))
             .title_bar(false)
             .frame(frame)
             .default_pos(open_pos)
@@ -14911,15 +14911,16 @@ impl CadApp {
                     ui.add_space(ROW_SEP);
                 }
             });
-            // Bottom gap = the client area minus the whole-row viewport. Explicitly
-            // FILLING it makes the dialog content exactly fill the client area
-            // (chrome + viewport + gap = dialog height), so egui keeps the window at
-            // its resizable height instead of shrinking to hug the shorter viewport
-            // — otherwise the gap collapses. By construction `client − viewport_h`
-            // is ≥ MIN_BOTTOM_GAP (24px). This is the REQUIRED empty space below the
-            // last complete row, not padding hiding a clip (the viewport is already
-            // whole-row-aligned, so no row is ever clipped).
-            ui.add_space((client - viewport_h).max(MIN_BOTTOM_GAP));
+            // NO explicit bottom-gap filler here. The viewport (chrome + viewport_h)
+            // is already ≥24px SHORTER than the client area, and a resizable egui
+            // window keeps its user height while the content is shorter (it shows
+            // the empty space as the gap — same as the default 360px window). An
+            // explicit filler here would make content == window height, and egui
+            // refuses to shrink a window below its content → the drag snaps back.
+            // So the gap is the natural `client − viewport_h` (≥24 by construction),
+            // and shrinking the window recomputes `viewport_h` down one whole row at
+            // a time. (`client` and `MIN_BOTTOM_GAP` are consumed by the viewport
+            // maths above; no filler needed here.)
 
             // ===== apply deferred mutations =====
             if let Some(id) = set_active {
