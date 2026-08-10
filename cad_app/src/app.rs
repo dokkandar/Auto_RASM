@@ -37611,32 +37611,27 @@ impl eframe::App for CadApp {
             let entity_pick_phase = self.fillet_state != FilletState::Off
                 || self.chamfer_state != ChamferState::Off
                 || self.flow_picks_object();   // circle Ttr tangent-object picks
-            let snap_candidates: Vec<SnapHit> = if snap_phase_active
+             let snap_candidates: Vec<SnapHit> = if snap_phase_active
                 && !entity_pick_phase
                 && !self.picking_source && !self.intersect_pending_click
-                && (!self.doc.dobjects.is_empty() || pline_phantom.is_some())
+                && (!self.doc.dobjects.is_empty() || pline_phantom.is_some() || self.doc.active_layout.is_some())
             {
-                // PER / TAN need a "from" anchor. During a draw it's the
-                // last pending point; during an edit op (move/copy/STRETCH
-                // destination, mirror, rotate) it's that op's base/pivot —
-                // `card_anchor()` returns exactly that. Previously only
-                // `pending.last()` was fed, so PER/TAN were dead during
-                // every edit-op point pick (the reported "PER unresponsive
-                // during stretch").
                 let snap_anchor = self.card_anchor();
                 resp.hover_pos().map(|cur| {
                     let world = self.s2w(cur, rect);
                     let world_radius = self.env.SpTGSZ as f64 / self.scale as f64;
                     let grid = if self.index_dirty { None } else { self.index.as_ref() };
-                    let mut hits = if self.doc.dobjects.is_empty() {
-                        Vec::new()
-                    } else {
-                        find_all_snaps(
-                            world, world_radius,
-                            self.snap_enabled, self.snap_override,
-                            snap_anchor,
-                            &self.doc.dobjects, grid,
-                        )
+                    // In layout mode, snap to layout entities instead of model dobjects
+                    let layout_ents: Option<Vec<cad_kernel::DObject>> = if self.doc.active_layout.is_some() {
+                        self.doc.layouts.get(self.doc.active_layout.unwrap())
+                            .map(|l| l.entities.clone())
+                    } else { None };
+                    let mut hits: Vec<SnapHit> = if let Some(ref ents) = layout_ents {
+                        if ents.is_empty() { Vec::new() } else {
+                            find_all_snaps(world, world_radius, self.snap_enabled, self.snap_override, snap_anchor, ents, None)
+                        }
+                    } else if self.doc.dobjects.is_empty() { Vec::new() } else {
+                        find_all_snaps(world, world_radius, self.snap_enabled, self.snap_override, snap_anchor, &self.doc.dobjects, grid)
                     };
                     let mut merged_extra = false;
                     if let Some(ref phantom) = pline_phantom {
