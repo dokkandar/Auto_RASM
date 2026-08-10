@@ -37474,7 +37474,12 @@ impl eframe::App for CadApp {
                 let vps = l.viewports.clone();
                 let mdl = self.doc.dobjects.clone();
                 let ssc = self.scale; let sof = self.world_offset;
-                for vp in &vps { let Some(h) = vp.shape_handle else { continue; }; let Some(e) = ents.iter().find(|e| e.handle == h) else { continue; }; let cad_kernel::Geom::Viewport(vg) = &e.geom else { continue; };
+                for vp in &vps {
+                    // Restore paper camera for screen-coordinate math
+                    self.scale = ssc; self.world_offset = sof;
+                    let Some(h) = vp.shape_handle else { continue; };
+                    let Some(e) = ents.iter().find(|e| e.handle == h) else { continue; };
+                    let cad_kernel::Geom::Viewport(vg) = &e.geom else { continue; };
                     let a = self.w2s(Vec2::new(vg.center.x-vg.width*0.5, vg.center.y-vg.height*0.5), rect);
                     let b = self.w2s(Vec2::new(vg.center.x+vg.width*0.5, vg.center.y+vg.height*0.5), rect);
                     let vp_sr = egui::Rect::from_min_max(egui::pos2(a.x.min(b.x),a.y.min(b.y)), egui::pos2(a.x.max(b.x),a.y.max(b.y)));
