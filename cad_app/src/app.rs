@@ -2045,6 +2045,7 @@ pub struct CadApp {
     new_layout_name: String,
     new_layout_paper: cad_kernel::plotstyle::PaperSize,
     new_layout_landscape: bool,
+    new_layout_ctb: String,
     saved_model_scale: Option<f32>,
     saved_model_offset: Option<egui::Vec2>,
     viewport_draw_state: u8,
@@ -4355,6 +4356,7 @@ impl Default for CadApp {
             new_layout_name:   String::new(),
             new_layout_paper:  cad_kernel::plotstyle::PaperSize::A4,
             new_layout_landscape: false,
+            new_layout_ctb: "monochrome".into(),
             saved_model_scale: None,
             saved_model_offset: None,
             viewport_draw_state: 0,
@@ -16349,12 +16351,17 @@ impl CadApp {
             ui.horizontal(|ui| { ui.label("Name:"); ui.text_edit_singleline(&mut self.new_layout_name); }); ui.add_space(6.);
             ui.horizontal(|ui| { ui.label("Paper:"); let ps=["A4","A3","A2","A1","A0","Letter"]; let cur = match self.new_layout_paper{PaperSize::A4=>0,PaperSize::A3=>1,PaperSize::A2=>2,PaperSize::A1=>3,PaperSize::A0=>4,_=>5}; let mut s=cur;
             egui::ComboBox::from_id_salt("nlpp").selected_text(ps[s]).show_ui(ui,|ui|{for(i,n)in ps.iter().enumerate(){ui.selectable_value(&mut s,i,*n);}});
-            if s!=cur{self.new_layout_paper=match s{0=>PaperSize::A4,1=>PaperSize::A3,2=>PaperSize::A2,3=>PaperSize::A1,4=>PaperSize::A0,_=>PaperSize::Letter};}}); ui.add_space(4.); ui.checkbox(&mut self.new_layout_landscape,"Landscape"); ui.add_space(8.);
+            if s!=cur{self.new_layout_paper=match s{0=>PaperSize::A4,1=>PaperSize::A3,2=>PaperSize::A2,3=>PaperSize::A1,4=>PaperSize::A0,_=>PaperSize::Letter};}}); ui.add_space(4.); ui.checkbox(&mut self.new_layout_landscape,"Landscape"); ui.add_space(4.);
+            ui.horizontal(|ui|{ui.label("CTB:"); let ctbs=["None","Monochrome","Grayscale","Full Color"]; let mut ci=match self.new_layout_ctb.as_str(){"monochrome"=>1,"grayscale"=>2,"fullcolor"=>3,""=>0,_=>0};
+            egui::ComboBox::from_id_salt("nl_ctb").selected_text(ctbs[ci]).show_ui(ui,|ui|{for(i,n)in ctbs.iter().enumerate(){ui.selectable_value(&mut ci,i,*n);}});
+            self.new_layout_ctb=match ci{1=>"monochrome".into(),2=>"grayscale".into(),3=>"fullcolor".into(),_=>String::new()};}); ui.add_space(8.);
             ui.horizontal(|ui|{if ui.button("Cancel").clicked(){cl=true;}if ui.button("Create").clicked(){cr=true;}});
         });
         if cr { let n = if self.new_layout_name.trim().is_empty(){format!("Layout {}",self.doc.layouts.len()+1)}else{self.new_layout_name.trim().to_string()};
             let o = if self.new_layout_landscape{cad_kernel::plotstyle::Orientation::Landscape}else{cad_kernel::plotstyle::Orientation::Portrait};
-            let l = cad_kernel::Layout::new(&n,self.new_layout_paper,o); self.doc.layouts.push(l); self.switch_to_tab(Some(self.doc.layouts.len()-1)); self.show_new_layout_dialog=false; }
+            let mut l = cad_kernel::Layout::new(&n,self.new_layout_paper,o);
+            l.ctb_name = if self.new_layout_ctb.is_empty() { None } else { Some(self.new_layout_ctb.clone()) };
+            self.doc.layouts.push(l); self.switch_to_tab(Some(self.doc.layouts.len()-1)); self.show_new_layout_dialog=false; }
         if cl { self.show_new_layout_dialog=false; }
     }
     fn delete_selected_viewports(&mut self) {
@@ -37462,6 +37469,7 @@ impl eframe::App for CadApp {
                 for d in &ents { if !d.style.visible { continue; }
                     let ego = if matches!(&d.geom, cad_kernel::Geom::Viewport(_)) { egui::Color32::from_rgb(60,60,80) }
                     else { let (r,g,b) = cad_kernel::resolve_color(d.style.color, d.style.layer, &self.doc.layers, &self.doc.truecolors); egui::Color32::from_rgb(r,g,b) };
+                    let ego = Self::apply_vp_ctb((ego.r(), ego.g(), ego.b()), l.ctb_name.as_deref().unwrap_or(""));
                     draw_dobject(&painter, rect, self, &d.geom, ego); }
                 let vps = l.viewports.clone();
                 let mdl = self.doc.dobjects.clone();
