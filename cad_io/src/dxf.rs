@@ -1375,6 +1375,9 @@ fn write_entity(s: &mut String, d: &DObject, doc: &Document, h: &mut HandleGen, 
                 pair_f(s, 50, rot.to_degrees());
             }
         }
+        Geom::Viewport(_) => {
+            // Viewports are paper-space entities not exported to DXF yet.
+        }
     }
 }
 

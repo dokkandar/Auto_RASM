@@ -116,6 +116,8 @@ impl Geom {
                 Err("offset on dimension is undefined"),
             Geom::BlockRef(_) =>
                 Err("offset: explode the block first"),
+            Geom::Viewport(_) =>
+                Err("offset: viewport is a paper-space entity"),
         }
     }
 }

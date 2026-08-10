@@ -11,6 +11,8 @@
 
 pub mod emit;
 pub mod scene;
+pub mod svg;
+pub mod png;
 pub mod xform;
 
 pub use scene::{build_scene, Prim, Scene};
@@ -37,7 +39,9 @@ pub enum PlotError {
     UnsupportedTarget,
     /// PDF backend error.
     Pdf(String),
-    /// Filesystem error writing the PDF.
+    /// SVG backend error.
+    Svg(String),
+    /// Filesystem error writing the output.
     Io(std::io::Error),
 }
 
@@ -45,8 +49,9 @@ impl std::fmt::Display for PlotError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             PlotError::NoOutputPath => write!(f, "no output file path set"),
-            PlotError::UnsupportedTarget => write!(f, "system-printer output is not implemented (PDF only)"),
+            PlotError::UnsupportedTarget => write!(f, "system-printer output is not implemented (PDF/SVG only)"),
             PlotError::Pdf(e) => write!(f, "PDF backend error: {e}"),
+            PlotError::Svg(e) => write!(f, "SVG backend error: {e}"),
             PlotError::Io(e) => write!(f, "write error: {e}"),
         }
     }
@@ -83,8 +88,7 @@ pub fn plot(
     })
 }
 
-/// Flatten and render to PDF bytes without touching the filesystem — for the
-/// dialog's live preview (Phase 4b) and for tests.
+/// Flatten and render to PDF bytes without touching the filesystem.
 pub fn plot_to_bytes(
     doc: &Document,
     table: &PlotStyleTable,
@@ -93,6 +97,58 @@ pub fn plot_to_bytes(
     let scene = build_scene(doc, table, cfg);
     emit::scene_to_pdf_bytes(&scene, "RUST-AutoRASM plot")
         .map_err(|e| PlotError::Pdf(format!("{e:?}")))
+}
+
+/// Flatten `doc` and write an SVG file per `cfg`, applying the plot-style
+/// `table`. Read-only on the document.
+pub fn export_svg(
+    doc: &Document,
+    table: &PlotStyleTable,
+    cfg: &PlotConfig,
+    path: &std::path::Path,
+) -> Result<usize, PlotError> {
+    let scene = build_scene(doc, table, cfg);
+    let svg_str = svg::scene_to_svg(&scene, "RUST-AutoRASM plot");
+    std::fs::write(path, svg_str.as_bytes()).map_err(PlotError::Io)?;
+    Ok(svg_str.len())
+}
+
+/// Flatten and render to SVG string (for preview / tests).
+pub fn export_svg_string(
+    doc: &Document,
+    table: &PlotStyleTable,
+    cfg: &PlotConfig,
+) -> Result<String, PlotError> {
+    let scene = build_scene(doc, table, cfg);
+    Ok(svg::scene_to_svg(&scene, "RUST-AutoRASM plot"))
+}
+
+/// Flatten `doc` and write a PNG file at `dpi` (default 300), applying the
+/// plot-style `table`. Read-only on the document.
+pub fn export_png(
+    doc: &Document,
+    table: &PlotStyleTable,
+    cfg: &PlotConfig,
+    path: &std::path::Path,
+    dpi: f32,
+) -> Result<usize, PlotError> {
+    let scene = build_scene(doc, table, cfg);
+    let bytes = png::scene_to_png_bytes(&scene, dpi)
+        .map_err(PlotError::Pdf)?; // reuse Pdf variant for raster errors
+    std::fs::write(path, &bytes).map_err(PlotError::Io)?;
+    Ok(bytes.len())
+}
+
+/// Flatten and render to PNG bytes (for preview / tests).
+pub fn export_png_bytes(
+    doc: &Document,
+    table: &PlotStyleTable,
+    cfg: &PlotConfig,
+    dpi: f32,
+) -> Result<Vec<u8>, PlotError> {
+    let scene = build_scene(doc, table, cfg);
+    png::scene_to_png_bytes(&scene, dpi)
+        .map_err(PlotError::Pdf)
 }
 
 #[cfg(test)]

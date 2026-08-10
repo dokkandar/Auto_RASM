@@ -86,6 +86,9 @@ pub fn intersect(a: &Geom, b: &Geom) -> Vec<Vec2> {
         // BlockRef ∩ anything: contents resolve through the Document,
         // which intersect() can't reach. Empty (explode to intersect).
         (BlockRef(_), _) | (_, BlockRef(_)) => Vec::new(),
+
+        // Viewport ∩ anything: viewports are paper-space entities.
+        (Viewport(_), _) | (_, Viewport(_)) => Vec::new(),
     }
 }
 
