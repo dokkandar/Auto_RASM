@@ -1,6 +1,9 @@
 [workspace]
 resolver = "2"
-members  = ["cad_kernel", "cad_snap", "cad_app", "cad_cli", "cad_io", "cad_nurbs", "cad_wall", "cad_raster", "cad_param", "cad_text", "cad_plot"]
+members  = ["cad_kernel", "cad_snap", "cad_app", "cad_cli", "cad_io", "cad_nurbs", "cad_wall", "cad_raster", "cad_param", "cad_text", "cad_plot",
+            # 3D-FACTORY BRANCH ONLY — additive 3D crates (no upstream counterpart,
+            # so they can never conflict when `main` is merged down).
+            "cad_solid", "cad_light"]
 
 [profile.release]
 lto           = true
