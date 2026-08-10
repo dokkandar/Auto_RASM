@@ -20,6 +20,10 @@ use crate::settings::UserEnv;
 // `app`, so it can reach CadApp's private fields/helpers; its methods are
 // `pub(crate)` so call sites in this file work unchanged.
 mod pedit;
+// 3D-FACTORY BRANCH ONLY — the 3D/SIMLUX `impl CadApp` methods, hoisted OUT of
+// this file into a child module (same pattern as `pedit` above) so `app.rs`
+// keeps only fields + a few hooks. See `app/factory3d.rs` for why.
+mod factory3d;
 
 // Soft cap on candidate-set pair count. Above this an ∩ query refuses to
 // compute (with a message), to prevent multi-second / multi-minute freezes.
@@ -1888,6 +1892,20 @@ pub struct CadApp {
     render_mode:  RenderMode,
     debug_open:   bool,
     gpu_renderer: StdArc<Mutex<GpuShapeRenderer>>,
+    // ---- 3D-FACTORY BRANCH ONLY: the whole 3D seam in app.rs is these 4 fields.
+    // All 3D *behaviour* lives in `app/factory3d.rs` + the `factory`/`light3d`
+    // modules, so merging `main` down touches almost nothing here.
+    /// SIMLUX lighting: engine state + Light panel (IES, materials, room
+    /// height, computed lux grid). Driven by the `cad_light` crate.
+    light: crate::light::LightState,
+    /// SIMLUX 3D viewport renderer (offscreen-FBO glow), shared into the egui
+    /// PaintCallback like `gpu_renderer`.
+    light3d_renderer: StdArc<Mutex<crate::light3d::Scene3dRenderer>>,
+    /// 3D FACTORY: the cad_solid model + its view. Reuses `light3d_renderer`.
+    factory: crate::factory::FactoryState,
+    /// Which viewport is ACTIVE (last interacted with) — the modifier dispatch
+    /// signal. NOT "which panel is open" (that hijacked `m` out of 2D).
+    active_view: crate::factory::ActiveView,
     /// TTF text engine (font enumeration + shaping + tessellation). RefCell:
     /// `draw_dobject` gets `&CadApp`, but rendering mutates the per-glyph cache.
     /// Empty/unavailable → the CPU `painter.text` fallback stays in charge.
@@ -4286,6 +4304,11 @@ impl Default for CadApp {
             gpu_reverted_to_cpu: false,
             debug_open:   false,
             gpu_renderer: StdArc::new(Mutex::new(GpuShapeRenderer::default())),
+            // 3D-FACTORY BRANCH ONLY (see the field decls for why this is small).
+            light:            crate::light::LightState::new(),
+            light3d_renderer: StdArc::new(Mutex::new(crate::light3d::Scene3dRenderer::default())),
+            factory:          crate::factory::FactoryState::default(),
+            active_view:      crate::factory::ActiveView::TwoD,
             font_manager: std::cell::RefCell::new(cad_text::FontManager::new()),
             sel_mask:     Vec::new(),
             last_viewport_count: 0,

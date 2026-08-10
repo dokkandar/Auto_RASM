@@ -15,6 +15,14 @@ cad_plot   = { path = "../cad_plot" }
 cad_wall   = { path = "../cad_wall" }
 cad_raster = { path = "../cad_raster" }
 cad_param  = { path = "../cad_param" }
+# ---- 3D-FACTORY BRANCH ONLY -------------------------------------------------
+# Additive 3D deps. Kept in one block so a `git merge main` conflict here (if the
+# dep list ever moves upstream) is a single obvious hunk rather than scattered.
+cad_solid  = { path = "../cad_solid" }   # 3D solid modeller (planes, parametric CSG via csgrs)
+cad_light  = { path = "../cad_light" }   # SIMLUX lighting engine (IES + lux + Document extrude)
+glam       = "0.29"                      # SIMLUX 3D camera math (same version cad_light uses)
+serde      = { version = "1", features = ["derive"] }   # SIMLUX sidecar (drawing.simlux.json)
+serde_json = "1"
 image      = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp", "tiff"] }
 # Base eframe features shared across platforms. The Linux windowing backends
 # (wayland/x11) are added only on Linux below — on Windows eframe uses the

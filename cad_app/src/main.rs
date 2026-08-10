@@ -10,6 +10,15 @@ mod param_editor;
 mod settings;
 mod theme;
 mod varreg;
+// ---- 3D-FACTORY BRANCH ONLY -------------------------------------------------
+// The 3D layer. These are ADDITIVE modules with no upstream counterpart, so they
+// never conflict when `main` is merged down. The `impl CadApp` half of the
+// integration lives in `app/factory3d.rs` (a CHILD of `app`, so it can reach
+// CadApp's private fields) — keeping `app.rs` itself nearly untouched.
+mod factory;      // 3D Factory — cad_solid wired into the app (planes, sketches, CSG)
+mod light;        // SIMLUX lighting panel state
+mod light3d;      // offscreen-FBO OpenGL 3D viewport
+mod simlux_io;    // .simlux.json sidecar
 // wall feature logic now lives in the `cad_wall` crate (see ARCHITECTURE.md).
 
 fn main() -> Result<(), eframe::Error> {

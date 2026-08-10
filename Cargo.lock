@@ -272,17 +272,22 @@ version = "0.1.0"
 dependencies = [
  "cad_io",
  "cad_kernel",
+ "cad_light",
  "cad_param",
  "cad_plot",
  "cad_raster",
+ "cad_solid",
  "cad_text",
  "cad_wall",
  "eframe",
  "egui",
  "egui_glow",
+ "glam 0.29.3",
  "glow 0.14.2",
  "image",
  "resvg",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
