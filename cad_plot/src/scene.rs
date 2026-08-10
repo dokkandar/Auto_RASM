@@ -16,6 +16,7 @@ use cad_kernel::geom::Geom;
 use cad_kernel::lineweight::Lineweight;
 use cad_kernel::math::Vec2;
 use cad_kernel::plotstyle::{PlotColor, PlotConfig, PlotStyleTable, PlotWidth};
+use cad_kernel::VectorPrimitive;
 use cad_kernel::{Document, Style};
 
 use crate::xform::PageXform;
@@ -80,43 +81,41 @@ fn curve_segments(r_world: f64, sweep_abs: f64, s: f64) -> usize {
 ///
 /// READ-ONLY on `doc`. Never mutates, never snapshots.
 pub fn build_scene(doc: &Document, table: &PlotStyleTable, cfg: &PlotConfig) -> Scene {
+    let (paper_w, paper_h) = if let Some(li) = cfg.plot_layout_index {
+        if let Some(layout) = doc.layouts.get(li) {
+            (layout.page_w_mm, layout.page_h_mm)
+        } else { (cfg.paper.dims_mm().0 as f64, cfg.paper.dims_mm().1 as f64) }
+    } else { (cfg.paper.dims_mm().0 as f64, cfg.paper.dims_mm().1 as f64) };
+
     let (mn, mx) = resolve_extents(doc, cfg);
-    let xform = PageXform::build(cfg, mn, mx);
+    let xform = PageXform::build_with_size(cfg, mn, mx, paper_w, paper_h);
     let bbox_diag = ((mx.x - mn.x).powi(2) + (mx.y - mn.y).powi(2)).sqrt().max(1.0);
-    // Window area → clip every primitive to the picked rectangle (only the parts
-    // INSIDE the window are plotted). Extents/Display → no clip.
     let clip = if let cad_kernel::plotstyle::PlotArea::Window { min, max } = cfg.area {
         Some((min, max))
-    } else {
-        None
-    };
+    } else { None };
 
     let mut b = Builder {
-        doc,
-        table,
-        cfg,
-        xform,
-        bbox_diag,
-        clip,
-        cur_dash: Vec::new(),
-        scene: Scene {
-            page_w_mm: xform.page_w_mm,
-            page_h_mm: xform.page_h_mm,
-            prims: Vec::new(),
-            skipped_dims: 0,
-        },
+        doc, table, cfg, xform, bbox_diag, clip, cur_dash: Vec::new(),
+        scene: Scene { page_w_mm: paper_w, page_h_mm: paper_h, prims: Vec::new(), skipped_dims: 0 },
         fonts: None,
     };
 
+    // Model space dobjects
     for (i, d) in doc.dobjects.iter().enumerate() {
-        if !doc.is_visible(i) {
-            continue;
-        }
-        // AutoCAD plot gating: skip non-plottable layers.
-        if doc.layers.get(d.style.layer).map(|l| !l.plottable).unwrap_or(false) {
-            continue;
-        }
+        if !doc.is_visible(i) { continue; }
+        if doc.layers.get(d.style.layer).map(|l| !l.plottable).unwrap_or(false) { continue; }
         b.emit_dobject(&d.geom, &d.style, None, 0);
+    }
+
+    // If plotting a layout, also emit its paper-space entities
+    if let Some(li) = cfg.plot_layout_index {
+        if let Some(layout) = doc.layouts.get(li) {
+            for d in &layout.entities {
+                if !d.style.visible { continue; }
+                if layout.layers.get(d.style.layer).map(|l| !l.plottable).unwrap_or(false) { continue; }
+                b.emit_dobject(&d.geom, &d.style, None, 0);
+            }
+        }
     }
     b.scene
 }
@@ -324,119 +323,107 @@ impl<'a> Builder<'a> {
         let rgb = self.plot_rgb(aci, rgb0);
         let w = self.width_mm(style, aci);
         let s = self.s();
-        // Resolve this entity's linetype dash once; push_stroke applies it.
+        let bbox_diag = self.bbox_diag;
         self.cur_dash = self.linetype_dash_mm(style);
 
-        match g {
-            Geom::Line(l) => self.push_stroke(&[l.a, l.b], false, w, rgb),
+        if let Geom::BlockRef(br) = g {
+            if depth < 8 {
+                self.emit_blockref(br, (rgb0, aci), depth + 1);
+            }
+            return;
+        }
 
-            Geom::Circle(c) => {
-                let n = curve_segments(c.radius, std::f64::consts::TAU, s);
-                let pts = sample_circle(c.center, c.radius, n);
+        let prims = g.to_vector_primitives(self.doc);
+        for prim in &prims {
+            self.emit_primitive(prim, w, rgb, s, bbox_diag);
+        }
+    }
+
+    fn emit_primitive(
+        &mut self,
+        prim: &VectorPrimitive,
+        w: f32,
+        rgb: (u8, u8, u8),
+        s: f64,
+        bbox_diag: f64,
+    ) {
+        match prim {
+            VectorPrimitive::Segment { p0, p1 } => {
+                self.push_stroke(&[*p0, *p1], false, w, rgb);
+            }
+            VectorPrimitive::Circle { center, radius } => {
+                let n = curve_segments(*radius, std::f64::consts::TAU, s);
+                let pts = sample_circle(*center, *radius, n);
                 self.push_stroke(&pts, true, w, rgb);
             }
-
-            Geom::Arc(a) => {
-                let n = curve_segments(a.radius, a.sweep_angle.abs(), s);
-                let pts = sample_arc(a.center, a.radius, a.start_angle, a.sweep_angle, n);
+            VectorPrimitive::Arc { center, radius, start_angle, sweep_angle } => {
+                let n = curve_segments(*radius, sweep_angle.abs(), s);
+                let pts = sample_arc(*center, *radius, *start_angle, *sweep_angle, n);
                 self.push_stroke(&pts, false, w, rgb);
             }
-
-            Geom::Ellipse(e) => {
-                let n = curve_segments(e.semi_major(), std::f64::consts::TAU, s);
-                let pts: Vec<Vec2> = (0..n)
-                    .map(|i| e.point_at(i as f64 / n as f64 * std::f64::consts::TAU))
-                    .collect();
-                self.push_stroke(&pts, true, w, rgb);
-            }
-
-            Geom::EllipseArc(ea) => {
-                let n = curve_segments(ea.ellipse.semi_major(), ea.sweep_param.abs(), s).max(4);
+            VectorPrimitive::EllipseArc { center, major, ratio, start_param, sweep_param } => {
+                let a = major.len();
+                let el = cad_kernel::Ellipse { center: *center, major: *major, ratio: *ratio };
+                let n = curve_segments(a, sweep_param.abs(), s).max(4);
                 let pts: Vec<Vec2> = (0..=n)
                     .map(|i| {
-                        let t = ea.start_param + ea.sweep_param * (i as f64 / n as f64);
-                        ea.ellipse.point_at(t)
+                        let t = start_param + sweep_param * (i as f64 / n as f64);
+                        el.point_at(t)
                     })
                     .collect();
                 self.push_stroke(&pts, false, w, rgb);
             }
-
-            Geom::Point(p) => {
-                // Small plus marker. PDSIZE>0 = absolute world half-size, else a
-                // fraction of the drawing diagonal.
-                let hs = if p.size > 0.0 { p.size as f64 } else { self.bbox_diag * 0.004 };
-                let c = p.location;
+            VectorPrimitive::Spline { degree, control_points, closed } => {
+                let sp = cad_kernel::Spline {
+                    degree: *degree,
+                    control_points: control_points.clone(),
+                    weights: vec![1.0; control_points.len()],
+                };
+                let n = curve_segments(bbox_diag * 0.5, std::f64::consts::TAU, s).clamp(32, 512);
+                let pts = sp.tessellate(n);
+                self.push_stroke(&pts, *closed, w, rgb);
+            }
+            VectorPrimitive::Point { position, size } => {
+                let hs = if *size > 0.0 { *size } else { bbox_diag * 0.004 };
+                let c = *position;
                 self.push_stroke(&[Vec2::new(c.x - hs, c.y), Vec2::new(c.x + hs, c.y)], false, w, rgb);
                 self.push_stroke(&[Vec2::new(c.x, c.y - hs), Vec2::new(c.x, c.y + hs)], false, w, rgb);
             }
-
-            Geom::Polyline(p) => {
-                let pts = flatten_polyline(p, s);
-                if pts.len() >= 2 {
-                    self.push_stroke(&pts, p.closed, w, rgb);
+            VectorPrimitive::FilledPolygon { outer, holes } => {
+                let mapped: Vec<Vec<(f64, f64)>> = std::iter::once(outer)
+                    .chain(holes.iter())
+                    .filter_map(|lp| {
+                        let lp2 = match self.clip {
+                            Some((mn, mx)) => {
+                                let c = clip_polygon_rect(lp, mn, mx);
+                                if c.len() < 3 { return None; }
+                                c
+                            }
+                            None => lp.clone(),
+                        };
+                        Some(lp2.iter().map(|&p| self.tf(p)).collect())
+                    })
+                    .collect();
+                if !mapped.is_empty() {
+                    self.scene.prims.push(Prim::Fill { loops: mapped, rgb });
                 }
             }
-
-            Geom::Spline(sp) => {
-                let n = curve_segments(self.bbox_diag * 0.5, std::f64::consts::TAU, s).clamp(32, 512);
-                let pts = sp.tessellate(n);
-                self.push_stroke(&pts, false, w, rgb);
+            VectorPrimitive::Text { position, content, height, rotation } => {
+                let t = cad_kernel::Text {
+                    position: *position, text: content.clone(),
+                    height: *height, angle: *rotation,
+                    h_align: cad_kernel::TextHAlign::Left,
+                    v_align: cad_kernel::TextVAlign::Baseline,
+                    style: 0, font_name: String::new(),
+                    bold: false, oblique: 0.0, width_factor: 1.0,
+                    outline_only: false, outline_width: 0.0,
+                    underline: false,
+                    list_mode: cad_kernel::TextListKind::None,
+                    line_spacing: 1.5,
+                };
+                self.emit_text(&t, rgb);
             }
-
-            Geom::Wall(wl) => {
-                if let Some((left, right)) = wl.face_polylines(24) {
-                    self.push_stroke(&left, false, w, rgb);
-                    self.push_stroke(&right, false, w, rgb);
-                }
-            }
-
-            Geom::Hatch(h) => {
-                let loops = cad_kernel::resolve_hatch_loops(h, self.doc);
-                if loops.is_empty() {
-                    return;
-                }
-                match h.pattern {
-                    cad_kernel::geom::HatchPattern::Solid => {
-                        let mapped: Vec<Vec<(f64, f64)>> = loops
-                            .iter()
-                            .filter_map(|lp| {
-                                // Window clip → Sutherland-Hodgman against the rect.
-                                let lp2 = match self.clip {
-                                    Some((mn, mx)) => {
-                                        let c = clip_polygon_rect(lp, mn, mx);
-                                        if c.len() < 3 { return None; }
-                                        c
-                                    }
-                                    None => lp.clone(),
-                                };
-                                Some(lp2.iter().map(|&p| self.tf(p)).collect())
-                            })
-                            .collect();
-                        if !mapped.is_empty() {
-                            self.scene.prims.push(Prim::Fill { loops: mapped, rgb });
-                        }
-                    }
-                    // Pattern hatches: MVP strokes the boundary loops (no line-fill
-                    // clipping yet — that's P2). Avoids a wrong solid blob.
-                    cad_kernel::geom::HatchPattern::Pattern { .. } => {
-                        for lp in &loops {
-                            self.push_stroke(lp, true, w.max(0.0), rgb);
-                        }
-                    }
-                }
-            }
-
-            Geom::Text(t) => self.emit_text(t, rgb),
-
-            Geom::BlockRef(br) => {
-                if depth < 8 {
-                    self.emit_blockref(br, (rgb0, aci), depth + 1);
-                }
-            }
-
-            // Dimensions need the app-layer DimStyle geometry generator; MVP
-            // skips them (reported to the caller). P2 explodes dims to primitives.
-            Geom::Dimension(_) => self.scene.skipped_dims += 1,
+            VectorPrimitive::ViewportRect { .. } => {}
         }
     }
 
@@ -651,30 +638,3 @@ fn clip_polygon_rect(poly: &[Vec2], mn: Vec2, mx: Vec2) -> Vec<Vec2> {
     out
 }
 
-/// Flatten a polyline (with DXF bulges) into a single world point list.
-fn flatten_polyline(p: &cad_kernel::geom::Polyline, s: f64) -> Vec<Vec2> {
-    let n = p.vertices.len();
-    if n == 0 {
-        return Vec::new();
-    }
-    let mut out: Vec<Vec2> = Vec::with_capacity(n + 1);
-    out.push(p.vertices[0].pos);
-    let seg_count = if p.closed { n } else { n - 1 };
-    for i in 0..seg_count {
-        let v0 = &p.vertices[i];
-        let v1 = &p.vertices[(i + 1) % n];
-        if v0.bulge.abs() < 1e-9 {
-            out.push(v1.pos);
-        } else if let Some((c, r, sa, sw)) = cad_kernel::bulge_arc(v0.pos, v1.pos, v0.bulge) {
-            let segs = curve_segments(r, sw.abs(), s);
-            // skip i=0 (already have v0.pos), include endpoint.
-            for k in 1..=segs {
-                let a = sa + sw * (k as f64 / segs as f64);
-                out.push(Vec2::new(c.x + r * a.cos(), c.y + r * a.sin()));
-            }
-        } else {
-            out.push(v1.pos);
-        }
-    }
-    out
-}

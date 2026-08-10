@@ -36,6 +36,7 @@ pub mod style;
 pub mod pen;
 pub mod dobject;
 pub mod document;
+pub mod layout;
 pub mod intersect;
 pub mod parser;
 pub mod construct;
@@ -47,6 +48,7 @@ pub mod wallstyle;
 pub mod block;
 pub mod blockdiff;
 pub mod hatch_resolve;
+pub mod vector_primitive;
 
 // Convenience re-exports
 pub use math::{approx_eq, approx_zero, norm_angle, Vec2, EPS};
@@ -56,6 +58,7 @@ pub use dim::{Dim, DimKind, DimStyle, DimStyleTable, LinearOrtho};
 pub use wallstyle::{WallStyle, WallStyleTable};
 pub use block::{Block, BlockParam, BlockRef, BlockTable, ParamVector, MAX_BLOCK_PARAMS};
 pub use hatch_resolve::resolve_hatch_loops;
+pub use vector_primitive::VectorPrimitive;
 pub use blockdiff::{diff_blocks, BlockDiff, ParamCluster};
 pub use join::{bulge_arc, bulge_from_arc};
 pub mod patterns;
@@ -81,6 +84,7 @@ pub use style::Style;
 pub use pen::{Pen, PenTable};
 pub use dobject::{next_handle, reserve_handles_above, DObject, Handle};
 pub use document::{Document, RasterImage};
+pub use layout::{Layout, LayoutCamera, ViewportData, ViewportGeom};
 pub use intersect::intersect;
 pub use parser::{parse, Command, ToolKind};
 pub use construct::{

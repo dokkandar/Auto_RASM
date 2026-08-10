@@ -637,6 +637,8 @@ impl Geom {
                 Err("trim: dimensions have no curve to cut"),
             Geom::BlockRef(_) =>
                 Err("trim: explode the block first"),
+            Geom::Viewport(_) =>
+                Err("trim: viewport is a paper-space entity"),
         }
     }
 
@@ -943,6 +945,8 @@ impl Geom {
                 Err("split: cannot split a dimension entity"),
             Geom::BlockRef(_) =>
                 Err("split: explode the block first"),
+            Geom::Viewport(_) =>
+                Err("split: viewport is a paper-space entity"),
         }
     }
 }

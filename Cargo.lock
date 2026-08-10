@@ -284,6 +284,7 @@ version = "0.1.0"
 dependencies = [
  "cad_kernel",
  "cad_text",
+ "image",
  "printpdf",
 ]
 

@@ -8,6 +8,7 @@
 
 use crate::color::{Color, TrueColorTable};
 use crate::dobject::DObject;
+use crate::layout::Layout;
 use crate::layer::LayerTable;
 use crate::lineweight::Lineweight;
 use crate::linetype::LinetypeTable;
@@ -63,6 +64,12 @@ pub struct Document {
     /// assignment edited by the Plot Style Table Editor and applied at plot
     /// time. Default = all `UseObject`. Persisted in RSM (version-gated).
     pub plot_styles: crate::plotstyle::PlotStyleTable,
+    /// Paper-space layouts. Empty by default (model-space only). Each Layout
+    /// carries its own paper entities, viewports, layers, and plot config.
+    /// Persisted in RSM (v13+).
+    pub layouts: Vec<Layout>,
+    /// Index of the active layout, or None = model space.
+    pub active_layout: Option<usize>,
     /// SPECS-RAIL current defaults for NEW dobjects (SPEC_RAIL_MENTOR §11). Each is
     /// the ByLayer sentinel (default — inherit from the active layer, as before) OR
     /// an explicit value the user set from the Specs rail with nothing selected. A
@@ -91,6 +98,8 @@ impl Default for Document {
             blocks:      BlockTable::default(),
             raster_images: Vec::new(),
             plot_styles: crate::plotstyle::PlotStyleTable::default(),
+            layouts: Vec::new(),
+            active_layout: None,
             current_color:      Color::ByLayer,
             current_linetype:   LinetypeTable::BYLAYER,
             current_lineweight: Lineweight::ByLayer,

@@ -224,7 +224,7 @@ fn tessellate_one(d: &DObject, src: usize, out: &mut Vec<TessSeg>) {
         // v1 (contents resolve through the Document, which the
         // tessellator doesn't carry). Explode to hatch against contents.
         Geom::Point(_) | Geom::Hatch(_) | Geom::Text(_) | Geom::Dimension(_)
-            | Geom::BlockRef(_) => {}
+            | Geom::BlockRef(_) | Geom::Viewport(_) => {}
     }
 }
 

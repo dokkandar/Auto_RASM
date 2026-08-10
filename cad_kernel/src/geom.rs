@@ -1,5 +1,6 @@
 // Geometric primitives. Tight, Copy, no virtual dispatch.
 
+use crate::layout::ViewportGeom;
 use crate::math::{Vec2, EPS, norm_angle};
 use crate::join::{bulge_arc, polyline_segments};
 
@@ -491,6 +492,10 @@ pub enum Geom {
     /// Document, so kernel-level bbox/distance are placeholders and the
     /// app resolves through the block table. See `block::BlockRef`.
     BlockRef(crate::block::BlockRef),
+    /// Paper-space viewport — a rectangular window on paper that peers
+    /// into model space with its own camera. Lives in `Layout.entities`,
+    /// not in `Document.dobjects`. See `layout::ViewportGeom`.
+    Viewport(crate::layout::ViewportGeom),
 }
 
 impl Geom {
@@ -571,6 +576,15 @@ impl Geom {
                 nt.height *= sy; Geom::Text(nt) }
             Geom::BlockRef(br) => Geom::BlockRef(crate::block::BlockRef {
                 insert: sc(br.insert), scale: br.scale * sx, scale_y: br.scale_y * sy, ..*br }),
+            Geom::Viewport(vp) => Geom::Viewport(ViewportGeom {
+                center: sc(vp.center),
+                width: vp.width * sx.abs(),
+                height: vp.height * sy.abs(),
+                model_center: sc(vp.model_center),
+                model_zoom: vp.model_zoom,  // zoom is scale-independent
+                model_scale: vp.model_scale, // paper scale stays
+                frame_visible: vp.frame_visible,
+            }),
         }
     }
 
@@ -665,6 +679,11 @@ impl Geom {
                 rotation: br.rotation + angle,
                 ..*br
             }),
+            Geom::Viewport(vp) => Geom::Viewport(ViewportGeom {
+                center: rot(vp.center),
+                model_center: rot(vp.model_center),
+                ..vp.clone()
+            }),
         }
     }
 
@@ -743,6 +762,13 @@ impl Geom {
                 scale:   br.scale   * f_abs,
                 scale_y: br.scale_y * f_abs,
                 ..*br
+            }),
+            Geom::Viewport(vp) => Geom::Viewport(ViewportGeom {
+                center: sc(vp.center),
+                width: vp.width * f_abs,
+                height: vp.height * f_abs,
+                model_center: sc(vp.model_center),
+                ..vp.clone()
             }),
         }
     }
@@ -858,6 +884,11 @@ impl Geom {
                     ..*br
                 })
             }
+            Geom::Viewport(vp) => Geom::Viewport(ViewportGeom {
+                center: mirror(vp.center),
+                model_center: mirror(vp.model_center),
+                ..vp.clone()
+            }),
         }
     }
 
@@ -1052,6 +1083,7 @@ impl Geom {
             Geom::Dimension(d) => Geom::Dimension(d.clone()),
             // BlockRef — direction-agnostic; clone.
             Geom::BlockRef(br) => Geom::BlockRef(*br),
+            Geom::Viewport(_) => self.clone(),
         }
     }
 
@@ -1117,6 +1149,11 @@ impl Geom {
                 insert: br.insert + off,
                 ..*br
             }),
+            Geom::Viewport(vp) => Geom::Viewport(ViewportGeom {
+                center: vp.center + off,
+                model_center: vp.model_center + off,
+                ..vp.clone()
+            }),
         }
     }
 
@@ -1168,6 +1205,17 @@ impl Geom {
             // INFINITY keeps the generic pick loop from matching; the
             // app resolves block contents in its pick fallback.
             Geom::BlockRef(_) => f64::INFINITY,
+            // Viewport — distance to the outline of the viewport rect.
+            Geom::Viewport(vp) => {
+                let (mn, mx) = vp.bbox_world();
+                let cw = mx.x - mn.x;
+                let ch = mx.y - mn.y;
+                if cw < 1e-9 || ch < 1e-9 { return f64::INFINITY; }
+                // Signed distance to the rect interior (negative inside).
+                let dx = (mn.x - p.x).max(0.0).max(p.x - mx.x);
+                let dy = (mn.y - p.y).max(0.0).max(p.y - mx.y);
+                (dx * dx + dy * dy).sqrt()
+            }
         }
     }
 }
@@ -1290,6 +1338,7 @@ impl Geom {
             // spatial indexes never cull on this; the app computes the
             // real resolved bbox where it matters (window selection).
             Geom::BlockRef(br) => (br.insert, br.insert),
+            Geom::Viewport(vp) => vp.bbox_world(),
         }
     }
 
@@ -2338,6 +2387,15 @@ impl Geom {
             // BlockRef — one grip at the insertion point; dragging it
             // translates the whole instance.
             Geom::BlockRef(br) => vec![(br.insert, GripRole::BlockInsert)],
+            // Viewport — grips at the four corners + center.
+            Geom::Viewport(vp) => {
+                let (mn, mx) = vp.bbox_world();
+                vec![
+                    (mn, GripRole::LineEndA),
+                    (mx, GripRole::LineEndB),
+                    (vp.center, GripRole::LineMid),
+                ]
+            }
         }
     }
 
@@ -2590,6 +2648,37 @@ impl Geom {
             (Geom::BlockRef(br), GripRole::BlockInsert) => {
                 Geom::BlockRef(crate::block::BlockRef {
                     insert: new_pos, ..*br
+                })
+            }
+            // Viewport grips
+            (Geom::Viewport(vp), GripRole::LineMid) => {
+                let delta = new_pos - vp.center;
+                Geom::Viewport(ViewportGeom {
+                    center: new_pos,
+                    model_center: vp.model_center + delta,
+                    ..vp.clone()
+                })
+            }
+            (Geom::Viewport(vp), GripRole::LineEndA) => {
+                // Moving the min corner: keeps max fixed, adjusts center + size.
+                let (_, mx) = vp.bbox_world();
+                let new_min = new_pos;
+                Geom::Viewport(ViewportGeom {
+                    center: (new_min + mx) * 0.5,
+                    width: (mx.x - new_min.x).max(1.0),
+                    height: (mx.y - new_min.y).max(1.0),
+                    ..vp.clone()
+                })
+            }
+            (Geom::Viewport(vp), GripRole::LineEndB) => {
+                // Moving the max corner: keeps min fixed, adjusts center + size.
+                let (mn, _) = vp.bbox_world();
+                let new_max = new_pos;
+                Geom::Viewport(ViewportGeom {
+                    center: (mn + new_max) * 0.5,
+                    width: (new_max.x - mn.x).max(1.0),
+                    height: (new_max.y - mn.y).max(1.0),
+                    ..vp.clone()
                 })
             }
             // Mismatched (role, geom) — return unchanged.

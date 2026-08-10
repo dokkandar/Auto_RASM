@@ -2041,6 +2041,22 @@ pub struct CadApp {
     plot_run_after_save: bool,
     /// The full print-preview window (renders the real output + Confirm) is open.
     plot_preview_open: bool,
+    show_new_layout_dialog: bool,
+    new_layout_name: String,
+    new_layout_paper: cad_kernel::plotstyle::PaperSize,
+    new_layout_landscape: bool,
+    new_layout_ctb: String,
+    saved_model_scale: Option<f32>,
+    saved_model_offset: Option<egui::Vec2>,
+    viewport_draw_state: u8,
+    viewport_draw_p1: Option<Vec2>,
+    viewport_draw_p2: Option<Vec2>,
+    viewport_scale_dialog_open: bool,
+    viewport_scale_text: String,
+    viewport_ctb_name: String,
+    layout_selection: Vec<usize>,
+    vp_edit_dialog: Option<usize>,
+    layout_grip_drag: Option<(usize, GripRole, Vec2)>,
     /// LayerId currently being renamed in the panel (click name to enter
     /// rename mode); None = no rename in progress.
     layer_rename: Option<LayerId>,
@@ -4336,6 +4352,22 @@ impl Default for CadApp {
             plot_unit_inch:     false,
             plot_run_after_save: false,
             plot_preview_open:  false,
+            show_new_layout_dialog: false,
+            new_layout_name:   String::new(),
+            new_layout_paper:  cad_kernel::plotstyle::PaperSize::A4,
+            new_layout_landscape: false,
+            new_layout_ctb: "monochrome".into(),
+            saved_model_scale: None,
+            saved_model_offset: None,
+            viewport_draw_state: 0,
+            viewport_draw_p1: None,
+            viewport_draw_p2: None,
+            viewport_scale_dialog_open: false,
+            viewport_scale_text: String::new(),
+            viewport_ctb_name: String::new(),
+            layout_selection: Vec::new(),
+            vp_edit_dialog: None,
+            layout_grip_drag: None,
             layer_rename:       None,
             layer_rename_buf:   String::new(),
             layer_selection:    Vec::new(),
@@ -9994,6 +10026,38 @@ impl CadApp {
                     else { "spatial index" },
                     verdict_dump),
             });
+    }
+
+    /// Window-select layout entities (paper-space equivalent of add_window_selection).
+    fn add_layout_window_selection(&mut self, p1: Vec2, p2: Vec2, shift: bool, alt: bool, fresh: bool) {
+        let Some(li) = self.doc.active_layout else { return };
+        let Some(layout) = self.doc.layouts.get(li) else { return };
+        let bbox_min = Vec2::new(p1.x.min(p2.x), p1.y.min(p2.y));
+        let bbox_max = Vec2::new(p1.x.max(p2.x), p1.y.max(p2.y));
+        let crossing = p2.x < p1.x; // R→L = crossing
+        let want_remove = alt || (self.select_remove_mode && !shift);
+        if !want_remove && !shift && fresh {
+            self.layout_selection.clear();
+        }
+        let ents = layout.entities.clone();
+        for (i, d) in ents.iter().enumerate() {
+            if !d.style.visible || !self.doc.layers.renders(d.style.layer) { continue; }
+            let (bmin, bmax) = d.bbox();
+            let inside = if crossing {
+                // Crossing: object must intersect the window
+                !(bmax.x < bbox_min.x || bmin.x > bbox_max.x || bmax.y < bbox_min.y || bmin.y > bbox_max.y)
+            } else {
+                // Window: object must be fully inside
+                bmin.x >= bbox_min.x && bmax.x <= bbox_max.x && bmin.y >= bbox_min.y && bmax.y <= bbox_max.y
+            };
+            if inside {
+                if want_remove {
+                    self.layout_selection.retain(|&x| x != i);
+                } else if !self.layout_selection.contains(&i) {
+                    self.layout_selection.push(i);
+                }
+            }
+        }
     }
 
     /// FENCE selection: add every dobject the line segment p→q crosses to the
@@ -16264,6 +16328,141 @@ impl CadApp {
         if close { self.plot_preview_open = false; }
     }
 
+
+    fn render_layout_tabs(&mut self, ctx: &egui::Context) {
+        use cad_kernel::plotstyle::PaperSize;
+        use crate::theme::color as tc;
+        let active = self.doc.active_layout;
+        let n_layouts = self.doc.layouts.len();
+        let nt: Vec<String> = self.doc.layouts.iter().map(|l| l.name.clone()).collect();
+        let pt: Vec<(PaperSize, cad_kernel::plotstyle::Orientation)> = self.doc.layouts.iter().map(|l| (l.paper, l.orientation)).collect();
+        let sk = egui::Id::new("lsi"); let ck = egui::Id::new("lci"); let nk = egui::Id::new("lnd");
+        egui::TopBottomPanel::top("layout_tabs").min_height(26.0).show(ctx, |ui| { ui.horizontal(|ui| {
+            ui.add_space(11.0); let im = active.is_none();
+            if ui.add(egui::Button::new(egui::RichText::new("Model").color(if im{tc::ACCENT}else{tc::TEXT_MUTED}).size(12.0)).fill(if im{tc::SURFACE_2}else{egui::Color32::TRANSPARENT}).min_size(egui::vec2(54.0,22.0)).rounding(egui::Rounding::same(4.0))).clicked() {
+                ui.ctx().data_mut(|d| d.insert_temp::<Option<usize>>(sk, None)); }
+            ui.add_space(2.0);
+            for (i, name) in nt.iter().enumerate() { let is = active == Some(i); let r = ui.add(egui::Button::new(egui::RichText::new(name).color(if is{tc::ACCENT}else{tc::TEXT_MUTED}).size(12.0)).fill(if is{tc::SURFACE_2}else{egui::Color32::TRANSPARENT}).min_size(egui::vec2(80.0,22.0)).rounding(egui::Rounding::same(4.0)));
+                if r.clicked() { ui.ctx().data_mut(|d| d.insert_temp::<Option<usize>>(sk, Some(i))); }
+                r.context_menu(|ui| { if ui.button("Close Layout").clicked() { ui.ctx().data_mut(|d| d.insert_temp::<usize>(ck, i)); ui.close_menu(); } }); }
+            ui.add_space(2.0);
+            if ui.add(egui::Button::new(egui::RichText::new("+").color(tc::TEXT_MUTED).size(14.0)).fill(egui::Color32::TRANSPARENT).min_size(egui::vec2(22.0,22.0)).rounding(egui::Rounding::same(4.0))).clicked() {
+                ui.ctx().data_mut(|d| d.insert_temp::<bool>(nk, true)); }
+            ui.add_space(6.0);
+            if let Some(i) = active { if let Some((p, o)) = pt.get(i) { ui.label(egui::RichText::new(format!("{} {}", match p{PaperSize::A4=>"A4",PaperSize::A3=>"A3",PaperSize::A2=>"A2",PaperSize::A1=>"A1",PaperSize::A0=>"A0",PaperSize::Letter=>"Let",_=>"?"}, if matches!(o,cad_kernel::plotstyle::Orientation::Landscape){"L"}else{"P"})).color(tc::TEXT_MUTED).size(10.0)); } }
+        }); });
+        if let Some(t) = ctx.data_mut(|d| d.remove_temp::<Option<usize>>(sk)) { self.switch_to_tab(t); }
+        if let Some(i) = ctx.data_mut(|d| d.remove_temp::<usize>(ck)) { if i < self.doc.layouts.len() { if self.doc.active_layout == Some(i) { self.switch_to_tab(None); } self.doc.layouts.remove(i); self.doc.active_layout = match self.doc.active_layout { Some(a) if a > i => Some(a-1), o => o }; } }
+        if ctx.data_mut(|d| d.remove_temp::<bool>(nk)).unwrap_or(false) { self.show_new_layout_dialog = true; self.new_layout_name = format!("Layout {}", n_layouts + 1); self.new_layout_paper = PaperSize::A4; self.new_layout_landscape = true; }
+    }
+    fn switch_to_tab(&mut self, target: Option<usize>) {
+        if self.doc.active_layout == target { return; }
+        self.layout_selection.clear();
+        let old = self.doc.active_layout;
+        if let Some(oi) = old { if let Some(l) = self.doc.layouts.get_mut(oi) { l.camera.zoom = self.scale; l.camera.pan_x = self.world_offset.x; l.camera.pan_y = self.world_offset.y; std::mem::swap(&mut self.doc.layers, &mut l.layers); } }
+        else { self.saved_model_scale = Some(self.scale); self.saved_model_offset = Some(self.world_offset); }
+        self.doc.active_layout = target;
+        if let Some(ni) = target { if let Some(l) = self.doc.layouts.get_mut(ni) { std::mem::swap(&mut self.doc.layers, &mut l.layers); self.scale = l.camera.zoom; self.world_offset = egui::vec2(l.camera.pan_x, l.camera.pan_y); } }
+        else { if let (Some(s), Some(o)) = (self.saved_model_scale, self.saved_model_offset) { self.scale = s; self.world_offset = o; self.saved_model_scale = None; self.saved_model_offset = None; } }
+    }
+    fn sync_viewport_entity(&mut self, li: usize, vi: usize) {
+        let Some(layout) = self.doc.layouts.get(li) else { return };
+        let vp = match layout.viewports.get(vi) { Some(v) => v.clone(), None => return };
+        let Some(h) = vp.shape_handle else { return };
+        let Some(layout) = self.doc.layouts.get_mut(li) else { return };
+        let Some(e) = layout.entities.iter_mut().find(|e| e.handle == h) else { return };
+        if let cad_kernel::Geom::Viewport(ref mut vg) = e.geom { vg.model_center.x = vp.model_center.0; vg.model_center.y = vp.model_center.1; vg.model_zoom = vp.model_zoom; vg.model_scale = vp.model_scale; }
+    }
+    fn apply_vp_ctb(rgb: (u8, u8, u8), ctb: &str) -> egui::Color32 {
+        match ctb { "monochrome" => egui::Color32::from_rgb(0,0,0), "grayscale" => { let g = ((rgb.0 as u16+rgb.1 as u16+rgb.2 as u16)/3) as u8; egui::Color32::from_rgb(g,g,g) }, _ => egui::Color32::from_rgb(rgb.0,rgb.1,rgb.2) }
+    }
+    fn render_new_layout_dialog(&mut self, ctx: &egui::Context) {
+        use cad_kernel::plotstyle::PaperSize;
+        let mut cl = false; let mut cr = false;
+        egui::Window::new("New Layout").id(egui::Id::new("nld")).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.,0.)).show(ctx, |ui| {
+            ui.horizontal(|ui| { ui.label("Name:"); ui.text_edit_singleline(&mut self.new_layout_name); }); ui.add_space(6.);
+            ui.horizontal(|ui| { ui.label("Paper:"); let ps=["A4","A3","A2","A1","A0","Letter"]; let cur = match self.new_layout_paper{PaperSize::A4=>0,PaperSize::A3=>1,PaperSize::A2=>2,PaperSize::A1=>3,PaperSize::A0=>4,_=>5}; let mut s=cur;
+            egui::ComboBox::from_id_salt("nlpp").selected_text(ps[s]).show_ui(ui,|ui|{for(i,n)in ps.iter().enumerate(){ui.selectable_value(&mut s,i,*n);}});
+            if s!=cur{self.new_layout_paper=match s{0=>PaperSize::A4,1=>PaperSize::A3,2=>PaperSize::A2,3=>PaperSize::A1,4=>PaperSize::A0,_=>PaperSize::Letter};}}); ui.add_space(4.); ui.checkbox(&mut self.new_layout_landscape,"Landscape"); ui.add_space(4.);
+            ui.horizontal(|ui|{ui.label("CTB:"); let ctbs=["None","Monochrome","Grayscale","Full Color"]; let mut ci=match self.new_layout_ctb.as_str(){"monochrome"=>1,"grayscale"=>2,"fullcolor"=>3,""=>0,_=>0};
+            egui::ComboBox::from_id_salt("nl_ctb").selected_text(ctbs[ci]).show_ui(ui,|ui|{for(i,n)in ctbs.iter().enumerate(){ui.selectable_value(&mut ci,i,*n);}});
+            self.new_layout_ctb=match ci{1=>"monochrome".into(),2=>"grayscale".into(),3=>"fullcolor".into(),_=>String::new()};}); ui.add_space(8.);
+            ui.horizontal(|ui|{if ui.button("Cancel").clicked(){cl=true;}if ui.button("Create").clicked(){cr=true;}});
+        });
+        if cr { let n = if self.new_layout_name.trim().is_empty(){format!("Layout {}",self.doc.layouts.len()+1)}else{self.new_layout_name.trim().to_string()};
+            let o = if self.new_layout_landscape{cad_kernel::plotstyle::Orientation::Landscape}else{cad_kernel::plotstyle::Orientation::Portrait};
+            let mut l = cad_kernel::Layout::new(&n,self.new_layout_paper,o);
+            l.ctb_name = if self.new_layout_ctb.is_empty() { None } else { Some(self.new_layout_ctb.clone()) };
+            self.doc.layouts.push(l); self.switch_to_tab(Some(self.doc.layouts.len()-1)); self.show_new_layout_dialog=false; }
+        if cl { self.show_new_layout_dialog=false; }
+    }
+    fn delete_selected_viewports(&mut self) {
+        if self.layout_selection.is_empty() { return; }
+        let li = match self.doc.active_layout { Some(i) => i, None => return };
+        let Some(layout) = self.doc.layouts.get_mut(li) else { return };
+        let mut indices = self.layout_selection.clone();
+        indices.sort_unstable_by(|a,b| b.cmp(a));
+        for &i in &indices {
+            if i < layout.entities.len() {
+                let h = layout.entities[i].handle;
+                layout.viewports.retain(|v| v.shape_handle != Some(h));
+                layout.entities.remove(i);
+            }
+        }
+        self.layout_selection.clear();
+    }
+    fn render_viewport_scale_dialog(&mut self, ctx: &egui::Context) {
+        let mut cl = false; let mut cr = false;
+        egui::Window::new("New Viewport — Scale").id(egui::Id::new("vsd")).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.,0.)).show(ctx, |ui| {
+            ui.label("Viewport scale (e.g. 1:100, 1:50):"); ui.add_space(4.);
+            ui.horizontal(|ui|{ui.label("Scale:  1:"); ui.add(egui::TextEdit::singleline(&mut self.viewport_scale_text).desired_width(60.));});
+            ui.add_space(4.); ui.horizontal(|ui|{for &s in &[1.,2.,5.,10.,20.,50.,100.,200.,500.]{if ui.button(format!("1:{:.0}",s)).clicked(){self.viewport_scale_text=format!("1:{:.0}",s);}}});
+            ui.add_space(6.); ui.horizontal(|ui|{ui.label("CTB:"); let ctbs=["None","Monochrome","Grayscale","Full Color"]; let mut ci=match self.viewport_ctb_name.as_str(){"monochrome"=>1,"grayscale"=>2,"fullcolor"=>3,""=>0,_=>0};
+            egui::ComboBox::from_id_salt("vp_ctb").selected_text(ctbs[ci]).show_ui(ui,|ui|{for(i,n)in ctbs.iter().enumerate(){ui.selectable_value(&mut ci,i,*n);}});
+            self.viewport_ctb_name=match ci{1=>"monochrome".into(),2=>"grayscale".into(),3=>"fullcolor".into(),_=>String::new()};}); ui.add_space(8.);
+            ui.horizontal(|ui|{if ui.button("Cancel").clicked(){cl=true;}if ui.button("Create Viewport").clicked(){cr=true;}});
+        });
+        if cr { if let (Some(mn), Some(mx)) = (self.viewport_draw_p1, self.viewport_draw_p2) {
+            let sc: f64 = self.viewport_scale_text.trim().trim_start_matches("1:").trim().parse().unwrap_or(100.);
+            let ms = if sc > 0. { 1./sc } else { 1. };
+            let vg = cad_kernel::ViewportGeom { center: Vec2::new((mn.x+mx.x)*0.5,(mn.y+mx.y)*0.5), width: mx.x-mn.x, height: mx.y-mn.y, model_center: Vec2::ZERO, model_zoom: 1., model_scale: ms, frame_visible: true };
+            let vw = vg.width; let vh = vg.height;
+            let d = cad_kernel::DObject::new(cad_kernel::Geom::Viewport(vg)); let h = d.handle;
+            let vd = cad_kernel::ViewportData { shape_handle: Some(h), rect_min:(mn.x,mn.y), rect_max:(mx.x,mx.y), model_center:(0.,0.), model_zoom:1., model_scale:ms, frozen_layers:Vec::new(), ctb_name: if self.viewport_ctb_name.trim().is_empty() { None } else { Some(self.viewport_ctb_name.trim().to_string()) } };
+            if let Some(l) = self.doc.layouts.get_mut(self.doc.active_layout.unwrap_or(0)) { l.entities.push(d); l.viewports.push(vd); self.history.push(format!("  Created viewport {}x{}mm", vw, vh)); }
+        } self.viewport_scale_dialog_open=false; self.viewport_draw_p1=None; self.viewport_draw_p2=None; }
+        if cl { self.viewport_scale_dialog_open=false; self.viewport_draw_p1=None; self.viewport_draw_p2=None; }
+    }
+    fn render_vp_edit_dialog(&mut self, ctx: &egui::Context) {
+        let Some(vp_idx) = self.vp_edit_dialog else { return };
+        let li = match self.doc.active_layout { Some(i) => i, None => return };
+        let Some(layout) = self.doc.layouts.get(li) else { self.vp_edit_dialog = None; return; };
+        if vp_idx >= layout.viewports.len() { self.vp_edit_dialog = None; return; }
+        let vp = layout.viewports[vp_idx].clone();
+        let mut cl = false;
+        let eff = vp.model_zoom * vp.model_scale;
+        let mut sc_text = if eff > 0. { format!("1:{:.0}", 1.0/eff) } else { String::from("1:100") };
+        let mut ctb_name = vp.ctb_name.clone().unwrap_or_default();
+        egui::Window::new("Viewport Properties").id(egui::Id::new("vpe")).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.,0.)).show(ctx, |ui| {
+            ui.horizontal(|ui|{ui.label("Scale:"); ui.add(egui::TextEdit::singleline(&mut sc_text).desired_width(60.));});
+            ui.horizontal(|ui|{for &s in &[1.,2.,5.,10.,20.,50.,100.,200.,500.]{if ui.button(format!("1:{:.0}",s)).clicked(){sc_text=format!("1:{:.0}",s);}}});
+            ui.add_space(6.);
+            ui.horizontal(|ui|{ui.label("CTB:"); let ctbs=["None","Monochrome","Grayscale","Full Color"]; let mut ci=match ctb_name.as_str(){"monochrome"=>1,"grayscale"=>2,"fullcolor"=>3,""=>0,_=>0};
+            egui::ComboBox::from_id_salt("vpe_ctb").selected_text(ctbs[ci]).show_ui(ui,|ui|{for(i,n)in ctbs.iter().enumerate(){ui.selectable_value(&mut ci,i,*n);}});
+            ctb_name=match ci{1=>"monochrome".into(),2=>"grayscale".into(),3=>"fullcolor".into(),_=>String::new()};});
+            ui.add_space(8.);
+            ui.horizontal(|ui|{if ui.button("Cancel").clicked(){cl=true;}if ui.button("Apply").clicked(){
+                let sc: f64 = sc_text.trim().trim_start_matches("1:").trim().parse().unwrap_or(100.);
+                let ms = if sc > 0. { 1./sc } else { 1. };
+                let es = vp.model_zoom * vp.model_scale;
+                let za = if es > 0. { ms / es } else { 1. };
+                if let Some(l) = self.doc.layouts.get_mut(li) { if let Some(vd) = l.viewports.get_mut(vp_idx) { vd.model_scale = ms; vd.model_zoom *= za; vd.ctb_name = if ctb_name.is_empty(){None}else{Some(ctb_name)}; self.sync_viewport_entity(li, vp_idx); } }
+                cl = true;
+            }});
+        });
+        if cl { self.vp_edit_dialog = None; }
+    }
+
     /// Fit scale readout: model units per paper-mm (1 mm = N units) for the
     /// current paper / orientation / area. None if there's nothing to fit.
     fn plot_fit_units_per_mm(&self) -> Option<f64> {
@@ -16437,9 +16636,13 @@ impl CadApp {
             output,
             paper: self.plot_paper,
             orientation: if self.plot_landscape { Orientation::Landscape } else { Orientation::Portrait },
-            area, scale, offset, lw_scale,
+            area,
+            scale,
+            offset,
+            lw_scale,
             monochrome: false,
-            margins_mm: 5.0,
+            margins_mm:  5.0,
+            plot_layout_index: self.doc.active_layout,
         }
     }
 
@@ -18926,6 +19129,7 @@ impl CadApp {
             Geom::Spline(_)     => 8,  Geom::Wall(_)       => 9,
             Geom::Text(_)       => 10, Geom::Dimension(_)  => 11,
             Geom::BlockRef(_)   => 12,
+            Geom::Viewport(_)   => 13,
         }
     }
 
@@ -21061,6 +21265,14 @@ impl CadApp {
                     }
                 }
                 out
+            }
+            Geom::Viewport(vg) => {
+                let (mn, mx) = g.bbox();
+                vec![vec![
+                    Vec2::new(mn.x, mn.y), Vec2::new(mx.x, mn.y),
+                    Vec2::new(mx.x, mx.y), Vec2::new(mn.x, mx.y),
+                    Vec2::new(mn.x, mn.y),
+                ]]
             }
         }
     }
@@ -24434,6 +24646,7 @@ impl CadApp {
                     Some(Geom::Text(_))       => "Text",
                     Some(Geom::Dimension(_))  => "Dimension",
                     Some(Geom::BlockRef(_))   => "BlockRef",
+                    Some(Geom::Viewport(_))   => "Viewport",
                     None                      => "<gone>",
                 };
                 self.history.push(format!("  ! trim #{}: {}", target_idx, msg));
@@ -25999,15 +26212,26 @@ impl CadApp {
     }
 
     fn add_dobject(&mut self, geom: Geom, origin: &str) {
-        // Collapse newlines (multi-line text) to a visible marker so the history
-        // + recorder stay ONE line per entry — a raw '\n' printed the paragraph's
-        // lines over the pill/other rows (the "text above the pill get mixed" bug).
         let d = describe(&geom).replace('\n', " ⏎ ");
         let kind = dobject_kind_name(&geom).to_string();
         let mut dobj = DObject::new(geom);
         self.stamp_fresh_style(&mut dobj.style);   // §5/WP6.1 fresh-draw stamp
-        let i = self.doc.push(dobj);
-        let handle = self.doc.dobjects[i].handle;
+
+        let (i, handle) = if let Some(li) = self.doc.active_layout {
+            // In layout mode, push to the active layout's entities
+            if let Some(layout) = self.doc.layouts.get_mut(li) {
+                let new_handle = dobj.handle;
+                layout.entities.push(dobj);
+                (layout.entities.len() - 1, new_handle)
+            } else {
+                let i = self.doc.push(dobj);
+                (i, self.doc.dobjects[i].handle)
+            }
+        } else {
+            let i = self.doc.push(dobj);
+            (i, self.doc.dobjects[i].handle)
+        };
+
         crate::dbg_event!(self, crate::dbg_recorder::DbgEvent::DocPush {
             index:     i,
             geom_kind: kind,
@@ -26017,9 +26241,6 @@ impl CadApp {
         self.history.push(format!(
             "  + #{} {}  [{}]", i, d, origin
         ));
-        // No auto-recompute. Intersections are only computed when the user
-        // presses an ∩ button — otherwise modifying dobjects silently
-        // invalidates them. Index is now stale until next ensure_index().
         self.intersections.clear();
         self.index_dirty = true;
         self.gpu_dirty   = true;
@@ -29680,6 +29901,7 @@ fn dobject_kind_name(g: &Geom) -> &'static str {
         Geom::Text(_)       => "Text",
         Geom::Dimension(_)  => "Dimension",
         Geom::BlockRef(_)   => "Block",
+        Geom::Viewport(_)   => "Viewport",
     }
 }
 
@@ -29756,6 +29978,9 @@ fn describe(g: &Geom) -> String {
             "block #{} @ ({:.3},{:.3}) s={:.3} rot={:.2}°",
             br.block, br.insert.x, br.insert.y, br.scale,
             br.rotation.to_degrees()),
+        Geom::Viewport(vg) => format!(
+            "viewport {:.2}×{:.2} @ ({:.2},{:.2})",
+            vg.width, vg.height, vg.center.x, vg.center.y),
     }
 }
 
@@ -29967,6 +30192,11 @@ fn list_full_details(g: &Geom) -> Vec<String> {
             out.push(format!("scale          : {:.4}", br.scale));
             out.push(format!("rotation       : {:.4}°", br.rotation.to_degrees()));
         }
+        Geom::Viewport(vg) => {
+            out.push("type           : viewport".to_string());
+            out.push(format!("center         : ({:.4}, {:.4})", vg.center.x, vg.center.y));
+            out.push(format!("size           : {:.4} × {:.4}", vg.width, vg.height));
+        }
     }
     out
 }
@@ -30064,6 +30294,10 @@ pub(crate) fn describe_verbose(g: &Geom) -> String {
             "blockref  block=#{}  insert=({:.3},{:.3})  scale={:.3}  rot={:+.2}°",
             br.block, br.insert.x, br.insert.y, br.scale,
             br.rotation.to_degrees(),
+        ),
+        Geom::Viewport(vg) => format!(
+            "viewport  c=({:.3},{:.3})  {:.3}×{:.3}",
+            vg.center.x, vg.center.y, vg.width, vg.height,
         ),
     }
 }
@@ -36474,6 +36708,8 @@ impl eframe::App for CadApp {
         // Point-style picker flyout (draw-rail ▾ on the Point glyph).
         self.render_point_style_picker(ctx);
 
+        self.render_layout_tabs(ctx);
+
         // ---- top toolbar ------------------------------------------------
         // Top toolbar — all draw/modify icons moved to the left rails, so this
         // panel only exists to surface an intersection-result label. Render it
@@ -36615,6 +36851,15 @@ impl eframe::App for CadApp {
         }
         if self.plot_preview_open {
             self.render_plot_preview_window(ctx);
+        }
+        if self.show_new_layout_dialog {
+            self.render_new_layout_dialog(ctx);
+        }
+        if self.viewport_scale_dialog_open {
+            self.render_viewport_scale_dialog(ctx);
+        }
+        if self.vp_edit_dialog.is_some() {
+            self.render_vp_edit_dialog(ctx);
         }
 
         // ---- left panel (further left): Pen palette (Slice C) -----------
@@ -37105,11 +37350,53 @@ impl eframe::App for CadApp {
                 }
             }
 
+            // ---- Layout entity selection + grip drag (paper space) ----
+            if self.doc.active_layout.is_some() && !canvas_locked && self.viewport_draw_state == 0 { let Some(li) = self.doc.active_layout else { return; }; let Some(l) = self.doc.layouts.get(li) else { return; }; let ents = l.entities.clone();
+                // Check for grip hover/drag every frame
+                let mut near_grip: Option<(usize, GripRole)> = None;
+                if let Some(pos) = resp.interact_pointer_pos() {
+                    for &si in &self.layout_selection { if let Some(e) = ents.get(si) {
+                        for (gp, role) in e.geom.grip_points() { let gs = self.w2s(gp, rect); if pos.distance(gs) < 12.0 { near_grip = Some((si, role)); break; } }
+                        if near_grip.is_some() { break; }
+                    } }
+                }
+                // Start grip drag on drag_started OR if already dragging
+                if let Some((si, role)) = near_grip { if resp.drag_started() { if let Some(e) = ents.get(si) { if let Some(gp) = e.geom.grip_points().iter().find(|(_,r)| *r == role).map(|(p,_)|*p) { self.layout_grip_drag = Some((si, role, gp)); } } } }
+                // Process active drag
+                if let Some((si, role, origin)) = self.layout_grip_drag { if let Some(pos) = resp.interact_pointer_pos() { let w = self.s2w(pos, rect);
+                    if resp.dragged_by(egui::PointerButton::Primary) {
+                        let new_geom = ents[si].geom.with_grip_moved(role, origin + (w - origin));
+                        if let Some(layout) = self.doc.layouts.get_mut(li) { if let Some(entity) = layout.entities.get_mut(si) {
+                            entity.geom = new_geom;
+                            if let cad_kernel::Geom::Viewport(vg) = &entity.geom { if let Some(vi) = layout.viewports.iter().position(|v| v.shape_handle == Some(entity.handle)) {
+                                let vd = &mut layout.viewports[vi]; vd.rect_min = (vg.center.x-vg.width*0.5, vg.center.y-vg.height*0.5); vd.rect_max = (vg.center.x+vg.width*0.5, vg.center.y+vg.height*0.5); } }
+                        } }
+                    }
+                } }
+                // End drag on stop
+                if resp.drag_stopped() { self.layout_grip_drag = None; }
+                // Click for selection (only if not gripping and not near a grip)
+                if resp.clicked() && self.layout_grip_drag.is_none() && near_grip.is_none() { if let Some(pos) = resp.interact_pointer_pos() { let w = self.s2w(pos, rect);
+                    let mut best: Option<(usize, f64)> = None;
+                    for (i, d) in ents.iter().enumerate() { let dist = d.geom.distance_to_point(w); if dist < 10.0 / self.scale.max(0.01) as f64 { if best.is_none() || dist < best.unwrap().1 { best = Some((i, dist)); } } }
+                    if !ui.input(|inp| inp.modifiers.shift) && !ui.input(|inp| inp.modifiers.ctrl) { self.layout_selection.clear(); }
+                    if let Some((i, _)) = best { if self.layout_selection.contains(&i) { self.layout_selection.retain(|&x| x != i); } else { self.layout_selection.push(i); if resp.double_clicked() { if let Some(layout) = self.doc.layouts.get(li) { if let Some(e) = ents.get(i) { if let Some(vi) = layout.viewports.iter().position(|v| v.shape_handle == Some(e.handle)) { self.vp_edit_dialog = Some(vi); } } } } } }
+                } }
+            }
+
+            // ---- Viewport rectangle pick (paper space) -------------------
+            if self.viewport_draw_state != 0 && !canvas_locked {
+                if ui.input(|i| i.key_pressed(egui::Key::Escape)) { self.viewport_draw_state = 0; self.viewport_draw_p1 = None; self.clear_prompt(); }
+                if resp.clicked() { if let Some(pos) = resp.interact_pointer_pos() { let w = self.s2w(pos, rect);
+                    if self.viewport_draw_state == 1 { self.viewport_draw_p1 = Some(w); self.viewport_draw_state = 2; self.set_prompt("Click second corner of viewport"); }
+                    else if self.viewport_draw_state == 2 { if let Some(p1) = self.viewport_draw_p1 { let mn = Vec2::new(p1.x.min(w.x), p1.y.min(w.y)); let mx = Vec2::new(p1.x.max(w.x), p1.y.max(w.y)); if (mx.x-mn.x) > 1.0 && (mx.y-mn.y) > 1.0 { self.viewport_draw_p1 = Some(mn); self.viewport_draw_p2 = Some(mx); self.viewport_scale_text = String::from("1:100"); self.viewport_ctb_name = "monochrome".into(); self.viewport_scale_dialog_open = true; } } self.viewport_draw_state = 0; self.clear_prompt(); } } }
+            }
+
             // ---- right-click shortcut (context) menu --------------------
             // Opens on a secondary CLICK (a right-DRAG still pans). Shown only
             // when there's a selection or something on the clipboard.
             if !canvas_locked
-                && (!self.selection.is_empty() || !self.clipboard_dobjects.is_empty())
+                && (!self.selection.is_empty() || !self.clipboard_dobjects.is_empty() || self.doc.active_layout.is_some())
             {
                 resp.context_menu(|ui| {
                     ui.set_min_width(150.0);
@@ -37169,6 +37456,27 @@ impl eframe::App for CadApp {
                         self.info_window_open = true;
                         ui.close_menu();
                     }
+                    if self.doc.active_layout.is_some() {
+                        if !self.layout_selection.is_empty() {
+                            ui.separator();
+                            if ui.button("Viewport Properties").clicked() { let ent_idx = self.layout_selection[0]; if let Some(layout) = self.doc.layouts.get(self.doc.active_layout.unwrap_or(0)) { if let Some(e) = layout.entities.get(ent_idx) { if let Some(vi) = layout.viewports.iter().position(|v| v.shape_handle == Some(e.handle)) { self.vp_edit_dialog = Some(vi); } } } ui.close_menu(); }
+                            ui.menu_button("Set CTB", |ui| {
+                                let ent_idx = self.layout_selection.first().copied().unwrap_or(0);
+                                if ui.button("None").clicked() { if let Some(li) = self.doc.active_layout { if let Some(layout) = self.doc.layouts.get_mut(li) { if let Some(e) = layout.entities.get(ent_idx) { if let Some(vi) = layout.viewports.iter().position(|v| v.shape_handle == Some(e.handle)) { layout.viewports[vi].ctb_name = None; self.sync_viewport_entity(li, vi); } } } } ui.close_menu(); }
+                                if ui.button("Monochrome").clicked() { if let Some(li) = self.doc.active_layout { if let Some(layout) = self.doc.layouts.get_mut(li) { if let Some(e) = layout.entities.get(ent_idx) { if let Some(vi) = layout.viewports.iter().position(|v| v.shape_handle == Some(e.handle)) { layout.viewports[vi].ctb_name = Some("monochrome".into()); self.sync_viewport_entity(li, vi); } } } } ui.close_menu(); }
+                                if ui.button("Grayscale").clicked() { if let Some(li) = self.doc.active_layout { if let Some(layout) = self.doc.layouts.get_mut(li) { if let Some(e) = layout.entities.get(ent_idx) { if let Some(vi) = layout.viewports.iter().position(|v| v.shape_handle == Some(e.handle)) { layout.viewports[vi].ctb_name = Some("grayscale".into()); self.sync_viewport_entity(li, vi); } } } } ui.close_menu(); }
+                                if ui.button("Full Color").clicked() { if let Some(li) = self.doc.active_layout { if let Some(layout) = self.doc.layouts.get_mut(li) { if let Some(e) = layout.entities.get(ent_idx) { if let Some(vi) = layout.viewports.iter().position(|v| v.shape_handle == Some(e.handle)) { layout.viewports[vi].ctb_name = Some("fullcolor".into()); self.sync_viewport_entity(li, vi); } } } } ui.close_menu(); }
+                            });
+                            if ui.button("Delete Viewport").clicked() { self.delete_selected_viewports(); ui.close_menu(); }
+                        }
+                        ui.separator();
+                        if ui.button("Create Viewport").clicked() {
+                            self.viewport_draw_state = 1;
+                            self.viewport_draw_p1 = None;
+                            self.set_prompt("Click first corner of viewport (Esc to cancel)");
+                            ui.close_menu();
+                        }
+                    }
                     pp_cap_ui(ui, "canvas right-click menu");
                 });
             }
@@ -37183,6 +37491,55 @@ impl eframe::App for CadApp {
             if lc.is_some() { self.last_cursor_raw_world = lc; }
 
             painter.rect_filled(rect, 0.0, egui::Color32::from_rgb(18, 22, 28));
+            // ---- paper-space layout rendering ----------------------------
+            if let Some(li) = self.doc.active_layout { if let Some(l) = self.doc.layouts.get(li) {
+                let p0 = self.w2s(Vec2::new(0.0, 0.0), rect);
+                let p1 = self.w2s(Vec2::new(l.page_w_mm, l.page_h_mm), rect);
+                let pmn = egui::pos2(p0.x.min(p1.x), p0.y.min(p1.y));
+                let pmx = egui::pos2(p0.x.max(p1.x), p0.y.max(p1.y));
+                let pr = egui::Rect::from_min_max(pmn, pmx);
+                painter.rect_filled(pr, egui::Rounding::ZERO, egui::Color32::from_rgb(252,252,252));
+                painter.rect_stroke(pr, egui::Rounding::ZERO, egui::Stroke::new(1.5, egui::Color32::from_rgb(80,80,80)));
+                painter.text(egui::pos2(pmn.x+4.,pmx.y-14.), egui::Align2::LEFT_BOTTOM, &l.name, egui::FontId::proportional(11.), egui::Color32::from_rgb(120,120,120));
+                let ents = l.entities.clone();
+                for d in &ents { if !d.style.visible { continue; }
+                    let ego = if matches!(&d.geom, cad_kernel::Geom::Viewport(_)) { egui::Color32::from_rgb(60,60,80) }
+                    else { let (r,g,b) = cad_kernel::resolve_color(d.style.color, d.style.layer, &self.doc.layers, &self.doc.truecolors); egui::Color32::from_rgb(r,g,b) };
+                    let ego = Self::apply_vp_ctb((ego.r(), ego.g(), ego.b()), l.ctb_name.as_deref().unwrap_or(""));
+                    draw_dobject(&painter, rect, self, &d.geom, ego); }
+                let vps = l.viewports.clone();
+                let mdl = self.doc.dobjects.clone();
+                let ssc = self.scale; let sof = self.world_offset;
+                for vp in &vps {
+                    // Restore paper camera for screen-coordinate math
+                    self.scale = ssc; self.world_offset = sof;
+                    let Some(h) = vp.shape_handle else { continue; };
+                    let Some(e) = ents.iter().find(|e| e.handle == h) else { continue; };
+                    let cad_kernel::Geom::Viewport(vg) = &e.geom else { continue; };
+                    let a = self.w2s(Vec2::new(vg.center.x-vg.width*0.5, vg.center.y-vg.height*0.5), rect);
+                    let b = self.w2s(Vec2::new(vg.center.x+vg.width*0.5, vg.center.y+vg.height*0.5), rect);
+                    let vp_sr = egui::Rect::from_min_max(egui::pos2(a.x.min(b.x),a.y.min(b.y)), egui::pos2(a.x.max(b.x),a.y.max(b.y)));
+                    let clip_painter = painter.with_clip_rect(vp_sr);
+                    let vc = egui::pos2((a.x+b.x)*0.5, (a.y+b.y)*0.5);
+                    let ms = (vp.model_zoom * vp.model_scale * ssc as f64) as f32;
+                    let cx = rect.center().x; let cy = rect.center().y;
+                    self.scale = ms; self.world_offset = egui::vec2((vc.x-cx)/ms - vp.model_center.0 as f32, (cy-vc.y)/ms - vp.model_center.1 as f32);
+                    let vp_ctb: &str = vp.ctb_name.as_deref().unwrap_or("");
+                    for d in &mdl { if !d.style.visible || !l.layers.renders(d.style.layer) { continue; }
+                        let (r,g,b) = cad_kernel::resolve_color(d.style.color, d.style.layer, &self.doc.layers, &self.doc.truecolors);
+                        let ego = Self::apply_vp_ctb((r,g,b), vp_ctb);
+                        draw_dobject(&clip_painter, rect, self, &d.geom, ego); }
+                }
+                self.scale = ssc; self.world_offset = sof;
+                // Grips for selected layout entities
+                for &si in &self.layout_selection { if let Some(e) = ents.get(si) { for (gp, _role) in e.geom.grip_points() {
+                    let gs = self.w2s(gp, rect);
+                    painter.rect_filled(egui::Rect::from_center_size(gs, egui::vec2(8.0,8.0)), 2.0, egui::Color32::from_rgb(0,120,255));
+                    painter.rect_stroke(egui::Rect::from_center_size(gs, egui::vec2(8.0,8.0)), 2.0, egui::Stroke::new(1.5, egui::Color32::WHITE));
+                } } }
+                // Rubber-band for viewport creation
+                if self.viewport_draw_state == 2 { if let (Some(p1), Some(cs)) = (self.viewport_draw_p1, resp.hover_pos()) { let a = self.w2s(p1, rect); let rb = egui::Rect::from_two_pos(a, cs); painter.rect_stroke(rb, 0.0, egui::Stroke::new(1.2, egui::Color32::from_rgb(0, 200, 255))); } }
+            } }
 
             // ---- Reference raster underlays (behind everything) -----------
             self.sync_underlay_textures(ctx);
@@ -37221,41 +37578,16 @@ impl eframe::App for CadApp {
                 }
             }
 
-            // pan with middle/right drag
-            if !canvas_locked
-                && (resp.dragged_by(egui::PointerButton::Middle)
-                    || resp.dragged_by(egui::PointerButton::Secondary))
-            {
-                let d = resp.drag_delta();
-                self.world_offset += egui::vec2(d.x / self.scale, -d.y / self.scale);
-            }
-
-            // wheel zoom around cursor
-            let scroll = if canvas_locked { 0.0 } else { ui.input(|i| i.raw_scroll_delta.y) };
-            if scroll != 0.0 {
-                if let Some(cursor) = resp.hover_pos() {
-                    let scale_before = self.scale;
-                    let before = self.s2w(cursor, rect);
-                    let factor = (scroll * 0.0015).exp();
-                    let min_s = self.interactive_min_scale(rect);   // adaptive: fit-to-drawing
-                    self.scale = (self.scale * factor).clamp(min_s, 5000.0);
-                    let after = self.s2w(cursor, rect);
-                    let dx = (after.x - before.x) as f32;
-                    let dy = (after.y - before.y) as f32;
-                    self.world_offset += egui::vec2(dx, dy);
-                    // Record the zoom step so a dump shows zoom activity + the
-                    // dobject load at each level (and, via event timestamps, how
-                    // laggy each zoom-triggered frame is). Wheel ticks that hit the
-                    // clamp (scale unchanged) still log — that IS "zoom inactive".
-                    crate::dbg_event!(self, crate::dbg_recorder::DbgEvent::ZoomChange {
-                        source: "wheel",
-                        scale_before,
-                        scale_after: self.scale,
-                        viewport_dobjects: self.last_viewport_count,
-                        total_dobjects: self.doc.dobjects.len(),
-                    });
-                }
-            }
+            // ---- viewport-aware pan/zoom (layout mode) ------------------
+            let mut vphi: Option<usize> = None;
+            if self.doc.active_layout.is_some() && !canvas_locked { if let (Some(li), Some(cur)) = (self.doc.active_layout, resp.hover_pos()) { let cw = self.s2w(cur, rect); if let Some(l) = self.doc.layouts.get(li) { for (vi, v) in l.viewports.iter().enumerate() { if cw.x >= v.rect_min.0 && cw.x <= v.rect_max.0 && cw.y >= v.rect_min.1 && cw.y <= v.rect_max.1 { vphi = Some(vi); break; } } } } }
+            if let Some(vi) = vphi { let li = self.doc.active_layout.unwrap();
+                if resp.dragged_by(egui::PointerButton::Middle) || resp.dragged_by(egui::PointerButton::Secondary) { let d = resp.drag_delta(); let omz = self.doc.layouts[li].viewports[vi].model_zoom; let oms = self.doc.layouts[li].viewports[vi].model_scale; let ms = (omz * oms * self.scale as f64) as f32; if ms > 0. { let vd = &mut self.doc.layouts[li].viewports[vi]; vd.model_center.0 -= d.x as f64 / ms as f64; vd.model_center.1 += d.y as f64 / ms as f64; self.sync_viewport_entity(li, vi); } }
+                let sc = ui.input(|i| i.raw_scroll_delta.y); if sc != 0. { let f = (sc * 0.0015).exp() as f64; let omz = self.doc.layouts[li].viewports[vi].model_zoom; let oms = self.doc.layouts[li].viewports[vi].model_scale; let omc = self.doc.layouts[li].viewports[vi].model_center; let nz = (omz * f).max(0.001).min(100.); let (nmc_x, nmc_y) = if let Some(cur_s) = resp.hover_pos() { let vs = &self.doc.layouts[li].viewports[vi]; let vpc = Vec2::new((vs.rect_min.0+vs.rect_max.0)*0.5, (vs.rect_min.1+vs.rect_max.1)*0.5); let vcs = self.w2s(vpc, rect); let old_ms = omz * oms * self.scale as f64; let new_ms = nz * oms * self.scale as f64; let mx = omc.0 + (cur_s.x as f64 - vcs.x as f64) / old_ms; let my = omc.1 + (vcs.y as f64 - cur_s.y as f64) / old_ms; let r = if old_ms > 0. { new_ms / old_ms } else { 1. }; (mx - (mx - omc.0) / r, my - (my - omc.1) / r) } else { omc }; let vd = &mut self.doc.layouts[li].viewports[vi]; vd.model_zoom = nz; vd.model_center = (nmc_x, nmc_y); self.sync_viewport_entity(li, vi); }
+            } else {
+            // pan with middle/right drag (outside viewport)
+            if !canvas_locked && (resp.dragged_by(egui::PointerButton::Middle) || resp.dragged_by(egui::PointerButton::Secondary)) { let d = resp.drag_delta(); self.world_offset += egui::vec2(d.x / self.scale, -d.y / self.scale); }
+            let scroll = if canvas_locked { 0.0 } else { ui.input(|i| i.raw_scroll_delta.y) }; if scroll != 0.0 { if let Some(cursor) = resp.hover_pos() { let scale_before = self.scale; let before = self.s2w(cursor, rect); let factor = (scroll * 0.0015).exp(); let min_s = self.interactive_min_scale(rect); self.scale = (self.scale * factor).clamp(min_s, 5000.0); let after = self.s2w(cursor, rect); self.world_offset += egui::vec2((after.x-before.x) as f32, (after.y-before.y) as f32); } } }
 
             // ---- ZOOM real-time (press-drag) -------------------------------
             // Primary drag up = zoom in, down = zoom out, about the viewport
@@ -37328,32 +37660,27 @@ impl eframe::App for CadApp {
             let entity_pick_phase = self.fillet_state != FilletState::Off
                 || self.chamfer_state != ChamferState::Off
                 || self.flow_picks_object();   // circle Ttr tangent-object picks
-            let snap_candidates: Vec<SnapHit> = if snap_phase_active
+             let snap_candidates: Vec<SnapHit> = if snap_phase_active
                 && !entity_pick_phase
                 && !self.picking_source && !self.intersect_pending_click
-                && (!self.doc.dobjects.is_empty() || pline_phantom.is_some())
+                && (!self.doc.dobjects.is_empty() || pline_phantom.is_some() || self.doc.active_layout.is_some())
             {
-                // PER / TAN need a "from" anchor. During a draw it's the
-                // last pending point; during an edit op (move/copy/STRETCH
-                // destination, mirror, rotate) it's that op's base/pivot —
-                // `card_anchor()` returns exactly that. Previously only
-                // `pending.last()` was fed, so PER/TAN were dead during
-                // every edit-op point pick (the reported "PER unresponsive
-                // during stretch").
                 let snap_anchor = self.card_anchor();
                 resp.hover_pos().map(|cur| {
                     let world = self.s2w(cur, rect);
                     let world_radius = self.env.SpTGSZ as f64 / self.scale as f64;
                     let grid = if self.index_dirty { None } else { self.index.as_ref() };
-                    let mut hits = if self.doc.dobjects.is_empty() {
-                        Vec::new()
-                    } else {
-                        find_all_snaps(
-                            world, world_radius,
-                            self.snap_enabled, self.snap_override,
-                            snap_anchor,
-                            &self.doc.dobjects, grid,
-                        )
+                    // In layout mode, snap to layout entities instead of model dobjects
+                    let layout_ents: Option<Vec<cad_kernel::DObject>> = if self.doc.active_layout.is_some() {
+                        self.doc.layouts.get(self.doc.active_layout.unwrap())
+                            .map(|l| l.entities.clone())
+                    } else { None };
+                    let mut hits: Vec<SnapHit> = if let Some(ref ents) = layout_ents {
+                        if ents.is_empty() { Vec::new() } else {
+                            find_all_snaps(world, world_radius, self.snap_enabled, self.snap_override, snap_anchor, ents, None)
+                        }
+                    } else if self.doc.dobjects.is_empty() { Vec::new() } else {
+                        find_all_snaps(world, world_radius, self.snap_enabled, self.snap_override, snap_anchor, &self.doc.dobjects, grid)
                     };
                     let mut merged_extra = false;
                     if let Some(ref phantom) = pline_phantom {
@@ -37915,6 +38242,10 @@ impl eframe::App for CadApp {
                     // Shift adds, Alt removes; inside a session it accumulates.
                     self.add_window_selection(
                         press_world, release_world, shift, alt, was_off);
+                    // In layout mode, also window-select layout entities
+                    if self.doc.active_layout.is_some() {
+                        self.add_layout_window_selection(press_world, release_world, shift, alt, was_off);
+                    }
                     // Window-selecting any group member selects the whole group.
                     if was_off && !alt { self.expand_selection_to_groups(); }
                     // STRETCH: the crossing window is also the per-vertex
@@ -39287,7 +39618,8 @@ impl eframe::App for CadApp {
             // them twice (CPU vs GPU branches consume the same set).
             let _ = self.ensure_index();
             let candidates: Vec<usize> =
-                if let (Some(g), false) = (self.index.as_ref(), self.index_dirty) {
+                if self.doc.active_layout.is_some() { Vec::new() }
+                else if let (Some(g), false) = (self.index.as_ref(), self.index_dirty) {
                     g.query_bbox(v_min, v_max).into_iter().map(|u| u as usize).collect()
                 } else {
                     (0..self.doc.dobjects.len()).collect()
@@ -42779,6 +43111,16 @@ fn draw_grips(painter: &egui::Painter, rect: egui::Rect, app: &CadApp, g: &Geom)
             // BlockRef — one grip at the insertion point (drag = move).
             draw(br.insert);
         }
+        Geom::Viewport(vg) => {
+            // Viewport — grips at corners and center.
+            let hw = vg.width * 0.5;
+            let hh = vg.height * 0.5;
+            draw(vg.center);
+            draw(Vec2::new(vg.center.x - hw, vg.center.y - hh));
+            draw(Vec2::new(vg.center.x + hw, vg.center.y - hh));
+            draw(Vec2::new(vg.center.x + hw, vg.center.y + hh));
+            draw(Vec2::new(vg.center.x - hw, vg.center.y + hh));
+        }
     }
 }
 
@@ -43026,7 +43368,7 @@ fn distance_world_to_geom(g: &Geom, p: Vec2) -> f64 {
             g.distance_to_point(p),
         // Genuinely un-offsettable in v1 → NaN so the caller reports honestly.
         Geom::Spline(_) | Geom::Point(_) | Geom::Hatch(_) | Geom::BlockRef(_)
-        | Geom::Text(_) | Geom::Dimension(_) => f64::NAN,
+        | Geom::Text(_) | Geom::Dimension(_) | Geom::Viewport(_) => f64::NAN,
     }
 }
 
@@ -43861,6 +44203,17 @@ fn draw_dobject_thick(
         Geom::BlockRef(br) => {
             draw_blockref(painter, rect, app, br, color, width, 0);
         }
+        Geom::Viewport(vg) => {
+            let hw = vg.width * 0.5;
+            let hh = vg.height * 0.5;
+            let a = app.w2s(Vec2::new(vg.center.x - hw, vg.center.y - hh), rect);
+            let b = app.w2s(Vec2::new(vg.center.x + hw, vg.center.y + hh), rect);
+            let vp_rect = egui::Rect::from_min_max(
+                egui::pos2(a.x.min(b.x), a.y.min(b.y)),
+                egui::pos2(a.x.max(b.x), a.y.max(b.y)),
+            );
+            painter.rect_stroke(vp_rect, 0.0, stroke);
+        }
     }
 }
 
@@ -44622,6 +44975,23 @@ fn draw_dobject_dashed(
                     let g = br.transform_geom(&cd.geom, blk.base);
                     draw_dobject_dashed(painter, rect, app, &g, color, dash, gap);
                 }
+            }
+        }
+        Geom::Viewport(vg) => {
+            let hw = vg.width * 0.5;
+            let hh = vg.height * 0.5;
+            let a = app.w2s(Vec2::new(vg.center.x - hw, vg.center.y - hh), rect);
+            let b = app.w2s(Vec2::new(vg.center.x + hw, vg.center.y + hh), rect);
+            let r = egui::Rect::from_min_max(
+                egui::pos2(a.x.min(b.x), a.y.min(b.y)),
+                egui::pos2(a.x.max(b.x), a.y.max(b.y)),
+            );
+            for s in egui::Shape::dashed_line(
+                &[r.left_top(), r.right_top(), r.right_bottom(),
+                  r.left_bottom(), r.left_top()],
+                stroke, dash, gap)
+            {
+                painter.add(s);
             }
         }
     }

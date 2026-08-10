@@ -55,7 +55,8 @@
 
 use cad_kernel::{
     Arc, Circle, Color, DObject, Document, Ellipse, EllipseArc, Geom, Hatch,
-    HatchPattern, Layer, LayerTable, Line, Lineweight, Linetype, LinetypeTable,
+    HatchPattern, Layer, LayerTable, Layout, ViewportData, ViewportGeom,
+    Line, Lineweight, Linetype, LinetypeTable,
     Pen, PenTable, Point, PolyVertex, Polyline, RasterImage, Spline, Style, Vec2, Wall,
 };
 use std::sync::Arc as StdArc;
@@ -72,7 +73,7 @@ const MAGIC: [u8; 4] = *b"RSM\x01";
 //     HSI windows-ui branch shipped this as "v4"; renumbered to v7 here because
 //     our v4/v5/v6 were already taken by raster / mirror_x / scale_y. The width
 //     reader is therefore gated on ver >= 7 so v4..v6 files (no widths) load.
-const VERSION: u16  = 12;  // v8: TextStyle bold/outline; v9: per-entity Text specs; v10: underline; v11: paragraph list_mode/line_spacing; v12: plot style table
+const VERSION: u16  = 13;  // v8: TextStyle bold/outline; v9: per-entity Text specs; v10: underline; v11: paragraph list_mode/line_spacing; v12: plot style table; v13: layouts + viewports
 
 // =============================================================================
 //   WRITER
@@ -96,6 +97,7 @@ pub fn write_rsm(doc: &Document) -> Vec<u8> {
     write_wall_style_table(&mut w, &doc.wall_styles);
     write_raster_images(&mut w, &doc.raster_images);          // v4
     write_plot_styles(&mut w, &doc.plot_styles);              // v12
+    write_layouts(&mut w, &doc.layouts);                      // v13
 
     w
 }
@@ -130,6 +132,81 @@ fn write_raster_images(w: &mut Vec<u8>, imgs: &[RasterImage]) {
         write_f64(w, img.world_h);
         write_u64(w, img.data.len() as u64);
         w.extend_from_slice(&img.data);
+    }
+}
+
+/// v13 — paper-space layouts. Per layout: name, paper config, plot config,
+/// camera, viewports, layers, and paper-space entities.
+fn write_layouts(w: &mut Vec<u8>, layouts: &[Layout]) {
+    write_u32(w, layouts.len() as u32);
+    for layout in layouts {
+        write_str(w, &layout.name);
+        // Paper + plot config
+        use cad_kernel::plotstyle::{PaperSize, Orientation, PlotScale, PlotArea, Offset};
+        // paper size: encode as (tag, dim0, dim1)
+        match layout.paper {
+            PaperSize::A4 => { write_u8(w, 0); }
+            PaperSize::A3 => { write_u8(w, 1); }
+            PaperSize::A2 => { write_u8(w, 2); }
+            PaperSize::A1 => { write_u8(w, 3); }
+            PaperSize::A0 => { write_u8(w, 4); }
+            PaperSize::Letter => { write_u8(w, 5); }
+                PaperSize::Custom { w_mm: pw, h_mm: ph } => { write_u8(w, 6); write_f64(w, pw as f64); write_f64(w, ph as f64); }
+        }
+        write_u8(w, match layout.orientation {
+            Orientation::Portrait => 0,
+            Orientation::Landscape => 1,
+        });
+        write_u8(w, match layout.plot_area {
+            PlotArea::Extents => 0,
+            PlotArea::Display => 1,
+            PlotArea::Window { .. } => 2,
+            _ => 0, // Layout falls back to Extents
+        });
+        if let PlotArea::Window { min, max } = layout.plot_area {
+            write_vec2(w, min);
+            write_vec2(w, max);
+        }
+        match layout.plot_scale {
+            PlotScale::Fit => { write_u8(w, 0); }
+            PlotScale::Ratio { model, paper_mm } => { write_u8(w, 1); write_f64(w, model); write_f64(w, paper_mm); }
+        }
+        match layout.plot_offset {
+            Offset::Center => { write_u8(w, 0); }
+            Offset::Xy { x_mm, y_mm } => { write_u8(w, 1); write_f32(w, x_mm); write_f32(w, y_mm); }
+        }
+        write_f64(w, layout.margins_mm);
+        let ctb = layout.ctb_name.as_deref().unwrap_or("");
+        write_str(w, ctb);
+        write_u8(w, layout.plot_with_styles as u8);
+        write_u8(w, layout.plot_object_lineweights as u8);
+        // camera
+        write_f32(w, layout.camera.zoom);
+        write_f32(w, layout.camera.pan_x);
+        write_f32(w, layout.camera.pan_y);
+        // paper-space entities
+        write_dobjects(w, &layout.entities, &cad_kernel::TrueColorTable::new());
+        // viewports
+        write_u32(w, layout.viewports.len() as u32);
+        for vp in &layout.viewports {
+            write_u64(w, vp.shape_handle.unwrap_or(0));
+            write_f64(w, vp.rect_min.0);
+            write_f64(w, vp.rect_min.1);
+            write_f64(w, vp.rect_max.0);
+            write_f64(w, vp.rect_max.1);
+            write_f64(w, vp.model_center.0);
+            write_f64(w, vp.model_center.1);
+            write_f64(w, vp.model_zoom);
+            write_f64(w, vp.model_scale);
+            write_u32(w, vp.frozen_layers.len() as u32);
+            for &lid in &vp.frozen_layers {
+                write_u32(w, lid);
+            }
+            let vp_ctb = vp.ctb_name.as_deref().unwrap_or("");
+            write_str(w, vp_ctb);
+        }
+        // per-layout layers
+        write_layer_table(w, &layout.layers, &cad_kernel::TrueColorTable::new());
     }
 }
 
@@ -557,15 +634,23 @@ fn write_geom(w: &mut Vec<u8>, g: &Geom) {
             write_str(w, d.text_override.as_deref().unwrap_or(""));
         }
         Geom::BlockRef(br) => {
-            // tag 12 = BlockRef (v2): block id + insert + uniform scale
-            // + rotation; v5 adds the mirror_x flag.
             write_u8(w, 12);
             write_u32(w, br.block);
             write_vec2(w, br.insert);
             write_f64(w, br.scale);
             write_f64(w, br.rotation);
-            write_u8(w, br.mirror_x as u8);          // v5
-            write_f64(w, br.scale_y);                // v6
+            write_u8(w, br.mirror_x as u8);
+            write_f64(w, br.scale_y);
+        }
+        Geom::Viewport(vp) => {
+            write_u8(w, 13);
+            write_vec2(w, vp.center);
+            write_f64(w, vp.width);
+            write_f64(w, vp.height);
+            write_vec2(w, vp.model_center);
+            write_f64(w, vp.model_zoom);
+            write_f64(w, vp.model_scale);
+            write_u8(w, vp.frame_visible as u8);
         }
     }
 }
@@ -665,6 +750,12 @@ pub fn read_rsm(bytes: &[u8]) -> Result<Document, String> {
     } else {
         cad_kernel::plotstyle::PlotStyleTable::default()
     };
+    // v13 — paper-space layouts. Older files have no layouts section.
+    let layouts = if ver >= 13 {
+        read_layouts(&mut r)?
+    } else {
+        Vec::new()
+    };
     // RSM PRESERVES handles, but `HANDLE_COUNTER` restarts at 1 every session —
     // so without this, the next dobject drawn after opening a file is handed a
     // handle a loaded dobject already owns. `Hatch.boundary_handles` resolves BY
@@ -675,9 +766,8 @@ pub fn read_rsm(bytes: &[u8]) -> Result<Document, String> {
     }
     Ok(Document {
         dobjects, layers, linetypes, pens, truecolors,
-        text_styles, dim_styles, wall_styles, blocks, raster_images, plot_styles,
-        // Specs-rail current defaults are session state, not persisted (SPEC_RAIL
-        // §11) — a loaded doc starts at the ByLayer defaults.
+        text_styles, dim_styles, wall_styles, blocks, raster_images, plot_styles, layouts,
+        active_layout: None,
         ..Document::default()
     })
 }
@@ -688,12 +778,108 @@ pub fn read_rsm(bytes: &[u8]) -> Result<Document, String> {
 fn read_plot_styles(r: &mut R) -> Result<cad_kernel::plotstyle::PlotStyleTable, String> {
     let n = r.u32()? as usize;
     if n == 0 {
-        // 0-length section = the default table was skipped on write.
         return Ok(cad_kernel::plotstyle::PlotStyleTable::default());
     }
     let bytes = r.take(n)?;
     Ok(serde_json::from_slice(bytes)
         .unwrap_or_else(|_| cad_kernel::plotstyle::PlotStyleTable::default()))
+}
+
+/// v13 — paper-space layouts.
+fn read_layouts(r: &mut R) -> Result<Vec<Layout>, String> {
+    use cad_kernel::plotstyle::{PaperSize, Orientation, PlotScale, PlotArea, Offset};
+    use cad_kernel::layout::LayoutCamera;
+    let n = r.u32()? as usize;
+    let mut layouts = Vec::with_capacity(n);
+    for _ in 0..n {
+        let name = r.str()?;
+        let paper = match r.u8()? {
+            0 => PaperSize::A4,
+            1 => PaperSize::A3,
+            2 => PaperSize::A2,
+            3 => PaperSize::A1,
+            4 => PaperSize::A0,
+            5 => PaperSize::Letter,
+            6 => { let w = r.f64()? as f32; let h = r.f64()? as f32; PaperSize::Custom { w_mm: w, h_mm: h } }
+            _ => return Err(format!("RSM: unknown paper size tag in layout '{}'", name)),
+        };
+        let orientation = match r.u8()? {
+            1 => Orientation::Landscape,
+            _ => Orientation::Portrait,
+        };
+        let plot_area = match r.u8()? {
+            0 => PlotArea::Extents,
+            1 => PlotArea::Display,
+            2 => {
+                let min = r.vec2()?;
+                let max = r.vec2()?;
+                PlotArea::Window { min, max }
+            }
+            _ => PlotArea::Extents,
+        };
+        let plot_scale = match r.u8()? {
+            1 => PlotScale::Ratio { model: r.f64()?, paper_mm: r.f64()? },
+            _ => PlotScale::Fit,
+        };
+        let plot_offset = match r.u8()? {
+            1 => Offset::Xy { x_mm: r.f32()?, y_mm: r.f32()? },
+            _ => Offset::Center,
+        };
+        let margins_mm = r.f64()?;
+        let ctb_name = r.str()?;
+        let ctb_name = if ctb_name.is_empty() { None } else { Some(ctb_name) };
+        let plot_with_styles = r.u8()? != 0;
+        let plot_object_lineweights = r.u8()? != 0;
+        let camera = LayoutCamera {
+            zoom: r.f32()?, pan_x: r.f32()?, pan_y: r.f32()?,
+        };
+        // paper-space entities (reuse the dobject reader)
+        let mut tc = cad_kernel::TrueColorTable::new();
+        let entities = read_dobjects(r, &mut tc, 13)?;
+        // viewports
+        let vp_count = r.u32()? as usize;
+        let mut viewports = Vec::with_capacity(vp_count);
+        for _ in 0..vp_count {
+            let shape_handle = r.u64()?;
+            let shape_handle = if shape_handle == 0 { None } else { Some(shape_handle) };
+            let vp = ViewportData {
+                shape_handle,
+                rect_min: (r.f64()?, r.f64()?),
+                rect_max: (r.f64()?, r.f64()?),
+                model_center: (r.f64()?, r.f64()?),
+                model_zoom: r.f64()?,
+                model_scale: r.f64()?,
+                frozen_layers: {
+                    let fl = r.u32()? as usize;
+                    let mut flayers = Vec::with_capacity(fl);
+                    for _ in 0..fl { flayers.push(r.u32()?); }
+                    flayers
+                },
+                ctb_name: {
+                    let s = r.str()?;
+                    if s.is_empty() { None } else { Some(s) }
+                },
+            };
+            viewports.push(vp);
+        }
+        // per-layout layers
+        let mut tc2 = cad_kernel::TrueColorTable::new();
+        let layers = read_layer_table(r, &mut tc2)?;
+
+        let (pw0, ph0) = paper.dims_mm();
+        let (page_w_mm, page_h_mm) = match orientation {
+            Orientation::Portrait => (pw0 as f64, ph0 as f64),
+            Orientation::Landscape => (ph0 as f64, pw0 as f64),
+        };
+
+        layouts.push(Layout {
+            name, paper, orientation, page_w_mm, page_h_mm,
+            plot_area, plot_scale, plot_offset, margins_mm,
+            ctb_name, plot_with_styles, plot_object_lineweights,
+            camera, entities, viewports, layers,
+        });
+    }
+    Ok(layouts)
 }
 
 /// v4 — embedded raster underlays (mirror of `write_raster_images`).
@@ -1055,6 +1241,17 @@ fn read_geom(r: &mut R, ver: u16) -> Result<Geom, String> {
             let scale_y  = if ver >= 6 { r.f64()? } else { scale };
             Geom::BlockRef(cad_kernel::BlockRef { block, insert, scale, scale_y, rotation,
                 mirror_x, param_values: [0.0; cad_kernel::MAX_BLOCK_PARAMS] })
+        }
+        13 => {
+            let center       = r.vec2()?;
+            let width        = r.f64()?;
+            let height       = r.f64()?;
+            let model_center = r.vec2()?;
+            let model_zoom   = r.f64()?;
+            let model_scale  = r.f64()?;
+            let frame_visible = r.u8()? != 0;
+            Geom::Viewport(ViewportGeom { center, width, height, model_center,
+                model_zoom, model_scale, frame_visible })
         }
         t => return Err(format!("RSM: unknown geom tag {}", t)),
     })

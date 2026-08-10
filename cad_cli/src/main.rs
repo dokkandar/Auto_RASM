@@ -182,5 +182,8 @@ fn describe(g: &Geom) -> String {
         Geom::BlockRef(br) => format!(
             "blockref #{} at ({:.4},{:.4}) scale={:.3} rot={:.4}",
             br.block, br.insert.x, br.insert.y, br.scale, br.rotation),
+        Geom::Viewport(vp) => format!(
+            "viewport ({:.4},{:.4}) {}x{}",
+            vp.center.x, vp.center.y, vp.width, vp.height),
     }
 }

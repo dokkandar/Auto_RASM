@@ -386,6 +386,7 @@ fn candidate_points(
             // BlockRef — insertion point only (v1; snap-through to the
             // contained geometry needs Document access — deferred).
             Geom::BlockRef(br) => plain([br.insert]),
+            Geom::Viewport(_) => Vec::new(),
         },
         SnapKind::Mid => match e {
             Geom::Line(l) => plain([(l.a + l.b) * 0.5]),
@@ -425,6 +426,7 @@ fn candidate_points(
                 if g.len() >= 2 { plain([(g[0] + g[1]) * 0.5]) } else { Vec::new() }
             }
             Geom::BlockRef(_) => Vec::new(),
+            Geom::Viewport(_) => Vec::new(),
         },
         SnapKind::Cen => match e {
             Geom::Line(_)        => Vec::new(),
@@ -450,6 +452,7 @@ fn candidate_points(
             // BlockRef CEN — the insertion point (mirrors AutoCAD's INS
             // snap until a dedicated SnapKind::Ins exists).
             Geom::BlockRef(br) => plain([br.insert]),
+            Geom::Viewport(_) => Vec::new(),
         },
         // QUA — for circles & arcs, four cardinal compass points; for
         // ellipses & elliptical arcs, the FOUR AXIS-END POINTS (ends of
@@ -493,6 +496,7 @@ fn candidate_points(
                     .map(|t| (ea.ellipse.point_at(*t), None))
                     .collect()
             }
+            Geom::Viewport(_) => Vec::new(),
         },
         SnapKind::Nea => match nearest_point_on(e, cursor) {
             Some(p) => plain([p]),
@@ -618,6 +622,7 @@ pub fn nearest_point_on(e: &Geom, p: Vec2) -> Option<Vec2> {
         }
         // BlockRef — insertion point (contents need Document access).
         Geom::BlockRef(br) => Some(br.insert),
+        Geom::Viewport(_) => None,
     }
 }
 
@@ -740,6 +745,7 @@ pub fn perpendicular_extended(from: Vec2, geom: &Geom)
         Geom::Dimension(d) => d.grip_points().into_iter().map(|p| (p, None)).collect(),
         // BlockRef PER — insertion point only (v1).
         Geom::BlockRef(br) => vec![(br.insert, None)],
+        Geom::Viewport(_) => Vec::new(),
     }
 }
 
@@ -878,6 +884,7 @@ pub fn tangent_points_extended(from: Vec2, e: &Geom, _cursor: Vec2)
         Geom::Dimension(d) => d.grip_points().into_iter().map(|p| (p, None)).collect(),
         // BlockRef — no tangent concept; insertion point as candidate.
         Geom::BlockRef(br) => vec![(br.insert, None)],
+        Geom::Viewport(_) => Vec::new(),
     }
 }
 

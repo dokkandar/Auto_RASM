@@ -42,6 +42,7 @@ fn geom_kind(g: &Geom) -> &'static str {
         Geom::Spline(_) => "Spline",      Geom::Wall(_) => "Wall",
         Geom::Text(_) => "Text",          Geom::Dimension(_) => "Dimension",
         Geom::BlockRef(_) => "BlockRef",
+        Geom::Viewport(_) => "Viewport",
     }
 }
 

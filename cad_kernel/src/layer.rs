@@ -56,7 +56,7 @@ impl Layer {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct LayerTable {
     pub layers: Vec<Layer>,            // index = LayerId
     /// The layer new Dobjects get assigned to. Index into `layers`.
