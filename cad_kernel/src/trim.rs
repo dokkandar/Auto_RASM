@@ -1057,3 +1057,113 @@ mod split_at_g3_tests {
     }
 }
 
+
+/// Regression tests for the WHOLE-PATH polyline trim (`trim_polyline_whole` /
+/// `trim_polyline_whole_closed`) — the node-based model where a polyline's
+/// NODES are its vertices AND every crossing (external cutters + the
+/// polyline's own self-intersections), and a click removes ONLY the sub-edge
+/// between the two nearest nodes.
+///
+/// Origin bug this pins: trimming a SELF-CROSSING polyline against itself used
+/// to delete a whole vertex-to-vertex segment (the target was filtered out of
+/// its own cutter list, so nothing cut it), instead of cutting at the crossing.
+#[cfg(test)]
+mod polyline_whole_trim_tests {
+    use super::*;
+
+    fn pv(x: f64, y: f64) -> PolyVertex { PolyVertex { pos: Vec2::new(x, y), bulge: 0.0 } }
+    fn open_pl(v: Vec<PolyVertex>) -> Geom {
+        Geom::Polyline(Polyline { vertices: v, closed: false, widths: Vec::new() })
+    }
+    fn verts_of(g: &Geom) -> Vec<Vec2> {
+        match g { Geom::Polyline(p) => p.vertices.iter().map(|v| v.pos).collect(),
+                  _ => Vec::new() }
+    }
+    fn near(a: Vec2, b: Vec2) -> bool { (a - b).len() < 1e-6 }
+
+    /// A self-crossing OPEN polyline: (0,0)→(10,10)→(10,0)→(0,10). The first
+    /// and last segments cross at (5,5). Clicking the stub BEFORE the crossing
+    /// removes only (0,0)→(5,5); everything from the crossing onward survives
+    /// as ONE still-connected run. NO external cutters — it cuts itself.
+    #[test]
+    fn self_crossing_open_pline_removes_only_the_clicked_arm() {
+        let poly = open_pl(vec![pv(0.0,0.0), pv(10.0,10.0), pv(10.0,0.0), pv(0.0,10.0)]);
+        let pieces = poly.trim_at(&[], Vec2::new(2.0, 2.0), false).expect("trims");
+        assert_eq!(pieces.len(), 1, "one connected run survives; got {}", pieces.len());
+        let v = verts_of(&pieces[0]);
+        assert!(near(v[0], Vec2::new(5.0, 5.0)),
+            "survivor must START at the self-crossing (5,5); got {:?}", v[0]);
+        assert!(!v.iter().any(|p| near(*p, Vec2::new(0.0, 0.0))),
+            "the clicked stub's free end (0,0) must be gone; got {v:?}");
+        assert!(v.iter().any(|p| near(*p, Vec2::new(0.0, 10.0))),
+            "the far end (0,10) must survive — only the clicked arm is removed");
+    }
+
+    /// Same shape, clicked BETWEEN the crossing (gp 0.5) and the vertex
+    /// (gp 1.0): only that sub-edge goes, leaving TWO runs. This is what
+    /// distinguishes the node-based model from removing a whole segment.
+    #[test]
+    fn click_between_crossing_and_vertex_removes_only_that_subedge() {
+        let poly = open_pl(vec![pv(0.0,0.0), pv(10.0,10.0), pv(10.0,0.0), pv(0.0,10.0)]);
+        let pieces = poly.trim_at(&[], Vec2::new(7.0, 7.0), false).expect("trims");
+        assert_eq!(pieces.len(), 2, "crossing→vertex sub-edge removed ⇒ 2 runs; got {}", pieces.len());
+        let a = verts_of(&pieces[0]);
+        assert!(near(a[0], Vec2::new(0.0, 0.0)) && near(a[1], Vec2::new(5.0, 5.0)),
+            "first run is (0,0)→(5,5); got {a:?}");
+        let b = verts_of(&pieces[1]);
+        assert!(near(b[0], Vec2::new(10.0, 10.0)),
+            "second run restarts at the vertex (10,10); got {:?}", b[0]);
+    }
+
+    /// A CLOSED square, no cutters: clicking one edge removes just that edge
+    /// and the ring survives as ONE open polyline (the complementary arc),
+    /// rather than exploding into independent segments.
+    #[test]
+    fn closed_ring_click_removes_only_that_edge_and_stays_one_run() {
+        let sq = Geom::Polyline(Polyline {
+            vertices: vec![pv(0.0,0.0), pv(10.0,0.0), pv(10.0,10.0), pv(0.0,10.0)],
+            closed: true, widths: Vec::new(),
+        });
+        let pieces = sq.trim_at(&[], Vec2::new(5.0, 0.0), false).expect("trims");
+        assert_eq!(pieces.len(), 1, "ring survives as ONE open run; got {}", pieces.len());
+        match &pieces[0] {
+            Geom::Polyline(p) => {
+                assert!(!p.closed, "the survivor must be OPEN (a gap was cut)");
+                let v: Vec<Vec2> = p.vertices.iter().map(|x| x.pos).collect();
+                assert!(near(v[0], Vec2::new(10.0, 0.0)),
+                    "survivor starts at the far node of the removed edge; got {:?}", v[0]);
+                assert!(near(*v.last().unwrap(), Vec2::new(0.0, 0.0)),
+                    "…and wraps round to the other node; got {:?}", v.last().unwrap());
+            }
+            other => panic!("expected a Polyline, got {other:?}"),
+        }
+    }
+
+    /// Guard: the whole-path model is STRAIGHT-only. A polyline carrying a
+    /// bulge must fall back (None) to the per-segment path, or curved
+    /// polylines would be silently flattened.
+    #[test]
+    fn bulged_polyline_falls_back_to_per_segment() {
+        let curved = Polyline {
+            vertices: vec![
+                PolyVertex { pos: Vec2::new(0.0, 0.0), bulge: 0.5 },   // arc segment
+                PolyVertex { pos: Vec2::new(10.0, 0.0), bulge: 0.0 },
+                PolyVertex { pos: Vec2::new(20.0, 0.0), bulge: 0.0 }],
+            closed: false, widths: Vec::new(),
+        };
+        assert!(trim_polyline_whole(&curved, &[], Vec2::new(5.0, 1.0), false).is_none(),
+            "bulge ⇒ fall back to the per-segment trim, never flatten the arc");
+    }
+
+    /// Guard: width-carrying polylines also fall back, so per-segment widths
+    /// aren't dropped by the width-less whole-path builder.
+    #[test]
+    fn width_polyline_falls_back_to_per_segment() {
+        let wide = Polyline {
+            vertices: vec![pv(0.0,0.0), pv(10.0,0.0), pv(20.0,0.0)],
+            closed: false, widths: vec![(1.0, 1.0), (1.0, 1.0)],
+        };
+        assert!(trim_polyline_whole(&wide, &[], Vec2::new(5.0, 0.0), false).is_none(),
+            "widths ⇒ fall back so the taper survives");
+    }
+}

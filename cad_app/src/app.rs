@@ -43030,6 +43030,60 @@ fn distance_world_to_geom(g: &Geom, p: Vec2) -> f64 {
     }
 }
 
+#[cfg(test)]
+mod offset_through_dist_tests {
+    use super::*;
+
+    /// THROUGH-offset regression. A POLYLINE used to fall into a catch-all
+    /// `_ => NaN` arm here, so `apply_offset_single` hit `!d.is_finite()` and
+    /// SILENTLY skipped — offset did nothing on the commonest imported
+    /// DWG/DXF entity, while reporting the misleading "point is on the source".
+    /// The distance must be finite and equal the perpendicular to the nearest
+    /// segment.
+    #[test]
+    fn polyline_through_distance_is_finite() {
+        let poly = Geom::Polyline(Polyline {
+            vertices: vec![
+                PolyVertex { pos: Vec2::new(0.0, 0.0),  bulge: 0.0 },
+                PolyVertex { pos: Vec2::new(10.0, 0.0), bulge: 0.0 }],
+            closed: false, widths: Vec::new(),
+        });
+        let d = distance_world_to_geom(&poly, Vec2::new(5.0, 3.0));
+        assert!(d.is_finite(), "polyline through-distance must be finite (regression: was NaN)");
+        assert!((d - 3.0).abs() < 1e-9, "expected perpendicular 3.0, got {d}");
+    }
+
+    /// A LINE offsets the whole infinite line, so a through-point BEYOND the
+    /// segment end measures the perpendicular to the infinite line (4.0), NOT
+    /// the distance to the nearer endpoint (~10.8).
+    #[test]
+    fn line_through_distance_uses_the_infinite_line() {
+        let line = Geom::Line(Line { a: Vec2::new(0.0, 0.0), b: Vec2::new(10.0, 0.0) });
+        let d = distance_world_to_geom(&line, Vec2::new(20.0, 4.0));
+        assert!((d - 4.0).abs() < 1e-9, "expected infinite-line 4.0, got {d}");
+    }
+
+    /// Circle/Arc measure RADIALLY (offset grows/shrinks the radius), so a
+    /// point inside the circle yields radius − r, not a chord distance.
+    #[test]
+    fn circle_through_distance_is_radial() {
+        let c = Geom::Circle(Circle { center: Vec2::new(0.0, 0.0), radius: 10.0 });
+        let d = distance_world_to_geom(&c, Vec2::new(4.0, 0.0));
+        assert!((d - 6.0).abs() < 1e-9, "expected radial 6.0, got {d}");
+    }
+
+    /// Genuinely un-offsettable types must stay NaN so the caller can report
+    /// "unsupported entity type" HONESTLY, rather than being conflated with
+    /// the "point is on the source dobject" case (which is a real, different
+    /// user error). This pins the deliberate distinction.
+    #[test]
+    fn unoffsettable_types_stay_nan() {
+        let pt = Geom::Point(Point { location: Vec2::new(1.0, 1.0), style: 0, size: 0.0 });
+        assert!(distance_world_to_geom(&pt, Vec2::new(5.0, 5.0)).is_nan(),
+            "Point has no offset → NaN so the caller reports honestly");
+    }
+}
+
 fn draw_dobject(
     painter: &egui::Painter,
     rect: egui::Rect,
