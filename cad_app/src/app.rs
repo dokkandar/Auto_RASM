@@ -26169,15 +26169,26 @@ impl CadApp {
     }
 
     fn add_dobject(&mut self, geom: Geom, origin: &str) {
-        // Collapse newlines (multi-line text) to a visible marker so the history
-        // + recorder stay ONE line per entry — a raw '\n' printed the paragraph's
-        // lines over the pill/other rows (the "text above the pill get mixed" bug).
         let d = describe(&geom).replace('\n', " ⏎ ");
         let kind = dobject_kind_name(&geom).to_string();
         let mut dobj = DObject::new(geom);
         self.stamp_fresh_style(&mut dobj.style);   // §5/WP6.1 fresh-draw stamp
-        let i = self.doc.push(dobj);
-        let handle = self.doc.dobjects[i].handle;
+
+        let (i, handle) = if let Some(li) = self.doc.active_layout {
+            // In layout mode, push to the active layout's entities
+            if let Some(layout) = self.doc.layouts.get_mut(li) {
+                let new_handle = dobj.handle;
+                layout.entities.push(dobj);
+                (layout.entities.len() - 1, new_handle)
+            } else {
+                let i = self.doc.push(dobj);
+                (i, self.doc.dobjects[i].handle)
+            }
+        } else {
+            let i = self.doc.push(dobj);
+            (i, self.doc.dobjects[i].handle)
+        };
+
         crate::dbg_event!(self, crate::dbg_recorder::DbgEvent::DocPush {
             index:     i,
             geom_kind: kind,
@@ -26187,9 +26198,6 @@ impl CadApp {
         self.history.push(format!(
             "  + #{} {}  [{}]", i, d, origin
         ));
-        // No auto-recompute. Intersections are only computed when the user
-        // presses an ∩ button — otherwise modifying dobjects silently
-        // invalidates them. Index is now stale until next ensure_index().
         self.intersections.clear();
         self.index_dirty = true;
         self.gpu_dirty   = true;
