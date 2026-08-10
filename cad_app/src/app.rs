@@ -16636,9 +16636,13 @@ impl CadApp {
             output,
             paper: self.plot_paper,
             orientation: if self.plot_landscape { Orientation::Landscape } else { Orientation::Portrait },
-            area, scale, offset, lw_scale,
+            area,
+            scale,
+            offset,
+            lw_scale,
             monochrome: false,
-            margins_mm: 5.0,
+            margins_mm:  5.0,
+            plot_layout_index: self.doc.active_layout,
         }
     }
 

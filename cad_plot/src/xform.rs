@@ -33,17 +33,21 @@ impl PageXform {
     }
 
     /// Build the transform from the plot config and the world bounding box.
-    ///
-    /// `bbox_min`/`bbox_max` are the world-space extents of whatever area is
-    /// being plotted (already resolved by the caller: Extents = doc bbox,
-    /// Window = the two picked points, Display = the view rect).
     pub fn build(cfg: &PlotConfig, bbox_min: Vec2, bbox_max: Vec2) -> PageXform {
-        // Physical page, swapped for landscape.
         let (pw0, ph0) = cfg.paper.dims_mm();
         let (page_w, page_h) = match cfg.orientation {
             Orientation::Portrait  => (pw0 as f64, ph0 as f64),
             Orientation::Landscape => (ph0 as f64, pw0 as f64),
         };
+        Self::build_inner(cfg, bbox_min, bbox_max, page_w, page_h)
+    }
+
+    /// Build with explicit page dimensions (e.g. for layout-based plotting).
+    pub fn build_with_size(cfg: &PlotConfig, bbox_min: Vec2, bbox_max: Vec2, page_w: f64, page_h: f64) -> PageXform {
+        Self::build_inner(cfg, bbox_min, bbox_max, page_w, page_h)
+    }
+
+    fn build_inner(cfg: &PlotConfig, bbox_min: Vec2, bbox_max: Vec2, page_w: f64, page_h: f64) -> PageXform {
         let m = cfg.margins_mm.max(0.0) as f64;
         // Printable area (never negative).
         let printable_w = (page_w - 2.0 * m).max(1.0);

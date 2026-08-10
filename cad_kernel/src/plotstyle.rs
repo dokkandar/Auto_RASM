@@ -372,6 +372,9 @@ pub struct PlotConfig {
     pub monochrome:  bool,
     /// Printable inset from each paper edge (mm). Default ~5.
     pub margins_mm:  f32,
+    /// If set, plot this layout instead of model space. The layout's paper
+    /// size, orientation and entities override the PlotConfig defaults.
+    pub plot_layout_index: Option<usize>,
 }
 
 impl Default for PlotConfig {
@@ -386,6 +389,7 @@ impl Default for PlotConfig {
             lw_scale:    1.0,
             monochrome:  false,
             margins_mm:  5.0,
+            plot_layout_index: None,
         }
     }
 }

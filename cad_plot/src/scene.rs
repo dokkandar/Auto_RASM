@@ -81,43 +81,41 @@ fn curve_segments(r_world: f64, sweep_abs: f64, s: f64) -> usize {
 ///
 /// READ-ONLY on `doc`. Never mutates, never snapshots.
 pub fn build_scene(doc: &Document, table: &PlotStyleTable, cfg: &PlotConfig) -> Scene {
+    let (paper_w, paper_h) = if let Some(li) = cfg.plot_layout_index {
+        if let Some(layout) = doc.layouts.get(li) {
+            (layout.page_w_mm, layout.page_h_mm)
+        } else { (cfg.paper.dims_mm().0 as f64, cfg.paper.dims_mm().1 as f64) }
+    } else { (cfg.paper.dims_mm().0 as f64, cfg.paper.dims_mm().1 as f64) };
+
     let (mn, mx) = resolve_extents(doc, cfg);
-    let xform = PageXform::build(cfg, mn, mx);
+    let xform = PageXform::build_with_size(cfg, mn, mx, paper_w, paper_h);
     let bbox_diag = ((mx.x - mn.x).powi(2) + (mx.y - mn.y).powi(2)).sqrt().max(1.0);
-    // Window area → clip every primitive to the picked rectangle (only the parts
-    // INSIDE the window are plotted). Extents/Display → no clip.
     let clip = if let cad_kernel::plotstyle::PlotArea::Window { min, max } = cfg.area {
         Some((min, max))
-    } else {
-        None
-    };
+    } else { None };
 
     let mut b = Builder {
-        doc,
-        table,
-        cfg,
-        xform,
-        bbox_diag,
-        clip,
-        cur_dash: Vec::new(),
-        scene: Scene {
-            page_w_mm: xform.page_w_mm,
-            page_h_mm: xform.page_h_mm,
-            prims: Vec::new(),
-            skipped_dims: 0,
-        },
+        doc, table, cfg, xform, bbox_diag, clip, cur_dash: Vec::new(),
+        scene: Scene { page_w_mm: paper_w, page_h_mm: paper_h, prims: Vec::new(), skipped_dims: 0 },
         fonts: None,
     };
 
+    // Model space dobjects
     for (i, d) in doc.dobjects.iter().enumerate() {
-        if !doc.is_visible(i) {
-            continue;
-        }
-        // AutoCAD plot gating: skip non-plottable layers.
-        if doc.layers.get(d.style.layer).map(|l| !l.plottable).unwrap_or(false) {
-            continue;
-        }
+        if !doc.is_visible(i) { continue; }
+        if doc.layers.get(d.style.layer).map(|l| !l.plottable).unwrap_or(false) { continue; }
         b.emit_dobject(&d.geom, &d.style, None, 0);
+    }
+
+    // If plotting a layout, also emit its paper-space entities
+    if let Some(li) = cfg.plot_layout_index {
+        if let Some(layout) = doc.layouts.get(li) {
+            for d in &layout.entities {
+                if !d.style.visible { continue; }
+                if layout.layers.get(d.style.layer).map(|l| !l.plottable).unwrap_or(false) { continue; }
+                b.emit_dobject(&d.geom, &d.style, None, 0);
+            }
+        }
     }
     b.scene
 }
