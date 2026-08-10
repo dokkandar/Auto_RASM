@@ -10028,6 +10028,38 @@ impl CadApp {
             });
     }
 
+    /// Window-select layout entities (paper-space equivalent of add_window_selection).
+    fn add_layout_window_selection(&mut self, p1: Vec2, p2: Vec2, shift: bool, alt: bool, fresh: bool) {
+        let Some(li) = self.doc.active_layout else { return };
+        let Some(layout) = self.doc.layouts.get(li) else { return };
+        let bbox_min = Vec2::new(p1.x.min(p2.x), p1.y.min(p2.y));
+        let bbox_max = Vec2::new(p1.x.max(p2.x), p1.y.max(p2.y));
+        let crossing = p2.x < p1.x; // R→L = crossing
+        let want_remove = alt || (self.select_remove_mode && !shift);
+        if !want_remove && !shift && fresh {
+            self.layout_selection.clear();
+        }
+        let ents = layout.entities.clone();
+        for (i, d) in ents.iter().enumerate() {
+            if !d.style.visible || !self.doc.layers.renders(d.style.layer) { continue; }
+            let (bmin, bmax) = d.bbox();
+            let inside = if crossing {
+                // Crossing: object must intersect the window
+                !(bmax.x < bbox_min.x || bmin.x > bbox_max.x || bmax.y < bbox_min.y || bmin.y > bbox_max.y)
+            } else {
+                // Window: object must be fully inside
+                bmin.x >= bbox_min.x && bmax.x <= bbox_max.x && bmin.y >= bbox_min.y && bmax.y <= bbox_max.y
+            };
+            if inside {
+                if want_remove {
+                    self.layout_selection.retain(|&x| x != i);
+                } else if !self.layout_selection.contains(&i) {
+                    self.layout_selection.push(i);
+                }
+            }
+        }
+    }
+
     /// FENCE selection: add every dobject the line segment p→q crosses to the
     /// basket (Alt or remove-mode subtracts instead). The segment's bbox culls
     /// candidates via the spatial index; `fence_hits` does the exact per-dobject
@@ -38206,6 +38238,10 @@ impl eframe::App for CadApp {
                     // Shift adds, Alt removes; inside a session it accumulates.
                     self.add_window_selection(
                         press_world, release_world, shift, alt, was_off);
+                    // In layout mode, also window-select layout entities
+                    if self.doc.active_layout.is_some() {
+                        self.add_layout_window_selection(press_world, release_world, shift, alt, was_off);
+                    }
                     // Window-selecting any group member selects the whole group.
                     if was_off && !alt { self.expand_selection_to_groups(); }
                     // STRETCH: the crossing window is also the per-vertex
