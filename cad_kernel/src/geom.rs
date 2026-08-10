@@ -793,14 +793,21 @@ impl Geom {
                     major:  mirror_dir(ea.ellipse.major),
                     ratio:  ea.ellipse.ratio,
                 },
-                start_param: ea.start_param, sweep_param: ea.sweep_param,
+                // WP2.3 [M-P4]: the reconstructed minor axis (major'.perp()·ratio)
+                // flips sign under reflection, so param θ maps to −θ. Negate both
+                // start + sweep so the reflected endpoints are preserved and the
+                // arc sweeps the mirror-image (CW↔CCW) side — was: unchanged (wrong
+                // quadrant).
+                start_param: -ea.start_param, sweep_param: -ea.sweep_param,
             }),
             Geom::Point(pt) => Geom::Point(Point {
                 location: mirror(pt.location), style: pt.style, size: pt.size,
             }),
             Geom::Polyline(p) => Geom::Polyline(Polyline {
+                // WP1.6 [M-P1]: reflection reverses arc winding — negate every
+                // per-vertex bulge (vertex order unchanged), matching the Wall arm.
                 vertices: p.vertices.iter()
-                    .map(|v| PolyVertex { pos: mirror(v.pos), bulge: v.bulge })
+                    .map(|v| PolyVertex { pos: mirror(v.pos), bulge: -v.bulge })
                     .collect(),
                 closed: p.closed,
                 widths: p.widths.clone(),
@@ -1137,10 +1144,9 @@ impl Geom {
                     _ => f64::INFINITY,
                 }
             }
-            // Text — distance to the anchor point. Good enough for
-            // click-pick; refine to bbox-distance when text starts
-            // occupying significant screen area.
-            Geom::Text(t) => t.position.dist(p),
+            // Text — distance to the (rotated) glyph bounding box, so a click
+            // ANYWHERE on the text picks it (not just near the anchor corner).
+            Geom::Text(t) => t.distance_to_point(p),
             // Dimension — distance to the VISIBLE outline (extension lines +
             // dim line, or leader for radius/diameter) so the user can click
             // ON the line, plus the def/grip points (text anchor + def pts)
@@ -1360,8 +1366,23 @@ impl Ellipse {
     /// Closest parameter t to a world point `p`, found by Newton iteration on
     /// `f(t) = (P(t) - p) · P'(t) = 0`. Closed-form solving requires a
     /// quartic; this is fast, robust, and accurate enough for snap / hit-test.
-    /// The initial guess is the angle of `p - center` in the ellipse's local
-    /// frame, which is usually 1–2 iterations from the true root.
+    ///
+    /// G9: this function `f` has up to FOUR stationary points, so Newton from a
+    /// single seed can converge to a LOCAL nearest, not the global one — and this
+    /// maps trim/intersection hits onto parameters, so a wrong root cuts a trim at
+    /// the wrong place, silently.
+    ///
+    /// So we take FOUR candidate start angles a quarter-turn apart (the atan2
+    /// guess + the other quadrants — one per basin), pick the one whose ELLIPSE
+    /// POINT is closest to `p` by raw distance (cheap: 4 `point_at`, no Newton),
+    /// and run Newton ONCE from that basin. This is a hot path (pick/snap loop it
+    /// per candidate over the whole zoom-scaled query set), so we do NOT run
+    /// Newton four times — that measured ~4× slower (756 vs 184 ns) and was a
+    /// real regression. Best-of-4-then-one-Newton is ~256 ns and still escapes the
+    /// wrong-local-root basin (the actual G9 bug: a far major vertex shadowing a
+    /// near minor vertex). At a near-symmetric query the two feet differ by a
+    /// geometrically-irrelevant amount, so refining only the closest basin is
+    /// correct in every case that matters.
     pub fn nearest_param(&self, p: Vec2) -> f64 {
         let a = self.semi_major();
         if a < EPS { return 0.0; }
@@ -1371,9 +1392,18 @@ impl Ellipse {
         let d = p - self.center;
         let lx = d.dot(self.u_hat());
         let ly = d.dot(self.v_hat());
-        let mut t = (ly * a).atan2(lx * b);
-        // 5 Newton iterations is more than enough for 1e-9 convergence in
-        // double precision for any reasonable ratio.
+        let t0 = (ly * a).atan2(lx * b);
+        // Pick the closest basin by RAW distance (no Newton yet).
+        let quarter = std::f64::consts::FRAC_PI_2;
+        let mut t = t0;
+        let mut best_d2 = f64::INFINITY;
+        for k in 0..4 {
+            let cand = t0 + k as f64 * quarter;
+            let dist2 = (self.point_at(cand) - p).len_sq();
+            if dist2 < best_d2 { best_d2 = dist2; t = cand; }
+        }
+        // ONE Newton refine from the chosen basin. 5 iterations is more than
+        // enough for 1e-9 convergence in double precision for any reasonable ratio.
         for _ in 0..5 {
             let pt = self.point_at(t);
             let dp = self.tangent_at(t);
@@ -1587,6 +1617,75 @@ mod transform_tests {
         for w in &want {
             assert!(corners.iter().any(|c| approx_eq(c.x, w.x) && approx_eq(c.y, w.y)),
                 "missing grown corner {:?} in {:?}", w, corners);
+        }
+    }
+
+    #[test]
+    fn offset_closed_polygon_inward_past_collapse_is_rejected() {
+        // 10×6 rectangle. Offsetting inward by 4 would make the short (height
+        // = 6) axis go negative (6 − 2·4 = −2) — the top/bottom edges cross.
+        // The offset must be REFUSED with an "edges cross" message rather than
+        // returning an inverted rectangle (owner: "edges cross, reduce value").
+        let g = Geom::Polyline(Polyline {
+            vertices: vec![
+                PolyVertex { pos: Vec2::new(0.0, 0.0), bulge: 0.0 },
+                PolyVertex { pos: Vec2::new(10.0, 0.0), bulge: 0.0 },
+                PolyVertex { pos: Vec2::new(10.0, 6.0), bulge: 0.0 },
+                PolyVertex { pos: Vec2::new(0.0, 6.0), bulge: 0.0 },
+            ],
+            closed: true,
+            widths: Vec::new(),
+        });
+        let err = g.offset(4.0, Vec2::new(5.0, 3.0)).unwrap_err();
+        assert!(err.contains("edges cross"), "unexpected error: {}", err);
+        // Just under the limit (3 → height 0? use 2.9) still succeeds.
+        assert!(g.offset(2.9, Vec2::new(5.0, 3.0)).is_ok(),
+            "a valid inward offset must not be rejected");
+    }
+
+    #[test]
+    fn offset_convex_pentagon_inward_still_works_until_it_collapses() {
+        // Regular-ish pentagon (the owner's spiral case). A modest inward
+        // offset is fine; a large one that inverts it is rejected.
+        let g = Geom::Polyline(Polyline {
+            vertices: vec![
+                PolyVertex { pos: Vec2::new(47.712, 40.540), bulge: 0.0 },
+                PolyVertex { pos: Vec2::new(70.000, 62.828), bulge: 0.0 },
+                PolyVertex { pos: Vec2::new(92.434, 40.395), bulge: 0.0 },
+                PolyVertex { pos: Vec2::new(81.106, 17.739), bulge: 0.0 },
+                PolyVertex { pos: Vec2::new(53.470, 23.266), bulge: 0.0 },
+            ],
+            closed: true,
+            widths: Vec::new(),
+        });
+        let inside = Vec2::new(70.0, 38.0);
+        assert!(g.offset(5.0, inside).is_ok(), "small inward offset should work");
+        // Way past the inradius → collapses/crosses → rejected.
+        assert!(g.offset(40.0, inside).unwrap_err().contains("edges cross"));
+    }
+
+    #[test]
+    fn offset_spline_returns_a_parallel_polyline() {
+        // A degree-3 B-spline. Offsetting samples the curve and shifts each
+        // point along its normal → a Polyline whose every vertex sits ~dist
+        // from the original curve, on the clicked side.
+        let sp = Spline::new_bspline(3, vec![
+            Vec2::new(0.0, 0.0), Vec2::new(10.0, 20.0), Vec2::new(30.0, -10.0),
+            Vec2::new(50.0, 15.0), Vec2::new(70.0, 0.0),
+        ]);
+        let g = Geom::Spline(sp.clone());
+        let dist = 2.0;
+        // Pick a side well below the curve's start tangent region.
+        let out = g.offset(dist, Vec2::new(0.0, -50.0)).expect("spline offset ok");
+        let Geom::Polyline(pl) = out else { panic!("spline offset must be a polyline") };
+        assert!(!pl.closed, "an open spline offsets to an open polyline");
+        assert!(pl.vertices.len() >= 96, "expected a dense sampling");
+        // Every offset vertex should be ~dist from the source curve (allow a
+        // little slack for discrete sampling + curvature).
+        for v in &pl.vertices {
+            let d = sp.distance_to_point(v.pos);
+            assert!((d - dist).abs() < 0.5,
+                "vertex {:?} is {:.3} from the curve, expected ~{}", v.pos, d, dist);
         }
     }
 
@@ -1882,6 +1981,43 @@ mod transform_tests {
             assert!(a.sweep_angle < std::f64::consts::PI,
                 "sweep overshot: {}", a.sweep_angle);
         } else { panic!(); }
+    }
+
+    #[test]
+    fn extend_ellipse_arc_grows_sweep_to_boundary() {
+        // Quarter ellipse arc (a=5, b=3): (5,0) → (0,3), swept CCW in PARAMETER
+        // space. Vertical boundary at x=-2 crosses the full ellipse in the
+        // upper-left quadrant (param ≈ 1.98 rad). Picking just past the (0,3) end
+        // must grow the sweep to reach it (start_param unchanged).
+        let ell = Ellipse { center: Vec2::ZERO, major: Vec2::new(5.0, 0.0), ratio: 0.6 };
+        let ea = Geom::EllipseArc(EllipseArc {
+            ellipse: ell, start_param: 0.0, sweep_param: std::f64::consts::FRAC_PI_2,
+        });
+        let boundary = Geom::Line(Line { a: Vec2::new(-2.0, -10.0), b: Vec2::new(-2.0, 10.0) });
+        let pick = Vec2::new(-0.5, 3.0);   // just past the (0,3) end
+        let out = ea.extend_to(&[boundary], pick, true).unwrap();
+        if let Geom::EllipseArc(a) = out {
+            assert!(a.start_param.abs() < 1e-9, "start moved: {}", a.start_param);
+            assert!(a.sweep_param > std::f64::consts::FRAC_PI_2,
+                "sweep didn't grow: {}", a.sweep_param);
+            assert!(a.sweep_param < std::f64::consts::PI,
+                "sweep overshot: {}", a.sweep_param);
+        } else { panic!("expected EllipseArc, got {out:?}"); }
+    }
+
+    #[test]
+    fn extend_closed_circle_and_ellipse_report_precisely() {
+        // A boundary that CROSSES the target (so `hits` is non-empty and the
+        // match arm is reached, not the earlier "no intersection" guard).
+        let boundary = Geom::Line(Line { a: Vec2::new(2.0, -10.0), b: Vec2::new(2.0, 10.0) });
+        let circle = Geom::Circle(Circle { center: Vec2::ZERO, radius: 5.0 });
+        let ell = Geom::Ellipse(Ellipse { center: Vec2::ZERO, major: Vec2::new(5.0, 0.0), ratio: 0.6 });
+        assert_eq!(
+            circle.extend_to(&[boundary.clone()], Vec2::new(5.0, 0.0), true).err(),
+            Some("extend: can't extend a closed circle"));
+        assert_eq!(
+            ell.extend_to(&[boundary], Vec2::new(5.0, 0.0), true).err(),
+            Some("extend: can't extend a closed ellipse"));
     }
 
     #[test]
@@ -2605,10 +2741,10 @@ mod fillet_chamfer_join_tests {
             assert!(approx_eq(l.a.x, 0.0));
             assert!(approx_eq(l.a.y, 2.0));
         } else { panic!() }
-        if let Geom::Line(l) = out.bridge {
+        if let Some(Geom::Line(l)) = out.bridge {
             assert!(approx_eq(l.a.x, 1.0)); assert!(approx_eq(l.a.y, 0.0));
             assert!(approx_eq(l.b.x, 0.0)); assert!(approx_eq(l.b.y, 2.0));
-        } else { panic!() }
+        } else { panic!("expected Some(Line) bridge") }
     }
 
     // --- join: collinear lines -------------------------------------------
@@ -2902,22 +3038,154 @@ mod fillet_chamfer_join_tests {
             a: Vec2::new(2.0, -1.0), b: Vec2::new(2.0, 5.0),
         });
         let pieces = g.trim_at(&[cutter], Vec2::new(3.0, 0.0), false).unwrap();
-        // Open polylines now keep CONNECTED runs: the cut splits this into two
-        // polylines — (0,0)→(2,0) and (4,0)→(4,4) — instead of exploding to
-        // bare Lines, so the surviving structure stays a polyline.
-        assert_eq!(pieces.len(), 2);
-        for p in &pieces { assert!(matches!(p, Geom::Polyline(_))); }
-        // First run starts at (0,0) and ends at the cut (2,0); second is the
-        // untouched vertical leg.
+        // Nodes are vertices AND crossings, so the click removes ONLY the sub-edge
+        // it landed on — between the crossing (2,0) and the vertex (4,0). Two pieces
+        // survive: (0,0)→(2,0) and (4,0)→(4,4). The neighbour vertical arm is NOT
+        // carried off across the (4,0) vertex.
+        assert_eq!(pieces.len(), 2, "expected two survivors: {pieces:?}");
         let ends: Vec<(Vec2, Vec2)> = pieces.iter().map(|g| {
             if let Geom::Polyline(pl) = g {
                 (pl.vertices.first().unwrap().pos, pl.vertices.last().unwrap().pos)
             } else { unreachable!() }
         }).collect();
         assert!(ends.iter().any(|&(a, b)|
-            approx_eq(a.x, 0.0) && approx_eq(a.y, 0.0) && approx_eq(b.x, 2.0) && approx_eq(b.y, 0.0)));
+            approx_eq(a.x, 0.0) && approx_eq(a.y, 0.0) && approx_eq(b.x, 2.0) && approx_eq(b.y, 0.0)),
+            "left piece (0,0)→(2,0): {ends:?}");
         assert!(ends.iter().any(|&(a, b)|
-            approx_eq(a.x, 4.0) && approx_eq(a.y, 0.0) && approx_eq(b.x, 4.0) && approx_eq(b.y, 4.0)));
+            approx_eq(a.x, 4.0) && approx_eq(a.y, 0.0) && approx_eq(b.x, 4.0) && approx_eq(b.y, 4.0)),
+            "far arm (4,0)→(4,4) survives intact: {ends:?}");
+    }
+
+    #[test]
+    fn trim_self_crossing_polyline_cuts_at_the_crossing_not_the_vertex() {
+        // Hourglass polyline (0,0)→(4,4)→(4,0)→(0,4): seg0 and seg2 cross at
+        // (2,2). Trimming it against ITSELF (no external cutter) and clicking the
+        // (0,0)→(2,2) stub must remove only up to the CROSSING, not the whole
+        // (0,0)→(4,4) vertex-to-vertex segment.
+        let pl = Polyline {
+            vertices: vec![
+                PolyVertex { pos: Vec2::new(0.0, 0.0), bulge: 0.0 },
+                PolyVertex { pos: Vec2::new(4.0, 4.0), bulge: 0.0 },
+                PolyVertex { pos: Vec2::new(4.0, 0.0), bulge: 0.0 },
+                PolyVertex { pos: Vec2::new(0.0, 4.0), bulge: 0.0 },
+            ],
+            closed: false, widths: Vec::new(),
+        };
+        // No external cutters (self-trim); click on the stub near (1,1).
+        let pieces = Geom::Polyline(pl).trim_at(&[], Vec2::new(1.0, 1.0), false).unwrap();
+        let verts: Vec<Vec2> = pieces.iter().flat_map(|g| {
+            if let Geom::Polyline(pl) = g { pl.vertices.iter().map(|v| v.pos).collect() }
+            else { Vec::new() }
+        }).collect();
+        // The (0,0) stub end is gone; the crossing (2,2) is a new endpoint.
+        assert!(!verts.iter().any(|p| approx_eq(p.x, 0.0) && approx_eq(p.y, 0.0)),
+            "stub end (0,0) should be trimmed off: {verts:?}");
+        assert!(verts.iter().any(|p| approx_eq(p.x, 2.0) && approx_eq(p.y, 2.0)),
+            "crossing (2,2) should be the new cut end: {verts:?}");
+    }
+
+    #[test]
+    fn trim_self_crossing_arm_removes_only_the_clicked_arm_not_the_neighbour() {
+        // "W" polyline: (0,0)→(4,8)→(8,0)→(12,8)→(2,4)→(10,4). The last two
+        // segments cross the earlier arms, and (4,8)/(8,0) are plain vertices (no
+        // crossing). Clicking the left arm (0,0)→(4,8) must remove ONLY up to the
+        // (4,8) vertex — its neighbour arm (4,8)→(8,0) must stay.
+        let pl = Polyline {
+            vertices: vec![
+                PolyVertex { pos: Vec2::new(0.0, 0.0),  bulge: 0.0 },
+                PolyVertex { pos: Vec2::new(4.0, 8.0),  bulge: 0.0 },
+                PolyVertex { pos: Vec2::new(8.0, 0.0),  bulge: 0.0 },
+                PolyVertex { pos: Vec2::new(12.0, 8.0), bulge: 0.0 },
+                PolyVertex { pos: Vec2::new(2.0, 4.0),  bulge: 0.0 },
+                PolyVertex { pos: Vec2::new(10.0, 4.0), bulge: 0.0 },
+            ],
+            closed: false, widths: Vec::new(),
+        };
+        // Self-trim (no external cutters); click the LEFT arm near (2,4)… use a
+        // point clearly on segment 0 below the crossing: (1,2).
+        let pieces = Geom::Polyline(pl).trim_at(&[], Vec2::new(1.0, 2.0), false).unwrap();
+        // The (4,8) vertex must still appear as an endpoint on a survivor — the
+        // neighbour arm (4,8)→(8,0) was NOT carried off with the clicked arm.
+        let keeps_neighbour_vertex = pieces.iter().any(|g| {
+            if let Geom::Polyline(pl) = g {
+                pl.vertices.iter().any(|v| approx_eq(v.pos.x, 4.0) && approx_eq(v.pos.y, 8.0))
+            } else { false }
+        });
+        assert!(keeps_neighbour_vertex,
+            "neighbour arm through vertex (4,8) must survive: {pieces:?}");
+        // And the clicked point (1,2) must be gone from every survivor.
+        let clicked_gone = !pieces.iter().any(|g| {
+            if let Geom::Polyline(pl) = g {
+                pl.vertices.iter().any(|v| approx_eq(v.pos.x, 1.0) && approx_eq(v.pos.y, 2.0))
+            } else { false }
+        });
+        assert!(clicked_gone, "clicked arm should be removed: {pieces:?}");
+    }
+
+    #[test]
+    fn trim_polyline_middle_piece_between_two_cutters() {
+        // Open polyline (0,0)→(10,0)→(10,10). Two vertical cutters at x=3 and
+        // x=7 both cross the horizontal leg. Click at (5,0) — the MIDDLE piece
+        // (3,0)→(7,0) is removed, leaving (0,0)→(3,0) and (7,0)→(10,0)→(10,10).
+        let pl = Polyline {
+            vertices: vec![
+                PolyVertex { pos: Vec2::new(0.0, 0.0), bulge: 0.0 },
+                PolyVertex { pos: Vec2::new(10.0, 0.0), bulge: 0.0 },
+                PolyVertex { pos: Vec2::new(10.0, 10.0), bulge: 0.0 },
+            ],
+            closed: false, widths: Vec::new(),
+        };
+        let cutters = vec![
+            Geom::Line(Line { a: Vec2::new(3.0, -1.0), b: Vec2::new(3.0, 1.0) }),
+            Geom::Line(Line { a: Vec2::new(7.0, -1.0), b: Vec2::new(7.0, 1.0) }),
+        ];
+        let pieces = Geom::Polyline(pl).trim_at(&cutters, Vec2::new(5.0, 0.0), false).unwrap();
+        assert_eq!(pieces.len(), 2, "expected two survivors, got {pieces:?}");
+        let ends: Vec<(Vec2, Vec2)> = pieces.iter().map(|g| {
+            if let Geom::Polyline(pl) = g {
+                (pl.vertices.first().unwrap().pos, pl.vertices.last().unwrap().pos)
+            } else { unreachable!() }
+        }).collect();
+        assert!(ends.iter().any(|&(a, b)|
+            approx_eq(a.x, 0.0) && approx_eq(b.x, 3.0) && approx_eq(b.y, 0.0)), "left piece: {ends:?}");
+        assert!(ends.iter().any(|&(a, b)|
+            approx_eq(a.x, 7.0) && approx_eq(a.y, 0.0) && approx_eq(b.x, 10.0) && approx_eq(b.y, 10.0)),
+            "right piece to the end: {ends:?}");
+    }
+
+    #[test]
+    fn trim_closed_polyline_removes_only_the_clicked_arc_keeps_the_rest_as_one() {
+        // Square closed polyline (0,0)→(10,0)→(10,10)→(0,10). Two short vertical
+        // cutters cross ONLY the bottom edge, at x=3 and x=7. Clicking the bottom
+        // middle (5,0) must remove just the (3,0)→(7,0) sub-arc and keep the rest
+        // as ONE open polyline wrapping through the corners — NOT explode the whole
+        // square into independent segments (the "over-crossed pline" report).
+        let pl = Polyline {
+            vertices: vec![
+                PolyVertex { pos: Vec2::new(0.0, 0.0), bulge: 0.0 },
+                PolyVertex { pos: Vec2::new(10.0, 0.0), bulge: 0.0 },
+                PolyVertex { pos: Vec2::new(10.0, 10.0), bulge: 0.0 },
+                PolyVertex { pos: Vec2::new(0.0, 10.0), bulge: 0.0 },
+            ],
+            closed: true, widths: Vec::new(),
+        };
+        let cutters = vec![
+            Geom::Line(Line { a: Vec2::new(3.0, -1.0), b: Vec2::new(3.0, 1.0) }),
+            Geom::Line(Line { a: Vec2::new(7.0, -1.0), b: Vec2::new(7.0, 1.0) }),
+        ];
+        let pieces = Geom::Polyline(pl).trim_at(&cutters, Vec2::new(5.0, 0.0), false).unwrap();
+        assert_eq!(pieces.len(), 1, "closed loop → one surviving open piece, got {pieces:?}");
+        let Geom::Polyline(surv) = &pieces[0] else { panic!("expected a polyline") };
+        assert!(!surv.closed, "survivor must be OPEN");
+        let vs: Vec<Vec2> = surv.vertices.iter().map(|v| v.pos).collect();
+        assert!(approx_eq(vs.first().unwrap().x, 7.0) && approx_eq(vs.first().unwrap().y, 0.0),
+            "survivor starts at the (7,0) cut: {vs:?}");
+        assert!(approx_eq(vs.last().unwrap().x, 3.0) && approx_eq(vs.last().unwrap().y, 0.0),
+            "survivor ends at the (3,0) cut: {vs:?}");
+        assert!(vs.iter().any(|p| approx_eq(p.x, 0.0) && approx_eq(p.y, 10.0)),
+            "survivor wraps through corner (0,10): {vs:?}");
+        assert!(!vs.iter().any(|p| approx_eq(p.x, 5.0) && approx_eq(p.y, 0.0)),
+            "the clicked span must be gone: {vs:?}");
     }
 
     #[test]
@@ -3166,3 +3434,37 @@ mod fillet_chamfer_join_tests {
         assert!((sw - sweep).abs() < 1e-6, "sweep {}", sw);
     }
 }
+
+#[cfg(test)]
+mod nearest_param_tests {
+    use super::*;
+    use crate::math::Vec2;
+
+    // G9: single-seed Newton converges to a LOCAL foot. On an elongated ellipse
+    // (a=10, b=1), a query just off-centre has its atan2 seed pointing at the FAR
+    // major vertex (t≈0, dist≈10) where Newton stalls (step≈0), while the global
+    // nearest is a MINOR vertex (dist≈1). The multi-start must return a minor
+    // vertex, not the major. (Fails-before: the single-seed version returns t≈0.)
+    //
+    // Sign-agnostic: for a query near the centre the two minor-vertex feet are
+    // ~equidistant (differ by ~0.002), so best-of-4 may pick either — both are
+    // geometrically correct. The actual G9 bug is major-vs-minor (a ~9-unit error),
+    // which is what this pins.
+    #[test]
+    fn nearest_param_returns_global_not_local_foot() {
+        let c = Vec2::new(1.0e6, 1.0e6);
+        let el = Ellipse { center: c, major: Vec2::new(10.0, 0.0), ratio: 0.1 }; // a=10, b=1
+        let q = Vec2::new(c.x + 0.1, c.y + 0.001);
+        let t = el.nearest_param(q);
+        let foot = el.point_at(t);
+        let major = Vec2::new(c.x + 10.0, c.y);       // the local (wrong) foot, dist ≈ 10
+        assert!(foot.dist(q) < 2.0,
+            "foot {foot:?} is far from the query (dist {}) — a local root", foot.dist(q));
+        assert!(foot.dist(major) > 5.0,
+            "returned the FAR major vertex {major:?} — single-seed local root");
+        // near a MINOR vertex (|x| small in local frame), either ± sign.
+        assert!((foot.x - c.x).abs() < 1.0,
+            "foot {foot:?} not near a minor vertex (should be ~x=center)");
+    }
+}
+

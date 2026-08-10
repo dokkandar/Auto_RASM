@@ -8,4 +8,4 @@ set -euo pipefail
 here="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
 dotnet_root="${DOTNET_ROOT:-$HOME/.dotnet}"
 export DOTNET_ROOT="$dotnet_root"
-exec "$dotnet_root/dotnet" "$here/bin/Release/net10.0/dwgconv.dll" "$@"
+exec "$dotnet_root/dotnet" "$here/bin/Release/net8.0/dwgconv.dll" "$@"

@@ -50,6 +50,11 @@ pub enum DbgEvent {
     /// reader can mark "this is where the bug fired".
     Note { message: String },
 
+    /// The command-line prompt (pill) text changed — captures WHAT THE COMMAND
+    /// LINE DISPLAYS at each step: the prompt, its sub-command choices, and the
+    /// value-entry asks. Empty text = prompt cleared (back to idle "command:").
+    PromptChange { text: String },
+
     /// One full `Document` snapshot. Heavy. Tagged with the reason
     /// (auto-cadence / manual / pre-undo / post-snapshot_doc).
     DocSnapshot {
@@ -68,6 +73,12 @@ pub enum DbgEvent {
         raw:           String,
         parsed_debug:  String,
         source:        CmdSource,
+        /// Wall-clock the command took to EXECUTE, in µs. The event timestamp
+        /// says WHEN it ran; this says HOW LONG it took — so when the app
+        /// stalls, the dump NAMES the command responsible instead of leaving
+        /// you to diff timestamps and guess.
+        /// `None` = not measured (e.g. an older capture).
+        elapsed_us:    Option<u64>,
     },
 
     /// Canvas mouse click — fully decoded.
@@ -101,8 +112,12 @@ pub enum DbgEvent {
         hit_at_release:      Option<usize>,
         in_select_mode:      bool,
         active_tool:         String,
+        /// EMPTIED at capture when `counts_only` is on — see `n_before`/`n_after`.
         selection_before:    Vec<usize>,
         selection_after:     Vec<usize>,
+        /// True sizes, stamped by `push()` before any stripping. Always valid.
+        n_before:            usize,
+        n_after:             usize,
         app_action_taken:    String,    // "click_select(i=2)", "window_first=Some(...)", "add_window_selection", "NOOP — gesture had no effect"
         outcome_summary:     String,    // human-readable verdict
     },
@@ -116,13 +131,32 @@ pub enum DbgEvent {
 
     /// Selection mutated — what was the basket BEFORE vs AFTER.
     SelectChange {
+        /// The baskets. EMPTIED at capture when `counts_only` is on — read
+        /// `n_before`/`n_after` for the size, which is always populated.
         basket_before: Vec<usize>,
         basket_after:  Vec<usize>,
+        /// True basket sizes, stamped by `push()` before any stripping.
+        n_before:      usize,
+        n_after:       usize,
         cause:         String,    // "click_select(i=5, shift=false)" etc.
     },
 
     /// Tool changed. Tools mean "what's the user drafting / picking".
     ToolChange { from: String, to: String, cause: String },
+
+    /// A viewport ZOOM step (mouse-wheel or press-drag). Records the scale
+    /// before/after and how many dobjects are IN THE VIEWPORT at that zoom — so a
+    /// dump shows whether zoom is progressing and, via the event timestamps, how
+    /// long each zoom-triggered frame took. At 1.5M dobjects zoom "feels inactive"
+    /// because every wheel tick re-renders the whole viewport; consecutive
+    /// ZoomChange events then sit seconds apart with a huge `viewport_dobjects`.
+    ZoomChange {
+        source:           &'static str,   // "wheel" | "drag"
+        scale_before:     f32,
+        scale_after:      f32,
+        viewport_dobjects: usize,         // candidates in view (previous frame)
+        total_dobjects:   usize,
+    },
 
     /// Generic state machine transition. `state_name` is the field name
     /// (`"trim_state"`, `"fillet_state"`, etc.). `before`/`after` are
@@ -242,11 +276,26 @@ pub struct DbgRecord {
 }
 
 /// Snapshot of `Document` at a specific event index, plus a tag.
+/// How many dobjects' geometry a snapshot keeps. Enough to verify the draw
+/// functions (what the snapshots are actually FOR) and nothing more.
+///
+/// ⚠️ This cap is a PERFORMANCE contract, not a display preference. Snapshots
+/// used to hold a full `Document` **clone** — which nothing ever read — so an
+/// auto-snap every N events cloned the entire drawing. At a million dobjects
+/// that is not a large file, it is a freeze. Never restore the clone; if a
+/// future replay feature needs full state, snapshot a DELTA or write to disk,
+/// don't clone the document into RAM. (3D_Factory `0bb22a6`.)
+pub const SNAP_GEOM_MAX: usize = 20;
+
 #[derive(Clone)]
 pub struct DbgSnapshot {
     pub event_index: usize,
     pub tag:         String,
-    pub doc:         Document,
+    /// Geometry (full coordinates) of the first [`SNAP_GEOM_MAX`] dobjects.
+    pub geom:        Vec<String>,
+    /// How many dobjects were NOT captured. Reported in the dump so a capped
+    /// snapshot can never be mistaken for a complete one.
+    pub omitted:     usize,
 }
 
 /// The recorder. One per `CadApp`. When `recording == false` every
@@ -254,6 +303,16 @@ pub struct DbgSnapshot {
 /// production builds.
 pub struct DbgRecorder {
     pub recording:        bool,
+    /// **Count dobjects ONLY.** Keep the NUMBER of selected/affected dobjects and
+    /// nothing else — never the index lists themselves.
+    ///
+    /// Why it exists: `SelectChange`/`GestureClassification` carry `Vec<usize>`
+    /// baskets, and a gesture prints its selection TWICE (before → after). At 916
+    /// selected that is ~11 KB per event; at a million it is ~11 MB per event, and
+    /// the dump stops being pasteable at all. With this on, the lists are dropped
+    /// AT CAPTURE — not merely hidden at render — so the recorder's own memory
+    /// stays O(1) in the selection size. Defaults OFF. (3D_Factory `64cdbc4`.)
+    pub counts_only:      bool,
     pub session_started:  Option<Instant>,
     pub events:           Vec<DbgRecord>,
     pub snapshots:        Vec<DbgSnapshot>,
@@ -281,6 +340,7 @@ impl Default for DbgRecorder {
     fn default() -> Self {
         Self {
             recording:        false,
+            counts_only:      false,
             session_started:  None,
             events:           Vec::new(),
             snapshots:        Vec::new(),
@@ -353,10 +413,54 @@ impl DbgRecorder {
         self.snapshots.clear();
     }
 
+    /// Stamp a `CmdRun`'s execution time — the FIRST unstamped one at or after
+    /// `from_idx`.
+    ///
+    /// Indexed, NOT "the last CmdRun", because `run_command` is **RE-ENTRANT**
+    /// (46 self-call sites here: a select session rewrites `p`/`l`/`d` into
+    /// `run_command("previous")` &co). Patching "the last" would let a nested
+    /// call steal the outer command's slot and both would read wrong. Each
+    /// caller remembers the event count from before its own push and patches
+    /// from there, so an outer command's time correctly INCLUDES the nested one
+    /// it spawned.
+    pub fn patch_cmd_elapsed_at(&mut self, from_idx: usize, us: u64) {
+        if !self.recording { return; }
+        for r in self.events.iter_mut().skip(from_idx) {
+            if let DbgEvent::CmdRun { elapsed_us, .. } = &mut r.event {
+                if elapsed_us.is_none() {
+                    *elapsed_us = Some(us);
+                    return;
+                }
+            }
+        }
+    }
+
     /// Push one event. Cheap when `!recording`. The `loc` is the
     /// CALLER's location, threaded through by the `dbg_event!` macro.
-    pub fn push(&mut self, event: DbgEvent, loc: &'static Location<'static>) {
+    pub fn push(&mut self, mut event: DbgEvent, loc: &'static Location<'static>) {
         if !self.recording { return; }
+        // COUNT-ONLY — strip dobject index lists at CAPTURE. Done here, in the
+        // single choke point every event passes through, so no emission site can
+        // forget it and no future one can bypass it. Counts are stamped ALWAYS
+        // (so the renderer never has to trust the vecs); the lists are dropped
+        // only in counts-only mode. This also bounds the RECORDER'S OWN memory,
+        // not just the dump text. (3D_Factory 64cdbc4.)
+        let strip = self.counts_only;
+        match &mut event {
+            DbgEvent::SelectChange { basket_before, basket_after, n_before, n_after, .. } => {
+                *n_before = basket_before.len();
+                *n_after  = basket_after.len();
+                if strip { *basket_before = Vec::new(); *basket_after = Vec::new(); }
+            }
+            DbgEvent::GestureClassification {
+                selection_before, selection_after, n_before, n_after, ..
+            } => {
+                *n_before = selection_before.len();
+                *n_after  = selection_after.len();
+                if strip { *selection_before = Vec::new(); *selection_after = Vec::new(); }
+            }
+            _ => {}
+        }
         if self.max_events > 0 && self.events.len() >= self.max_events {
             // Ring eviction — drop oldest 5% to amortise the move cost.
             let drop = self.max_events / 20;
@@ -397,20 +501,34 @@ impl DbgRecorder {
     /// Push a Document snapshot. Caller (CadApp) owns the Document and
     /// passes a clone. Records a `DocSnapshot` event referencing the
     /// snapshot's index into `self.snapshots`.
+    /// Snapshot the drawing. `describe` formats one dobject's geometry — passed
+    /// in so the recorder stays free of app formatting.
+    ///
+    /// Captures at most [`SNAP_GEOM_MAX`] dobjects: O(20), not O(n). Previously
+    /// this cloned the whole `Document` — a clone no code ever read — which made
+    /// every auto-snap O(n) in both time and memory. (3D_Factory `0bb22a6`.)
     pub fn take_snapshot(
         &mut self,
         doc: &Document,
         reason: &str,
         undo_depth: usize,
         redo_depth: usize,
+        describe: impl Fn(&cad_kernel::Geom) -> String,
         loc: &'static Location<'static>,
     ) {
         if !self.recording { return; }
         let idx = self.snapshots.len();
+        let n = doc.dobjects.len();
+        let geom: Vec<String> = doc.dobjects.iter()
+            .take(SNAP_GEOM_MAX)
+            .enumerate()
+            .map(|(i, d)| format!("#{i:<4} h={:<6} {}", d.handle, describe(&d.geom)))
+            .collect();
         self.snapshots.push(DbgSnapshot {
             event_index: self.events.len(),
             tag:         reason.to_string(),
-            doc:         doc.clone(),
+            geom,
+            omitted:     n.saturating_sub(SNAP_GEOM_MAX),
         });
         let dobject_count = doc.dobjects.len();
         let layer_count   = doc.layers.len();
@@ -460,6 +578,24 @@ impl DbgRecorder {
                 format_event_oneline(&r.event),
             ));
         }
+        // ---- GEOMETRY --------------------------------------------------
+        // The first SNAP_GEOM_MAX dobjects, with full coordinates — enough to
+        // verify the draw functions, which is what these snapshots are FOR.
+        // Deliberately capped: dumping a million dobjects would produce an
+        // unreadable, enormous file, and the interesting ones for a draw test
+        // are the ones you just drew. `omitted` is always reported, so a capped
+        // dump can never be misread as a complete one.
+        for (i, snap) in self.snapshots.iter().enumerate() {
+            out.push_str(&format!(
+                "\n--- SNAP[{}] geometry ({}) — {} shown{} ---\n",
+                i, snap.tag, snap.geom.len(),
+                if snap.omitted > 0 {
+                    format!(", {} MORE OMITTED (cap {})", snap.omitted, SNAP_GEOM_MAX)
+                } else { String::new() },
+            ));
+            for g in &snap.geom { out.push_str(&format!("  {g}\n")); }
+            if snap.geom.is_empty() { out.push_str("  (empty drawing)\n"); }
+        }
         out.push_str(&format!(
             "=== END SESSION ({} snapshots in side-buffer) ===\n",
             self.snapshots.len()));
@@ -469,7 +605,7 @@ impl DbgRecorder {
 
 /// One-line summary of an event for the text dump. Verbose enough to
 /// read at a glance, terse enough that 1000 events fit on screen.
-fn format_event_oneline(e: &DbgEvent) -> String {
+pub fn format_event_oneline(e: &DbgEvent) -> String {
     match e {
         DbgEvent::SessionStart { reason } =>
             format!("◆ SESSION START — {}", reason),
@@ -477,11 +613,23 @@ fn format_event_oneline(e: &DbgEvent) -> String {
             format!("◆ SESSION STOP — {} ({} events)", reason, event_count),
         DbgEvent::Note { message } =>
             format!("📝 NOTE: {}", message),
+        DbgEvent::PromptChange { text } =>
+            if text.is_empty() { "⌨ PROMPT ▸ (cleared → idle)".to_string() }
+            else { format!("⌨ PROMPT ▸ {}", text) },
         DbgEvent::DocSnapshot { reason, dobject_count, undo_depth, redo_depth, index_in_dump, .. } =>
             format!("📷 SNAP[{}] {} dobj, undo={}, redo={}  ({})",
                 index_in_dump, dobject_count, undo_depth, redo_depth, reason),
-        DbgEvent::CmdRun { raw, parsed_debug, source } =>
-            format!("⌨ CMD \"{}\" → {}  [{:?}]", raw, parsed_debug, source),
+        DbgEvent::CmdRun { raw, parsed_debug, source, elapsed_us } => {
+            // Flag the slow ones so they stand out while skimming: 16 ms is one
+            // frame at 60 Hz — past that the user SEES the stall.
+            let t = match elapsed_us {
+                Some(us) if *us >= 16_000 => format!("  ⏱ {:.1} ms ⚠ SLOW", *us as f64 / 1000.0),
+                Some(us) if *us >= 1_000  => format!("  ⏱ {:.1} ms", *us as f64 / 1000.0),
+                Some(us)                  => format!("  ⏱ {us} µs"),
+                None                      => String::new(),
+            };
+            format!("⌨ CMD \"{}\" → {}  [{:?}]{}", raw, parsed_debug, source, t)
+        }
         DbgEvent::CanvasClick { world, hit_dobject, active_tool, active_state, .. } =>
             format!("🖱 CLICK world=({:.3},{:.3})  hit={:?}  tool={}  state={}",
                 world.x, world.y, hit_dobject, active_tool, active_state),
@@ -493,26 +641,54 @@ fn format_event_oneline(e: &DbgEvent) -> String {
             motion_px, motion_dir, egui_clicked, egui_drag_stopped,
             press_world, release_world, hit_at_press, hit_at_release,
             in_select_mode, active_tool, selection_before, selection_after,
-            app_action_taken, outcome_summary, ..
+            n_before, n_after, app_action_taken, outcome_summary, ..
         } => {
+            // The selection prints TWICE here (before → after), so this line is
+            // the single biggest dump amplifier: ~11 KB at 916 selected. In
+            // counts-only mode the lists were emptied at capture — print the
+            // SIZES instead.
+            let sel = if selection_before.is_empty() && selection_after.is_empty()
+                && (*n_before > 0 || *n_after > 0)
+            {
+                format!("{n_before} → {n_after} dobject(s)")
+            } else {
+                format!("{selection_before:?} → {selection_after:?}")
+            };
             // Multi-line so the timeline reader can SEE the whole story.
             format!(
                 "🔍 GESTURE press=({:.2},{:.2}) hit_press={:?}  →  release=({:.2},{:.2}) hit_release={:?}\n         \
                  motion={} px ({})  egui: clicked={} drag_stopped={}  select_mode={}  tool={}\n         \
-                 sel: {:?} → {:?}  | action: {}\n         \
+                 sel: {}  | action: {}\n         \
                  verdict: {}",
                 press_world.x, press_world.y, hit_at_press,
                 release_world.x, release_world.y, hit_at_release,
                 motion_px, motion_dir, egui_clicked, egui_drag_stopped,
                 in_select_mode, active_tool,
-                selection_before, selection_after,
+                sel,
                 app_action_taken, outcome_summary)
         }
         DbgEvent::CanvasDrag { from_world, to_world, button, .. } =>
             format!("🖱 DRAG {} ({:.3},{:.3})→({:.3},{:.3})",
                 button, from_world.x, from_world.y, to_world.x, to_world.y),
-        DbgEvent::SelectChange { basket_before, basket_after, cause } =>
-            format!("✓ SEL {:?} → {:?}  ({})", basket_before, basket_after, cause),
+        DbgEvent::SelectChange { basket_before, basket_after, n_before, n_after, cause } => {
+            if basket_before.is_empty() && basket_after.is_empty()
+                && (*n_before > 0 || *n_after > 0)
+            {
+                // counts-only: the lists were dropped at capture
+                format!("✓ SEL {} → {} dobject(s)  ({})", n_before, n_after, cause)
+            } else {
+                format!("✓ SEL {:?} → {:?}  ({})", basket_before, basket_after, cause)
+            }
+        }
+        DbgEvent::ZoomChange { source, scale_before, scale_after, viewport_dobjects, total_dobjects } => {
+            let pct = if *scale_before != 0.0 {
+                (scale_after / scale_before - 1.0) * 100.0
+            } else { 0.0 };
+            let dir = if scale_after > scale_before { "IN" }
+                      else if scale_after < scale_before { "OUT" } else { "—" };
+            format!("🔎 ZOOM {source} {dir} {scale_before:.4}→{scale_after:.4} ({pct:+.1}%)  \
+                     viewport={viewport_dobjects}/{total_dobjects} dobj")
+        }
         DbgEvent::ToolChange { from, to, cause } =>
             format!("🔧 TOOL {} → {}  ({})", from, to, cause),
         DbgEvent::StateChange { state_name, before, after, cause } =>
@@ -594,6 +770,19 @@ fn format_event_oneline(e: &DbgEvent) -> String {
 pub struct WatchedState {
     pub tool:                String,
     pub select_mode:         String,
+    // The FIVE CORE MODIFIERS. They were MISSING from the watched set, which is
+    // why a dump of a MOVE showed the command being typed and then nothing — the
+    // one state that was live was the one state the recorder never printed. Users
+    // reported "move does nothing"; it was working fine and invisible. A
+    // move/copy/rotate/scale/mirror is now reconstructable from a dump alone.
+    //
+    // Ported from 3D_Factory `ffa8365` (the modifier half only — that commit also
+    // adds `active_view`, which is 3D-viewport state we do not have).
+    pub move_state:          String,
+    pub copy_state:          String,
+    pub rotate_state:        String,
+    pub scale_state:         String,
+    pub mirror_state:        String,
     pub trim_state:          String,
     pub extend_state:        String,
     pub fillet_state:        String,
@@ -614,7 +803,18 @@ pub struct WatchedState {
     /// Block dialog "Pick ⊕" base-point capture in progress.
     pub block_pick_base:     bool,
     pub grip_drag:           bool,
-    pub selection:           Vec<usize>,
+    // NOTE: there is deliberately NO `selection` field here.
+    //
+    // It used to hold a `Vec<usize>` CLONE of the selection, rebuilt EVERY FRAME
+    // while recording — and no code ever diffed or read it (it was never in the
+    // `diff_field!` list). Selecting a million dobjects meant an 8 MB allocation
+    // per frame for a value nobody looked at.
+    //
+    // It is also redundant: selection changes are captured precisely AT THE
+    // SOURCE by `SelectChange { basket_before, basket_after, cause }` — the
+    // "✓ SEL [] → [5]" lines — which carry the cause too. Polling for them would
+    // be strictly worse information at O(n) cost. Do not add it back.
+    // (3D_Factory `0bb22a6`.)
     /// Queued select-mode follow-up op (erase, move, hatch, …). When
     /// the basket is empty and the user types one of these, the cmd
     /// puts itself here and waits for the user to pick. If you see
@@ -640,16 +840,10 @@ pub struct WatchedState {
     /// Persisted SYSVARs we want to see flip live. Cherry-picked —
     /// not every byte of `env` (would flood the timeline).
     pub sysvar_summary:      String,
-    /// egui UI scale: `zoom_factor` (what Ctrl +/- changes) and the
-    /// resulting `pixels_per_point` (native display scale × zoom).
-    /// Pre-formatted because `WatchedState` derives `Eq` and f32 isn't.
-    ///
-    /// Why this is watched: the OS "text size" / GNOME text-scaling-factor
-    /// is a GTK/Qt setting that winit never reports, so it CANNOT move
-    /// these numbers — an egui app is deaf to it. Recording both makes the
-    /// difference visible: if Ctrl +/- logs no change here, the shortcut
-    /// never reached egui (something consumed it); if zoom moves but the
-    /// UI doesn't, the problem is downstream in painting.
+    /// UI scale factors — egui `zoom_factor` / `pixels_per_point` / the native
+    /// (OS) pixels-per-point. Watched so "OS text size does nothing" is
+    /// observable: the desktop text-scaling factor is invisible to winit, so
+    /// only Ctrl +/- (egui zoom) moves these. Formatted string, cheap to diff.
     pub ui_scale:            String,
 }
 
@@ -731,6 +925,11 @@ pub fn diff_watched(
         n += 1;
     }
     diff_field!("select_mode",       select_mode);
+    diff_field!("move_state",        move_state);
+    diff_field!("copy_state",        copy_state);
+    diff_field!("rotate_state",      rotate_state);
+    diff_field!("scale_state",       scale_state);
+    diff_field!("mirror_state",      mirror_state);
     diff_field!("trim_state",        trim_state);
     diff_field!("extend_state",      extend_state);
     diff_field!("fillet_state",      fillet_state);
@@ -757,10 +956,6 @@ pub fn diff_watched(
     diff_field!("queued_op",           queued_op);
     diff_field!("armed_window_inside", armed_window_inside);
     diff_field!("window_first",        window_first);
-    // UI scale (Ctrl +/- zoom, display scale). A change logged here proves
-    // egui received the zoom; NO event while the user presses Ctrl +/- means
-    // the shortcut never got through.
-    diff_field!("ui_scale",            ui_scale);
     if prev.grip_drag != curr.grip_drag {
         rec.push(DbgEvent::StateChange {
             state_name: "grip_drag".into(),
@@ -795,6 +990,7 @@ pub fn diff_watched(
     window_diff!("text_style",    text_style_dialog);
     window_diff!("dbg_recorder",  dbg_window);
     diff_field!("sysvar_summary", sysvar_summary);
+    diff_field!("ui_scale", ui_scale);
     n
 }
 
@@ -824,6 +1020,7 @@ macro_rules! dbg_snapshot {
                 $reason,
                 $app.undo_stack.len(),
                 $app.redo_stack.len(),
+                $crate::app::describe_verbose,
                 std::panic::Location::caller(),
             );
         }

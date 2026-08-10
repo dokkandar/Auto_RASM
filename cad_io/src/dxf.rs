@@ -195,7 +195,12 @@ fn read_ltype_table(pairs: &[(i32, String)], start: usize, doc: &mut Document) -
                 }
                 i += 1;
             }
-            if !name.is_empty() && doc.linetypes.find(&name).is_none() {
+            // ByBlock / ByLayer are DXF sentinels, not real linetypes — never
+            // add them as table entries (our writer emits them for AutoCAD; the
+            // model represents them as Color/Linetype sentinels, not rows).
+            let is_sentinel = name.eq_ignore_ascii_case("ByBlock")
+                || name.eq_ignore_ascii_case("ByLayer");
+            if !name.is_empty() && !is_sentinel && doc.linetypes.find(&name).is_none() {
                 doc.linetypes.add(Linetype { name, description: desc, pattern });
             }
             continue;
@@ -383,8 +388,18 @@ fn build_entity(kind: &str, fields: &[(i32, String)], doc: &Document) -> Option<
         "ARC" => {
             let sa = get_f(50)?.to_radians();
             let ea = get_f(51)?.to_radians();
-            let sweep = (ea - sa).rem_euclid(std::f64::consts::TAU);
-            let sweep = if sweep < 1e-9 { std::f64::consts::TAU } else { sweep };
+            // `start == end` is ambiguous: the RAW (un-wrapped) difference tells
+            // them apart. raw≈0 is a DEGENERATE zero-length arc — AutoCAD emits
+            // these from spline-fit / explode and renders nothing, so DROP it.
+            // raw≈±360 is a true full circle written as an arc → TAU. The old
+            // `sweep<1e-9 → TAU` collapsed BOTH to a full circle, so a degenerate
+            // arc imported as a spurious CIRCLE (bug: unwanted circle on block insert).
+            let raw = ea - sa;
+            let sweep = raw.rem_euclid(std::f64::consts::TAU);
+            let sweep = if sweep < 1e-9 {
+                if raw.abs() < 1e-6 { return None; }   // degenerate → skip
+                std::f64::consts::TAU                    // genuine full circle
+            } else { sweep };
             Geom::Arc(Arc {
                 center: Vec2::new(get_f(10)?, get_f(20)?),
                 radius: get_f(40)?,
@@ -418,6 +433,81 @@ fn build_entity(kind: &str, fields: &[(i32, String)], doc: &Document) -> Option<
             location: Vec2::new(get_f(10)?, get_f(20)?),
             style: 0, size: 0.0,
         }),
+        "TEXT" => {
+            // Mirror the TEXT writer (~write side): 10/20 = insertion point,
+            // 40 = height, 1 = the string, 50 = rotation DEGREES, 72 = HAlign
+            // (0/1/2 = Left/Center/Right). Code 1 is textual, so read it straight
+            // off `fields` (get_f/get_i are numeric-only). Text style (code 7) and
+            // vertical alignment aren't emitted by the writer → default STANDARD /
+            // Baseline. NOTE: an exported DIMENSION is written as a TEXT entity, so
+            // it round-trips back here as a Text dobject carrying its label — the
+            // intended v1 behaviour (no Dimension reconstruction in this slice).
+            let text = fields.iter().find(|(c, _)| *c == 1)
+                .map(|(_, v)| v.clone()).unwrap_or_default();
+            let h_align = match get_i(72).unwrap_or(0) {
+                1 => cad_kernel::TextHAlign::Center,
+                2 => cad_kernel::TextHAlign::Right,
+                _ => cad_kernel::TextHAlign::Left,
+            };
+            // Standard 51/41 + AutoRASM XDATA (1070 flags / 1040 width / 1000 font).
+            let flags = get_i(1070).unwrap_or(0);
+            let font_name = fields.iter().find(|(c, _)| *c == 1000)
+                .map(|(_, v)| v.clone()).unwrap_or_default();
+            Geom::Text(cad_kernel::Text {
+                position: Vec2::new(get_f(10)?, get_f(20)?),
+                height:   get_f(40)?,
+                angle:    get_f(50).unwrap_or(0.0).to_radians(),
+                text,
+                h_align,
+                v_align:  cad_kernel::TextVAlign::Baseline,
+                style:    cad_kernel::TextStyleTable::STANDARD,
+                oblique:       get_f(51).unwrap_or(0.0).to_radians(),
+                width_factor:  get_f(41).unwrap_or(1.0),
+                bold:          flags & 1 != 0,
+                outline_only:  flags & 2 != 0,
+                outline_width: get_f(1040).unwrap_or(0.0),
+                underline:     flags & 4 != 0,
+                font_name,
+                // A DXF TEXT is a single line — paragraphs export as stacked
+                // TEXT records, so imports come back as single-line, no list.
+                list_mode:     cad_kernel::TextListKind::None,
+                line_spacing:  1.5,
+            })
+        }
+        "SPLINE" => {
+            // Round-trip mirror of the writer. Walk fields in order (like
+            // LWPOLYLINE): 71 = degree, 10/20 = control points (paired, in order),
+            // 41 = weights (in control-point order). Code 40 (knots) is IGNORED —
+            // the Spline constructor rebuilds a clamped-uniform knot vector, so a
+            // foreign non-uniform spline re-fits to clamped-uniform (v1 interop
+            // debt). Defensive: the constructors PANIC on degenerate input.
+            let Some(degree) = get_i(71) else { return None; };   // degree missing
+            let degree = degree as usize;
+            let mut ctrl: Vec<Vec2> = Vec::new();
+            let mut weights: Vec<f64> = Vec::new();
+            let mut cur: Option<Vec2> = None;
+            for (c, v) in fields {
+                match *c {
+                    10 => {
+                        if let Some(p) = cur.take() { ctrl.push(p); }
+                        cur = Some(Vec2 { x: v.parse().unwrap_or(0.0), y: 0.0 });
+                    }
+                    20 => { if let Some(p) = cur.as_mut() { p.y = v.parse().unwrap_or(0.0); } }
+                    41 => weights.push(v.parse().unwrap_or(1.0)),
+                    _  => {}   // 40 (knots) and everything else ignored
+                }
+            }
+            if let Some(p) = cur.take() { ctrl.push(p); }
+            // Guard the panicking constructors: need ctrl.len() > degree (and
+            // non-empty). A negative/huge degree fails this too.
+            if ctrl.is_empty() || ctrl.len() <= degree { return None; }
+            let spline = if weights.len() == ctrl.len() {
+                cad_kernel::Spline::new(degree, ctrl, weights)          // rational
+            } else {
+                cad_kernel::Spline::new_bspline(degree, ctrl)           // non-rational
+            };
+            Geom::Spline(spline)
+        }
         "LWPOLYLINE" => {
             let count = get_i(90).unwrap_or(0) as usize;
             let flags = get_i(70).unwrap_or(0);
@@ -523,15 +613,44 @@ fn build_entity(kind: &str, fields: &[(i32, String)], doc: &Document) -> Option<
 //   WRITER
 // ============================================================================
 
-/// Serialize a `Document` to DXF ASCII text. Writes a minimal HEADER,
-/// the LAYER and LTYPE tables (so layer/linetype references in ENTITIES
-/// resolve when read back), then every Dobject. The result reads
-/// correctly in LibreCAD and AutoCAD.
+/// Serialize a `Document` to AC1015 (AutoCAD 2000) DXF. Emits the structure
+/// AutoCAD's DXFIN needs to OPEN the file: a HEADER with `$ACADVER`/`$HANDSEED`,
+/// the required symbol TABLES (VPORT / LTYPE / LAYER / STYLE / VIEW / UCS /
+/// APPID / DIMSTYLE / BLOCK_RECORD), the mandatory `*Model_Space`/`*Paper_Space`
+/// BLOCK defs plus one per real block, then ENTITIES — every record / block /
+/// entity carrying a synthesized hex handle (`5`), an owner back-pointer (`330`)
+/// and `100` subclass markers.
+///
+/// Handles are synthesized at WRITE TIME (a monotonic counter) and NOT persisted
+/// on the `Document` — our own `read_dxf` ignores handles / `100` markers / the
+/// extra tables, so the DXF still round-trips through the reader unchanged.
+///
+/// Scope = openability. Real `HATCH` / `DIMENSION` fidelity is out of scope
+/// (D2/D3) — those arms are unchanged. A minimal OBJECTS section (root
+/// dictionary + `ACAD_PLOTSTYLENAME` → a `Normal` plot-style placeholder) is
+/// emitted so AC1015 LAYER records can carry the mandatory `390` plot-style
+/// pointer AutoCAD demands ("Did not receive PlotStyleName").
 pub fn write_dxf(doc: &Document) -> String {
-    let mut s = String::with_capacity(64 * 1024);
-    write_header(&mut s);
-    write_tables(&mut s, doc);
-    write_entities(&mut s, doc);
+    // Build the body (TABLES → BLOCKS → ENTITIES → OBJECTS) FIRST so every handle
+    // is allocated before we emit `$HANDSEED = max+1` in the HEADER.
+    let mut h = HandleGen::new();
+    // The plot-style placeholder is referenced by every LAYER (`390`) in TABLES
+    // yet defined in OBJECTS (written last), so its handle set is reserved up
+    // front. Reserving them first just makes them the lowest handles — order in
+    // the file doesn't matter, only uniqueness + coherent back-pointers.
+    let obj = ObjectHandles::alloc(&mut h);
+    let mut body = String::with_capacity(64 * 1024);
+    let brt = write_tables(&mut body, doc, &mut h, &obj);
+    write_blocks(&mut body, doc, &mut h, &brt);   // MUST precede ENTITIES —
+                                                  // read_dxf dispatches sections
+                                                  // in file order; an INSERT
+                                                  // resolves its block by name.
+    write_entities(&mut body, doc, &mut h, &brt);
+    write_objects(&mut body, &obj);               // after ENTITIES (standard order)
+
+    let mut s = String::with_capacity(body.len() + 512);
+    write_header(&mut s, &h);
+    s.push_str(&body);
     s.push_str("0\nEOF\n");
     s
 }
@@ -546,85 +665,394 @@ fn pair_i(s: &mut String, code: i32, v: i32) {
     s.push_str(&format!("{}\n{}\n", code, v));
 }
 
-fn write_header(s: &mut String) {
+/// Write-time DXF handle allocator. Every table record, BLOCK and entity needs
+/// a unique hex handle (group `5`), and `$HANDSEED` must exceed them all.
+/// Synthesized here and never persisted (the reader ignores handles), so they
+/// need not be stable across round-trips.
+struct HandleGen { next: u64 }
+impl HandleGen {
+    fn new() -> Self { HandleGen { next: 0x100 } }
+    /// Next unique handle — uppercase hex, no `0x`.
+    fn alloc(&mut self) -> String { let n = self.next; self.next += 1; format!("{:X}", n) }
+    /// `$HANDSEED` value — one past the highest handle handed out so far.
+    fn seed(&self) -> String { format!("{:X}", self.next) }
+}
+
+/// BLOCK_RECORD handles, so entity / BLOCK ownership (`330`) is coherent within
+/// the file: model-space entities are owned by `*Model_Space`, a block's own
+/// entities by that block's record.
+struct BlockRecords {
+    model_space: String,
+    paper_space: String,
+    real:        Vec<(String, String)>,   // (block name, BLOCK_RECORD handle)
+}
+impl BlockRecords {
+    /// Owning BLOCK_RECORD handle for a block name (falls back to model space).
+    fn owner_for(&self, name: &str) -> &str {
+        self.real.iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case(name))
+            .map(|(_, hh)| hh.as_str())
+            .unwrap_or(&self.model_space)
+    }
+}
+
+/// Handles for the minimal OBJECTS graph AC1015 needs so LAYER records can
+/// reference a plot style (`390`): the root named-object dictionary, the empty
+/// `ACAD_GROUP` dictionary, the `ACAD_PLOTSTYLENAME` dictionary, and the single
+/// `Normal` plot-style placeholder every layer points at.
+struct ObjectHandles {
+    root:        String,
+    group:       String,
+    psns:        String,
+    placeholder: String,
+}
+impl ObjectHandles {
+    fn alloc(h: &mut HandleGen) -> Self {
+        ObjectHandles {
+            root:        h.alloc(),
+            group:       h.alloc(),
+            psns:        h.alloc(),
+            placeholder: h.alloc(),
+        }
+    }
+}
+
+/// OBJECTS section: the root named-object dictionary, an empty `ACAD_GROUP`, and
+/// the `ACAD_PLOTSTYLENAME` dictionary whose default + `Normal` entry point at a
+/// single `ACDBPLACEHOLDER`. LAYER records reference this placeholder via `390`.
+/// (The reader skips the whole section via `skip_to_endsec`.)
+fn write_objects(s: &mut String, o: &ObjectHandles) {
     pair(s, 0, "SECTION");
-    pair(s, 2, "HEADER");
-    pair(s, 9, "$ACADVER"); pair(s, 1, "AC1015");   // AutoCAD 2000 ASCII level
+    pair(s, 2, "OBJECTS");
+
+    // Root (named object) dictionary.
+    pair(s, 0, "DICTIONARY");
+    pair(s, 5, &o.root);
+    pair(s, 330, "0");
+    pair(s, 100, "AcDbDictionary");
+    pair_i(s, 281, 1);
+    pair(s, 3, "ACAD_GROUP");         pair(s, 350, &o.group);
+    pair(s, 3, "ACAD_PLOTSTYLENAME"); pair(s, 350, &o.psns);
+
+    // ACAD_GROUP — empty dictionary.
+    pair(s, 0, "DICTIONARY");
+    pair(s, 5, &o.group);
+    pair(s, 330, &o.root);
+    pair(s, 100, "AcDbDictionary");
+    pair_i(s, 281, 1);
+
+    // ACAD_PLOTSTYLENAME — dictionary WITH DEFAULT → the Normal placeholder.
+    pair(s, 0, "ACDBDICTIONARYWITHDEFAULT");
+    pair(s, 5, &o.psns);
+    pair(s, 330, &o.root);
+    pair(s, 100, "AcDbDictionary");
+    pair_i(s, 281, 1);
+    pair(s, 3, "Normal"); pair(s, 350, &o.placeholder);
+    pair(s, 100, "AcDbDictionaryWithDefault");
+    pair(s, 340, &o.placeholder);
+
+    // The single Normal plot-style placeholder.
+    pair(s, 0, "ACDBPLACEHOLDER");
+    pair(s, 5, &o.placeholder);
+    pair(s, 330, &o.psns);
+
     pair(s, 0, "ENDSEC");
 }
 
-fn write_tables(s: &mut String, doc: &Document) {
+fn write_header(s: &mut String, h: &HandleGen) {
+    pair(s, 0, "SECTION");
+    pair(s, 2, "HEADER");
+    pair(s, 9, "$ACADVER");     pair(s, 1, "AC1015");   // AutoCAD 2000 ASCII level
+    pair(s, 9, "$HANDSEED");    pair(s, 5, &h.seed());  // > every handle in the file
+    pair(s, 9, "$INSUNITS");    pair_i(s, 70, 0);       // unitless
+    pair(s, 9, "$DWGCODEPAGE"); pair(s, 3, "ANSI_1252");
+    pair(s, 9, "$PSTYLEMODE");  pair_i(s, 290, 1);      // color-dependent plot styles
+    pair(s, 0, "ENDSEC");
+}
+
+/// Open a symbol TABLE (`0 TABLE … 100 AcDbSymbolTable / 70 count`). Returns the
+/// table's own handle; its records point back to it via `330`.
+fn begin_table(s: &mut String, h: &mut HandleGen, name: &str, count: i32) -> String {
+    let th = h.alloc();
+    pair(s, 0, "TABLE");
+    pair(s, 2, name);
+    pair(s, 5, &th);
+    pair(s, 330, "0");                       // owned by the implicit root
+    pair(s, 100, "AcDbSymbolTable");
+    pair_i(s, 70, count);
+    th
+}
+
+/// Open a table RECORD with handle + owner + subclass markers. `handle_code` is
+/// `5` for every table EXCEPT DIMSTYLE (historically `105`). Returns the record
+/// handle. The caller emits the record's `2 name` / `70 flags` / type fields.
+fn begin_record(s: &mut String, h: &mut HandleGen, kind: &str, owner: &str,
+                subclass: &str, handle_code: i32) -> String {
+    let rh = h.alloc();
+    pair(s, 0, kind);
+    pair(s, handle_code, &rh);
+    pair(s, 330, owner);
+    pair(s, 100, "AcDbSymbolTableRecord");
+    pair(s, 100, subclass);
+    rh
+}
+
+/// The real (TrueType) font a text should render with in DXF: the entity's own
+/// `font_name`, else its style's font. `None` for the egui built-ins
+/// ("standard"/"monospace"/empty) → those fall back to the STANDARD style.
+fn effective_text_font(t: &cad_kernel::Text, doc: &Document) -> Option<String> {
+    let f = if !t.font_name.is_empty() {
+        t.font_name.clone()
+    } else {
+        doc.text_styles.get(t.style).map(|s| s.font_name.clone()).unwrap_or_default()
+    };
+    let fl = f.to_lowercase();
+    if f.is_empty() || fl == "standard" || fl == "monospace" {
+        None
+    } else {
+        Some(f)
+    }
+}
+
+fn write_tables(s: &mut String, doc: &Document, h: &mut HandleGen, obj: &ObjectHandles) -> BlockRecords {
     pair(s, 0, "SECTION");
     pair(s, 2, "TABLES");
 
-    // ---- LTYPE table ----
-    pair(s, 0, "TABLE"); pair(s, 2, "LTYPE");
-    pair_i(s, 70, doc.linetypes.len() as i32);
+    // ---- VPORT (AutoCAD needs the *Active viewport) ----
+    let vt = begin_table(s, h, "VPORT", 1);
+    begin_record(s, h, "VPORT", &vt, "AcDbViewportTableRecord", 5);
+    pair(s, 2, "*Active"); pair_i(s, 70, 0);
+    pair_f(s, 10, 0.0); pair_f(s, 20, 0.0);       // lower-left corner
+    pair_f(s, 11, 1.0); pair_f(s, 21, 1.0);       // upper-right corner
+    pair_f(s, 12, 0.0); pair_f(s, 22, 0.0);       // view center
+    pair_f(s, 13, 0.0); pair_f(s, 23, 0.0);       // snap base
+    pair_f(s, 14, 10.0); pair_f(s, 24, 10.0);     // snap spacing
+    pair_f(s, 15, 10.0); pair_f(s, 25, 10.0);     // grid spacing
+    pair_f(s, 16, 0.0); pair_f(s, 26, 0.0); pair_f(s, 36, 1.0);   // view direction
+    pair_f(s, 17, 0.0); pair_f(s, 27, 0.0); pair_f(s, 37, 0.0);   // view target
+    pair_f(s, 40, 297.0); pair_f(s, 41, 1.5); pair_f(s, 42, 50.0);
+    pair_f(s, 43, 0.0); pair_f(s, 44, 0.0);
+    pair_f(s, 50, 0.0); pair_f(s, 51, 0.0);
+    pair_i(s, 71, 0); pair_i(s, 72, 100); pair_i(s, 73, 1); pair_i(s, 74, 3);
+    pair_i(s, 75, 0); pair_i(s, 76, 1); pair_i(s, 77, 0); pair_i(s, 78, 0);
+    pair(s, 0, "ENDTAB");
+
+    // ---- LTYPE (ByBlock + ByLayer are mandatory; then our named linetypes) ----
+    let lt_tbl = begin_table(s, h, "LTYPE", 2 + doc.linetypes.len() as i32);
+    for special in ["ByBlock", "ByLayer"] {
+        begin_record(s, h, "LTYPE", &lt_tbl, "AcDbLinetypeTableRecord", 5);
+        pair(s, 2, special); pair_i(s, 70, 0);
+        pair(s, 3, ""); pair_i(s, 72, 65); pair_i(s, 73, 0); pair_f(s, 40, 0.0);
+    }
     for lt in &doc.linetypes.linetypes {
-        pair(s, 0, "LTYPE");
-        pair(s, 2, &lt.name);
-        pair_i(s, 70, 0);
-        pair(s, 3, &lt.description);
-        pair_i(s, 72, 65);          // alignment code 'A'
+        begin_record(s, h, "LTYPE", &lt_tbl, "AcDbLinetypeTableRecord", 5);
+        pair(s, 2, &lt.name); pair_i(s, 70, 0);
+        pair(s, 3, &lt.description); pair_i(s, 72, 65);   // alignment code 'A'
         pair_i(s, 73, lt.pattern.len() as i32);
         let total: f32 = lt.pattern.iter().sum();
         pair_f(s, 40, total as f64);
         for (i, p) in lt.pattern.iter().enumerate() {
-            // Alternating dash/gap convention in our model maps to:
-            // dash = positive, gap = negative.
+            // dash = positive, gap = negative; 74 = simple element (no shape/text).
             let sign = if i % 2 == 0 { 1.0 } else { -1.0 };
             pair_f(s, 49, (*p as f64) * sign);
+            pair_i(s, 74, 0);
         }
     }
     pair(s, 0, "ENDTAB");
 
-    // ---- LAYER table ----
-    pair(s, 0, "TABLE"); pair(s, 2, "LAYER");
-    pair_i(s, 70, doc.layers.len() as i32);
+    // ---- LAYER (AutoCAD REQUIRES the default layer "0") ----
+    // This codebase's default layer is NOT named "0" (e.g. "LAYER B"), and a
+    // user can rename/remove "0", so synthesize a canonical "0" whenever the
+    // document lacks one — else AutoCAD aborts: "Missing Default entry 0 in
+    // SymbolTable:LAYER".
+    let has_zero = doc.layers.layers.iter().any(|l| l.name == "0");
+    let layer_count = doc.layers.len() as i32 + if has_zero { 0 } else { 1 };
+    let ly_tbl = begin_table(s, h, "LAYER", layer_count);
+    if !has_zero {
+        begin_record(s, h, "LAYER", &ly_tbl, "AcDbLayerTableRecord", 5);
+        pair(s, 2, "0");                 // white / Continuous / thawed / unlocked
+        pair_i(s, 70, 0);
+        pair_i(s, 62, 7);
+        pair(s, 6, "Continuous");
+        pair_i(s, 370, -3);
+        pair(s, 390, &obj.placeholder);
+    }
     for layer in &doc.layers.layers {
-        pair(s, 0, "LAYER");
+        begin_record(s, h, "LAYER", &ly_tbl, "AcDbLayerTableRecord", 5);
         pair(s, 2, &layer.name);
         // Flags: bit 0 = frozen, bit 2 = locked.
         let mut flags = 0_i32;
         if layer.frozen { flags |= 0x01; }
         if layer.locked { flags |= 0x04; }
         pair_i(s, 70, flags);
-        // Color: ACI index (negative = layer off)
-        let aci = match layer.color {
-            Color::Aci(i) => i as i32,
-            // For TrueColor, pick a "close enough" ACI — 7 = white/black, fine fallback.
-            _ => 7,
-        };
+        // Color: ACI index (negative = layer off). TrueColor → 7 fallback.
+        let aci = match layer.color { Color::Aci(i) => i as i32, _ => 7 };
         let aci_signed = if layer.visible { aci } else { -aci.abs().max(1) };
         pair_i(s, 62, aci_signed);
-        // Linetype name reference
         let lt_name = doc.linetypes.get(layer.linetype)
             .map(|l| l.name.clone()).unwrap_or_else(|| "Continuous".into());
         pair(s, 6, &lt_name);
+        pair_i(s, 370, -3);           // lineweight = default
+        // 390 = hard-pointer to this layer's plot-style name object. AutoCAD's
+        // AC1015 LAYER reader REQUIRES it ("Did not receive PlotStyleName") — it
+        // points at the single Normal placeholder in the OBJECTS section.
+        pair(s, 390, &obj.placeholder);
+    }
+    pair(s, 0, "ENDTAB");
+
+    // ---- STYLE table: STANDARD + one record per unique TEXT font, so AutoCAD
+    //      renders the chosen TrueType family (font in DXF comes from the TEXT's
+    //      style, code 7 → STYLE → typeface). ----
+    let mut fonts: Vec<String> = Vec::new();
+    for d in &doc.dobjects {
+        if let Geom::Text(t) = &d.geom {
+            if let Some(f) = effective_text_font(t, doc) {
+                if !fonts.iter().any(|x| x.eq_ignore_ascii_case(&f)) {
+                    fonts.push(f);
+                }
+            }
+        }
+    }
+    let st_tbl = begin_table(s, h, "STYLE", (1 + fonts.len()) as i32);
+    begin_record(s, h, "STYLE", &st_tbl, "AcDbTextStyleTableRecord", 5);
+    pair(s, 2, "STANDARD"); pair_i(s, 70, 0);
+    pair_f(s, 40, 0.0); pair_f(s, 41, 1.0); pair_f(s, 50, 0.0);
+    pair_i(s, 71, 0); pair_f(s, 42, 2.5);
+    pair(s, 3, "txt"); pair(s, 4, "");
+    for f in &fonts {
+        begin_record(s, h, "STYLE", &st_tbl, "AcDbTextStyleTableRecord", 5);
+        pair(s, 2, f); pair_i(s, 70, 0);
+        pair_f(s, 40, 0.0); pair_f(s, 41, 1.0); pair_f(s, 50, 0.0);
+        pair_i(s, 71, 0); pair_f(s, 42, 2.5);
+        // TrueType: empty SHX file (3/4) + the typeface via the ACAD XDATA.
+        pair(s, 3, ""); pair(s, 4, "");
+        pair(s, 1001, "ACAD");
+        pair(s, 1000, f);
+        pair_i(s, 1071, 34);
+    }
+    pair(s, 0, "ENDTAB");
+
+    // ---- VIEW / UCS (empty, but the tables must be present) ----
+    begin_table(s, h, "VIEW", 0); pair(s, 0, "ENDTAB");
+    begin_table(s, h, "UCS",  0); pair(s, 0, "ENDTAB");
+
+    // ---- APPID (ACAD + our XDATA app for per-entity text specs) ----
+    let ap_tbl = begin_table(s, h, "APPID", 2);
+    begin_record(s, h, "APPID", &ap_tbl, "AcDbRegAppTableRecord", 5);
+    pair(s, 2, "ACAD"); pair_i(s, 70, 0);
+    begin_record(s, h, "APPID", &ap_tbl, "AcDbRegAppTableRecord", 5);
+    pair(s, 2, "AutoRASM"); pair_i(s, 70, 0);
+    pair(s, 0, "ENDTAB");
+
+    // ---- DIMSTYLE (STANDARD stub — record handle is code 105, not 5) ----
+    let dt_tbl = begin_table(s, h, "DIMSTYLE", 1);
+    pair(s, 100, "AcDbDimStyleTable"); pair_i(s, 71, 0);   // R2000 DIMSTYLE quirk
+    begin_record(s, h, "DIMSTYLE", &dt_tbl, "AcDbDimStyleTableRecord", 105);
+    pair(s, 2, "STANDARD"); pair_i(s, 70, 0);
+    pair(s, 0, "ENDTAB");
+
+    // ---- BLOCK_RECORD (*Model_Space, *Paper_Space, + one per real block) ----
+    let real_names: Vec<String> = doc.blocks.blocks.iter()
+        .map(|b| b.name.clone())
+        .filter(|n| is_real_block(n))
+        .collect();
+    let br_tbl = begin_table(s, h, "BLOCK_RECORD", 2 + real_names.len() as i32);
+    let model_space = begin_record(s, h, "BLOCK_RECORD", &br_tbl, "AcDbBlockTableRecord", 5);
+    pair(s, 2, "*Model_Space"); pair_i(s, 70, 0);
+    let paper_space = begin_record(s, h, "BLOCK_RECORD", &br_tbl, "AcDbBlockTableRecord", 5);
+    pair(s, 2, "*Paper_Space"); pair_i(s, 70, 0);
+    let mut real = Vec::with_capacity(real_names.len());
+    for name in &real_names {
+        let rh = begin_record(s, h, "BLOCK_RECORD", &br_tbl, "AcDbBlockTableRecord", 5);
+        pair(s, 2, name); pair_i(s, 70, 0);
+        real.push((name.clone(), rh));
     }
     pair(s, 0, "ENDTAB");
 
     pair(s, 0, "ENDSEC");
+
+    BlockRecords { model_space, paper_space, real }
 }
 
-fn write_entities(s: &mut String, doc: &Document) {
+/// BLOCKS section: one `BLOCK…ENDBLK` per definition, so `read_blocks` can
+/// rebuild `doc.blocks` and INSERTs in ENTITIES resolve by name. Each block's
+/// contained dobjects go through `write_entity` (a nested `BlockRef` therefore
+/// emits a nested INSERT recursively). Gated by `is_real_block` — the SAME
+/// predicate the reader uses to drop pseudo-blocks — so we never emit a block
+/// the reader would silently discard (write/read symmetry).
+fn write_blocks(s: &mut String, doc: &Document, h: &mut HandleGen, brt: &BlockRecords) {
+    pair(s, 0, "SECTION");
+    pair(s, 2, "BLOCKS");
+
+    // Mandatory layout blocks (empty — their entities live in ENTITIES).
+    write_block_shell(s, h, "*Model_Space", Vec2::new(0.0, 0.0), &brt.model_space);
+    write_block_shell(s, h, "*Paper_Space", Vec2::new(0.0, 0.0), &brt.paper_space);
+
+    for blk in &doc.blocks.blocks {
+        if !is_real_block(&blk.name) { continue; }
+        let owner = brt.owner_for(&blk.name);
+        write_block_begin(s, h, &blk.name, blk.base, owner);
+        for cd in &blk.dobjects {
+            write_entity(s, cd, doc, h, owner);   // owned by THIS block's record
+        }
+        write_block_end(s, h, owner);
+    }
+    pair(s, 0, "ENDSEC");
+}
+
+/// Empty `BLOCK…ENDBLK` shell (used for the *Model_Space / *Paper_Space blocks).
+fn write_block_shell(s: &mut String, h: &mut HandleGen, name: &str, base: Vec2, owner: &str) {
+    write_block_begin(s, h, name, base, owner);
+    write_block_end(s, h, owner);
+}
+
+fn write_block_begin(s: &mut String, h: &mut HandleGen, name: &str, base: Vec2, owner: &str) {
+    pair(s, 0, "BLOCK");
+    pair(s, 5, &h.alloc());
+    pair(s, 330, owner);
+    pair(s, 100, "AcDbEntity");
+    pair(s, 8, "0");
+    pair(s, 100, "AcDbBlockBegin");
+    pair(s, 2, name);
+    pair_i(s, 70, 0);                 // block-type flags: 0 = plain (non-anon/xref)
+    pair_f(s, 10, base.x); pair_f(s, 20, base.y); pair_f(s, 30, 0.0);
+    pair(s, 3, name);
+    pair(s, 1, "");                   // xref path (none)
+}
+
+fn write_block_end(s: &mut String, h: &mut HandleGen, owner: &str) {
+    pair(s, 0, "ENDBLK");
+    pair(s, 5, &h.alloc());
+    pair(s, 330, owner);
+    pair(s, 100, "AcDbEntity");
+    pair(s, 8, "0");
+    pair(s, 100, "AcDbBlockEnd");
+}
+
+fn write_entities(s: &mut String, doc: &Document, h: &mut HandleGen, brt: &BlockRecords) {
     pair(s, 0, "SECTION");
     pair(s, 2, "ENTITIES");
 
     for d in &doc.dobjects {
-        write_entity(s, d, doc);
+        write_entity(s, d, doc, h, &brt.model_space);   // owned by *Model_Space
     }
 
     pair(s, 0, "ENDSEC");
 }
 
-fn write_entity(s: &mut String, d: &DObject, doc: &Document) {
+fn write_entity(s: &mut String, d: &DObject, doc: &Document, h: &mut HandleGen, owner: &str) {
     let layer_name = doc.layers.get(d.style.layer)
         .map(|l| l.name.clone()).unwrap_or_else(|| "0".into());
     let linetype_name = doc.linetypes.get(d.style.linetype)
         .map(|l| l.name.clone()).unwrap_or_else(|| "Continuous".into());
-    let common = |s: &mut String, kind: &str| {
+    // Entity preamble: 0/type, 5/handle, 330/owner, 100 AcDbEntity, then the
+    // common entity fields (layer / linetype / color / visibility). Each arm
+    // below emits its own `100 AcDb<Subclass>` marker + geometry after this.
+    let common = |s: &mut String, h: &mut HandleGen, kind: &str| {
         pair(s, 0, kind);
+        pair(s, 5, &h.alloc());
+        pair(s, 330, owner);
+        pair(s, 100, "AcDbEntity");
         pair(s, 8, &layer_name);
         pair(s, 6, &linetype_name);
         if let Color::Aci(i) = d.style.color {
@@ -641,24 +1069,30 @@ fn write_entity(s: &mut String, d: &DObject, doc: &Document) {
 
     match &d.geom {
         Geom::Line(l) => {
-            common(s, "LINE");
+            common(s, h, "LINE");
+            pair(s, 100, "AcDbLine");
             pair_f(s, 10, l.a.x); pair_f(s, 20, l.a.y); pair_f(s, 30, 0.0);
             pair_f(s, 11, l.b.x); pair_f(s, 21, l.b.y); pair_f(s, 31, 0.0);
         }
         Geom::Circle(c) => {
-            common(s, "CIRCLE");
+            common(s, h, "CIRCLE");
+            pair(s, 100, "AcDbCircle");
             pair_f(s, 10, c.center.x); pair_f(s, 20, c.center.y); pair_f(s, 30, 0.0);
             pair_f(s, 40, c.radius);
         }
         Geom::Arc(a) => {
-            common(s, "ARC");
+            common(s, h, "ARC");
+            // R2000 ARC = AcDbCircle (center+radius) THEN AcDbArc (angles).
+            pair(s, 100, "AcDbCircle");
             pair_f(s, 10, a.center.x); pair_f(s, 20, a.center.y); pair_f(s, 30, 0.0);
             pair_f(s, 40, a.radius);
+            pair(s, 100, "AcDbArc");
             pair_f(s, 50, a.start_angle.to_degrees());
             pair_f(s, 51, (a.start_angle + a.sweep_angle).to_degrees());
         }
         Geom::Ellipse(el) => {
-            common(s, "ELLIPSE");
+            common(s, h, "ELLIPSE");
+            pair(s, 100, "AcDbEllipse");
             pair_f(s, 10, el.center.x); pair_f(s, 20, el.center.y); pair_f(s, 30, 0.0);
             pair_f(s, 11, el.major.x);  pair_f(s, 21, el.major.y);  pair_f(s, 31, 0.0);
             pair_f(s, 40, el.ratio);
@@ -666,7 +1100,8 @@ fn write_entity(s: &mut String, d: &DObject, doc: &Document) {
             pair_f(s, 42, std::f64::consts::TAU);
         }
         Geom::EllipseArc(ea) => {
-            common(s, "ELLIPSE");
+            common(s, h, "ELLIPSE");
+            pair(s, 100, "AcDbEllipse");
             pair_f(s, 10, ea.ellipse.center.x); pair_f(s, 20, ea.ellipse.center.y); pair_f(s, 30, 0.0);
             pair_f(s, 11, ea.ellipse.major.x);  pair_f(s, 21, ea.ellipse.major.y);  pair_f(s, 31, 0.0);
             pair_f(s, 40, ea.ellipse.ratio);
@@ -674,11 +1109,13 @@ fn write_entity(s: &mut String, d: &DObject, doc: &Document) {
             pair_f(s, 42, ea.start_param + ea.sweep_param);
         }
         Geom::Point(pt) => {
-            common(s, "POINT");
+            common(s, h, "POINT");
+            pair(s, 100, "AcDbPoint");
             pair_f(s, 10, pt.location.x); pair_f(s, 20, pt.location.y); pair_f(s, 30, 0.0);
         }
         Geom::Polyline(p) => {
-            common(s, "LWPOLYLINE");
+            common(s, h, "LWPOLYLINE");
+            pair(s, 100, "AcDbPolyline");
             pair_i(s, 90, p.vertices.len() as i32);
             pair_i(s, 70, if p.closed { 1 } else { 0 });
             for (i, v) in p.vertices.iter().enumerate() {
@@ -697,25 +1134,102 @@ fn write_entity(s: &mut String, d: &DObject, doc: &Document) {
                 }
             }
         }
-        // DXF HATCH is a substantial entity with pattern, seed point,
-        // boundary edge data, and seed loop topology. MVP does NOT
-        // export hatches yet — skip silently so a round-trip with a
-        // hatch in the doc just drops the hatch but otherwise succeeds.
-        Geom::Hatch(_) => {}
-        // DXF SPLINE entity needs: flags / degree / knots / weights /
-        // control points / fit points / fit tolerance. v1 doesn't
-        // export it yet — skip silently. Round-trip in RSM works.
-        Geom::Spline(_) => {}
+        // DXF HATCH — SOLID fill v1 (D2). The kernel resolves the hatch's
+        // boundary handles into world-space vertex loops (shared with the app
+        // renderer, so fill matches on screen and on export); each loop is
+        // written as a POLYLINE boundary path. Named/line patterns and a HATCH
+        // *reader* are deferred (write-only). An empty resolution → write
+        // nothing (as before), so a hatch whose boundaries were deleted just
+        // vanishes rather than emitting a degenerate entity.
+        Geom::Hatch(hatch) => {
+            let loops = cad_kernel::resolve_hatch_loops(hatch, doc);
+            // Drop a repeated closing vertex per loop; skip degenerate (<3) loops.
+            let loops: Vec<&[cad_kernel::Vec2]> = loops.iter().map(|l| {
+                let mut n = l.len();
+                if n >= 2 && (l[0] - l[n - 1]).len() < 1e-9 { n -= 1; }
+                &l[..n]
+            }).filter(|l| l.len() >= 3).collect();
+            if !loops.is_empty() {
+                common(s, h, "HATCH");
+                pair(s, 100, "AcDbHatch");
+                pair_f(s, 10, 0.0); pair_f(s, 20, 0.0); pair_f(s, 30, 0.0);  // elevation
+                pair_f(s, 210, 0.0); pair_f(s, 220, 0.0); pair_f(s, 230, 1.0); // normal +Z
+                pair(s, 2, "SOLID");        // hatch pattern name
+                pair_i(s, 70, 1);           // 1 = solid fill
+                pair_i(s, 71, 0);           // 0 = non-associative
+                pair_i(s, 91, loops.len() as i32);   // number of boundary paths
+                for (li, lp) in loops.iter().enumerate() {
+                    // path type flag: 2 = polyline; bit 0 (=1) marks external.
+                    let ext = if li == 0 { 1 } else { 0 };
+                    pair_i(s, 92, 2 | ext);
+                    pair_i(s, 72, 0);       // has_bulge = 0 (already tessellated)
+                    pair_i(s, 73, 1);       // is_closed = 1
+                    pair_i(s, 93, lp.len() as i32);  // number of vertices
+                    for v in lp.iter() {
+                        pair_f(s, 10, v.x);
+                        pair_f(s, 20, v.y);
+                    }
+                    pair_i(s, 97, 0);       // number of source boundary objects
+                }
+                pair_i(s, 75, 1);           // hatch style: 1 = outermost
+                pair_i(s, 76, 1);           // pattern type: 1 = predefined
+                pair_i(s, 98, 0);           // number of seed points
+            }
+        }
+        // DXF SPLINE. Emit degree + control points + weights + a valid
+        // clamped-uniform knot vector. The reader IGNORES the 40 knots and
+        // rebuilds them (clamped-uniform), so foreign NON-uniform splines re-fit
+        // to clamped-uniform on import — documented v1 interop debt. 70 flags:
+        // 8 = planar, | 4 = rational (any weight ≠ 1).
+        Geom::Spline(sp) => {
+            common(s, h, "SPLINE");
+            pair(s, 100, "AcDbSpline");
+            let n = sp.control_points.len();
+            let deg = sp.degree;
+            let rational = sp.weights.len() == n
+                && sp.weights.iter().any(|w| (w - 1.0).abs() > 1e-12);
+            pair_i(s, 70, 8 | if rational { 4 } else { 0 });
+            pair_i(s, 71, deg as i32);
+            let knot_count = n + deg + 1;
+            pair_i(s, 72, knot_count as i32);   // number of knots
+            pair_i(s, 73, n as i32);            // number of control points
+            pair_i(s, 74, 0);                   // number of fit points
+            // Clamped-uniform knot vector normalized to [0,1]: deg+1 leading 0s,
+            // deg+1 trailing 1s, interior evenly spaced.
+            let interior = knot_count.saturating_sub(2 * (deg + 1)); // = n - deg - 1
+            for k in 0..knot_count {
+                let v = if k < deg + 1 {
+                    0.0
+                } else if k >= knot_count - (deg + 1) {
+                    1.0
+                } else {
+                    (k - deg) as f64 / (interior as f64 + 1.0)
+                };
+                pair_f(s, 40, v);
+            }
+            // Weights (rational only) — one 41 per control point, in order.
+            if rational {
+                for w in &sp.weights { pair_f(s, 41, *w); }
+            }
+            // Control points, in order.
+            for p in &sp.control_points {
+                pair_f(s, 10, p.x);
+                pair_f(s, 20, p.y);
+                pair_f(s, 30, 0.0);
+            }
+        }
         // Wall — DXF has no native wall entity. Export the two side
         // lines as LINE entities so the geometry round-trips
         // visually. The "smart" centerline+thickness link is lost on
         // export (recoverable on re-import only via heuristics).
         Geom::Wall(w) => {
             if let (Some(l), Some(r)) = (w.left_line(), w.right_line()) {
-                common(s, "LINE");
+                common(s, h, "LINE");
+                pair(s, 100, "AcDbLine");
                 pair_f(s, 10, l.a.x); pair_f(s, 20, l.a.y); pair_f(s, 30, 0.0);
                 pair_f(s, 11, l.b.x); pair_f(s, 21, l.b.y); pair_f(s, 31, 0.0);
-                common(s, "LINE");
+                common(s, h, "LINE");
+                pair(s, 100, "AcDbLine");
                 pair_f(s, 10, r.a.x); pair_f(s, 20, r.a.y); pair_f(s, 30, 0.0);
                 pair_f(s, 11, r.b.x); pair_f(s, 21, r.b.y); pair_f(s, 31, 0.0);
             }
@@ -726,21 +1240,80 @@ fn write_entity(s: &mut String, d: &DObject, doc: &Document) {
         // (vertical alignment requires the second alignment point
         // at code 11/21/31 — skip for v1, defaults to Baseline).
         Geom::Text(t) => {
-            common(s, "TEXT");
-            pair_f(s, 10, t.position.x);
-            pair_f(s, 20, t.position.y);
-            pair_f(s, 30, 0.0);
-            pair_f(s, 40, t.height);
-            pair(s, 1, &t.text);
-            if t.angle.abs() > 1e-12 {
-                pair_f(s, 50, t.angle.to_degrees());
-            }
+            // DXF TEXT is single-line. A paragraph (`text` with '\n') exports as
+            // ONE TEXT per visible line, stacked down by line_spacing×height. The
+            // list marker (a render PROPERTY, never stored in `text`) is applied
+            // here; numbered lists auto-number. Each record gets its own handle
+            // via `common`. Single-line no-list text is byte-identical to before.
+            let dy = t.height * if t.line_spacing > 1e-6 { t.line_spacing } else { 1.5 };
+            let raw_lines: Vec<&str> = if t.text.is_empty() {
+                vec![""]
+            } else {
+                t.text.split('\n').collect()
+            };
+            let font_ref = effective_text_font(t, doc);
+            let flags = (t.bold as i32) | ((t.outline_only as i32) << 1)
+                | ((t.underline as i32) << 2);
             let halign_code = match t.h_align {
                 cad_kernel::TextHAlign::Left   => 0,
                 cad_kernel::TextHAlign::Center => 1,
                 cad_kernel::TextHAlign::Right  => 2,
             };
-            if halign_code != 0 { pair_i(s, 72, halign_code); }
+            let mut num = 1usize;
+            let mut idx = 0usize;
+            for raw in raw_lines {
+                let trimmed = raw.trim_end();
+                if trimmed.trim().is_empty() { continue; }
+                let line_text = match t.list_mode {
+                    cad_kernel::TextListKind::None     => trimmed.to_string(),
+                    cad_kernel::TextListKind::Bulleted => format!("• {trimmed}"),
+                    cad_kernel::TextListKind::Numbered => {
+                        let x = format!("{num}. {trimmed}"); num += 1; x
+                    }
+                };
+                let py = t.position.y - dy * (idx as f64);
+                idx += 1;
+                common(s, h, "TEXT");
+                pair(s, 100, "AcDbText");
+                pair_f(s, 10, t.position.x);
+                pair_f(s, 20, py);
+                pair_f(s, 30, 0.0);
+                pair_f(s, 40, t.height);
+                pair(s, 1, &line_text);
+                if t.angle.abs() > 1e-12 {
+                    pair_f(s, 50, t.angle.to_degrees());
+                }
+                // Standard, interoperable: 51 = oblique (italic), 41 = width.
+                if t.oblique.abs() > 1e-12 {
+                    pair_f(s, 51, t.oblique.to_degrees());
+                }
+                if (t.width_factor - 1.0).abs() > 1e-9 {
+                    pair_f(s, 41, t.width_factor);
+                }
+                // Style reference → the font (built-ins use STANDARD).
+                if let Some(font) = &font_ref {
+                    pair(s, 7, font);
+                }
+                if halign_code != 0 {
+                    pair_i(s, 72, halign_code);
+                    pair_f(s, 11, t.position.x);
+                    pair_f(s, 21, py);
+                    pair_f(s, 31, 0.0);
+                }
+                // AutoCAD needs a 2nd `AcDbText` marker + code 73 before XDATA.
+                pair(s, 100, "AcDbText");
+                pair_i(s, 73, 0);
+                // AutoRASM XDATA: 1070 flags (bit0 bold, bit1 outline, bit2
+                // underline), 1040 outline width, 1000 font override.
+                if flags != 0 || t.outline_width > 1e-9 || !t.font_name.is_empty() {
+                    pair(s, 1001, "AutoRASM");
+                    pair_i(s, 1070, flags);
+                    pair_f(s, 1040, t.outline_width);
+                    if !t.font_name.is_empty() {
+                        pair(s, 1000, &t.font_name);
+                    }
+                }
+            }
         }
         Geom::Dimension(d) => {
             // V1 DXF: dimensions are written as exploded geometry —
@@ -749,7 +1322,8 @@ fn write_entity(s: &mut String, d: &DObject, doc: &Document) {
             // AutoCAD DIMENSION entity round-trip (with all DIMVARs)
             // ships in a follow-up slice.
             use cad_kernel::DimKind;
-            common(s, "TEXT");
+            common(s, h, "TEXT");
+            pair(s, 100, "AcDbText");
             let pos = match &d.kind {
                 DimKind::Linear { dimline_pos, .. } => *dimline_pos,
                 DimKind::Radius { leader_end, .. } |
@@ -762,24 +1336,43 @@ fn write_entity(s: &mut String, d: &DObject, doc: &Document) {
             let st = doc.dim_styles.get(d.style)
                 .unwrap_or(doc.dim_styles.get(0).unwrap());
             pair(s, 1, &d.formatted_text(st));
+            // Second AcDbText subclass marker (AutoCAD requires it, same as the
+            // Text arm above) so dimension-as-TEXT also opens in AutoCAD.
+            pair(s, 100, "AcDbText");
+            pair_i(s, 73, 0);
         }
         Geom::BlockRef(br) => {
-            // V1 DXF POLICY (documented interop debt): block instances
-            // are written EXPLODED — each contained dobject transformed
-            // into world space and emitted as a plain entity. The block
-            // identity is lost in DXF (RSM keeps it); BLOCK/INSERT
-            // round-trip is the "DXF parity" roadmap item. Recursion
-            // handles nested blocks; cycles can't exist (see block.rs).
+            // INSERT — the EXACT inverse of read_dxf's INSERT decode. The
+            // reader factors negative axis scales into `mirror_x` + a π
+            // rotation adjustment (extra = π when sy < 0), keeping scale
+            // MAGNITUDES in 41/42, so we reconstruct signed 41/42/50 here:
+            //   reader:  mirror_x = (sx<0) != (sy<0);  extra = (sy<0)?π:0;
+            //            scale=|sx|; scale_y=|sy|; rotation = rad(50)+extra
+            //   writer:  non-mirror → sx=+scale, sy=+scale_y, rot=rotation
+            //            mirror     → sx=+scale, sy=-scale_y, rot=rotation−π
+            // Read back: mirror case gives sx>0, sy<0 → mirror_x=true,
+            //            extra=π, rotation=(rotation−π)+π=rotation. Exact.
+            // A dangling block id → skip the entity (the reader would also
+            // drop an INSERT whose block name doesn't resolve).
             if let Some(blk) = doc.blocks.get(br.block) {
-                for cd in &blk.dobjects {
-                    let mut inst = cd.clone();
-                    inst.geom = br.transform_geom(&cd.geom, blk.base);
-                    // ByBlock content takes the instance's color.
-                    if matches!(inst.style.color, Color::ByBlock) {
-                        inst.style.color = d.style.color;
-                    }
-                    write_entity(s, &inst, doc);
-                }
+                common(s, h, "INSERT");
+                pair(s, 100, "AcDbBlockReference");
+                pair(s, 2, &blk.name);
+                pair_f(s, 10, br.insert.x);
+                pair_f(s, 20, br.insert.y);
+                pair_f(s, 30, 0.0);
+                let sx = br.scale;
+                let (sy, rot) = if br.mirror_x {
+                    (-br.scale_y, br.rotation - std::f64::consts::PI)
+                } else {
+                    ( br.scale_y, br.rotation)
+                };
+                // Emit 41/42/50 UNCONDITIONALLY — the reader's defaults
+                // (1.0/1.0/0°) only apply when absent, so writing them
+                // explicitly guarantees the exact inverse.
+                pair_f(s, 41, sx);
+                pair_f(s, 42, sy);
+                pair_f(s, 50, rot.to_degrees());
             }
         }
     }
@@ -802,8 +1395,14 @@ mod tests {
     fn empty_doc_round_trip() {
         let doc = Document::default();
         let back = round_trip(&doc);
-        // Layer "0" + 3 default linetypes round-trip.
-        assert_eq!(back.layers.len(), doc.layers.len());
+        // The writer synthesizes the AutoCAD-required default layer "0" when the
+        // document lacks one (this codebase's default layer is NOT "0"), so a
+        // round-trip gains exactly that layer and then stays stable.
+        let had_zero = doc.layers.layers.iter().any(|l| l.name == "0");
+        let expected = doc.layers.len() + if had_zero { 0 } else { 1 };
+        assert_eq!(back.layers.len(), expected);
+        assert!(back.layers.layers.iter().any(|l| l.name == "0"),
+            "round-trip must contain the default layer \"0\"");
         assert!(back.dobjects.is_empty());
     }
 
@@ -835,6 +1434,28 @@ mod tests {
             }
             other => panic!("expected BlockRef, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn degenerate_arc_is_dropped_full_circle_arc_kept() {
+        // Three ARCs: start==end (degenerate → drop), 0..360 (true full circle
+        // → keep as TAU), 0..90 (normal quarter → keep). Regression for the
+        // "unwanted circle on block import" bug.
+        let dxf = "\
+0\nSECTION\n2\nENTITIES\n\
+0\nARC\n8\n0\n10\n0.0\n20\n0.0\n40\n1.0\n50\n45.0\n51\n45.0\n\
+0\nARC\n8\n0\n10\n5.0\n20\n0.0\n40\n1.0\n50\n0.0\n51\n360.0\n\
+0\nARC\n8\n0\n10\n10.0\n20\n0.0\n40\n1.0\n50\n0.0\n51\n90.0\n\
+0\nENDSEC\n0\nEOF\n";
+        let doc = read_dxf(dxf).expect("parse");
+        let arcs: Vec<&Arc> = doc.dobjects.iter()
+            .filter_map(|d| if let Geom::Arc(a) = &d.geom { Some(a) } else { None })
+            .collect();
+        assert_eq!(arcs.len(), 2, "degenerate start==end arc must be dropped");
+        assert!(arcs.iter().any(|a| (a.sweep_angle - std::f64::consts::TAU).abs() < 1e-9),
+            "0..360 arc kept as a full circle");
+        assert!(arcs.iter().any(|a| (a.sweep_angle - std::f64::consts::FRAC_PI_2).abs() < 1e-9),
+            "0..90 arc kept as a quarter");
     }
 
     #[test]
@@ -894,6 +1515,254 @@ mod tests {
         }
     }
 
+    // ---- BLOCK / INSERT write→read round-trip (the writer is the inverse of
+    //      the reader's INSERT decode; these pin the mirror/rotation math) ----
+
+    /// A CHAIR block (one line (0,0)→(4,0), base at origin) plus its id.
+    fn doc_with_chair() -> (Document, u32) {
+        let mut doc = Document::default();
+        let line = DObject::new(Geom::Line(Line {
+            a: Vec2::new(0.0, 0.0), b: Vec2::new(4.0, 0.0),
+        }));
+        let bid = doc.blocks.add(Block {
+            name: "CHAIR".into(),
+            base: Vec2::new(0.0, 0.0),
+            dobjects: vec![line],
+            smart: false,
+            params: Vec::new(),
+            cut_edges: Vec::new(),
+        });
+        (doc, bid)
+    }
+
+    fn only_blockref(doc: &Document) -> &BlockRef {
+        match &doc.dobjects[0].geom {
+            Geom::BlockRef(br) => br,
+            other => panic!("expected BlockRef, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn block_insert_round_trip_preserves_ref() {
+        // A plain (non-mirrored) instance: rotation 30°, uniform scale 2.0.
+        let (mut doc, bid) = doc_with_chair();
+        let rot = 30.0_f64.to_radians();
+        doc.push(DObject::new(Geom::BlockRef(BlockRef {
+            block: bid,
+            insert: Vec2::new(10.0, 5.0),
+            scale: 2.0, scale_y: 2.0,
+            rotation: rot,
+            mirror_x: false,
+            param_values: [0.0; cad_kernel::MAX_BLOCK_PARAMS],
+        })));
+        let back = round_trip(&doc);
+
+        // Block definition survives (identity NOT exploded away).
+        assert_eq!(back.blocks.blocks.len(), 1, "CHAIR block must round-trip");
+        let bid2 = back.blocks.find("CHAIR").expect("CHAIR");
+        assert_eq!(back.blocks.blocks[bid2 as usize].dobjects.len(), 1,
+            "block's line must survive");
+        // The instance stayed a single BlockRef (not exploded into a line).
+        assert_eq!(back.dobjects.len(), 1, "instance must stay ONE BlockRef");
+        let br = only_blockref(&back);
+        assert_eq!(br.block, bid2);
+        assert_eq!(br.insert, Vec2::new(10.0, 5.0));
+        assert!((br.scale   - 2.0).abs() < 1e-9);
+        assert!((br.scale_y - 2.0).abs() < 1e-9);
+        assert!((br.rotation - rot).abs() < 1e-9, "rotation must round-trip");
+        assert!(!br.mirror_x, "non-mirrored must stay non-mirrored");
+    }
+
+    #[test]
+    fn mirrored_block_insert_round_trip() {
+        // The MIRROR case — catches a wrong inverse (sign/π-rotation handling).
+        let (mut doc, bid) = doc_with_chair();
+        let rot = 40.0_f64.to_radians();
+        doc.push(DObject::new(Geom::BlockRef(BlockRef {
+            block: bid,
+            insert: Vec2::new(-3.0, 7.0),
+            scale: 1.5, scale_y: 1.5,
+            rotation: rot,
+            mirror_x: true,
+            param_values: [0.0; cad_kernel::MAX_BLOCK_PARAMS],
+        })));
+        let back = round_trip(&doc);
+
+        assert_eq!(back.dobjects.len(), 1, "mirrored instance must stay ONE BlockRef");
+        let br = only_blockref(&back);
+        assert_eq!(br.block, back.blocks.find("CHAIR").unwrap());
+        assert_eq!(br.insert, Vec2::new(-3.0, 7.0));
+        assert!((br.scale   - 1.5).abs() < 1e-9);
+        assert!((br.scale_y - 1.5).abs() < 1e-9);
+        assert!(br.mirror_x, "mirror flag must round-trip");
+        assert!((br.rotation - rot).abs() < 1e-9,
+            "mirrored rotation must round-trip exactly (writer −π ↔ reader +π)");
+    }
+
+    #[test]
+    fn nested_block_insert_round_trip() {
+        // FRAME contains a BlockRef of CHAIR → proves recursive INSERT emission
+        // inside the BLOCKS section (a nested INSERT written for a block's own
+        // contained BlockRef) round-trips.
+        let (mut doc, chair) = doc_with_chair();
+        let nested = DObject::new(Geom::BlockRef(BlockRef {
+            block: chair,
+            insert: Vec2::new(1.0, 0.0),
+            scale: 1.0, scale_y: 1.0,
+            rotation: 0.0,
+            mirror_x: false,
+            param_values: [0.0; cad_kernel::MAX_BLOCK_PARAMS],
+        }));
+        let frame = doc.blocks.add(Block {
+            name: "FRAME".into(),
+            base: Vec2::new(0.0, 0.0),
+            dobjects: vec![nested],
+            smart: false,
+            params: Vec::new(),
+            cut_edges: Vec::new(),
+        });
+        doc.push(DObject::new(Geom::BlockRef(BlockRef {
+            block: frame,
+            insert: Vec2::new(0.0, 0.0),
+            scale: 1.0, scale_y: 1.0,
+            rotation: 0.0,
+            mirror_x: false,
+            param_values: [0.0; cad_kernel::MAX_BLOCK_PARAMS],
+        })));
+        let back = round_trip(&doc);
+
+        assert_eq!(back.blocks.blocks.len(), 2, "CHAIR + FRAME must both round-trip");
+        let frame2 = back.blocks.find("FRAME").expect("FRAME");
+        let chair2 = back.blocks.find("CHAIR").expect("CHAIR");
+        let inner = &back.blocks.blocks[frame2 as usize].dobjects;
+        assert_eq!(inner.len(), 1, "FRAME's nested BlockRef must survive");
+        match &inner[0].geom {
+            Geom::BlockRef(br) => assert_eq!(br.block, chair2,
+                "nested ref must resolve back to CHAIR"),
+            other => panic!("expected nested BlockRef, got {other:?}"),
+        }
+    }
+
+    // AC1015 openability structure: the writer must emit the tables / handles /
+    // subclass markers AutoCAD's DXFIN needs. We can't run AutoCAD in CI, so this
+    // asserts the STRUCTURE is present (not that AutoCAD accepts it) and that our
+    // own reader still round-trips the enriched file.
+    #[test]
+    fn ac1015_openability_structure_smoke() {
+        let (mut doc, bid) = doc_with_chair();
+        doc.push(DObject::new(Geom::Line(Line {
+            a: Vec2::new(0.0, 0.0), b: Vec2::new(1.0, 1.0),
+        })));
+        doc.push(DObject::new(Geom::BlockRef(BlockRef {
+            block: bid, insert: Vec2::new(2.0, 2.0),
+            scale: 1.0, scale_y: 1.0, rotation: 0.0, mirror_x: false,
+            param_values: [0.0; cad_kernel::MAX_BLOCK_PARAMS],
+        })));
+        let dxf = write_dxf(&doc);
+
+        for needle in [
+            "\n$HANDSEED\n", "\nAPPID\n", "\nACAD\n", "\nBLOCK_RECORD\n",
+            "\n*Model_Space\n", "\n*Paper_Space\n", "\nVPORT\n", "\n*Active\n",
+            "\nDIMSTYLE\n", "\nSTANDARD\n",
+            "\nAcDbEntity\n", "\nAcDbSymbolTableRecord\n",
+            "\nAcDbLine\n", "\nAcDbBlockReference\n",
+            // OBJECTS graph so LAYER 390 plot-style pointers resolve.
+            "\nOBJECTS\n", "\nACAD_PLOTSTYLENAME\n", "\nACDBPLACEHOLDER\n",
+            "\n390\n",
+        ] {
+            assert!(dxf.contains(needle), "written DXF missing {needle:?}");
+        }
+        // AutoCAD requires the default layer "0"; the default doc has no such
+        // layer, so the writer must synthesize it.
+        assert!(dxf.contains("AcDbLayerTableRecord\n2\n0\n"),
+            "LAYER table must contain the default layer \"0\"");
+        // A hex handle (group code 5) is present somewhere.
+        assert!(dxf.contains("\n5\n"), "no group-5 handle present");
+        // Section order must be HEADER < TABLES < BLOCKS < ENTITIES.
+        let (hh, tt, bb, ee) = (
+            dxf.find("\nHEADER\n").unwrap(),
+            dxf.find("\nTABLES\n").unwrap(),
+            dxf.find("\nBLOCKS\n").unwrap(),
+            dxf.find("\nENTITIES\n").unwrap(),
+        );
+        assert!(hh < tt && tt < bb && bb < ee,
+            "section order must be HEADER < TABLES < BLOCKS < ENTITIES");
+
+        // The enriched file still round-trips through our own reader.
+        let back = read_dxf(&dxf).expect("re-read enriched DXF");
+        assert_eq!(back.blocks.blocks.len(), 1, "CHAIR must survive");
+        assert!(back.dobjects.iter().any(|d| matches!(d.geom, Geom::BlockRef(_))),
+            "the INSERT must survive as a BlockRef");
+        assert!(back.dobjects.iter().any(|d| matches!(d.geom, Geom::Line(_))),
+            "the model-space LINE must survive");
+    }
+
+    // D2: SOLID HATCH is written (write-only — the reader has no HATCH arm yet,
+    // by design, so these assert the emitted group codes, not a round-trip).
+    fn closed_rect_poly(x0: f64, y0: f64, x1: f64, y1: f64) -> Polyline {
+        Polyline {
+            vertices: vec![
+                PolyVertex { pos: Vec2::new(x0, y0), bulge: 0.0 },
+                PolyVertex { pos: Vec2::new(x1, y0), bulge: 0.0 },
+                PolyVertex { pos: Vec2::new(x1, y1), bulge: 0.0 },
+                PolyVertex { pos: Vec2::new(x0, y1), bulge: 0.0 },
+            ],
+            closed: true,
+            widths: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn hatch_solid_writes_boundary_path() {
+        let mut doc = Document::default();
+        let rect = DObject::new(Geom::Polyline(closed_rect_poly(0.0, 0.0, 4.0, 3.0)));
+        let handle = rect.handle;
+        doc.push(rect);
+        doc.push(DObject::new(Geom::Hatch(cad_kernel::Hatch {
+            boundary_handles: vec![handle],
+            pattern: cad_kernel::HatchPattern::Solid,
+        })));
+        let dxf = write_dxf(&doc);
+        assert!(dxf.contains("\nHATCH\n"), "HATCH entity emitted");
+        assert!(dxf.contains("\nAcDbHatch\n"), "AcDbHatch subclass marker");
+        assert!(dxf.contains("\n2\nSOLID\n"), "SOLID pattern name");
+        assert!(dxf.contains("\n91\n1\n"), "exactly one boundary loop");
+        // 4-corner rect → duplicate close dropped → 93 = 4 boundary vertices.
+        assert!(dxf.contains("\n93\n4\n"), "boundary loop has 4 vertices");
+        // A boundary vertex (4,3) is present.
+        assert!(dxf.contains("\n10\n4\n20\n3\n"), "boundary vertex (4,3) written");
+    }
+
+    #[test]
+    fn hatch_two_loops_outer_and_hole() {
+        let mut doc = Document::default();
+        let outer = DObject::new(Geom::Polyline(closed_rect_poly(0.0, 0.0, 10.0, 10.0)));
+        let outer_h = outer.handle;
+        doc.push(outer);
+        let hole = DObject::new(Geom::Circle(Circle { center: Vec2::new(5.0, 5.0), radius: 2.0 }));
+        let hole_h = hole.handle;
+        doc.push(hole);
+        doc.push(DObject::new(Geom::Hatch(cad_kernel::Hatch {
+            boundary_handles: vec![outer_h, hole_h],
+            pattern: cad_kernel::HatchPattern::Solid,
+        })));
+        let dxf = write_dxf(&doc);
+        assert!(dxf.contains("\n91\n2\n"), "two boundary loops (outer + hole)");
+        assert!(dxf.contains("\n93\n64\n"), "circle hole loop has 64 vertices");
+    }
+
+    #[test]
+    fn hatch_with_no_resolvable_boundary_writes_nothing() {
+        let mut doc = Document::default();
+        // Hatch referencing a handle that isn't in the doc → resolves empty.
+        doc.push(DObject::new(Geom::Hatch(cad_kernel::Hatch {
+            boundary_handles: vec![u64::MAX],
+            pattern: cad_kernel::HatchPattern::Solid,
+        })));
+        let dxf = write_dxf(&doc);
+        assert!(!dxf.contains("\nHATCH\n"), "empty hatch emits no entity");
+    }
+
     #[test]
     fn line_round_trip() {
         let mut doc = Document::default();
@@ -944,6 +1813,95 @@ mod tests {
         if let Geom::Point(p) = &back.dobjects[0].geom {
             assert!((p.location.x - 1.0).abs() < 1e-9);
         } else { panic!(); }
+    }
+
+    #[test]
+    fn text_round_trip() {
+        // WP1.8: TEXT must survive export→import (was dropped — no reader arm).
+        // Non-zero angle + non-Left alignment exercise codes 50 and 72.
+        let mut doc = Document::default();
+        doc.push(DObject::new(Geom::Text(cad_kernel::Text {
+            position: Vec2::new(3.0, -1.5),
+            height:   0.42,
+            angle:    30.0_f64.to_radians(),
+            text:     "Hello DXF".into(),
+            h_align:  cad_kernel::TextHAlign::Right,
+            v_align:  cad_kernel::TextVAlign::Baseline,
+            style:    cad_kernel::TextStyleTable::STANDARD,
+            // Exercise the per-entity spec round-trip (51/41 + AutoRASM XDATA).
+            oblique:       12.0_f64.to_radians(),
+            width_factor:  0.85,
+            bold:          true,
+            outline_only:  true,
+            outline_width: 0.3,
+            underline:     true,
+            font_name:     "Arial".into(),
+            list_mode:     cad_kernel::TextListKind::None,
+            line_spacing:  1.5,
+        })));
+        let back = round_trip(&doc);
+        assert_eq!(back.dobjects.len(), 1, "text was dropped on import");
+        if let Geom::Text(t) = &back.dobjects[0].geom {
+            assert_eq!(t.text, "Hello DXF");
+            assert!((t.height - 0.42).abs() < 1e-9);
+            assert!((t.position.x - 3.0).abs() < 1e-9);
+            assert!((t.position.y + 1.5).abs() < 1e-9);
+            assert!((t.angle - 30.0_f64.to_radians()).abs() < 1e-6);
+            assert_eq!(t.h_align, cad_kernel::TextHAlign::Right);
+            assert!((t.oblique - 12.0_f64.to_radians()).abs() < 1e-6, "oblique");
+            assert!((t.width_factor - 0.85).abs() < 1e-9, "width");
+            assert!(t.bold && t.outline_only, "bold/outline flags");
+            assert!(t.underline, "underline flag");
+            assert!((t.outline_width - 0.3).abs() < 1e-9, "outline width");
+            assert_eq!(t.font_name, "Arial");
+        } else { panic!("expected Text, got a different geom"); }
+    }
+
+    #[test]
+    fn spline_rational_round_trip() {
+        // WP1.8 / B3: degree-3 rational spline, 5 ctrl pts, one weight ≠ 1.
+        let ctrl = vec![
+            Vec2::new(0.0, 0.0), Vec2::new(1.0, 2.0), Vec2::new(3.0, 3.0),
+            Vec2::new(5.0, 1.0), Vec2::new(6.0, -1.0),
+        ];
+        let weights = vec![1.0, 1.0, 2.5, 1.0, 1.0];
+        let mut doc = Document::default();
+        doc.push(DObject::new(Geom::Spline(
+            cad_kernel::Spline::new(3, ctrl.clone(), weights.clone()))));
+        let back = round_trip(&doc);
+        assert_eq!(back.dobjects.len(), 1, "spline was dropped on import");
+        if let Geom::Spline(s) = &back.dobjects[0].geom {
+            assert_eq!(s.degree, 3);
+            assert_eq!(s.control_points.len(), ctrl.len());
+            for (a, b) in s.control_points.iter().zip(&ctrl) {
+                assert!((a.x - b.x).abs() < 1e-9 && (a.y - b.y).abs() < 1e-9);
+            }
+            assert_eq!(s.weights.len(), weights.len());
+            for (a, b) in s.weights.iter().zip(&weights) {
+                assert!((a - b).abs() < 1e-9, "weight {} != {}", a, b);
+            }
+        } else { panic!("expected Spline"); }
+    }
+
+    #[test]
+    fn spline_bspline_round_trip() {
+        // Non-rational path: all weights 1.0 → writer omits 41 → reader rebuilds
+        // via new_bspline. degree 3, 5 ctrl pts.
+        let ctrl = vec![
+            Vec2::new(0.0, 0.0), Vec2::new(2.0, 4.0), Vec2::new(4.0, 0.0),
+            Vec2::new(6.0, 4.0), Vec2::new(8.0, 0.0),
+        ];
+        let mut doc = Document::default();
+        doc.push(DObject::new(Geom::Spline(
+            cad_kernel::Spline::new_bspline(3, ctrl.clone()))));
+        let back = round_trip(&doc);
+        assert_eq!(back.dobjects.len(), 1, "b-spline was dropped on import");
+        if let Geom::Spline(s) = &back.dobjects[0].geom {
+            assert_eq!(s.degree, 3);
+            assert_eq!(s.control_points.len(), ctrl.len());
+            assert!(s.weights.iter().all(|w| (w - 1.0).abs() < 1e-9),
+                "non-rational weights must all be 1.0");
+        } else { panic!("expected Spline"); }
     }
 
     #[test]
@@ -1028,7 +1986,12 @@ mod tests {
             ..Layer::layer_zero()
         });
         doc.layers.active = walls;
-        doc.push(Circle { center: Vec2::ZERO, radius: 5.0 }.into());
+        // WP6.1: push is a pure append now — it no longer inherits the active
+        // layer, so the dobject must be placed on WALLS explicitly (was relying
+        // on the removed inheritance).
+        let mut circ: DObject = Circle { center: Vec2::ZERO, radius: 5.0 }.into();
+        circ.style.layer = walls;
+        doc.push(circ);
         let back = round_trip(&doc);
         // Layer must round-trip
         let id = back.layers.find("WALLS").expect("WALLS layer not preserved");

@@ -99,6 +99,22 @@ pub struct GpuShapeRenderer {
     line:     Option<GpuPipeline>,
     fill:     Option<GpuPipeline>,
     quad_vbo: Option<glow::Buffer>,
+    /// Set ONCE if GL init (shader compile / link / buffer or VAO creation)
+    /// fails — e.g. a GLES/ANGLE or GL<3.3 context that can't handle
+    /// `#version 330 core`. Then `ensure_init` no-ops (no per-frame retry spam)
+    /// and the main thread reverts to CPU. `None` = not yet failed. (GP4/WP1.7.)
+    init_error: Option<String>,
+    /// P0 render profiling — GL-thread upload+draw µs of the last `render()`
+    /// call (dominated by the per-frame `buffer_data` uploads that B25 caches).
+    pub last_frame_us: u64,
+    /// P0.1 — when true, `render()` calls `gl.finish()` so `last_frame_us`
+    /// includes GPU draw EXECUTION (not just the CPU-side submit). A full
+    /// pipeline stall — enabled ONLY while the P-Test runs.
+    pub profile_finish: bool,
+    /// B25: vertex/instance counts of the last uploaded buffers, so a cached
+    /// frame can redraw the persisted VBOs without re-uploading. Order:
+    /// [fill_verts, circles, arcs, ellipses, lines].
+    pub last_counts: [usize; 5],
 }
 
 // Safety: see module note — glow handles are integer ids; only *use* happens on
@@ -108,7 +124,9 @@ unsafe impl Sync for GpuShapeRenderer {}
 
 impl Default for GpuShapeRenderer {
     fn default() -> Self {
-        Self { circle: None, arc: None, ellipse: None, line: None, fill: None, quad_vbo: None }
+        Self { circle: None, arc: None, ellipse: None, line: None, fill: None,
+               quad_vbo: None, init_error: None, last_frame_us: 0, profile_finish: false,
+               last_counts: [0; 5] }
     }
 }
 
@@ -359,59 +377,88 @@ const FILL_FS: &str = r#"
 "#;
 
 impl GpuShapeRenderer {
-    /// Compile programs + create buffers, idempotently.
+    /// True once GL init has FAILED (fail-soft — the main thread reverts to CPU).
+    pub fn init_failed(&self) -> bool { self.init_error.is_some() }
+
+    /// The GL-init failure message, if any (for the CPU-revert notice / logs).
+    pub fn init_error(&self) -> Option<&str> { self.init_error.as_deref() }
+
+    /// Test-only: force the init-failed state (a unit test has no GL context to
+    /// trigger a real shader-compile failure).
+    #[cfg(test)]
+    pub fn set_init_error_for_test(&mut self, e: String) { self.init_error = Some(e); }
+
+    /// Compile programs + create buffers, idempotently. FAIL-SOFT (GP4/WP1.7):
+    /// on ANY GL error (shader compile/link, buffer/VAO creation — common on a
+    /// GLES/ANGLE or GL<3.3 context) it records `init_error`, clears any partial
+    /// state, and returns WITHOUT drawing. Once failed it no-ops (no retry spam);
+    /// the draw path then no-ops on the `None` pipelines and the main thread
+    /// reverts render_mode to CPU.
     pub fn ensure_init(&mut self, gl: &glow::Context) {
-        if self.quad_vbo.is_some() { return; }
-        unsafe {
-            let quad: [f32; 12] = [
-                -1.0, -1.0,  1.0, -1.0,  1.0,  1.0,
-                -1.0, -1.0,  1.0,  1.0, -1.0,  1.0,
-            ];
-            let qvbo = gl.create_buffer().unwrap();
-            gl.bind_buffer(glow::ARRAY_BUFFER, Some(qvbo));
-            gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, bytes(&quad), glow::STATIC_DRAW);
-            self.quad_vbo = Some(qvbo);
-
-            self.circle  = Some(Self::build_circle(gl, qvbo));
-            self.arc     = Some(Self::build_arc(gl, qvbo));
-            self.ellipse = Some(Self::build_ellipse(gl, qvbo));
-            self.line    = Some(Self::build_line(gl, qvbo));
-            self.fill    = Some(Self::build_fill(gl));
-
-            gl.bind_buffer(glow::ARRAY_BUFFER, None);
-            gl.bind_vertex_array(None);
+        if self.init_error.is_some() || self.quad_vbo.is_some() { return; }
+        if let Err(e) = unsafe { self.try_init(gl) } {
+            // Drop any half-built state so the draw path stays a clean no-op.
+            self.circle = None; self.arc = None; self.ellipse = None;
+            self.line = None; self.fill = None; self.quad_vbo = None;
+            eprintln!("GPU init failed — reverting to CPU:\n{}", e);
+            self.init_error = Some(e);
         }
     }
 
-    unsafe fn compile(gl: &glow::Context, vs_src: &str, fs_src: &str) -> glow::Program {
-        let program = gl.create_program().expect("create_program");
-        let compile = |src: &str, kind: u32| -> glow::Shader {
-            let s = gl.create_shader(kind).expect("create_shader");
+    unsafe fn try_init(&mut self, gl: &glow::Context) -> Result<(), String> {
+        let quad: [f32; 12] = [
+            -1.0, -1.0,  1.0, -1.0,  1.0,  1.0,
+            -1.0, -1.0,  1.0,  1.0, -1.0,  1.0,
+        ];
+        let qvbo = gl.create_buffer()?;
+        gl.bind_buffer(glow::ARRAY_BUFFER, Some(qvbo));
+        gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, bytes(&quad), glow::STATIC_DRAW);
+        self.quad_vbo = Some(qvbo);
+
+        self.circle  = Some(Self::build_circle(gl, qvbo)?);
+        self.arc     = Some(Self::build_arc(gl, qvbo)?);
+        self.ellipse = Some(Self::build_ellipse(gl, qvbo)?);
+        self.line    = Some(Self::build_line(gl, qvbo)?);
+        self.fill    = Some(Self::build_fill(gl)?);
+
+        gl.bind_buffer(glow::ARRAY_BUFFER, None);
+        gl.bind_vertex_array(None);
+        Ok(())
+    }
+
+    unsafe fn compile(gl: &glow::Context, vs_src: &str, fs_src: &str)
+        -> Result<glow::Program, String>
+    {
+        let program = gl.create_program()?;
+        let compile = |src: &str, kind: u32| -> Result<glow::Shader, String> {
+            let s = gl.create_shader(kind)?;
             gl.shader_source(s, src);
             gl.compile_shader(s);
             if !gl.get_shader_compile_status(s) {
-                panic!("GPU shader compile failed:\n{}", gl.get_shader_info_log(s));
+                return Err(format!("GPU shader compile failed:\n{}",
+                    gl.get_shader_info_log(s)));
             }
-            s
+            Ok(s)
         };
-        let vs = compile(vs_src, glow::VERTEX_SHADER);
-        let fs = compile(fs_src, glow::FRAGMENT_SHADER);
+        let vs = compile(vs_src, glow::VERTEX_SHADER)?;
+        let fs = compile(fs_src, glow::FRAGMENT_SHADER)?;
         gl.attach_shader(program, vs);
         gl.attach_shader(program, fs);
         gl.link_program(program);
         if !gl.get_program_link_status(program) {
-            panic!("GPU program link failed:\n{}", gl.get_program_info_log(program));
+            return Err(format!("GPU program link failed:\n{}",
+                gl.get_program_info_log(program)));
         }
         gl.delete_shader(vs);
         gl.delete_shader(fs);
-        program
+        Ok(program)
     }
 
-    unsafe fn build_circle(gl: &glow::Context, quad_vbo: glow::Buffer) -> GpuPipeline {
-        let program = Self::compile(gl, CIRCLE_VS, CIRCLE_FS);
+    unsafe fn build_circle(gl: &glow::Context, quad_vbo: glow::Buffer) -> Result<GpuPipeline, String> {
+        let program = Self::compile(gl, CIRCLE_VS, CIRCLE_FS)?;
         let u_view = gl.get_uniform_location(program, "u_view");
-        let ivbo = gl.create_buffer().unwrap();
-        let vao = gl.create_vertex_array().unwrap();
+        let ivbo = gl.create_buffer()?;
+        let vao = gl.create_vertex_array()?;
         gl.bind_vertex_array(Some(vao));
         gl.bind_buffer(glow::ARRAY_BUFFER, Some(quad_vbo));
         gl.enable_vertex_attrib_array(0);
@@ -424,14 +471,14 @@ impl GpuShapeRenderer {
         gl.enable_vertex_attrib_array(2);
         gl.vertex_attrib_pointer_i32(2, 1, glow::UNSIGNED_INT, stride, 12);
         gl.vertex_attrib_divisor(2, 1);
-        GpuPipeline { program, vao, instance_vbo: ivbo, u_view }
+        Ok(GpuPipeline { program, vao, instance_vbo: ivbo, u_view })
     }
 
-    unsafe fn build_arc(gl: &glow::Context, quad_vbo: glow::Buffer) -> GpuPipeline {
-        let program = Self::compile(gl, ARC_VS, ARC_FS);
+    unsafe fn build_arc(gl: &glow::Context, quad_vbo: glow::Buffer) -> Result<GpuPipeline, String> {
+        let program = Self::compile(gl, ARC_VS, ARC_FS)?;
         let u_view = gl.get_uniform_location(program, "u_view");
-        let ivbo = gl.create_buffer().unwrap();
-        let vao = gl.create_vertex_array().unwrap();
+        let ivbo = gl.create_buffer()?;
+        let vao = gl.create_vertex_array()?;
         gl.bind_vertex_array(Some(vao));
         gl.bind_buffer(glow::ARRAY_BUFFER, Some(quad_vbo));
         gl.enable_vertex_attrib_array(0);
@@ -447,14 +494,14 @@ impl GpuShapeRenderer {
         gl.enable_vertex_attrib_array(3);               // color
         gl.vertex_attrib_pointer_i32(3, 1, glow::UNSIGNED_INT, stride, 20);
         gl.vertex_attrib_divisor(3, 1);
-        GpuPipeline { program, vao, instance_vbo: ivbo, u_view }
+        Ok(GpuPipeline { program, vao, instance_vbo: ivbo, u_view })
     }
 
-    unsafe fn build_ellipse(gl: &glow::Context, quad_vbo: glow::Buffer) -> GpuPipeline {
-        let program = Self::compile(gl, ELLIPSE_VS, ELLIPSE_FS);
+    unsafe fn build_ellipse(gl: &glow::Context, quad_vbo: glow::Buffer) -> Result<GpuPipeline, String> {
+        let program = Self::compile(gl, ELLIPSE_VS, ELLIPSE_FS)?;
         let u_view = gl.get_uniform_location(program, "u_view");
-        let ivbo = gl.create_buffer().unwrap();
-        let vao = gl.create_vertex_array().unwrap();
+        let ivbo = gl.create_buffer()?;
+        let vao = gl.create_vertex_array()?;
         gl.bind_vertex_array(Some(vao));
         gl.bind_buffer(glow::ARRAY_BUFFER, Some(quad_vbo));
         gl.enable_vertex_attrib_array(0);
@@ -470,14 +517,14 @@ impl GpuShapeRenderer {
         gl.enable_vertex_attrib_array(3);                   // color
         gl.vertex_attrib_pointer_i32(3, 1, glow::UNSIGNED_INT, stride, 20);
         gl.vertex_attrib_divisor(3, 1);
-        GpuPipeline { program, vao, instance_vbo: ivbo, u_view }
+        Ok(GpuPipeline { program, vao, instance_vbo: ivbo, u_view })
     }
 
-    unsafe fn build_line(gl: &glow::Context, quad_vbo: glow::Buffer) -> GpuPipeline {
-        let program = Self::compile(gl, LINE_VS, LINE_FS);
+    unsafe fn build_line(gl: &glow::Context, quad_vbo: glow::Buffer) -> Result<GpuPipeline, String> {
+        let program = Self::compile(gl, LINE_VS, LINE_FS)?;
         let u_view = gl.get_uniform_location(program, "u_view");
-        let ivbo = gl.create_buffer().unwrap();
-        let vao = gl.create_vertex_array().unwrap();
+        let ivbo = gl.create_buffer()?;
+        let vao = gl.create_vertex_array()?;
         gl.bind_vertex_array(Some(vao));
         gl.bind_buffer(glow::ARRAY_BUFFER, Some(quad_vbo));
         gl.enable_vertex_attrib_array(0);
@@ -493,16 +540,16 @@ impl GpuShapeRenderer {
         gl.enable_vertex_attrib_array(3);                // color
         gl.vertex_attrib_pointer_i32(3, 1, glow::UNSIGNED_INT, stride, 20);
         gl.vertex_attrib_divisor(3, 1);
-        GpuPipeline { program, vao, instance_vbo: ivbo, u_view }
+        Ok(GpuPipeline { program, vao, instance_vbo: ivbo, u_view })
     }
 
     // Triangle-soup fill pipeline: per-VERTEX position + color, NO instancing,
     // NO shared quad. `instance_vbo` is reused as the vertex buffer.
-    unsafe fn build_fill(gl: &glow::Context) -> GpuPipeline {
-        let program = Self::compile(gl, FILL_VS, FILL_FS);
+    unsafe fn build_fill(gl: &glow::Context) -> Result<GpuPipeline, String> {
+        let program = Self::compile(gl, FILL_VS, FILL_FS)?;
         let u_view = gl.get_uniform_location(program, "u_view");
-        let vbo = gl.create_buffer().unwrap();
-        let vao = gl.create_vertex_array().unwrap();
+        let vbo = gl.create_buffer()?;
+        let vao = gl.create_vertex_array()?;
         gl.bind_vertex_array(Some(vao));
         gl.bind_buffer(glow::ARRAY_BUFFER, Some(vbo));
         let stride = size_of::<FillVertex>() as i32;   // 12
@@ -510,7 +557,7 @@ impl GpuShapeRenderer {
         gl.vertex_attrib_pointer_f32(0, 2, glow::FLOAT, false, stride, 0);
         gl.enable_vertex_attrib_array(1);              // color
         gl.vertex_attrib_pointer_i32(1, 1, glow::UNSIGNED_INT, stride, 8);
-        GpuPipeline { program, vao, instance_vbo: vbo, u_view }
+        Ok(GpuPipeline { program, vao, instance_vbo: vbo, u_view })
     }
 
     /// Upload both instance buffers and draw (one call per non-empty pipeline).
@@ -524,17 +571,44 @@ impl GpuShapeRenderer {
         lines: &[LineInstance],
         view: &[f32; 16],
     ) {
+        let _p0 = std::time::Instant::now();
         unsafe {
             gl.enable(glow::BLEND);
             gl.blend_func(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA);
         }
         // Fills first so strokes (faces, outlines) land ON TOP of areas.
-        Self::draw_fill(gl, &self.fill, bytes(fills), fills.len(), view);
-        Self::draw(gl, &self.circle,  bytes(circles),  circles.len(),  view);
-        Self::draw(gl, &self.arc,     bytes(arcs),     arcs.len(),     view);
-        Self::draw(gl, &self.ellipse, bytes(ellipses), ellipses.len(), view);
-        Self::draw(gl, &self.line,    bytes(lines),    lines.len(),    view);
+        Self::draw_fill(gl, &self.fill, Some(bytes(fills)), fills.len(), view);
+        Self::draw(gl, &self.circle,  Some(bytes(circles)),  circles.len(),  view);
+        Self::draw(gl, &self.arc,     Some(bytes(arcs)),     arcs.len(),     view);
+        Self::draw(gl, &self.ellipse, Some(bytes(ellipses)), ellipses.len(), view);
+        Self::draw(gl, &self.line,    Some(bytes(lines)),    lines.len(),    view);
         unsafe { gl.use_program(None); }
+        // B25: remember counts so render_cached can redraw the VBOs without upload.
+        self.last_counts = [fills.len(), circles.len(), arcs.len(), ellipses.len(), lines.len()];
+        // P0.1: with profiling on, block for GPU completion so last_frame_us
+        // captures actual draw EXECUTION, not just the CPU-side submit.
+        if self.profile_finish { unsafe { gl.finish(); } }
+        // P0: upload+draw µs (the buffer_data DYNAMIC_DRAW cost B25 targets).
+        self.last_frame_us = _p0.elapsed().as_micros() as u64;
+    }
+
+    /// B25: redraw the ALREADY-UPLOADED instance buffers with a fresh `view`
+    /// matrix — no `buffer_data`, no CPU rebuild. Used when nothing affecting
+    /// the instances changed since the last `render()` (idle / static frames).
+    pub fn render_cached(&mut self, gl: &glow::Context, view: &[f32; 16]) {
+        let _p0 = std::time::Instant::now();
+        unsafe {
+            gl.enable(glow::BLEND);
+            gl.blend_func(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA);
+        }
+        Self::draw_fill(gl, &self.fill, None, self.last_counts[0], view);
+        Self::draw(gl, &self.circle,  None, self.last_counts[1], view);
+        Self::draw(gl, &self.arc,     None, self.last_counts[2], view);
+        Self::draw(gl, &self.ellipse, None, self.last_counts[3], view);
+        Self::draw(gl, &self.line,    None, self.last_counts[4], view);
+        unsafe { gl.use_program(None); }
+        if self.profile_finish { unsafe { gl.finish(); } }
+        self.last_frame_us = _p0.elapsed().as_micros() as u64;
     }
 
     /// Draw the triangle-soup fill buffer (non-instanced). `vert_count` is
@@ -542,7 +616,7 @@ impl GpuShapeRenderer {
     fn draw_fill(
         gl: &glow::Context,
         pipe: &Option<GpuPipeline>,
-        data: &[u8],
+        data: Option<&[u8]>,
         vert_count: usize,
         view: &[f32; 16],
     ) {
@@ -550,7 +624,7 @@ impl GpuShapeRenderer {
         let p = match pipe { Some(p) => p, None => return };
         unsafe {
             gl.bind_buffer(glow::ARRAY_BUFFER, Some(p.instance_vbo));
-            gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, data, glow::DYNAMIC_DRAW);
+            if let Some(d) = data { gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, d, glow::DYNAMIC_DRAW); }
             gl.use_program(Some(p.program));
             if let Some(loc) = &p.u_view {
                 gl.uniform_matrix_4_f32_slice(Some(loc), false, view);
@@ -564,7 +638,7 @@ impl GpuShapeRenderer {
     fn draw(
         gl: &glow::Context,
         pipe: &Option<GpuPipeline>,
-        data: &[u8],
+        data: Option<&[u8]>,
         count: usize,
         view: &[f32; 16],
     ) {
@@ -572,7 +646,7 @@ impl GpuShapeRenderer {
         let p = match pipe { Some(p) => p, None => return };
         unsafe {
             gl.bind_buffer(glow::ARRAY_BUFFER, Some(p.instance_vbo));
-            gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, data, glow::DYNAMIC_DRAW);
+            if let Some(d) = data { gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, d, glow::DYNAMIC_DRAW); }
             gl.use_program(Some(p.program));
             if let Some(loc) = &p.u_view {
                 gl.uniform_matrix_4_f32_slice(Some(loc), false, view);

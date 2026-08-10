@@ -4,9 +4,15 @@
 behaviour; change the chrome, the grip, and how the *running command* renders.
 
 Grounding: command bar = `WORKSPACE_SYSTEM §2`; grip = `SPEC_RAIL_MENTOR.md §5` (the
-standardized rail grip); icon sizing = `THEME_SYSTEM §5.12`. App-layer only — reads the
-existing running-command + its live prompt/options; parser/run_command/tool state NOT
-touched. **Drops the HEADER_STANDARD band for the command bar** (`HEADER_STANDARD §4`).
+standardized rail grip); icon sizing = `THEME_SYSTEM §5.12`. **Drops the HEADER_STANDARD
+band for the command bar** (`HEADER_STANDARD §4`).
+
+**Scope note (2026-07-08):** the *chrome/layout* here is UI (app-layer). But routing every
+command's **live prompt to the pill** (§5.1) and phrasing options as clickable chips is
+**command-line work** — done under the owner's standing **command-line exception** (may
+edit `run_command` / tool-state **if logged in `KERNEL_EDITS.md`**). UI-design authority is
+unchanged: still `mentor MD/` only. So "app-layer" governs the *look*; the prompt plumbing
+may touch the engine, tracked in `KERNEL_EDITS.md`.
 
 ---
 
@@ -47,6 +53,10 @@ touched. **Drops the HEADER_STANDARD band for the command bar** (`HEADER_STANDAR
   into the status bar. No overlap; the 16px gap is always visible.
 - **No move handle, no drag** (nothing floats). The left grip stays as the visual strip +
   the right-click Close menu only (§2).
+- **Shadow — SAME rule as the rails** (`paint_rail_shadow`; `DRAW_RAIL §1`, `CANVAS_RAIL §1`).
+  The command bar casts a soft drop shadow on its **canvas-facing (TOP) edge, full width**, so
+  it reads as a distinct raised bar against the canvas above. **No hard stroke/border** between
+  the canvas and the command bar — depth comes from the shadow, same params as the rails.
 
 ## 4. Output / history area — UNCHANGED
 
@@ -66,11 +76,14 @@ command** inline:
 - **`[icon]`** — the running command's glyph (optical-sized per `THEME §5.12`), muted.
 - **`NAME`** — the command keyword (e.g. `PLINE`), **bold, `text-primary`**.
 - **prompt text** — the live prompt (`Specify next point or`), muted.
-- **`[ sub-commands ]:`** — the current options; **brackets muted**, and each **keyword is
-  a CLICKABLE inline toggle**: **click it → runs that option** (equivalent to typing the
-  keyword). Light (`#C5CDD5`) by default, **cyan on hover**. This is the method-access
-  click pattern applied to the command line — the keywords already parse when typed, so a
-  click just injects the keyword (app-layer, no frozen edits).
+- **`[ sub-commands ]:` — clickable button-chips (shipped CHIP rule 2026-07-08).** Each
+  **single command-word** option renders as a **light-gray button-chip**; **click → runs
+  that option** (injects the keyword the parser already accepts). Chip style (`CHIP_*`
+  constants): fill `#4A5460`, hover `#5E6A78`, pressed `#323A44`, 1px border `#606C7A`;
+  **2px H-pad / 1px V-pad, 6px gap, 3px radius**; label trimmed + centered.
+- **Only a single command word chips.** **Multi-word bracket content** — keyboard hints
+  (`Esc cancels`, `Enter finishes`) and descriptions — stays **plain muted text**, never a
+  chip, so it's never a dead button.
 - **cursor** at the end; the user types after the prompt.
 - The `[icon] NAME` **sticks for the whole command** (across its follow-up prompts —
   starting/ending width, etc.).
@@ -111,6 +124,46 @@ command** inline:
   ]  <prompt>`** (e.g. `pick the first corner`). The **default sub-command is `Window`**
   (plain click/Enter runs a window zoom) — render it as the default (e.g. listed first /
   marked). Route **all** zoom-state prompts to the pill, not just the entry prompt.
+
+### 5.2 Live-prompt display order + draw-method row (shipped 2026-07-08)
+
+- The pill renders, **in this order:** **glyph + COMMAND NAME + the step the user must take
+  + draw-method buttons.**
+- **The leading glyph = the ACTIVE method's construction glyph** (e.g. the 3P glyph while
+  CIRCLE runs in 3-Point), **matching the rail** — not the base command glyph (owner change
+  2026-07; also `METHOD_ACCESS`).
+- For commands with **creation methods** (CIRCLE → `CR/3P/2P/TTR`, ARC, FILLET, …): the
+  **method row shows on EVERY step** (not just the first), and the **current method's chip
+  is rendered in ACCENT (cyan)** — distinct from the gray sub-command chips (§5). The other
+  method chips are the neutral gray chip style.
+- The method chips are the **method-access entry point in the pill**: clicking one selects
+  + sets that method, which **persists as the command default** (`METHOD_ACCESS §1`).
+
+### 5.3 Current-settings TAG (shipped 2026-07-09, RECTANGLE)
+
+- A command that carries **persisted values** shows them as a trailing **`  <k=v, …>` tag**
+  on the base prompt — **muted plain text, NOT chips**, **zero values omitted**. Each
+  value-entry step also shows its current default inline (`<r=…>`, `<d1=…>`, `<w=…>`,
+  `<length=…>`).
+- **Per-command vs sticky:** show only what's live. E.g. RECTANGLE's corner style
+  (fillet **or** chamfer — mutually exclusive, latest wins) is **per-command** — a fresh
+  command / Esc resets it to sharp; pen **width persists**, so a fresh command reads just
+  `<w=…>` (if any).
+
+### 5.4 Value entry = type OR pick 2 points (standing input convention)
+
+- Any **width / distance / radius / diameter** prompt accepts **BOTH** a typed number **AND**
+  a **2-point pick** (distance between two clicks = the value), simultaneously — no mode to
+  choose. A live rubber-band + `w=…`/`r=…` readout previews the picked value. Wording pattern:
+  "click a point **or type** radius". (Applies across the command bar — rectangle Width,
+  circle radius/diameter, etc. Also memory: value-or-two-points.)
+
+### 5.5 Sub-command chip sets (per command — examples)
+
+- **RECTANGLE:** `[ Dimension · Fillet · Chamfer · Width ]` (Dimension = two-click: anchor →
+  quadrant ghost preview → 2nd click picks direction). **SPLINE:** `[Undo]` from the 2nd
+  control point, `[Close / Undo]` from the 3rd (Close wraps to start + exits, like PLINE).
+  Spline has **no Width** (splines carry no width geometry — owner decision).
 
 ## 6. Spacing
 

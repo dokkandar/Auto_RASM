@@ -58,6 +58,9 @@ pub enum Command {
     /// selection basket. Distinct from `SelectPrevious` (which re-adds
     /// the whole last-finalised selection).
     SelectLast,
+    /// Arm fence-selection: the next two clicks define a line segment; any
+    /// dobject the line crosses joins the basket. Selection mode only.
+    SelectFence,
     /// Translate the current selection by the vector (end - base). The app
     /// captures the two clicks interactively.
     Move,
@@ -169,6 +172,18 @@ pub enum Command {
     Lengthen(f64),
     /// Split a single selected dobject at the next click point.
     Break,
+    /// DIVIDE — place points that split a picked curve into N equal-length
+    /// segments. App drives the object pick + segment-count entry.
+    Divide,
+    /// MEASURE — place points at a fixed length along a picked curve. App
+    /// drives the object pick + length entry.
+    Measure,
+    /// PLOTSTYLE — open the Plot Style Table Editor (the CTB color→pen editor).
+    /// App-driven dialog; no geometry.
+    PlotStyle,
+    /// PLOT / PRINT — open the Plot dialog (paper/area/scale + table → PDF).
+    /// App-driven dialog; no geometry.
+    Plot,
     /// Align: 4 clicks (2 source + 2 target). Translate + rotate.
     Align,
     /// Stretch: crossing window + 2 clicks (base + dest). Vertices inside
@@ -227,6 +242,7 @@ impl Command {
             Command::SelectWindow       => "SelectWindow",
             Command::SelectCrossing     => "SelectCrossing",
             Command::SelectLast         => "SelectLast",
+            Command::SelectFence        => "SelectFence",
             Command::Move               => "Move",
             Command::Copy               => "Copy",
             Command::Rotate             => "Rotate",
@@ -258,6 +274,10 @@ impl Command {
             Command::ChProp(_)          => "ChProp",
             Command::Lengthen(_)        => "Lengthen",
             Command::Break              => "Break",
+            Command::Divide             => "Divide",
+            Command::Measure            => "Measure",
+            Command::PlotStyle          => "PlotStyle",
+            Command::Plot               => "Plot",
             Command::Align              => "Align",
             Command::Stretch            => "Stretch",
             Command::Trim               => "Trim",
@@ -292,6 +312,10 @@ pub enum ToolKind {
     /// (signed; negatives extend left/down). Committed as a CLOSED 4-vertex
     /// Polyline (one LWPOLYLINE, matching AutoCAD RECTANG).
     Rectangle,
+    /// Regular N-gon (AutoCAD POLYGON). The app prompts for the side count, then
+    /// a centre + Inscribed/Circumscribed radius, or an Edge (two points).
+    /// Committed as a CLOSED N-vertex Polyline (one LWPOLYLINE).
+    Polygon,
 }
 
 pub fn parse(line: &str) -> Result<Command, String> {
@@ -323,6 +347,7 @@ pub fn parse(line: &str) -> Result<Command, String> {
         "polyline" | "pl" | "pline" => parse_polyline(&toks[1..]),
         "spline"   | "spl"          => Ok(Command::SetTool(ToolKind::Spline)),
         "rectangle" | "rectang" | "rec" => Ok(Command::SetTool(ToolKind::Rectangle)),
+        "polygon" | "pol" => Ok(Command::SetTool(ToolKind::Polygon)),
         "arc"    | "a"  => parse_arc(&toks[1..]),
         "arc3p"         => parse_arc_3p(&toks[1..]),
         "arcse"         => parse_arc_se(&toks[1..]),
@@ -348,7 +373,11 @@ pub fn parse(line: &str) -> Result<Command, String> {
         "rem"  | "remove"  => Ok(Command::SelectRemoveMode),
         "addmode" | "amode" => Ok(Command::SelectAddMode),
         "window" | "win" => Ok(Command::SelectWindow),
-        "crossing"       => Ok(Command::SelectCrossing),
+        "crossing" | "cross" => Ok(Command::SelectCrossing),
+        // Fence: select-session sub-command only (gated in the app). NOTE: no
+        // `f` alias — `f` is Fillet (a main command); the "Fence" chip sends the
+        // full word `fence`, so the two never collide.
+        "fence"          => Ok(Command::SelectFence),
         "last"           => Ok(Command::SelectLast),
         "move" | "m"      => Ok(Command::Move),
         "copy" | "c" | "cp" | "co" => Ok(Command::Copy),
@@ -500,6 +529,10 @@ pub fn parse(line: &str) -> Result<Command, String> {
             Ok(Command::Lengthen(d))
         }
         "break" | "br"    => Ok(Command::Break),
+        "divide" | "div"  => Ok(Command::Divide),
+        "measure" | "me"  => Ok(Command::Measure),
+        "plotstyle" | "pst" | "stylesmanager" => Ok(Command::PlotStyle),
+        "plot" | "print" => Ok(Command::Plot),
         "align"           => Ok(Command::Align),
         "stretch" | "st" | "s"   => Ok(Command::Stretch),
         "trim" | "tr"     => Ok(Command::Trim),
@@ -580,8 +613,13 @@ fn parse_line(args: &[&str]) -> Result<Command, String> {
 }
 
 fn parse_point(args: &[&str]) -> Result<Command, String> {
+    // Bare `point` / `po` → enter the interactive Point tool (click to place,
+    // stamping the current style/size). With a coordinate, add immediately.
+    if args.is_empty() {
+        return Ok(Command::SetTool(ToolKind::Point));
+    }
     if args.len() != 1 {
-        return Err("usage: point x,y".into());
+        return Err("usage: point  OR  point x,y".into());
     }
     Ok(Command::Add(Geom::Point(Point {
         location: parse_pt(args[0])?,

@@ -72,7 +72,7 @@ const MAGIC: [u8; 4] = *b"RSM\x01";
 //     HSI windows-ui branch shipped this as "v4"; renumbered to v7 here because
 //     our v4/v5/v6 were already taken by raster / mirror_x / scale_y. The width
 //     reader is therefore gated on ver >= 7 so v4..v6 files (no widths) load.
-const VERSION: u16  = 7;
+const VERSION: u16  = 12;  // v8: TextStyle bold/outline; v9: per-entity Text specs; v10: underline; v11: paragraph list_mode/line_spacing; v12: plot style table
 
 // =============================================================================
 //   WRITER
@@ -95,8 +95,28 @@ pub fn write_rsm(doc: &Document) -> Vec<u8> {
     write_dim_style_table(&mut w, &doc.dim_styles);
     write_wall_style_table(&mut w, &doc.wall_styles);
     write_raster_images(&mut w, &doc.raster_images);          // v4
+    write_plot_styles(&mut w, &doc.plot_styles);              // v12
 
     w
+}
+
+/// v12 — the per-document plot style table (AutoCAD CTB analog). Stored as ONE
+/// length-prefixed JSON blob reusing the `.pst` serialization: it's a single
+/// bounded auxiliary section, so the geometry/core encoding stays hand-rolled
+/// binary while this table rides along as text. Older files have no section and
+/// load the default (all-`UseObject`) table.
+fn write_plot_styles(w: &mut Vec<u8>, t: &cad_kernel::plotstyle::PlotStyleTable) {
+    // The default (all-`UseObject`) table is the overwhelmingly common case; skip
+    // the ~59 KB JSON blob for it (write a 0-length section → reader uses default)
+    // so ordinary drawings stay compact. Only a table with assigned pens rides
+    // along as JSON.
+    if t == &cad_kernel::plotstyle::PlotStyleTable::default() {
+        write_u32(w, 0);
+        return;
+    }
+    let json = serde_json::to_vec(t).unwrap_or_default();
+    write_u32(w, json.len() as u32);
+    w.extend_from_slice(&json);
 }
 
 /// v4 — embedded raster underlays. Per image: name, placement (insert + world
@@ -228,6 +248,12 @@ fn write_text_style_table(w: &mut Vec<u8>, t: &cad_kernel::TextStyleTable) {
         write_f64(w, s.width_factor);
         write_f64(w, s.oblique);
         write_f64(w, s.default_height);
+        // v8+
+        write_u8(w, s.bold as u8);
+        write_u8(w, s.outline_only as u8);
+        write_f64(w, s.outline_width);
+        // v10+
+        write_u8(w, s.underline as u8);
     }
 }
 
@@ -477,6 +503,22 @@ fn write_geom(w: &mut Vec<u8>, g: &Geom) {
                 cad_kernel::TextVAlign::Top      => 3,
             });
             write_u32(w, t.style);
+            // v9+ per-entity render specs (snapshot).
+            write_str(w, &t.font_name);
+            write_u8(w, t.bold as u8);
+            write_f64(w, t.oblique);
+            write_f64(w, t.width_factor);
+            write_u8(w, t.outline_only as u8);
+            write_f64(w, t.outline_width);
+            // v10+
+            write_u8(w, t.underline as u8);
+            // v11+ paragraph list decoration + line spacing.
+            write_u8(w, match t.list_mode {
+                cad_kernel::TextListKind::None     => 0,
+                cad_kernel::TextListKind::Bulleted => 1,
+                cad_kernel::TextListKind::Numbered => 2,
+            });
+            write_f64(w, t.line_spacing);
         }
         Geom::Dimension(d) => {
             // tag 11 = Dimension. Encoding:
@@ -606,7 +648,7 @@ pub fn read_rsm(bytes: &[u8]) -> Result<Document, String> {
     // v3 — full style tables. Older files (v<3) had no style sections, so
     // synthesize the default tables (which is what those files relied on).
     let (text_styles, dim_styles, wall_styles) = if ver >= 3 {
-        let t = read_text_style_table(&mut r)?;
+        let t = read_text_style_table(&mut r, ver)?;
         let d = read_dim_style_table(&mut r)?;
         let wl = read_wall_style_table(&mut r)?;
         (t, d, wl)
@@ -617,13 +659,41 @@ pub fn read_rsm(bytes: &[u8]) -> Result<Document, String> {
     };
     // v4 — embedded raster underlays. Older files have no section.
     let raster_images = if ver >= 4 { read_raster_images(&mut r)? } else { Vec::new() };
+    // v12 — plot style table. Older files (v<12) have no section → default table.
+    let plot_styles = if ver >= 12 {
+        read_plot_styles(&mut r)?
+    } else {
+        cad_kernel::plotstyle::PlotStyleTable::default()
+    };
+    // RSM PRESERVES handles, but `HANDLE_COUNTER` restarts at 1 every session —
+    // so without this, the next dobject drawn after opening a file is handed a
+    // handle a loaded dobject already owns. `Hatch.boundary_handles` resolves BY
+    // HANDLE, so a collision can bind a hatch to the WRONG geometry. Raise the
+    // counter past everything we just loaded. (3D_Factory §5.1.)
+    if let Some(max) = dobjects.iter().map(|d| d.handle).max() {
+        cad_kernel::reserve_handles_above(max);
+    }
     Ok(Document {
         dobjects, layers, linetypes, pens, truecolors,
-        text_styles, dim_styles, wall_styles, blocks, raster_images,
+        text_styles, dim_styles, wall_styles, blocks, raster_images, plot_styles,
         // Specs-rail current defaults are session state, not persisted (SPEC_RAIL
         // §11) — a loaded doc starts at the ByLayer defaults.
         ..Document::default()
     })
+}
+
+/// v12 — read the plot style table's length-prefixed JSON blob (mirror of
+/// `write_plot_styles`). A malformed/empty blob falls back to the default table
+/// rather than failing the whole load.
+fn read_plot_styles(r: &mut R) -> Result<cad_kernel::plotstyle::PlotStyleTable, String> {
+    let n = r.u32()? as usize;
+    if n == 0 {
+        // 0-length section = the default table was skipped on write.
+        return Ok(cad_kernel::plotstyle::PlotStyleTable::default());
+    }
+    let bytes = r.take(n)?;
+    Ok(serde_json::from_slice(bytes)
+        .unwrap_or_else(|_| cad_kernel::plotstyle::PlotStyleTable::default()))
 }
 
 /// v4 — embedded raster underlays (mirror of `write_raster_images`).
@@ -754,16 +824,26 @@ fn read_block_table(
 }
 
 /// v3 — text style table (mirror of `write_text_style_table`).
-fn read_text_style_table(r: &mut R) -> Result<cad_kernel::TextStyleTable, String> {
+fn read_text_style_table(r: &mut R, ver: u16) -> Result<cad_kernel::TextStyleTable, String> {
     let n = r.u32()? as usize;
     let mut styles = Vec::with_capacity(n);
     for _ in 0..n {
+        let name = r.str()?;
+        let font_name = r.str()?;
+        let width_factor = r.f64()?;
+        let oblique = r.f64()?;
+        let default_height = r.f64()?;
+        // v8+ extended fields; pre-v8 files default them.
+        let (bold, outline_only, outline_width) = if ver >= 8 {
+            (r.u8()? != 0, r.u8()? != 0, r.f64()?)
+        } else {
+            (false, false, 0.0)
+        };
+        // v10+ underline.
+        let underline = if ver >= 10 { r.u8()? != 0 } else { false };
         styles.push(cad_kernel::TextStyle {
-            name:           r.str()?,
-            font_name:      r.str()?,
-            width_factor:   r.f64()?,
-            oblique:        r.f64()?,
-            default_height: r.f64()?,
+            name, font_name, width_factor, oblique, default_height,
+            bold, outline_only, outline_width, underline,
         });
     }
     Ok(cad_kernel::TextStyleTable { styles })
@@ -908,8 +988,30 @@ fn read_geom(r: &mut R, ver: u16) -> Result<Geom, String> {
                 _ => cad_kernel::TextVAlign::Baseline,
             };
             let style    = r.u32()?;
+            // v9+ per-entity render specs; older files inherit (font_name "").
+            let (font_name, bold, oblique, width_factor, outline_only, outline_width) =
+                if ver >= 9 {
+                    (r.str()?, r.u8()? != 0, r.f64()?, r.f64()?, r.u8()? != 0, r.f64()?)
+                } else {
+                    (String::new(), false, 0.0, 1.0, false, 0.0)
+                };
+            // v10+ underline.
+            let underline = if ver >= 10 { r.u8()? != 0 } else { false };
+            // v11+ paragraph list decoration + line spacing.
+            let (list_mode, line_spacing) = if ver >= 11 {
+                let lm = match r.u8()? {
+                    1 => cad_kernel::TextListKind::Bulleted,
+                    2 => cad_kernel::TextListKind::Numbered,
+                    _ => cad_kernel::TextListKind::None,
+                };
+                (lm, r.f64()?)
+            } else {
+                (cad_kernel::TextListKind::None, 1.5)
+            };
             Geom::Text(cad_kernel::Text {
                 position, height, angle, text, h_align, v_align, style,
+                font_name, bold, oblique, width_factor, outline_only, outline_width,
+                underline, list_mode, line_spacing,
             })
         }
         11 => {
@@ -971,6 +1073,49 @@ mod tests {
         read_rsm(&bytes).expect("rsm round-trip")
     }
 
+    /// RSM preserves handles on load, but `HANDLE_COUNTER` restarts at 1 every
+    /// session — so before `reserve_handles_above`, the next dobject drawn after
+    /// opening a file was handed a handle a loaded dobject already owned.
+    /// It matters beyond duplicate IDs because `Hatch.boundary_handles` resolves
+    /// its boundary BY HANDLE: a collision binds a hatch to the wrong geometry.
+    ///
+    /// Ported from 3D_Factory's `#[ignore]`d probe
+    /// (`known_bug_next_handle_collides_with_a_loaded_handle`, §5.1) — they
+    /// reported it as a known bug; here it is FIXED, so it runs in CI.
+    ///
+    /// NOTE: `HANDLE_COUNTER` is a process-global and tests share it, so the
+    /// probe handle is deliberately HIGHER than any other test's reserve. Were
+    /// it low, a sibling test that raised the counter first would make this pass
+    /// VACUOUSLY — green while proving nothing. This way only `read_rsm`'s own
+    /// `reserve_handles_above` can satisfy the assert, in any run order.
+    #[test]
+    fn next_handle_does_not_collide_with_a_loaded_handle() {
+        const LOADED: cad_kernel::Handle = 9_000_000_000;
+        let mut doc = Document::default();
+        let i = doc.push(DObject::new(Geom::Line(Line {
+            a: Vec2::ZERO, b: Vec2::new(1.0, 1.0) })));
+        doc.dobjects[i].handle = LOADED; // a file saved in an earlier, long session
+        let back = round_trip(&doc);
+        assert_eq!(back.dobjects[0].handle, LOADED, "handle preserved on load");
+
+        let fresh = cad_kernel::next_handle();
+        assert!(fresh > LOADED,
+            "next_handle() = {fresh} must not collide with the loaded handle {LOADED}");
+    }
+
+    /// `reserve_handles_above` is monotonic — a LOWER value must not lower the
+    /// counter. Loading a small file after a big one must not re-open the
+    /// collision window.
+    #[test]
+    fn reserve_handles_above_never_lowers_the_counter() {
+        cad_kernel::reserve_handles_above(5_000_000);
+        let a = cad_kernel::next_handle();
+        cad_kernel::reserve_handles_above(10);          // must be a no-op
+        let b = cad_kernel::next_handle();
+        assert!(b > a && b > 5_000_000,
+            "counter went backwards: a={a} b={b}");
+    }
+
     #[test]
     fn raster_images_round_trip() {
         // v4 — an embedded raster underlay: name, placement and raw bytes must
@@ -991,6 +1136,42 @@ mod tests {
         assert_eq!(r.insert, Vec2::new(-5.0, 42.0));
         assert_eq!(r.world_w, 1408.0);
         assert_eq!(r.world_h, 768.0);
+    }
+
+    #[test]
+    fn plot_styles_round_trip() {
+        // v12 — the per-document plot style table must survive save/load.
+        use cad_kernel::plotstyle::{PlotColor, PlotWidth};
+        let mut doc = Document::default();
+        doc.plot_styles.set_fixed_width(1, 0.70);
+        doc.plot_styles.style_mut(1).plot_color = PlotColor::Black;
+        doc.plot_styles.set_fixed_width(3, 0.13);
+        doc.plot_styles.description = "job pens".into();
+        doc.plot_styles.apply_global_ltscale = true;
+        doc.plot_styles.ltscale_percent = 75.0;
+        doc.plot_styles.lineweight_ladder.push(0.66);
+
+        let back = round_trip(&doc);
+        assert_eq!(back.plot_styles, doc.plot_styles);
+        assert_eq!(back.plot_styles.style(1).lineweight, PlotWidth::Fixed(0.70));
+        assert_eq!(back.plot_styles.style(1).plot_color, PlotColor::Black);
+        assert_eq!(back.plot_styles.style(3).lineweight, PlotWidth::Fixed(0.13));
+        assert!(back.plot_styles.lineweight_ladder.contains(&0.66));
+    }
+
+    #[test]
+    fn old_rsm_without_plot_styles_loads_default() {
+        // A pre-v12 file has no plot-style section. Downgrade the version byte to
+        // 11 so the reader skips the (trailing) section and synthesizes the
+        // default table — and must NOT error.
+        use cad_kernel::plotstyle::{PlotStyleTable, PlotWidth};
+        let mut doc = Document::default();
+        doc.plot_styles.set_fixed_width(1, 2.0);   // present in the bytes, must be ignored
+        let mut bytes = write_rsm(&doc);
+        bytes[4] = 11;   // u16 version (little-endian low byte) → pre-plot-styles
+        let back = read_rsm(&bytes).expect("old-version file loads without error");
+        assert_eq!(back.plot_styles, PlotStyleTable::default());
+        assert_eq!(back.plot_styles.style(1).lineweight, PlotWidth::UseObject);
     }
 
     #[test]
@@ -1076,6 +1257,7 @@ mod tests {
         doc.text_styles.styles.push(cad_kernel::TextStyle {
             name: "NOTES".into(), font_name: "romans".into(),
             width_factor: 0.8, oblique: 0.15, default_height: 2.5,
+            bold: true, outline_only: true, outline_width: 0.5, underline: true,
         });
 
         // Dim style: STANDARD + a spread of distinct values across types so

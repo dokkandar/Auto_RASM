@@ -43,6 +43,10 @@ pub struct DockConfig<'a> {
     /// CATEGORY font, right-end grip → right-click → "Close", no × button. When
     /// false the shared chrome `header_band` (title + ×) is used.
     pub rail_header: bool,
+    /// When true, the rail header shows a **collapse chevron** at the left that
+    /// minimises the panel to just its header band (click again to restore). The
+    /// collapsed state persists in ctx memory keyed by `id`.
+    pub collapsible: bool,
     /// Docked size on the variable axis (width for L/R, height for Bottom).
     pub size: f32,
     pub min: f32,
@@ -187,11 +191,36 @@ fn rail_header_band(ui: &mut Ui, cfg: &DockConfig) -> (bool, egui::Response) {
             egui::pos2(rect.right(), rect.bottom() + i as f32 + 1.0)),
             egui::Rounding::ZERO, Color32::from_black_alpha(a));
     }
+    // Collapse chevron (left) — minimises the panel to its header (▾ expanded /
+    // ▸ collapsed). Toggles a `(id,"collapsed")` bool in ctx memory; the dock
+    // host reads it to skip the body. Shifts the title right when present.
+    let mut title_x = rect.left() + edge;
+    let mut collapse_hovered = false;
+    if cfg.collapsible {
+        let cid = Id::new((cfg.id, "collapsed"));
+        let collapsed = ui.ctx().data(|d| d.get_temp::<bool>(cid).unwrap_or(false));
+        let cc = egui::pos2(rect.left() + 11.0, rect.center().y);
+        let s = 4.0_f32;
+        let tri = if collapsed {
+            vec![egui::pos2(cc.x - s*0.5, cc.y - s), egui::pos2(cc.x - s*0.5, cc.y + s),
+                 egui::pos2(cc.x + s*0.7, cc.y)]                          // ▸
+        } else {
+            vec![egui::pos2(cc.x - s, cc.y - s*0.5), egui::pos2(cc.x + s, cc.y - s*0.5),
+                 egui::pos2(cc.x, cc.y + s*0.7)]                          // ▾
+        };
+        p.add(egui::Shape::convex_polygon(tri, TEXT, Stroke::NONE));
+        let cr = Rect::from_center_size(cc, egui::vec2(18.0, RAIL_HEADER_H));
+        let cresp = ui.interact(cr, ui.id().with((cfg.id, "hdr_collapse")), Sense::click());
+        collapse_hovered = cresp.hovered();
+        if cresp.hovered() { ui.ctx().set_cursor_icon(CursorIcon::PointingHand); }
+        if cresp.clicked() { ui.ctx().data_mut(|d| d.insert_temp(cid, !collapsed)); }
+        title_x = rect.left() + edge + 12.0;
+    }
     // Title — menu-bar CATEGORY font (TextStyle::Button), panel-edge, centered.
     if !cfg.title.is_empty() {
         let font = ui.style().text_styles.get(&egui::TextStyle::Button).cloned()
             .unwrap_or_else(|| egui::FontId::proportional(14.0));
-        p.text(egui::pos2(rect.left() + edge, rect.center().y),
+        p.text(egui::pos2(title_x, rect.center().y),
             Align2::LEFT_CENTER, cfg.title, font, TEXT);
     }
     // Grip (right end) — 5 lines, 5×1.5px, #1A2430; right-click → Close flyout.
@@ -207,8 +236,10 @@ fn rail_header_band(ui: &mut Ui, cfg: &DockConfig) -> (bool, egui::Response) {
     let grip_r = Rect::from_min_size(
         egui::pos2(grip_x - 2.0, rect.top()), egui::vec2(grip_w + 4.0, RAIL_HEADER_H));
     let grip_resp = ui.interact(grip_r, ui.id().with((cfg.id, "hdr_grip")), Sense::click());
-    if band.hovered() && !grip_resp.hovered() {
-        ui.ctx().set_cursor_icon(CursorIcon::Grab);
+    if band.hovered() && !grip_resp.hovered() && !collapse_hovered {
+        // owner: the header shows the default ARROW cursor (like other areas) —
+        // only the grip / collapse chevron use the pointing hand.
+        ui.ctx().set_cursor_icon(CursorIcon::Default);
     }
     // Grip right-click → sticky single-row "Close" flyout (state in ctx memory).
     // Click detection is done in SCREEN space (pointer released over the flyout
@@ -313,6 +344,10 @@ impl DockHost for EguiDockHost {
     fn show(&self, ctx: &Context, cfg: &DockConfig, state: &mut DockState,
             open: &mut bool, body: impl FnOnce(&mut Ui, Option<f32>)) -> Rect {
         if !*open { return Rect::NOTHING; }
+        // Collapsed (minimised to header) — the rail header's chevron sets this;
+        // when true, render the header only and skip the body.
+        let collapsed = cfg.collapsible
+            && ctx.data(|d| d.get_temp::<bool>(Id::new((cfg.id, "collapsed"))).unwrap_or(false));
         let frame = egui::Frame::none().fill(BG).stroke(Stroke::new(1.0, border()))
             .inner_margin(egui::Margin::ZERO);
 
@@ -341,7 +376,9 @@ impl DockHost for EguiDockHost {
                             .show(ctx, |ui| {
                                 let (c, u) = docked_header(ui, cfg);
                                 close = c; undock = u;
-                                if cfg.flush_body {
+                                if collapsed {
+                                    // header only
+                                } else if cfg.flush_body {
                                     body(ui, None);
                                 } else {
                                     egui::Frame::none()
@@ -417,7 +454,9 @@ impl DockHost for EguiDockHost {
                                 ui.set_max_width(cfg.float_w);
                                 let (c, d, r) = float_header(ui, cfg);
                                 close = c; delta = d; released = r;
-                                if cfg.flush_body {
+                                if collapsed {
+                                    // minimised to the header band only
+                                } else if cfg.flush_body {
                                     body(ui, Some(cap));
                                 } else {
                                     egui::Frame::none()
@@ -455,6 +494,82 @@ impl DockHost for EguiDockHost {
             }
         }
     }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Docked-panel STACKING (DIALOG_STANDARD_MENTOR §1b). Each side (L/R) holds an
+// ORDERED stack of panels rendered as self-contained cards in ONE column. The
+// caller (app) owns the loop — it iterates its per-side order and calls
+// `dock_card` for each — so each panel body can borrow `&mut self` in turn
+// (one at a time), which a single multi-body closure could not.
+// Phase 1: stack + 8px gaps + collapse-in-place + overflow scroll.
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// Outcome of one card: whether grip→Close fired, and the header band Response
+/// (used by later phases for reorder / undock drag).
+pub struct CardResult {
+    pub close: bool,
+    pub band: egui::Response,
+}
+
+/// Render ONE panel as a card inside a docked column: its rail header (title +
+/// collapse chevron + grip→Close) over `body`, wrapped in a surface-1 card with
+/// a 1px border and a soft drop shadow. Collapsed (chevron) → header only. The
+/// card fills `width`. Returns `CardResult`.
+pub fn dock_card(ui: &mut Ui, cfg: &DockConfig, width: f32,
+                 body: impl FnOnce(&mut Ui)) -> CardResult {
+    let mut close = false;
+    let mut band: Option<egui::Response> = None;
+    egui::Frame::none()
+        .fill(BG)
+        .stroke(Stroke::new(1.0, border()))
+        .rounding(egui::Rounding::same(6.0))
+        .shadow(egui::epaint::Shadow {
+            offset: egui::vec2(0.0, 4.0), blur: 14.0, spread: 0.0,
+            color: Color32::from_black_alpha(90) })
+        .show(ui, |ui| {
+            ui.set_width(width);
+            ui.set_max_width(width);
+            // rail header (edge-to-edge inside the card — the card owns the width).
+            let (c, b) = rail_header_band(ui, cfg);
+            close = c; band = Some(b);
+            let collapsed = cfg.collapsible && ui.ctx().data(|d|
+                d.get_temp::<bool>(Id::new((cfg.id, "collapsed"))).unwrap_or(false));
+            if !collapsed {
+                if cfg.flush_body {
+                    body(ui);
+                } else {
+                    egui::Frame::none()
+                        .inner_margin(egui::Margin::symmetric(10.0, 8.0))
+                        .show(ui, |ui| body(ui));
+                }
+            }
+        });
+    CardResult { close, band: band.unwrap() }
+}
+
+/// Open a docked COLUMN on `region` (Left/Right), `width` wide, and run `add`
+/// (the caller's card loop) inside a top→bottom vertical scroll area so an
+/// over-tall stack scrolls instead of overrunning the viewport. Returns the
+/// column's outer rect.
+pub fn dock_column(ctx: &Context, region: DockRegion, width: f32,
+                   add: impl FnOnce(&mut Ui)) -> Rect {
+    let frame = egui::Frame::none().fill(crate::theme::color::SURFACE_0)
+        .inner_margin(egui::Margin::symmetric(8.0, 8.0));
+    let side = Id::new(("dockcol", if region == DockRegion::Right { "R" } else { "L" }));
+    let sp = if region == DockRegion::Right {
+        egui::SidePanel::right(side)
+    } else {
+        egui::SidePanel::left(side)
+    };
+    sp.exact_width(width + 16.0)      // + the 8px symmetric column margins
+        .resizable(false)
+        .frame(frame)
+        .show(ctx, |ui| {
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .show(ui, |ui| { add(ui); });
+        }).response.rect
 }
 
 /// The active docking engine. Replace this (and add an `impl DockHost`) to swap

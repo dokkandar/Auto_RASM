@@ -5,8 +5,9 @@
        converts the foreign format to DXF (which cad_io reads natively). -->
   <PropertyGroup>
     <OutputType>Exe</OutputType>
-    <!-- Matches the installed SDK (dotnet-sdk 10.x on this machine). -->
-    <TargetFramework>net10.0</TargetFramework>
+    <!-- .NET 8 LTS (owner-chosen; broadest + most stable). Keep in sync with the
+         DLL path in dwgconv.cmd / dwgconv.sh (bin/Release/net8.0/). -->
+    <TargetFramework>net8.0</TargetFramework>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <AssemblyName>dwgconv</AssemblyName>
@@ -14,8 +15,9 @@
   </PropertyGroup>
 
   <ItemGroup>
-    <!-- Pin to a known version once verified; "*" pulls the latest on restore. -->
-    <PackageReference Include="ACadSharp" Version="*" />
+    <!-- Pinned to the version resolved by the first restore under .NET 8 SDK
+         8.0.423 (was "*"). Bump deliberately, not silently on restore. -->
+    <PackageReference Include="ACadSharp" Version="3.6.35" />
   </ItemGroup>
 
 </Project>

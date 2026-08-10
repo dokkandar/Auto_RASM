@@ -13,11 +13,15 @@ the foundational reference docs, and over **any** other / older / self-authored 
 |---|---|
 | `METHOD_ACCESS_MENTOR.md` | method access (menu + palette); **shared flyout design §2.1** |
 | `HEADER_STANDARD_MENTOR.md` | shared header foundation + Panel/Floating variants |
+| `DIALOG_STANDARD_MENTOR.md` | **the shared dialog foundation** — shell, header+collapse, pp_section, value box, spec bar, method glyphs, angle dial, Apply button, live prompt, behaviours (base for ALL dialogs) |
 | `MENU_DROPDOWN_MENTOR.md` | category dropdown menus — rows, metrics, icons §7, non-command rows §8, flyouts §9, positioning §10 |
 | `INSPECTOR_DESIGN_MENTOR.md` | the Inspector panel |
 | `COMMAND_REGISTRY_MENTOR.md` | the command registry |
 | `SPEC_RAIL_MENTOR.md` | the Specs rail (current-spec rail in the menu bar) |
 | `CANVAS_RAIL_MENTOR.md` | docked canvas icon-rails (Zoom, Dimension) — **THE reference for any new rail** |
+| `DRAW_RAIL_MENTOR.md` | the vertical left draw tool rail (glyphs, method triangle, add picker, reorder) |
+| `MODIFY_RAIL_MENTOR.md` | the vertical left modify tool rail — inherits ALL draw-rail rules; owns the 23 modify glyphs + order |
+| `HATCH_DIALOG_MENTOR.md` | the Hatch dialog — Inspector-style panel (method glyphs, style grid, angle dial, scale/layer/color) |
 | `COMMAND_BAR_MENTOR.md` | the command bar |
 
 ## Foundational reference (consulted, but mentor docs override where they overlap)

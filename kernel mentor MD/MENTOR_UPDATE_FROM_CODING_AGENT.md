@@ -1,0 +1,217 @@
+# Coding-agent → Mentor update  (2026-07-08 → 2026-07-09)
+
+Handoff from the coding agent to the mentor agent. It lists the **rules/
+conventions** and **behaviour changes** set so the mentor can reconcile the
+authoritative UI-design docs in `mentor MD/`. This is a status/handoff doc — it
+does **not** edit `mentor MD/` (owner/mentor-authored) or the mentor's memory.
+
+Running log: §1–4 are the 2026-07-08 pass; **§5 is the 2026-07-09 pass**
+(RECTANGLE + SPLINE live-prompt sub-commands).
+
+Sources of truth referenced here:
+- `KERNEL_EDITS.md` — the full behaviour-change log (command-line / tool-state).
+- `PROJECT_REVIEW.md` — running status brief.
+- `mentor MD/` — the UI-design docs the mentor owns and should update per below.
+
+---
+
+## 1. Rules / conventions established today
+
+1. **Command-line exception + `KERNEL_EDITS.md` (process).** The coding agent may
+   now edit the command engine (`parser` / `run_command` / tool-state) **for
+   command-line work**, provided every such edit is logged in `KERNEL_EDITS.md`.
+   Previously that layer was off-limits (UI/app-layer only). UI *design* authority
+   is unchanged — still `mentor MD/` only.
+2. **After every `git push` → refresh `PROJECT_REVIEW.md` (process).** Keeps the
+   status brief from drifting stale (it had).
+3. **Sub-command CHIP rule (UI — mentor should document).** Clickable
+   sub-commands in the live prompt render as light-gray button-chips. Centralised
+   as `CHIP_*` constants: fill `#4A5460`, hover `#5E6A78`, pressed `#323A44`,
+   border `#606C7A`, **2px H-pad / 1px V-pad, 6px gap**, 3px radius, labels
+   trimmed + centred. **Only a single command word chips**; multi-word bracket
+   content (keyboard hints like `Esc cancels`, `Enter finishes`, descriptions)
+   stays plain muted text so it never becomes a dead button.
+4. **Live-prompt DISPLAY rule (UI — mentor should document).** The command pill
+   shows, in order: **glyph + COMMAND NAME + the step the user must take +
+   draw-method buttons**. For commands with creation methods (e.g. CIRCLE) the
+   method row `[CR/3P/2P/TTR]` shows on **every** step, and the **current method's
+   chip is rendered in accent colour**.
+5. **Defaults persist across the whole command (reaffirmed + now enforced).**
+   Last-used **method** and last-defined **value** (e.g. circle radius) become the
+   defaults — via *every* entry path (flyout, pill chip, typing), and the rail
+   glyph follows. Typing the command STARTS in the last-used method.
+6. **Regression tests lock confirmed behaviours (process).** Added the project's
+   first `#[cfg(test)]` tests (`circle_flow_tests`, 3 tests). Confirmed behaviours
+   now fail `cargo test` if regressed — the durability answer to "how do we trust
+   a confirmed change persists."
+
+## 2. Behaviour changes shipped today (see `KERNEL_EDITS.md` #002–#011)
+
+- **One command at a time (#002, #010):** starting a new command (typed, menu,
+  rail glyph, palette) cancels the running one; an in-progress PLINE/SPLINE draft
+  is **committed (kept)**, not discarded.
+- **Flows (#003, #004):** CIRCLE flow supersedes prior command; a command verb
+  mid-flow cancels an armed-but-undrawn flow.
+- **LINE (#005):** advancing prompt (first→next point) + working **Close/Undo**.
+- **PLINE (#006–#009):** Close no longer swallowed by a pending width entry;
+  closed-width polyline draws its closing edge; width-strip mitre at the close
+  corner + hairline floor for 0-width segments; **Close ends the command**.
+- **CIRCLE (#011):** live-prompt "blink" fixed; method row + accent; last method
+  + last radius defaults; `<r=…>` Enter-accept.
+- **Draw preview (UI):** in-progress PLINE/SPLINE segments stay visible when the
+  cursor leaves the canvas (only the rubber-band is cursor-gated).
+
+## 3. What the mentor should reconcile in `mentor MD/`
+
+- **`COMMAND_BAR_MENTOR.md`** — add §for the **CHIP rule** (rule 3) and the
+  **live-prompt display rule** (rule 4: glyph + name + step + method buttons,
+  current method accented). These were settled by implementation + owner review;
+  the MD should capture the final values.
+- **`METHOD_ACCESS_MENTOR.md`** — method selection **persists as the default** via
+  flyout / pill-chip / typing (not just the flyout), the pill **accents the
+  current method**, and typing the command **starts in the last-used method**.
+- No `mentor MD/` change is required for the pure command-line behaviour (§2) —
+  those are functional, tracked in `KERNEL_EDITS.md`; flagged here for awareness.
+
+## 4. Open / deferred (not yet done)
+
+Menu parity for the rail "new command cancels active tool"; LINE Close → exit
+(currently keeps tool active); PLINE open-finish (Enter) exit; `pedit` (last
+early-return command not wired for supersede/label).
+
+---
+
+## 5. 2026-07-09 pass — RECTANGLE + SPLINE live-prompt (KERNEL_EDITS #012–#020)
+
+All owner-verified in-app and pushed (commits `ada2126`, `bd00eec`).
+
+### 5a. New rules / conventions (UI — mentor should document)
+
+7. **Current-settings TAG in the pill (UI).** A command that carries persisted
+   values shows them as a trailing `  <k=v, …>` tag on the base prompt (muted
+   plain text, NOT chips; zero values omitted). RECTANGLE shows the active corner
+   style + pen width, e.g. `…[Dimension / Fillet / Chamfer / Width]  <r=5, w=2>`;
+   each value-entry step shows its current default inline (`<r=…>`, `<d1=…>`,
+   `<w=…>`, `<length=…>`).
+8. **Value entry = type OR pick 2 points (UX).** Any **width / distance / radius /
+   diameter** prompt accepts BOTH a typed number AND a 2-point pick (distance
+   between two clicks = the value), simultaneously — no mode to choose. A live
+   rubber-band + `w=…`/`r=…` readout previews the picked value. Precedents:
+   rectangle Width (`click 1st → click 2nd`), circle radius/diameter (`click a
+   point or type`). This is a standing input convention for the whole command bar.
+9. **Per-command MODAL settings vs sticky settings (behaviour the pill reflects).**
+   RECTANGLE's corner style (fillet **or** chamfer — mutually exclusive, latest
+   wins) is **per-command**: a fresh command / Esc resets it to sharp. Pen **width
+   persists** across commands. The tag shows only what's live, so a fresh command
+   reads `<w=…>` (if any) and nothing else.
+
+### 5b. Behaviour changes shipped (see `KERNEL_EDITS.md` #012–#020)
+
+- **CIRCLE (#012):** radius/diameter prompt reworded to "click a point **or type**
+  radius" so both live inputs are obvious (behaviour already existed).
+- **RECTANGLE (#013–#019):** pill glyph added, "Esc cancels" dropped, four
+  sub-command chips — **Dimension / Fillet / Chamfer / Width**. Fillet/Chamfer
+  always apply (no trim/no-trim step); keyword always switches (never trapped as a
+  value); a command verb typed mid-entry escapes cleanly. **Dimension** is
+  two-click: anchor → ghost preview mirrors the locked L×W into the cursor's
+  quadrant → 2nd click picks direction. **Width** by value or two points. Geometry
+  is one closed styled polyline (quarter-arc fillet bulge / straight chamfer /
+  constant pen width).
+- **SPLINE (#020):** "Esc cancels" dropped; `[Undo]` (from the 2nd control point)
+  and `[Close / Undo]` (from the 3rd). Close returns the curve to its start and
+  exits the tool, like PLINE Close. **Spline Width was declined by the owner** —
+  splines carry no width geometry (only polylines do), matching AutoCAD.
+- Regression tests grew to 13 (`rect_tests`) + 2 (`spline_flow_tests`).
+
+### 5c. What the mentor should reconcile in `mentor MD/`
+
+- **`COMMAND_BAR_MENTOR.md`** — document the **settings-tag rule** (5a-7), the
+  **type-or-2-points value rule** (5a-8), and the RECTANGLE/SPLINE sub-command
+  chip sets. Note that Dimension is a two-click (anchor + direction) flow with a
+  quadrant ghost — worth a line in whatever section covers modal draw options.
+- No `mentor MD/` change needed for the geometry/state internals (§5b) — logged in
+  `KERNEL_EDITS.md`, flagged here for awareness.
+
+### 5d. Open / deferred (unchanged from §4)
+
+Same list as §4. Rectangle & spline live-prompt passes are complete; the next
+command-by-command live-prompt targets and the §4 deferrals remain.
+
+---
+
+## 6. 2026-07 pass — DRAW RAIL redesign (mentor MD/DRAW_RAIL_MENTOR.md)
+
+App-layer only (no parser/run_command/tool edits). Built P1–P6 to the spec and
+owner-verified in-app. Legacy Draw+Modify rail source archived (out of build) at
+`cad_app/src/_archive/rails_legacy/`; the **Modify rail still runs live** from the
+old `render_command_rails`/`rail_inner` (its redesign is a later pass).
+
+### 6a. Built to spec
+- Vertical, left-locked, full-height rail (`render_draw_rail`); header (`+`/grip);
+  all **14 §3.1 glyphs** in `draw_draw_glyph`; method triangle→flyout (§4);
+  name-tip (§5); Remove (§6); drag-reorder (§7); 2-col overflow (§8); `+` Add
+  picker (§9); one flyout style (§10) via `flyout_single_line` /`flyout_methods`
+  /`draw_rail_add_picker` (surface-3, r4, soft shadow, hug sizing). Order
+  **persists** across restart via new `env.DrwRlO`.
+
+### 6b. Owner refinements that DIVERGE from the current mentor MD — please reconcile
+- **`DRAW_RAIL_MENTOR.md §3` — hover-only band.** The doc says *"Active tool =
+  band + cyan left bar, instant."* Owner changed it: the band + cyan bar appear
+  **only on hover**; the active/selected command keeps **no persistent band**.
+- **`§3.1` glyph stroke — match the canvas rails.** The doc says draw glyphs are a
+  1.4px stroke. Owner wants them to **match the zoom/dimension rail thinness**
+  (`RAIL_ICON_STROKE = 0.75`) while staying crisp — applied to the rail glyphs AND
+  the method-flyout glyphs. (§3.1's "one thin uniform stroke" now = 0.75.)
+- **`§4` method triangle.** Final form: a **45°-rotated corner-fold** triangle at
+  the band's **bottom-right**, ~10% smaller than the first cut (~5.4px) and inset
+  a couple px from the backfill's right/bottom edges.
+- **Method-flyout construction glyph** rendered **15% smaller** than the row's
+  icon box.
+- **Live prompt (COMMAND_BAR / METHOD_ACCESS): pill glyph = running method.** The
+  command-bar pill now shows the **active method's construction glyph** (e.g. 3P
+  while circle runs in 3-Point), matching the rail — not the base command glyph.
+  Worth a line in `COMMAND_BAR_MENTOR.md` / `METHOD_ACCESS_MENTOR.md`.
+
+### 6c. Known deviations (flagged, not blocking)
+- **Polygon** is on the rail (glyph + orderable) but has **no draw tool** yet — a
+  click dispatches an unknown command (tool-layer, out of the rail's scope).
+- **Point** centre node rendered at r1.5 (the shared `dot` closure is fixed-size),
+  not §3.1's r2.3.
+
+### 6d. Reconciled with the updated mentor doc (implemented to match)
+The mentor since updated `DRAW_RAIL_MENTOR.md`; these landed as a follow-up and
+now MATCH the doc:
+- **§3 hover fill = `surface-3 #2A3744`** (was surface-2 `#222B34`, too close to
+  the `#1A2430` body). 2px cyan left bar kept. (Doc note: if still faint, go one
+  step lighter — pending owner judgement.)
+- **§2/§9/§10 header flyouts open UNDER the header band** — the `+` Add-glyph
+  picker (drops from the header's left) and the grip "Close rail" flyout (left
+  edge aligned to the grip glyph). All **glyph**-triggered flyouts (name-tip,
+  method, Remove) stay **top-aligned to the glyph, 2px right**.
+- Dismiss: glyph flyouts close on **hover-out** (cursor leaves flyout+glyph);
+  the two header flyouts close on **click-outside** (the picker stays open to add
+  several; the grip flyout is far from its trigger so hover-out doesn't apply).
+- Still-open reconciliation from §6b: confirm the doc reflects **hover-only band**
+  (no persistent active band) and the **0.75 glyph stroke** (match canvas rails).
+
+---
+
+## 7. 2026-07-14 — INSPECTOR UI consolidated reference (for finalizing type panels)
+
+- New file: **`INSPECTOR_UI_REFERENCE.md`** (this folder) — a single-page,
+  rendered-to-spec consolidation of `mentor MD/INSPECTOR_DESIGN_MENTOR.md` + the
+  shipped `theme.rs` tokens. It gathers the **shared panel template** (shell,
+  rail-style header, type pill, sections, row anatomy, specialized renderers,
+  coordinate block) and the full token set (colours / type scale / spacing /
+  radius / states) in one place.
+- **Why now:** we're about to **finalize the Hatch dialog** UI, and most of it is
+  common with the Inspector. The reference's §12 lists exactly what the Hatch
+  dialog **reuses verbatim** (shell, rail header, section style, row anatomy,
+  Layer/Color bars, tokens) vs. what is **hatch-specific** and still an open mentor
+  decision (method row, Maintain-boundary, HATCH STYLE grid, PARAMETER block,
+  Apply button — how they sit on the template).
+- **Ask for the mentor:** treat this as the reconciled Inspector baseline; the
+  Hatch-specific `§6 type-section` decisions (spacing, whether the hatch groups
+  become proper collapsible sections, method-row styling) are the next spec.
+- No `mentor MD/` files were edited (mentor-owned). Authority remains
+  `INSPECTOR_DESIGN_MENTOR.md`.

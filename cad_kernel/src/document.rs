@@ -59,6 +59,10 @@ pub struct Document {
     /// Embedded reference raster underlays. Drafted over, not vectorized;
     /// persisted in RSM (v4+). Empty by default.
     pub raster_images: Vec<RasterImage>,
+    /// Per-document plot style table (AutoCAD CTB analog) — the color→pen
+    /// assignment edited by the Plot Style Table Editor and applied at plot
+    /// time. Default = all `UseObject`. Persisted in RSM (version-gated).
+    pub plot_styles: crate::plotstyle::PlotStyleTable,
     /// SPECS-RAIL current defaults for NEW dobjects (SPEC_RAIL_MENTOR §11). Each is
     /// the ByLayer sentinel (default — inherit from the active layer, as before) OR
     /// an explicit value the user set from the Specs rail with nothing selected. A
@@ -86,8 +90,9 @@ impl Default for Document {
             wall_styles: WallStyleTable::with_defaults(),
             blocks:      BlockTable::default(),
             raster_images: Vec::new(),
+            plot_styles: crate::plotstyle::PlotStyleTable::default(),
             current_color:      Color::ByLayer,
-            current_linetype:   LinetypeTable::CONTINUOUS,
+            current_linetype:   LinetypeTable::BYLAYER,
             current_lineweight: Lineweight::ByLayer,
         }
     }
@@ -95,28 +100,16 @@ impl Default for Document {
 
 impl Document {
     /// Append a Dobject. Returns its new index in `dobjects`.
-    pub fn push(&mut self, mut d: DObject) -> usize {
-        // SPEC_RAIL_MENTOR §11c — the ONE current-specs read. A FRESH default-styled
-        // dobject (`DObject::new` → `Style::default()`: layer 0 + ByLayer/Continuous/
-        // ByLayer) inherits the user's current Specs-rail defaults. The full-default
-        // signature is what distinguishes a brand-new draw from a copy/derivative:
-        // those come through `with_style` carrying the source's layer/style, so any
-        // explicit axis (or a non-zero layer) makes this false and leaves them intact.
-        let fresh_default = d.style.layer == LayerTable::LAYER_ZERO
-            && d.style.color == Color::ByLayer
-            && d.style.linetype == LinetypeTable::CONTINUOUS
-            && d.style.linetype_scale == 1.0
-            && d.style.lineweight == Lineweight::ByLayer
-            && d.style.visible;
-        if fresh_default {
-            d.style.color      = self.current_color;
-            d.style.linetype   = self.current_linetype;
-            d.style.lineweight = self.current_lineweight;
-        }
-        // Inherit the active layer when the layer is still the default (unchanged).
-        if d.style.layer == LayerTable::LAYER_ZERO && self.layers.active != LayerTable::LAYER_ZERO {
-            d.style.layer = self.layers.active;
-        }
+    /// PURE APPEND — add a dobject exactly as given, no styling. (§5 / WP6.1,
+    /// DOKKANDAR_MERGE_SPEC §4: the current-specs stamp + active-layer inheritance
+    /// were REMOVED from here and moved to the app-layer FRESH-DRAW commit
+    /// (`CadApp::stamp_fresh_style`, called from `add_dobject` + the hatch commit).
+    /// `push` cannot see caller intent, so it used a style-signature heuristic to
+    /// guess "fresh vs derived" — which mis-fired on a default-styled COPY, silently
+    /// re-colouring it. Copy / paste / array / mirror / file-load / block-explode /
+    /// `duplicate_dobjects` all flow through here and are now NEVER re-stamped
+    /// (AutoCAD-correct: COPY preserves the source's properties).
+    pub fn push(&mut self, d: DObject) -> usize {
         let i = self.dobjects.len();
         self.dobjects.push(d);
         i
@@ -163,7 +156,10 @@ mod tests {
     use crate::math::Vec2;
 
     #[test]
-    fn push_inherits_active_layer() {
+    fn push_is_pure_append_no_layer_inherit() {
+        // §5 / WP6.1: push no longer inherits the active layer — it's a pure
+        // append. Active-layer + current-specs now stamp at the app-layer
+        // fresh-draw commit (`CadApp::stamp_fresh_style`), not here.
         let mut doc = Document::default();
         let walls = doc.layers.add(Layer {
             name: "WALLS".into(), ..Layer::layer_zero()
@@ -172,7 +168,8 @@ mod tests {
         let i = doc.push(DObject::new(Geom::Circle(Circle {
             center: Vec2::ZERO, radius: 5.0,
         })));
-        assert_eq!(doc.dobjects[i].style.layer, walls);
+        assert_eq!(doc.dobjects[i].style.layer, LayerTable::LAYER_ZERO,
+            "push must NOT inherit the active layer any more");
     }
 
     #[test]
@@ -181,10 +178,10 @@ mod tests {
         let hidden = doc.layers.add(Layer {
             name: "HIDDEN".into(), visible: false, ..Layer::layer_zero()
         });
-        doc.layers.active = hidden;
-        let i = doc.push(DObject::new(Geom::Circle(Circle {
-            center: Vec2::ZERO, radius: 5.0,
-        })));
+        // push is pure now — set the layer explicitly (was: active-layer inherit).
+        let mut d = DObject::new(Geom::Circle(Circle { center: Vec2::ZERO, radius: 5.0 }));
+        d.style.layer = hidden;
+        let i = doc.push(d);
         assert!(!doc.is_visible(i));
         assert!(!doc.is_selectable(i));
     }
@@ -195,10 +192,9 @@ mod tests {
         let locked = doc.layers.add(Layer {
             name: "LOCKED".into(), locked: true, ..Layer::layer_zero()
         });
-        doc.layers.active = locked;
-        let i = doc.push(DObject::new(Geom::Circle(Circle {
-            center: Vec2::ZERO, radius: 5.0,
-        })));
+        let mut d = DObject::new(Geom::Circle(Circle { center: Vec2::ZERO, radius: 5.0 }));
+        d.style.layer = locked;
+        let i = doc.push(d);
         assert!(doc.is_visible(i));
         assert!(!doc.is_selectable(i));
     }

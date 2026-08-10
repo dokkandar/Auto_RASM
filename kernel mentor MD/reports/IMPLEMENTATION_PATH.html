@@ -1,0 +1,284 @@
+<style>
+  :root{
+    --paper:#e7eaef; --surface:#f6f8fa; --surface-2:#fdfefe; --raise:#ffffff;
+    --ink:#191e26; --ink-soft:#586372; --ink-faint:#8a94a2;
+    --line:#d1d7df; --line-soft:#e0e5eb;
+    --accent:#2d5f8a;
+    --gate:#a24b4b; --gate-bg:#f5e3e3;
+    --now:#2f8f66; --now-bg:#e4f1ea;
+    --next:#b57518; --next-bg:#f6ecd8;
+    --big:#7a58bd; --big-bg:#ece3f8;
+    --later:#78828f; --later-bg:#e9ecf0;
+    --shadow:0 1px 2px rgba(25,30,38,.05),0 6px 20px rgba(25,30,38,.06);
+    --mono:"Cascadia Code","Cascadia Mono",Consolas,"SF Mono",ui-monospace,monospace;
+    --sans:"Segoe UI",system-ui,-apple-system,Roboto,sans-serif;
+  }
+  @media (prefers-color-scheme:dark){
+    :root{
+      --paper:#0f1218; --surface:#171b22; --surface-2:#1c2129; --raise:#20262f;
+      --ink:#e7eaef; --ink-soft:#9aa4b2; --ink-faint:#6b7482;
+      --line:#282e38; --line-soft:#222831;
+      --accent:#6ea8d8;
+      --gate:#cf6b6b; --gate-bg:#2c1a1a;
+      --now:#4fb388; --now-bg:#16281f;
+      --next:#d6a24a; --next-bg:#2a2314;
+      --big:#ad8ce0; --big-bg:#231a33;
+      --later:#7a8492; --later-bg:#1f242c;
+      --shadow:0 1px 2px rgba(0,0,0,.3),0 8px 24px rgba(0,0,0,.28);
+    }
+  }
+  :root[data-theme="light"]{
+    --paper:#e7eaef; --surface:#f6f8fa; --surface-2:#fdfefe; --raise:#ffffff;
+    --ink:#191e26; --ink-soft:#586372; --ink-faint:#8a94a2;
+    --line:#d1d7df; --line-soft:#e0e5eb; --accent:#2d5f8a;
+    --gate:#a24b4b; --gate-bg:#f5e3e3; --now:#2f8f66; --now-bg:#e4f1ea;
+    --next:#b57518; --next-bg:#f6ecd8; --big:#7a58bd; --big-bg:#ece3f8;
+    --later:#78828f; --later-bg:#e9ecf0;
+    --shadow:0 1px 2px rgba(25,30,38,.05),0 6px 20px rgba(25,30,38,.06);
+  }
+  :root[data-theme="dark"]{
+    --paper:#0f1218; --surface:#171b22; --surface-2:#1c2129; --raise:#20262f;
+    --ink:#e7eaef; --ink-soft:#9aa4b2; --ink-faint:#6b7482;
+    --line:#282e38; --line-soft:#222831; --accent:#6ea8d8;
+    --gate:#cf6b6b; --gate-bg:#2c1a1a; --now:#4fb388; --now-bg:#16281f;
+    --next:#d6a24a; --next-bg:#2a2314; --big:#ad8ce0; --big-bg:#231a33;
+    --later:#7a8492; --later-bg:#1f242c;
+    --shadow:0 1px 2px rgba(0,0,0,.3),0 8px 24px rgba(0,0,0,.28);
+  }
+
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--paper);color:var(--ink);font-family:var(--sans);
+    line-height:1.5;-webkit-font-smoothing:antialiased;font-size:15px}
+  .wrap{max-width:1040px;margin:0 auto;padding:clamp(28px,5vw,64px) clamp(18px,4vw,40px) 90px}
+
+  .eyebrow{font-family:var(--mono);font-size:12px;letter-spacing:.14em;text-transform:uppercase;
+    color:var(--accent);font-weight:600;display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+  .eyebrow .dot{width:5px;height:5px;border-radius:50%;background:var(--accent);opacity:.6}
+  h1{font-size:clamp(27px,4.4vw,41px);line-height:1.08;letter-spacing:-.02em;margin:.5em 0 .3em;
+    text-wrap:balance;font-weight:680}
+  .lede{color:var(--ink-soft);font-size:clamp(15px,1.7vw,17px);max-width:64ch;margin:0}
+  .lede b{color:var(--ink);font-weight:640}
+
+  .legend{display:flex;gap:16px;flex-wrap:wrap;margin:26px 0 4px;font-size:12.5px;color:var(--ink-soft)}
+  .legend span{display:inline-flex;align-items:center;gap:7px}
+  .legend i{width:11px;height:11px;border-radius:3px;display:inline-block}
+
+  /* the road */
+  .road{position:relative;margin-top:30px;padding-left:34px}
+  .road::before{content:"";position:absolute;left:11px;top:8px;bottom:14px;width:2px;
+    background:linear-gradient(180deg,var(--line),var(--line-soft));border-radius:2px}
+  .node{position:relative;margin-bottom:20px}
+  .node::before{content:"";position:absolute;left:-28px;top:20px;width:14px;height:14px;border-radius:50%;
+    background:var(--raise);border:3px solid var(--later);box-shadow:0 0 0 3px var(--paper)}
+  .node.gate::before{border-color:var(--gate);border-radius:3px;transform:rotate(45deg)}
+  .node.now::before{border-color:var(--now)}
+  .node.next::before{border-color:var(--next)}
+  .node.big::before{border-color:var(--big)}
+
+  .card{background:var(--surface);border:1px solid var(--line);border-left:3px solid var(--later);
+    border-radius:12px;padding:16px 20px;box-shadow:var(--shadow)}
+  .card.gate{border-left-color:var(--gate);background:linear-gradient(180deg,var(--gate-bg),var(--surface))}
+  .card.now{border-left-color:var(--now)}
+  .card.next{border-left-color:var(--next)}
+  .card.big{border-left-color:var(--big)}
+
+  .chead{display:flex;align-items:baseline;gap:12px;flex-wrap:wrap;margin-bottom:6px}
+  .ph{font-family:var(--mono);font-size:11px;font-weight:700;letter-spacing:.08em;text-transform:uppercase;
+    padding:3px 9px;border-radius:20px;white-space:nowrap}
+  .ph.gate{color:var(--gate);background:var(--gate-bg)}
+  .ph.now{color:var(--now);background:var(--now-bg)}
+  .ph.next{color:var(--next);background:var(--next-bg)}
+  .ph.big{color:var(--big);background:var(--big-bg)}
+  .ph.later{color:var(--later);background:var(--later-bg)}
+  .chead h3{margin:0;font-size:17px;font-weight:660;letter-spacing:-.01em}
+  .chead .tag{font-family:var(--mono);font-size:11.5px;color:var(--ink-faint);margin-left:auto}
+  .card p{margin:2px 0 0;font-size:13.6px;color:var(--ink-soft)}
+  .card p b{color:var(--ink)}
+  .wp{font-family:var(--mono);font-size:11.5px;font-weight:600;color:var(--accent)}
+  .wp.rdy{color:var(--now)}
+
+  /* sub-steps (H0) */
+  .steps{margin-top:14px;display:flex;flex-direction:column;gap:10px}
+  .step{display:grid;grid-template-columns:30px 1fr;gap:12px;align-items:start;
+    background:var(--raise);border:1px solid var(--line-soft);border-radius:9px;padding:12px 14px}
+  .step .num{font-family:var(--mono);font-size:13px;font-weight:700;color:var(--big);
+    background:var(--big-bg);border-radius:7px;text-align:center;padding:5px 0;line-height:1}
+  .step h4{margin:0 0 3px;font-size:13.8px;font-weight:640}
+  .step p{margin:0;font-size:12.8px;color:var(--ink-soft)}
+  .step code{font-family:var(--mono);font-size:11.6px;background:var(--paper);border:1px solid var(--line-soft);
+    border-radius:4px;padding:1px 5px;color:var(--ink)}
+  .trap{margin-top:8px;font-size:12.4px;color:var(--gate);background:var(--gate-bg);
+    border:1px solid var(--gate);border-radius:7px;padding:8px 11px}
+  .trap b{color:var(--gate)}
+
+  .unlocks{margin-top:12px;display:flex;flex-wrap:wrap;gap:6px;align-items:center}
+  .unlocks .k{font-size:11.5px;color:var(--ink-faint);font-family:var(--mono)}
+  .unlocks .u{font-family:var(--mono);font-size:11px;font-weight:600;color:var(--big);
+    background:var(--big-bg);border:1px solid var(--big);border-radius:6px;padding:2px 7px}
+
+  /* gate 0 table */
+  .commits{width:100%;border-collapse:collapse;margin-top:12px;font-size:12.6px}
+  .commits th,.commits td{text-align:left;padding:7px 10px;border-bottom:1px solid var(--line-soft)}
+  .commits th{font-family:var(--mono);font-size:10.5px;letter-spacing:.06em;text-transform:uppercase;
+    color:var(--ink-faint);font-weight:700}
+  .commits td.h{font-family:var(--mono);color:var(--accent);font-weight:600;white-space:nowrap}
+  .commits td.s{font-family:var(--mono);color:var(--now)}
+
+  .decide{display:grid;grid-template-columns:1fr 1fr 1fr;gap:10px;margin-top:14px}
+  @media(max-width:640px){.decide{grid-template-columns:1fr}}
+  .opt{background:var(--raise);border:1px solid var(--line);border-radius:10px;padding:12px 14px}
+  .opt.rec{border-color:var(--now);box-shadow:0 0 0 1px var(--now)}
+  .opt h4{margin:0 0 2px;font-size:13.5px;font-weight:660}
+  .opt.rec h4::after{content:" ✓ rec";font-family:var(--mono);font-size:10px;color:var(--now)}
+  .opt p{margin:0;font-size:12.3px;color:var(--ink-soft)}
+
+  /* finish lines */
+  .finish{background:linear-gradient(180deg,var(--surface-2),var(--surface));border:1px solid var(--line);
+    border-radius:16px;padding:clamp(20px,3vw,30px);box-shadow:var(--shadow);margin-top:40px}
+  .finish h2{margin:0 0 4px;font-size:19px;font-weight:680;letter-spacing:-.01em}
+  .finish .sub{color:var(--ink-soft);font-size:13.5px;margin:0 0 18px}
+  .fl{display:grid;grid-template-columns:150px 1fr;gap:12px;padding:12px 0;border-top:1px solid var(--line-soft);align-items:baseline}
+  .fl:first-of-type{border-top:none}
+  .fl .name{font-weight:640;font-size:14.5px}
+  .fl .name.rec{color:var(--now)}
+  .fl .name small{display:block;font-family:var(--mono);font-size:11px;color:var(--ink-faint);font-weight:400;margin-top:2px}
+  .fl .cond{font-size:13.2px;color:var(--ink-soft)}
+
+  .foot{margin-top:40px;padding-top:22px;border-top:1px solid var(--line);
+    display:flex;gap:20px;flex-wrap:wrap;align-items:center;justify-content:space-between}
+  .foot .note{font-size:13px;color:var(--ink-soft);max-width:60ch}
+  .foot .note b{color:var(--ink)}
+  .foot .git{font-family:var(--mono);font-size:12px;color:var(--ink-faint);
+    background:var(--surface);border:1px solid var(--line);border-radius:8px;padding:9px 13px;line-height:1.7}
+  .foot .git b{color:var(--next)}
+</style>
+
+<div class="wrap">
+  <div class="eyebrow">RUST-AutoRASM · implementation path<span class="dot"></span>mentor roadmap · 18 Jul 2026</div>
+  <h1>The route, not the inventory. Six phases, two gates, one big rework.</h1>
+  <p class="lede">Every remaining task placed on a single road, in the order that respects its dependencies. <b>Cheap-and-independent first</b> (measure, one real bug), then the <b>owner-gated hatch rework</b> that unlocks half the backlog, then perf and interop <b>only if the evidence and your workflow call for them.</b></p>
+
+  <div class="legend">
+    <span><i style="background:var(--gate)"></i>gate — your decision</span>
+    <span><i style="background:var(--now)"></i>do now — cheap, independent</span>
+    <span><i style="background:var(--next)"></i>evidence-driven</span>
+    <span><i style="background:var(--big)"></i>big rework — multi-step</span>
+    <span><i style="background:var(--later)"></i>on-demand</span>
+  </div>
+
+  <div class="road">
+
+    <!-- GATE 0 -->
+    <div class="node gate">
+      <div class="card gate">
+        <div class="chead"><span class="ph gate">◆ gate 0</span><h3>Branch baseline — push, roll back, or hold</h3><span class="tag">blocks Phase 3</span></div>
+        <p>Reality check: the branch is <b>5 commits ahead of origin</b>, unpushed — not "clean at cbad96a" as the backlog footer claims. All four code commits were owner-verified.</p>
+        <table class="commits">
+          <tr><th>commit</th><th>what</th><th>owner</th></tr>
+          <tr><td class="h">1c100b3</td><td>nearest_param best-of-4 + one Newton (perf-regression fix)</td><td class="s">works</td></tr>
+          <tr><td class="h">311d822</td><td>squared-form parallel test (FIX 4)</td><td class="s">✓</td></tr>
+          <tr><td class="h">b914ceb</td><td>recorder logs mouse-wheel ZOOM steps</td><td class="s">✓ dump</td></tr>
+          <tr><td class="h">1c6f328</td><td>adaptive fit-to-drawing zoom floor</td><td class="s">solved</td></tr>
+          <tr><td class="h">048ca43</td><td>session handoff doc</td><td>—</td></tr>
+        </table>
+        <div class="decide">
+          <div class="opt rec"><h4>Push</h4><p>Ship the five. Precondition for H0, whose commit 1 reverts <em>pushed</em> history.</p></div>
+          <div class="opt"><h4>Roll back</h4><p>Only if "way slow" is still distrusted — it was fixed &amp; confirmed. No reason.</p></div>
+          <div class="opt"><h4>Hold</h4><p>Do Phases 1–2 on the local tip first. Legal, but Phase 3 stays blocked.</p></div>
+        </div>
+      </div>
+    </div>
+
+    <!-- PHASE 1 -->
+    <div class="node now">
+      <div class="card now">
+        <div class="chead"><span class="ph now">phase 1</span><h3>Measure the real cost</h3><span class="tag">~1 small change</span></div>
+        <p>The recorder times only the 300 MB undo clone — <b>~7%</b> of a 1.5M-edit stall. The other <b>~85% (~1,100 ms)</b> is real and <b>unmeasured</b>. Everything in Phase 4 is a guess until this lands.</p>
+        <p style="margin-top:8px"><span class="wp">P1.1 · WP_PERF_INSTRUMENT</span> <span style="color:var(--ink-faint)">(to write)</span> — stopwatch the post-edit path: index rebuild, GPU rebuild, apply-to-N. Reuse the <code style="font-family:var(--mono);font-size:11.6px">CmdRun elapsed_us</code> recorder pattern. No geometry touched.</p>
+      </div>
+    </div>
+
+    <!-- PHASE 2 -->
+    <div class="node now">
+      <div class="card now">
+        <div class="chead"><span class="ph now">phase 2</span><h3>The one real user-visible bug</h3><span class="tag">isolated</span></div>
+        <p><b>B21 — Polar array.</b> Picking "Polar" runs the <em>rectangular</em> generator, so no ring is produced. Self-contained construction fix; clear of the hatch fence.</p>
+        <p style="margin-top:8px"><span class="wp">P2.1 · WP_POLAR_ARRAY</span> <span style="color:var(--ink-faint)">(to write)</span></p>
+      </div>
+    </div>
+
+    <!-- GATE 1 -->
+    <div class="node gate">
+      <div class="card gate">
+        <div class="chead"><span class="ph gate">◆ gate 1</span><h3>Commit to the hatch rework</h3><span class="tag">needs gate 0 = push</span></div>
+        <p>H0 <b>changes hatch behaviour</b> — moving or deleting a boundary no longer moves/erases the fill — and spans three crates. Clearing this gate means you accept that change. Prompt is ready; the ruling is written.</p>
+      </div>
+    </div>
+
+    <!-- PHASE 3 -->
+    <div class="node big">
+      <div class="card big">
+        <div class="chead"><span class="ph big">phase 3 · multi-step</span><h3>H0 — Hatch owns its boundary (baked)</h3><span class="tag">2 commits · 3 crates</span></div>
+        <p>Root cause of all four owner hatch symptoms + pickability + the DXF impedance mismatch. <span class="wp rdy">WP_HATCH_BAKED_PROMPT.md — ready</span></p>
+        <div class="steps">
+          <div class="step"><div class="num">1</div><div>
+            <h4>Revert the associative stopgap</h4>
+            <p>Forward <code>git revert eb4e36c d084fce</code> (these are on <b>origin</b> — a revert, not a local drop) + delete the transform helper. Returns hatch to a clean pre-baked base. <b>Needs gate 0 = push</b> so the revert lands cleanly.</p>
+          </div></div>
+          <div class="step"><div class="num">2</div><div>
+            <h4>Bake the boundary — kernel + cad_io + cad_app, one commit</h4>
+            <p><code>Geom::Hatch</code> gains <code>loops: Vec&lt;Vec&lt;Vec2&gt;&gt;</code>; <code>boundary_handles → source_handles</code> (provenance only). RSM → <b>v8</b>; v≤7 files <b>re-bake on load</b> (uses landed <code>reserve_handles_above</code>, 64c789d). Land <b>local first</b> for owner verification before push.</p>
+            <div class="trap"><b>§A1 pick trap:</b> edge-vs-fill precedence is <b>structural</b>, not a distance compare — compute edge distance and <b>skip Hatch in tier-1 pick</b>. Getting this wrong reintroduces the un-pickable-fill bug.</div>
+          </div></div>
+        </div>
+        <div class="unlocks"><span class="k">unlocks →</span>
+          <span class="u">B7</span><span class="u">B8</span><span class="u">B13b</span><span class="u">B19b</span><span class="u">B25</span><span class="u">B30</span><span class="u">D2b</span>
+          <span class="u" style="color:var(--now);border-color:var(--now);background:var(--now-bg)">DXF hatch reader</span>
+          <span class="u" style="color:var(--now);border-color:var(--now);background:var(--now-bg)">hatch-as-cutter</span>
+        </div>
+      </div>
+    </div>
+
+    <!-- PHASE 4 -->
+    <div class="node next">
+      <div class="card next">
+        <div class="chead"><span class="ph next">phase 4</span><h3>Performance — driven by Phase 1 evidence</h3><span class="tag">gated on P1 data</span></div>
+        <p><b>P4.1 · U1 delta-undo</b> — kills the 300 MB / 90 ms clone and the ~1.5 GB OOM risk. <b>Must come after H0</b> (baked loops change the doc shape the delta encodes). Biggest single win — and a safety win.</p>
+        <p style="margin-top:7px"><b>P4.2 · FP2 incremental index</b> — prime suspect for the ~1,100 ms. <b>Mentor review first</b>; do not port under "render perf".</p>
+        <p style="margin-top:7px"><b>P4.3 · B25 / B27 / B28</b> — instance cache (highest risk), snap cache, color/idle. Do only what Phase 1 shows actually bites.</p>
+      </div>
+    </div>
+
+    <!-- PHASE 5 -->
+    <div class="node">
+      <div class="card">
+        <div class="chead"><span class="ph later">phase 5</span><h3>Interop completeness</h3><span class="tag">on-demand</span></div>
+        <p>Only if AutoCAD round-trip is a recurring workflow. <b>D3</b> real DXF dimension geometry · <b>B7</b> DXF props + RSM hardening · <b>B8</b> RSM field persistence. B7/B8 are fenced behind H0.</p>
+      </div>
+    </div>
+
+    <!-- PHASE 6 -->
+    <div class="node">
+      <div class="card">
+        <div class="chead"><span class="ph later">phase 6</span><h3>Polish &amp; close-out</h3><span class="tag">low severity</span></div>
+        <p><b>B9/B10</b> user-facing error channel · <b>B31</b> docs reconciliation (stale AGENTS.md) · <b>D2b</b> hatch-helper de-dup (fenced behind H0).</p>
+      </div>
+    </div>
+
+  </div>
+
+  <!-- FINISH LINES -->
+  <div class="finish">
+    <h2>Four honest finish lines</h2>
+    <p class="sub">Pick one — the rest becomes on-demand, not a queue we grind through.</p>
+    <div class="fl"><div class="name rec">Stable <small>gate 0 + phases 1–2</small></div><div class="cond">App is trustworthy and the one real bug is gone. The hatch UX doesn't bother you. <b>Mentor default.</b></div></div>
+    <div class="fl"><div class="name">Interop-complete <small>+ phase 5</small></div><div class="cond">Full DXF/RSM fidelity — choose only if trading files with AutoCAD is a real, recurring workflow.</div></div>
+    <div class="fl"><div class="name">Fast <small>+ phase 4</small></div><div class="cond">The perf cluster — choose only if large drawings actually feel slow. Premature otherwise; B25 carries regression risk.</div></div>
+    <div class="fl"><div class="name">Complete <small>+ phase 3 (H0)</small></div><div class="cond">The full vision incl. the hatch rework. Sensible if this is the product's long-term home and the hatch UX bugs you.</div></div>
+  </div>
+
+  <div class="foot">
+    <p class="note"><b>Mentor read:</b> you've crossed the stability line already. If hatch behaviour is your day-to-day irritation, <b>H0 (Phase 3) is the one worth doing next</b> — it unlocks the most. Otherwise do Phases 1–2 and let real use decide between "Interop" and "Fast".</p>
+    <div class="git">branch: <b>windows-ui-session-2026-06-20</b><br>ahead of origin: <b>5 commits</b><br>origin: cbad96a · dokkandar: untouched</div>
+  </div>
+</div>

@@ -21,7 +21,7 @@
 use crate::dobject::DObject;
 use crate::geom::{Arc, Circle, Ellipse, EllipseArc, Geom, Line};
 use crate::intersect::intersect;
-use crate::math::{newton_roots_periodic, Vec2, EPS};
+use crate::math::{newton_roots_periodic, scaled_tol, Vec2, EPS};
 use crate::spatial::UniformGrid;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -233,11 +233,15 @@ pub fn find_all_snaps(
         } else {
             world_radius
         };
-        let cand_ents: Vec<usize> = match grid {
+        let mut cand_ents: Vec<usize> = match grid {
             Some(g) => g.query_near(cursor, dobject_search_r)
                         .into_iter().map(|u| u as usize).collect(),
             None    => (0..dobjects.len()).collect(),
         };
+        // P2: the grid's indices are from its BUILD-time count. If the doc shrank
+        // (delete-then-hover) the grid is stale, so drop any index past the
+        // current slice — else `dobjects[..]` panics in the INT + main loops below.
+        cand_ents.retain(|&i| i < dobjects.len());
         if cand_ents.is_empty() { continue; }
 
         if k == SnapKind::Int {
@@ -349,15 +353,14 @@ fn candidate_points(
             Geom::EllipseArc(ea)  => { let (p1, p2) = ea.endpoints(); plain([p1, p2]) }
             // Point's location IS its endpoint; useful to snap to.
             Geom::Point(pt)       => plain([pt.location]),
-            // Polyline endpoints = first and last vertex (or all vertices when
-            // closed — every vertex is an "end" of a segment).
+            // Polyline END = EVERY vertex. Each vertex is the end of a
+            // segment, so AutoCAD's ENDpoint osnap lands on all of them
+            // (open or closed) — not just the two extreme ends. This is
+            // also what makes a polyline-in-progress snap to each already
+            // placed vertex during the ghost preview, not only the start.
             Geom::Polyline(p) => {
                 if p.vertices.is_empty() { Vec::new() }
-                else if p.closed {
-                    plain(p.vertices.iter().map(|v| v.pos).collect::<Vec<_>>())
-                } else {
-                    plain([p.vertices[0].pos, p.vertices[p.vertices.len() - 1].pos])
-                }
+                else { plain(p.vertices.iter().map(|v| v.pos).collect::<Vec<_>>()) }
             }
             // Spline endpoints = first and last control point (clamped
             // curves interpolate their endpoint control points exactly).
@@ -369,14 +372,13 @@ fn candidate_points(
                 }
             }
             Geom::Circle(_) | Geom::Ellipse(_) | Geom::Hatch(_) => Vec::new(),
-            // Wall — endpoints of BOTH visible side lines (the user
-            // sees them; snapping there matches expectations).
-            Geom::Wall(w) => {
-                let mut out: Vec<Vec2> = Vec::new();
-                if let Some(l) = w.left_line()  { out.push(l.a); out.push(l.b); }
-                if let Some(r) = w.right_line() { out.push(r.a); out.push(r.b); }
-                plain(out)
-            }
+            // Wall END = the two CENTERLINE endpoints (the wall's TRUE
+            // endpoints, and the exact nodes `cad_wall::solve_faces` mitres
+            // on). Snapping a new wall's endpoint here makes the two
+            // centerlines coincide, so the corner auto-cleans. The face
+            // corners are deliberately NOT offered: they drift as neighbours
+            // mitre (unstable target) and snapping there left walls unjoined.
+            Geom::Wall(w) => plain([w.start, w.end]),
             // Text — anchor point is the only snap "endpoint".
             Geom::Text(t) => plain([t.position]),
             // Dimension — its three def points act as snap endpoints.
@@ -908,7 +910,19 @@ fn per_to_ellipse(from: Vec2, el: &Ellipse) -> Vec<(Vec2, Option<Vec2>)> {
         let d2 = u * (-a * t.cos()) + v * (-b * t.sin());
         (pt - from).dot(d2) + dp.dot(dp)
     };
-    newton_roots_periodic(f, fd, 8).into_iter()
+    // FIX 1 (B16, G1 family): the residual f = (E(t) − from) · E'(t) is a DOT of
+    // two length vectors → length², so it scales with coordinate² and a fixed 1e-6
+    // rejects real feet at large scale. `char` must bound BOTH factors of the
+    // product: |E'| scales with the ellipse (≈ a), but |E(t) − from| scales with
+    // how far the ANCHOR sits from the curve — and `from` is a user click, which
+    // can be arbitrarily distant. So char = a.max(from.dist(center)): a
+    // semi_major-ONLY char under-scales for a distant anchor on a small ellipse
+    // and rejects real feet — the G1 failure reached from the other side. The
+    // residual stays length²-scaled — do NOT "simplify" it back to a constant.
+    let char = a.max(from.dist(el.center));
+    let residual_tol = 1e-6 * (char * char).max(1.0);
+    let dedup_tol = scaled_tol(a) / a;   // G7: param-space dedup, a = |E'| char (guarded > EPS)
+    newton_roots_periodic(f, fd, 16, residual_tol, dedup_tol).into_iter()
         .map(|t| (el.point_at(t), None))
         .collect()
 }
@@ -958,7 +972,15 @@ fn tan_to_ellipse(from: Vec2, el: &Ellipse) -> Vec<(Vec2, Option<Vec2>)> {
         let d2 = u * (-a * t.cos()) + v * (-b * t.sin());
         cross(from - pt, d2)
     };
-    newton_roots_periodic(f, fd, 8).into_iter()
+    // FIX 1 (B16, G1 family): the residual f = (from − E(t)) × E'(t) is a CROSS of
+    // two length vectors → length², the same scaling as `per_to_ellipse`. `char`
+    // must bound both |from − E(t)| (grows with the anchor distance — `from` is a
+    // possibly-distant user click) and |E'| (≈ a), so char = a.max(from.dist(
+    // center)). Length²-scaled — do NOT revert it to a constant.
+    let char = a.max(from.dist(el.center));
+    let residual_tol = 1e-6 * (char * char).max(1.0);
+    let dedup_tol = scaled_tol(a) / a;   // G7: param-space dedup, a = |E'| char (guarded > EPS)
+    newton_roots_periodic(f, fd, 16, residual_tol, dedup_tol).into_iter()
         .map(|t| (el.point_at(t), None))
         .collect()
 }
@@ -1024,6 +1046,26 @@ mod tests {
         approx_eq(p.x, x) && approx_eq(p.y, y)
     }
 
+    // P2: a STALE spatial grid (built before the doc shrank — delete-then-hover)
+    // yields candidate indices past the current slice. `find_all_snaps`/`find_snap`
+    // must filter them, not index OOB and panic.
+    #[test]
+    fn stale_grid_indices_do_not_panic() {
+        let mut dobjects: Vec<DObject> = Vec::new();
+        for i in 0..6 {
+            dobjects.push(DObject::new(Geom::Circle(Circle {
+                center: Vec2::new(i as f64 * 0.1, 0.0), radius: 1.0,
+            })));
+        }
+        let grid = UniformGrid::build(&dobjects, 1.0);   // knows all 6
+        let shorter = &dobjects[..dobjects.len() - 2];   // doc "shrank" by 2
+        let all = SnapSet { end: true, mid: true, cen: true, qua: true,
+                            int: true, per: true, tan: true, nea: true };
+        // No panic on the OOB indices the stale grid returns.
+        let _ = find_all_snaps(Vec2::ZERO, 5.0, all, None, None, shorter, Some(&grid));
+        let _ = find_snap(Vec2::ZERO, 5.0, all, None, None, shorter, Some(&grid));
+    }
+
     #[test]
     fn per_to_horizontal_line_in_segment() {
         let l = Line { a: Vec2::new(0.0, 0.0), b: Vec2::new(10.0, 0.0) };
@@ -1068,6 +1110,56 @@ mod tests {
             // 2D cross product zero means parallel.
             assert!((chord.x * tangent.y - chord.y * tangent.x).abs() < 1e-4,
                 "tangent point {:?} not collinear with tangent line", p);
+        }
+    }
+
+    // ---- FIX 1 (B16): snap residuals are length²-scaled ---------------------
+    // MEASURED: the residual only binds when the ELLIPSE is large (a big residual
+    // derivative). For a small ellipse the Newton residual stays < 1e-6 at any
+    // scale, so those cases are vacuous. Discriminator below uses a=1e6 at 1e10:
+    // fixed-1e-6 → 0 feet, char² → 2. (`a.max(dist)` vs `a` alone never differed
+    // observably in testing — it's belt-and-braces; see the report.)
+
+    // Scale-free perpendicularity: cos(angle between (foot−from) and tangent) ≈ 0.
+    fn is_perp_foot(from: Vec2, foot: Vec2, el: &Ellipse) -> bool {
+        let t = el.nearest_param(foot);
+        let tan = el.tangent_at(t);
+        let chord = foot - from;
+        (chord.dot(tan) / (chord.len() * tan.len())).abs() < 1e-6
+    }
+
+    #[test]
+    fn per_feet_found_on_large_ellipse_at_scale() {
+        // a=1e6 ellipse at 1e10 coords. The residual at the true feet exceeds
+        // 1e-6, so fixed-1e-6 returns EMPTY; the char²-scaled threshold finds both
+        // feet. (Fails-before verified: revert residual_tol → 1e-6 → empty.)
+        let el = Ellipse { center: Vec2::new(1.0e10, 1.0e10),
+                           major: Vec2::new(1.0e6, 0.0), ratio: 0.6 };
+        let from = Vec2::new(1.0e10 + 3.0e6, 1.0e10 + 1.7e6);
+        let pts = per_to_ellipse(from, &el);
+        assert!(!pts.is_empty(),
+            "perpendicular feet rejected on a large ellipse at scale (residual > 1e-6)");
+        for (foot, _) in &pts {
+            assert!(is_perp_foot(from, *foot, &el),
+                "foot {foot:?} is not a true perpendicular foot");
+        }
+    }
+
+    #[test]
+    fn tan_points_found_on_large_ellipse_at_scale() {
+        // Same regime for the tangent cross residual.
+        let el = Ellipse { center: Vec2::new(1.0e10, 1.0e10),
+                           major: Vec2::new(1.0e6, 0.0), ratio: 0.6 };
+        let from = Vec2::new(1.0e10 + 5.0e6, 1.0e10 + 3.0e6);   // outside → tangents
+        let pts = tan_to_ellipse(from, &el);
+        assert!(!pts.is_empty(),
+            "tangent points rejected on a large ellipse at scale (residual > 1e-6)");
+        for (tp, _) in &pts {
+            let t = el.nearest_param(*tp);
+            let tan = el.tangent_at(t);
+            let chord = from - *tp;
+            let s = (chord.x * tan.y - chord.y * tan.x) / (chord.len() * tan.len());
+            assert!(s.abs() < 1e-6, "tangent point {tp:?} not parallel (sin={s})");
         }
     }
 
@@ -1286,5 +1378,30 @@ mod tests {
         ).unwrap();
         assert_eq!(hit.kind, SnapKind::End);
         assert!(close(hit.point, 0.0, 0.0));
+    }
+
+    #[test]
+    fn open_polyline_end_snap_fires_on_a_middle_vertex() {
+        // An OPEN polyline's ENDpoint osnap must land on EVERY vertex, not
+        // just the first/last — so a pline-in-progress snaps to each already
+        // placed vertex during the ghost preview. Cursor near the MIDDLE
+        // vertex (10,0) of a 3-vertex open polyline.
+        use crate::geom::{Polyline, PolyVertex};
+        let ents: Vec<DObject> = vec![Polyline {
+            vertices: vec![
+                PolyVertex { pos: Vec2::new(0.0, 0.0),  bulge: 0.0 },
+                PolyVertex { pos: Vec2::new(10.0, 0.0), bulge: 0.0 },
+                PolyVertex { pos: Vec2::new(10.0, 10.0), bulge: 0.0 },
+            ],
+            closed: false,
+            widths: Vec::new(),
+        }.into()];
+        let mut set = SnapSet::default();
+        set.end = true;
+        let hit = find_snap(
+            Vec2::new(10.05, 0.05), 1.0, set, None, None, &ents, None,
+        ).expect("END snap should fire on the middle vertex");
+        assert_eq!(hit.kind, SnapKind::End);
+        assert!(close(hit.point, 10.0, 0.0));
     }
 }

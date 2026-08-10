@@ -11,4 +11,15 @@ target-docker/
 # Local build / install logs captured during dev iteration (not source).
 *.log
 
+# Runtime crash artifacts (written by the app / a launcher on a crash/hang).
+# Never source — must not be committed.
+crashlog.txt
+panic_log.txt
+
 .git_commit_msg.txt
+
+# Throwaway DXF saved during interop testing (e.g. "block test.dxf") — the
+# cad_io tests build DXF in-memory, so there are no root-level .dxf fixtures.
+# Root-only (leading slash) on purpose: the real Hatch_Patten/*.dxf fixtures
+# live in a subdirectory and MUST stay tracked.
+/*.dxf

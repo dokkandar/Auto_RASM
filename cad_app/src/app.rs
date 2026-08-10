@@ -403,7 +403,7 @@ fn aci_mapping_path() -> std::path::PathBuf {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum Tool { None, Line, Circle, Arc, Ellipse, EllipseArc, Point, Polyline, Spline, Wall, Text, Dim, Rectangle }
+pub(crate) enum Tool { None, Line, Circle, Arc, Ellipse, EllipseArc, Point, Polyline, Spline, Wall, Text, Dim, Rectangle, Polygon }
 
 /// Sub-mode for the polyline draw tool — mirrors AutoCAD PLINE's Line /
 /// Arc toggle. `a` (or `arc`) switches Line→Arc; `l` (or `line`)
@@ -1085,6 +1085,22 @@ fn seg_seg_param(a: Vec2, b: Vec2, p: Vec2, q: Vec2) -> Option<f64> {
     } else { None }
 }
 
+/// Does segment p→q cross (or start/end inside) the axis-aligned box
+/// [min,max]? Used as the fence-selection test for geoms the kernel
+/// `intersect` can't handle exactly (point / text / dim / spline / block).
+fn seg_crosses_bbox(p: Vec2, q: Vec2, min: Vec2, max: Vec2) -> bool {
+    let inside = |v: Vec2| v.x >= min.x && v.x <= max.x && v.y >= min.y && v.y <= max.y;
+    if inside(p) || inside(q) { return true; }
+    let c = [
+        Vec2::new(min.x, min.y), Vec2::new(max.x, min.y),
+        Vec2::new(max.x, max.y), Vec2::new(min.x, max.y),
+    ];
+    for k in 0..4 {
+        if seg_seg_param(p, q, c[k], c[(k + 1) % 4]).is_some() { return true; }
+    }
+    false
+}
+
 /// Clip segment a→b against convex polygon `poly`, returning the parts that
 /// lie OUTSIDE the polygon (the inside part = the opening is removed).
 fn clip_line_outside(a: Vec2, b: Vec2, poly: &[Vec2]) -> Vec<(Vec2, Vec2)> {
@@ -1170,6 +1186,23 @@ fn parse_xy(s: &str) -> Option<Vec2> {
     Some(Vec2::new(a.trim().parse::<f64>().ok()?, b.trim().parse::<f64>().ok()?))
 }
 
+/// Parse an AutoCAD RELATIVE point typed after an anchor (the `@` forms) into an
+/// OFFSET from that anchor. `None` if it isn't a relative form.
+///   `@len<ang` — polar: `len` units at `ang` degrees, CCW from +X (east=0°)
+///   `@dx,dy`   — cartesian offset
+fn parse_relative_offset(s: &str) -> Option<Vec2> {
+    let body = s.trim().strip_prefix('@')?;
+    if let Some((len, ang)) = body.split_once('<') {
+        let len: f64 = len.trim().parse().ok()?;
+        let a = ang.trim().parse::<f64>().ok()?.to_radians();
+        Some(Vec2::new(len * a.cos(), len * a.sin()))
+    } else if let Some((dx, dy)) = body.split_once(',') {
+        Some(Vec2::new(dx.trim().parse().ok()?, dy.trim().parse().ok()?))
+    } else {
+        None
+    }
+}
+
 /// Parse an `nX` relative-scale factor (case-insensitive), e.g. `2x` → 2.0,
 /// `0.5x` → 0.5. Returns None for a bare number or an `nXP` (paper-space)
 /// factor — this app is model-space only and has no drawing limits, so only
@@ -1222,10 +1255,10 @@ fn current_hint(tool: Tool, arc_method: ArcMethod, n: usize) -> &'static str {
     match (tool, n) {
         (Tool::None,   _) => "select a tool above, or type a command below",
         (Tool::Line,   0) => "line: click first point",
-        (Tool::Line,   _) => "line: click next point  or [Close/Undo]",
-        (Tool::Wall,   0) => "wall: click first point of the run   (t = thickness)  [Esc exits]",
-        (Tool::Wall,   _) => "wall: click next point; corners auto-join.  t = thickness · Enter ends run  [Esc cancels]",
-        (Tool::Text,   _) => "text: click anchor position    [Esc cancels]",
+        (Tool::Line,   _) => "line: click next point   or type  dist / @len<ang   [ Close / Undo ]",
+        (Tool::Wall,   0) => "wall: click first point   [ Thickness / Centerline ]",
+        (Tool::Wall,   _) => "wall: click next point   [ Thickness / Centerline ]",
+        (Tool::Text,   _) => "text: click anchor position",
         (Tool::Dim,    _) => "dim: click defining point (D toggles radius/diameter, Esc cancels)",
         (Tool::Circle, 0) => "circle: click center",
         (Tool::Circle, _) => "circle: click point on circumference    [Esc cancels]",
@@ -1237,7 +1270,7 @@ fn current_hint(tool: Tool, arc_method: ArcMethod, n: usize) -> &'static str {
         (Tool::EllipseArc, 2) => "ell.arc: click a point on the minor side",
         (Tool::EllipseArc, 3) => "ell.arc: click START point on the ellipse",
         (Tool::EllipseArc, _) => "ell.arc: click END point on the ellipse (CCW)    [Esc cancels]",
-        (Tool::Point, _) => "point: click to place    [Esc cancels]",
+        (Tool::Point, _) => "point: click to place a point   ( ▾ picks the style )",
         (Tool::Rectangle, 0) => "rectangle: click FIRST corner  or [Dimension / Fillet / Chamfer / Width]",
         (Tool::Rectangle, _) => "rectangle: click OPPOSITE corner — or type  width height  or [Dimension]",
         (Tool::Polyline, 0) => "polyline: click first vertex",
@@ -1248,6 +1281,9 @@ fn current_hint(tool: Tool, arc_method: ArcMethod, n: usize) -> &'static str {
         (Tool::Spline,   2) => "spline: click next control point  [Undo]",
         (Tool::Spline,   _) => "spline: click next control point  [Close / Undo]",
         (Tool::Arc,    _) => arc_method.hint(n),
+        // POLYGON drives its own prompt via `polygon_set_prompt`; this generic
+        // fallback is only used if that hasn't run yet.
+        (Tool::Polygon, _) => "polygon: enter number of sides",
     }
 }
 
@@ -1265,6 +1301,9 @@ pub struct CadApp {
     /// above the command input. Replaces the long placeholder hint with
     /// a context-aware line — empty when idle. See `set_prompt`.
     current_prompt: String,
+    /// Session-recorder: source to tag the NEXT `run_command` with (set by an
+    /// icon/rail/menu/chip dispatch; consumed → Typed by run_command_inner).
+    next_cmd_source: Option<crate::dbg_recorder::CmdSource>,
     /// Most recent command line the user actually ran (non-empty,
     /// non-whitespace). Pressing Enter on an EMPTY cmd at the top-level
     /// prompt re-runs this — AutoCAD's "repeat last command".
@@ -1278,6 +1317,11 @@ pub struct CadApp {
     /// handle of a selected dobject. v1 semantic: dragging any grip
     /// translates the whole dobject by the cursor delta.
     grip_drag: Option<GripDrag>,
+    /// HOT grip (AutoCAD click-click edit) — Some(GripDrag) after the user
+    /// CLICKS a grip (no drag): the grip goes red + a rubber band tracks the
+    /// cursor; the NEXT click relocates it. Esc / new command clears it. Runs
+    /// alongside the drag path (`grip_drag`), which is a one-gesture alternative.
+    hot_grip: Option<GripDrag>,
     /// Snapshot from the last render pass — how many dobjects exist,
     /// how many landed in the viewport, how many were painted, plus
     /// per-cull skip counters. Surfaced in the "Screen Stats" floating
@@ -1409,6 +1453,9 @@ pub struct CadApp {
     dim_rail_open:       bool,
     dim_icons:           Vec<DimIcon>,
     canvas_rail_order:   Vec<CanvasRail>,
+    /// Canvas-rail grip menu (Close/Add/Reset) + its add-picker — (rail, anchor).
+    canvas_grip_menu:    Option<(CanvasRail, egui::Pos2)>,
+    canvas_add_picker:   Option<(CanvasRail, egui::Pos2)>,
     layers_window_open:  bool,
     pens_window_open:    bool,
     info_window_open:    bool,
@@ -1416,6 +1463,10 @@ pub struct CadApp {
     /// unified dock host (see dock.rs). Drag the header out to float; drag the
     /// float to an edge to re-dock.
     inspector_dock_state: crate::dock::DockState,
+    /// Docked-panel STACK ORDER (DIALOG_STANDARD §1b). A single global order over
+    /// the dockable dialog panels; each side's column = this order filtered to the
+    /// panels docked+open on that side. Reorder (Phase 2) mutates this Vec.
+    dock_order: Vec<&'static str>,
     /// One-shot: when true, the next Properties-panel render records the
     /// pixel geometry of every element into the session recorder, then
     /// clears the flag. Activated from the recorder window.
@@ -1682,6 +1733,52 @@ pub struct CadApp {
     array_rows: usize,
     array_dx:   f64,
     array_dy:   f64,
+    /// DIVIDE / MEASURE flyout panel. `ptdist_state` still drives the curve
+    /// pick + holds the picked object; these carry the panel's own state.
+    divmeasure_open: bool,
+    divmeasure_dock_state: crate::dock::DockState,
+    divmeasure_is_measure: bool,   // false = Divide, true = Measure (the method)
+    divmeasure_count: usize,       // divide segment count
+    divmeasure_dist: f64,          // measure segment length
+    /// Place BLOCK instances instead of POINTs (the point/block accordion).
+    divmeasure_use_block: bool,
+    divmeasure_block_idx: Option<usize>,   // chosen block definition
+    /// Group the produced marks into one group after Apply.
+    divmeasure_group: bool,
+    /// Break the curve at each mark; `remove` also drops the marks (leaving the
+    /// split curve only).
+    divmeasure_break: bool,
+    divmeasure_remove: bool,
+    /// Measure arrange-on-path anchor (Left / Middle / Right), like the path array.
+    divmeasure_anchor: PathAnchor,
+    /// Array METHOD — Linear (grid), Polar (circular), or Path (along a curve).
+    array_method: ArrayMethod,
+    /// Path-array: the picked path dobject (index) to distribute copies along,
+    /// and whether the copy is rotated to follow the path tangent.
+    array_path_idx: Option<usize>,
+    array_pick_path: bool,
+    array_path_align: bool,
+    /// Path-array spacing: `measure` off = divide the path into `count` equal
+    /// gaps; on = step by a fixed `array_path_dist` (as many as fit).
+    array_path_measure: bool,
+    array_path_dist: f64,
+    /// Where the items sit on the path when they don't fill it (measure mode).
+    array_path_anchor: PathAnchor,
+    /// Keep the source dobject(s) after Apply (`true`, default) or remove them so
+    /// only the arrayed copies remain (`false`).
+    array_copy: bool,
+    /// Group the produced copies (+ the sources) into one group after Apply.
+    array_group: bool,
+    /// Inspector-panel dock state for the array dialog (Float/Dock L/R).
+    array_dock_state: crate::dock::DockState,
+    /// Polar-array params: centre point, item count, total fill angle (deg),
+    /// and whether each copy is rotated to face the pole. `array_pick_center`
+    /// arms a canvas click to set the centre (like hatch pick-point).
+    array_center: Vec2,
+    array_count: usize,
+    array_fill_deg: f64,
+    array_rotate_items: bool,
+    array_pick_center: bool,
 
     // intersection modes (no more global O(N²) auto-recompute)
     intersect_pending_click: bool,           // one-shot "intersect near next click"
@@ -1757,6 +1854,12 @@ pub struct CadApp {
     /// clicks. None = direction-based default (L→R inside, R→L crossing).
     /// Some(true) = forced inside-window, Some(false) = forced crossing.
     armed_window_inside: Option<bool>,
+    /// Fence-selection (select sub-command `fence`): armed → the next two
+    /// canvas clicks define a line segment; any dobject the line crosses is
+    /// added (or removed, in remove-mode). `fence_first` holds the first
+    /// clicked point while waiting for the second.
+    fence_armed:        bool,
+    fence_first:        Option<Vec2>,
     /// When true, canvas clicks REMOVE the under-cursor dobject from the
     /// selection instead of adding. Toggled by typing `remove` / `add`
     /// during the session.
@@ -1785,18 +1888,159 @@ pub struct CadApp {
     render_mode:  RenderMode,
     debug_open:   bool,
     gpu_renderer: StdArc<Mutex<GpuShapeRenderer>>,
+    /// TTF text engine (font enumeration + shaping + tessellation). RefCell:
+    /// `draw_dobject` gets `&CadApp`, but rendering mutates the per-glyph cache.
+    /// Empty/unavailable → the CPU `painter.text` fallback stays in charge.
+    font_manager: std::cell::RefCell<cad_text::FontManager>,
+    /// One-shot guard so the GPU-init-failed → CPU auto-revert notice fires ONCE
+    /// (the GL-thread callback can't mutate self, so the main thread polls the
+    /// renderer's `init_error` each frame — GP4/WP1.7).
+    gpu_reverted_to_cpu: bool,
+    /// O(1) "is dobject `i` selected?" lookup for the DRAW LOOP, rebuilt once
+    /// per frame.
+    ///
+    /// ⚠️ This exists because `self.selection.contains(&i)` is a LINEAR SCAN of a
+    /// Vec, and the draw loop ran it PER DRAWN DOBJECT PER FRAME at four sites.
+    /// Measured by 3D_Factory on a real 1.5M-dobject session: 141,766 drawn ×
+    /// 52,650 selected = 7.46 BILLION comparisons → a 21,815 ms frame. The same
+    /// frame with nothing selected drew in 25.2 ms. Window-select a few tens of
+    /// thousands of dobjects and the app froze for ~20 seconds — which also made
+    /// MOVE unusable, since the selection the command needs was the very thing
+    /// that froze the frame.
+    ///
+    /// The allocation is REUSED across frames (`clear` + `resize`, no realloc),
+    /// so the per-frame cost is an O(n) memset (~0.1 ms at 1.5M) plus
+    /// O(selection) to fill — instead of O(drawn × selection).
+    ///
+    /// INVARIANT: rebuilt from `self.selection` immediately after the viewport
+    /// candidate query, before the draw loop, and read ONLY within that loop.
+    /// Nothing between those two points may mutate `selection` (verified), or
+    /// the mask goes stale for a frame and highlights the wrong dobjects.
+    sel_mask: Vec<bool>,
+    /// Dobjects in the viewport last frame (candidate count). Stashed so the
+    /// wheel-zoom recorder can report the load at each zoom without re-querying.
+    last_viewport_count: usize,
+
+    // P-Test benchmark macro (Tools ▸ Run P-Test) — scripted 1.5M array +
+    // GPU + zoom sweep, one step per frame, Session Recorder auto-armed.
+    p_test_phase:   PTestPhase,
+    p_test_step:    u32,
+    p_test_fps_min: f32,
+    p_test_fps_sum: f32,
+    p_test_frames:  u32,
+    p_test_ext_sum:    f32,   // fps summed only during the zoom-extents dwell
+    p_test_ext_frames: u32,
+    p_test_pan_sum:    f32,   // fps during the move+pan-at-zoom phase (big selection lit)
+    p_test_pan_frames: u32,
+    // P0 render-frame profiling: last frame's split + P-Test dwell accumulators (µs).
+    frame_build_us:  u64,     // UI-thread instance-build loop of the last GPU frame
+    frame_gpu_us:    u64,     // GL-thread upload+draw of the last frame (from the renderer)
+    p_test_build_us: u64,
+    p_test_gpu_us:   u64,
+    p_test_drag_sum:    f32,   // fps while DRAGGING the 465k selection (un-cacheable frames)
+    p_test_drag_frames: u32,
+    // B25 instance-buffer cache: skip the CPU rebuild + GPU upload when nothing
+    // affecting the instances changed. `gpu_geom_epoch` bumps on every geometry
+    // edit (in `ensure_index`); the cache signature also folds in selection/view.
+    gpu_geom_epoch:  u64,
+    gpu_cache_sig:   u64,
+    gpu_cache_valid: bool,
     gpu_dirty:    bool,
     /// Cached per-hatch WORLD-space render geometry, keyed by dobject handle.
     /// Hatch generation (pattern scanline-clip, solid ear-clip) is EXPENSIVE;
     /// caching it means it runs once per doc change instead of every frame,
     /// which is what makes many/dense hatches usable. Colour is applied at
     /// draw time (not baked in), so selection/snap highlight still work.
-    /// Invalidated wholesale whenever `gpu_dirty` is observed (doc mutated).
+    /// Invalidated wholesale ONLY on a GEOMETRY change — cleared in
+    /// `ensure_index` when the spatial index rebuilds (`index_dirty`). It must
+    /// NOT clear on a pure selection/highlight/camera change (`gpu_dirty`
+    /// alone), or clicking/box-selecting a dense-hatch drawing re-generates
+    /// every hatch and stutters (B24 / GP1). Hatch fill depends only on
+    /// boundary-dobject geometry, which always sets `index_dirty`.
     hatch_cache: HashMap<cad_kernel::Handle, HatchCacheEntry>,
 
     // ---- Layer panel (Slice B) ----
     /// Is the layer dock open? Toggled from the top toolbar.
     layer_panel_open: bool,
+    /// Plot Style Table Editor (CTB editor) open flag — standalone floating
+    /// window (like the Layer Manager). Edits `doc.plot_styles`.
+    plotstyle_open: bool,
+    /// Screen rect of the Plot dialog's Edit-style pencil button + the Plot
+    /// dialog's own rect — so the editor can dock next to the pencil (6px) and
+    /// cap its height to the dialog.
+    plotstyle_edit_anchor: Option<egui::Rect>,
+    plot_dialog_rect: Option<egui::Rect>,
+    /// The editor's last rendered rect — so its own sub-menus (ladder, .pst)
+    /// open centred on it even after the user drags it (positioning §2b).
+    plotstyle_editor_rect: Option<egui::Rect>,
+    /// Open-transition trackers. `!prev` on a shown frame == "just opened this
+    /// frame" → force the child to its parent's centre (a dragged parent carries
+    /// its children); afterwards the child is freely draggable. Positioning §2b.
+    prev_plotstyle_open: bool,
+    prev_plot_ladder_open: bool,
+    prev_plot_preview_open: bool,
+    /// Open-counters. Bumped once per open → the child window gets a FRESH egui Id
+    /// each open, so egui has no remembered position and `default_pos(parent)`
+    /// always wins (a stale remembered spot can't hijack it); dragging still works
+    /// because the Id is stable for the whole open. Positioning §2b.
+    plotstyle_open_seq: u64,
+    plot_ladder_open_seq: u64,
+    plot_preview_open_seq: u64,
+    /// Consistent editor body height — tracks the tallest tab (Table View) so all
+    /// 3 tabs share one window height (no blank in Table View).
+    plotstyle_body_h: f32,
+    /// Menu-stack returns (avoid menu-on-menu): reopen the Plot dialog when the
+    /// editor closes; reopen the editor when a sub-dialog (ladder / .pst) closes.
+    plotstyle_return_to_plot: bool,
+    plotstyle_return_after_sub: bool,
+    /// Screen rect of the editor's footer button row (anchor for sub-dialogs).
+    plotstyle_footer_rect: Option<egui::Rect>,
+    /// Selected ACI colors (1..=255) in the editor's left list. Multi-select:
+    /// edits in the property panel apply to all of these.
+    plotstyle_sel: Vec<u8>,
+    /// Shift-range anchor for the color list.
+    plotstyle_anchor: Option<u8>,
+    /// Editor tab: 0 = General, 1 = Table View, 2 = Form View.
+    plotstyle_tab: u8,
+    /// Edit-Lineweights sub-dialog state.
+    plotstyle_ladder_open: bool,
+    /// Working copy of the ladder while the Edit-Lineweights dialog is open;
+    /// committed to `table.lineweight_ladder` on OK.
+    plotstyle_ladder_work: Vec<f32>,
+    plotstyle_ladder_sel:  Option<usize>,
+    /// Display units in the Edit-Lineweights dialog (values are stored mm).
+    plotstyle_ladder_inch: bool,
+    /// When set, the shared file dialog is targeting a `.pst` plot-style table:
+    /// Some(true) = Save As, Some(false) = Load. None = normal drawing I/O.
+    plotstyle_pst_io: Option<bool>,
+
+    // ---- Plot dialog (Section C-1) ----
+    plot_dialog_open: bool,
+    plot_pdf_path:    String,        // output PDF path
+    plot_paper:       cad_kernel::plotstyle::PaperSize,
+    plot_landscape:   bool,
+    plot_area_kind:   u8,            // 0 = Extents, 1 = Window, 2 = Display
+    plot_window:      Option<(Vec2, Vec2)>,
+    plot_offset_center: bool,
+    plot_offset_x:    f32,
+    plot_offset_y:    f32,
+    plot_scale_fit:   bool,          // true = Fit, false = 1:N
+    plot_scale_n:     f64,           // the N in 1:N (model units per paper mm)
+    plot_scale_lw:    bool,          // "Scale lineweights" — default OFF
+    plot_with_styles: bool,          // "Plot with plot styles" — default ON
+    plot_object_lw:   bool,          // "Plot object lineweights" — default ON
+    /// Window-area pick: 0 = idle, 1 = waiting first corner, 2 = waiting second.
+    plot_win_pick:    u8,
+    plot_win_p1:      Option<Vec2>,
+    /// When set, the shared file dialog is choosing the output PDF path.
+    plot_pdf_browse:  bool,
+    /// Paper-side scale/offset unit: false = mm (default), true = inch.
+    plot_unit_inch:   bool,
+    /// When the Save dialog was opened by the Plot button (choose path → write
+    /// → open the PDF), not by a standalone Browse.
+    plot_run_after_save: bool,
+    /// The full print-preview window (renders the real output + Confirm) is open.
+    plot_preview_open: bool,
     /// LayerId currently being renamed in the panel (click name to enter
     /// rename mode); None = no rename in progress.
     layer_rename: Option<LayerId>,
@@ -1809,6 +2053,19 @@ pub struct CadApp {
     layer_rename_focus_pending: bool,
     /// Counter for default layer names ("Layer1", "Layer2", …).
     layer_name_counter: u32,
+    /// Layer Manager: the row the user has SELECTED (for Set-current / Delete
+    /// toolbar buttons + the surface-3 row tint). None = nothing selected.
+    /// Multi-selection of layer rows (empty = none). Batch status ops (on/off,
+    /// freeze, lock, plot, linetype, width) apply to ALL of these at once.
+    layer_selection: Vec<LayerId>,
+    /// Anchor row for Shift range-selection (set by a plain / Ctrl click).
+    layer_sel_anchor: Option<LayerId>,
+    /// Layer Manager: the toolbar search / filter text (case-insensitive name
+    /// substring); empty = show all rows.
+    layer_search: String,
+    /// Layer Manager: cache of the owner-SVG glyph textures (rasterised once by
+    /// resvg), keyed by glyph name ("on", "frozen", "tool_new", …).
+    layer_glyph_tex: std::collections::HashMap<&'static str, egui::TextureHandle>,
 
     // ---- Pen palette (Slice C) ----
     /// Is the pen palette dock open? Toggled from the top toolbar.
@@ -1830,6 +2087,9 @@ pub struct CadApp {
     scale_copy:   bool,
     scale_state:  ScaleState,
     mirror_state: MirrorState,
+    /// MIRROR copy toggle (like `rotate_copy`/`scale_copy`): on ⇒ mirror leaves
+    /// a copy (originals kept); off ⇒ flip the originals in place.
+    mirror_copy:  bool,
     /// Snapshot-based undo stack — every editing operation pushes the
     /// pre-mutation Document. `undo` pops and restores. Bounded so a
     /// long editing session doesn't grow without bound.
@@ -1950,6 +2210,9 @@ pub struct CadApp {
     /// arms; the NEXT cmd-line input is consumed as the height value
     /// (NOT passed to the main parser). Mirrors `fillet_waiting_radius`.
     text_waiting_height: bool,
+    /// Text tool `angle`/`a` sub-option (mirrors `text_waiting_height`): a bare
+    /// `angle` arms this; the NEXT cmd-line input is the rotation angle (degrees).
+    text_waiting_angle: bool,
     /// Wall tool `t`/`thickness` sub-option: a bare `t` arms this; the NEXT
     /// cmd-line number is consumed as the wall thickness (persisted to
     /// `WlThk`). Mirrors `text_waiting_height`.
@@ -1992,6 +2255,26 @@ pub struct CadApp {
     /// frame, the dialog committed a new style — auto-select it in
     /// the text input dialog. Sentinel `usize::MAX` = not armed.
     text_input_dialog_style_count_before: usize,
+    /// Dockable Text editor dialog (TEXT_DIALOG_DESIGN.md) — the Inspector-
+    /// style panel that replaces the old floating "Enter text" popup. Reuses
+    /// the `text_input_dialog_*` fields above for anchor / body / style / height
+    /// / auto-select machinery; these three carry the extra dialog state.
+    text_dialog_dock_state: crate::dock::DockState,
+    /// Oblique (italic shear) in DEGREES — mirrors the selected style's
+    /// `TextStyle.oblique` (radians); edits write back to that style.
+    text_dialog_oblique_deg: f64,
+    /// Rotation angle (degrees) for NEWLY placed text — captured into each
+    /// Text's `angle`. Replaces the old oblique box (italic is now a toggle).
+    text_dialog_angle_deg: f64,
+    /// Horizontal alignment for placed text (Parameter → align toggles).
+    text_dialog_halign: cad_kernel::TextHAlign,
+    /// Paragraph list mode (§3 PARAGRAPH/TOOLS): bulleted / numbered / none.
+    text_list_mode: TextListMode,
+    /// Font-picker (properties panel) keyboard state: the arrow/type-ahead
+    /// highlighted row + the font armed when the popup opened. Live: the
+    /// highlighted font is applied to the style each frame so the ghost updates.
+    font_picker_highlight: usize,
+    font_picker_orig: Option<String>,
     /// Session Recorder — captures every user action / state transition
     /// / doc mutation when armed. OFF by default; user pushes Start in
     /// the Recorder window before a debug session. See
@@ -2006,17 +2289,15 @@ pub struct CadApp {
     /// agent-inspector behaviour: it sees EVERY state transition
     /// automatically, including ones we haven't yet identified.
     dbg_last_watched: Option<crate::dbg_recorder::WatchedState>,
+    /// Cached UI-scale summary (egui zoom / pixels-per-point / native ppp),
+    /// refreshed each frame from `ctx` and read by `dbg_watched_now` (which has
+    /// no `ctx`). Feeds the recorder's `ui_scale` watched field.
+    dbg_ui_scale: String,
     /// Last press position + selection snapshot, captured on every
     /// CanvasPress and read on the matching release to derive the
     /// GestureClassification. Without this the drag distance reads 0
     /// (egui clears press_origin by release time).
     dbg_press_pos:       Option<(f32, f32, Vec2)>,
-    /// egui UI scale, cached per frame from the Context so the recorder's
-    /// state poll (`dbg_watched_now`, which has no `ctx`) can watch it.
-    /// `dbg_ui_zoom` = `ctx.zoom_factor()` (what Ctrl +/- moves);
-    /// `dbg_ui_ppp` = `ctx.pixels_per_point()` (native display scale × zoom).
-    dbg_ui_zoom:         f32,
-    dbg_ui_ppp:          f32,
     dbg_press_hit:       Option<usize>,
     dbg_press_sel:       Vec<usize>,
     /// Captured at release; promoted to GestureClassification once the
@@ -2026,15 +2307,32 @@ pub struct CadApp {
     /// When true, the source dobject is deleted right after the offset
     /// completes. Toggle with `e`.
     offset_erase: bool,
-    /// AutoCAD offset Layer mode: false = Current layer (default),
-    /// true = Source layer. Toggle with `l` cycling.
-    offset_layer_src: bool,
+    /// Offset `[ Layer ]` toggle. `true` (ON, chip lit accent) = the offset
+    /// result ADOPTS the CURRENT layer's specs (fresh style on the active
+    /// layer, everything ByLayer). `false` (OFF, default) = PRESERVE the
+    /// original dobject's specs (keep its layer/colour/linetype). Toggle `l`.
+    offset_layer_current: bool,
+    /// JOIN `[ Layer ]` toggle — same meaning as `offset_layer_current` but for
+    /// the merged result: `true` (ON) = adopt the CURRENT layer's specs;
+    /// `false` (OFF, default) = preserve the source dobjects' specs (the merged
+    /// piece inherits the first-selected dobject's style, as before).
+    join_layer_current: bool,
     /// Count of successful offsets since the last `Off`. Used by the
     /// in-command `u` undo to know whether anything is on the
     /// per-offset stack to pop (prevents popping prior unrelated state).
     offset_applied_count: u32,
+    /// Offset distance-by-two-points pick state (the `[ Dist ]` chip flow).
+    offset_dist_pick: OffsetDistPick,
+    /// True for the FIRST interaction of an offset command: the distance pick
+    /// is auto-armed but a click that HITS a dobject offsets it instead (using
+    /// the current distance). Turns off after the first object pick / distance
+    /// set / explicit `[Dist]`. Mid-command the distance changes only via the
+    /// `[Dist]` toggle (owner flow).
+    offset_dist_combined: bool,
     lengthen_state: LengthenState,
     break_state:    BreakState,
+    /// DIVIDE / MEASURE point-distribution flow.
+    ptdist_state:   PtDistribState,
     align_state:    AlignState,
     stretch_state:  StretchState,
 
@@ -2079,9 +2377,42 @@ pub struct CadApp {
     rect_width: f64,
     /// Active sub-command value entry (Dimension / Fillet / Chamfer / Width).
     rect_sub: RectSub,
+    /// Generic "scalar value by two picked points" capture. Whenever a command
+    /// is waiting for a typed width/distance/radius/etc. (see `scalar_pick_label`),
+    /// the user may instead click two points; this holds the FIRST clicked point
+    /// while awaiting the second. The measured distance is fed to that command's
+    /// normal number handler, so typing the value still works identically.
+    value_pick_p1: Option<Vec2>,
     /// Dimension sub-command: locked L×W for the NEXT rectangle. One-shot —
     /// consumed the moment that rectangle is drawn.
     rect_dim: Option<(f64, f64)>,
+
+    // ---- POLYGON (AutoCAD POLYGON) ----
+    /// Regular-polygon side count; seeded from the last polygon (default 4).
+    poly_sides: u32,
+    /// Last-used Inscribed/Circumscribed fit (default Inscribed).
+    poly_fit: PolyFit,
+    /// Constant pen WIDTH for the polygon outline (polyline width). 0 = thin.
+    /// Persists across polygons, like `rect_width`.
+    poly_width: f64,
+    /// Edge length locked by the Length sub-command; the user then clicks the
+    /// first vertex and aims the direction. One-shot per Length invocation.
+    poly_edge_len: f64,
+    /// The polygon interaction phase.
+    polygon_state: PolygonState,
+
+    // ---- POINT style/size (POINT_STYLE §6) ----
+    /// Current point display style (PDMODE) stamped onto each new Point.
+    current_point_style: u8,
+    /// Current point size (PDSIZE): negative = % of view, positive = drawing
+    /// units, 0 = default. Default -5.0 = 5% of the viewport height.
+    current_point_size: f32,
+    /// Point-style picker flyout (draw-rail ▾ on the Point glyph): open flag +
+    /// anchor position. Stays open until a click-outside (§5). `just_opened`
+    /// skips the outside-click test on the frame it opens (like the QAT window).
+    point_style_picker_open: bool,
+    point_style_picker_pos: Option<egui::Pos2>,
+    point_style_picker_just_opened: bool,
 
     // ---- Slice M.1 / M.2: trim / extend (two-basket) ----
     trim_state:   TrimState,
@@ -2146,6 +2477,15 @@ pub enum MoveState {
 ///   `move` → auto-enter select mode → user picks → Enter → base/dest clicks.
 ///
 /// Extend this enum when adding copy / rotate / scale / mirror / trim …
+/// Array creation method — the Array dialog's three modes.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ArrayMethod { Linear, Polar, Path }
+
+/// Where PATH-array items anchor when they don't fill the whole path (measure
+/// mode): from the START (left), END (right), or centred (middle).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PathAnchor { Start, Middle, End }
+
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum QueuedOp {
     None,
@@ -2172,6 +2512,9 @@ pub enum QueuedOp {
     /// and the command proceeds to the 4-point capture (src1 → src2 →
     /// tgt1 → tgt2). Same select-first flow as Move/Copy/Rotate.
     Align,
+    /// Break — on Enter the finalised selection becomes the break basket and
+    /// the command proceeds to the cut-point click. Same select-first flow.
+    Break,
     /// Block definition — on Enter the finalised selection becomes the
     /// block contents; the command proceeds to the base-point click.
     BlockDef(String),
@@ -2285,9 +2628,6 @@ pub enum MirrorState {
     Off,
     WaitingForA,
     WaitingForB(Vec2),
-    /// Axis fixed (a, b); waiting for the keep-original answer
-    /// (Enter/Y = keep a copy, n/no/ni = erase the original).
-    AwaitingKeep(Vec2, Vec2),
 }
 
 /// State machine for matchprop (AutoCAD MATCHPROP): click ONE source dobject;
@@ -2652,7 +2992,6 @@ fn list_drive_roots() -> Vec<std::path::PathBuf> {
     { vec![std::path::PathBuf::from("/")] }
 }
 
-/// Human-readable byte size for the file list's Size column (e.g. "6.1 MB").
 fn humanize_size(bytes: u64) -> String {
     const K: f64 = 1024.0;
     let b = bytes as f64;
@@ -2808,6 +3147,13 @@ pub enum OffsetState {
     WaitingForObject(OffsetMode),
     WaitingForSide(OffsetMode, usize),
 }
+/// Offset DISTANCE entry by picking two points on the canvas. Armed when the
+/// user clicks the `[ Dist ]` chip (or types `d`/`dist` with no inline value):
+/// the offset distance = |P2 − P1|. Runs alongside the always-active typed
+/// path — a typed number sets the distance directly and disarms this. `Off`
+/// = not picking (offset uses its stored / typed distance).
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum OffsetDistPick { Off, WaitingP1, WaitingP2(Vec2) }
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum LengthenState { Off, WaitingForSide(f64) }
 
@@ -2824,6 +3170,18 @@ pub enum DistState { Off, WaitingForP1, WaitingForP2(Vec2) }
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum BreakState    { Off, WaitingForPoint }
 
+/// DIVIDE / MEASURE — place POINT dobjects along a curve. Pick the object, then
+/// type a segment COUNT (divide → equal parts) or a spacing DISTANCE (measure →
+/// stepped from the start end). The usize holds the picked object index.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum PtDistribState {
+    Off,
+    DivideObject,
+    DivideValue(usize),
+    MeasureObject,
+    MeasureValue(usize),
+}
+
 /// Text drafting flow:
 ///   Off                          — tool inactive
 ///   WaitingForPosition           — user clicks; anchor captured
@@ -2835,6 +3193,11 @@ pub enum TextDraftState {
     WaitingForPosition,
     WaitingForString(Vec2),
 }
+
+/// Paragraph list decoration now lives in the kernel as a per-entity PROPERTY
+/// (`Text.list_mode`) applied at render time — so numbered lists auto-renumber
+/// and underline can target letters only. Alias keeps the app call-sites terse.
+use cad_kernel::TextListKind as TextListMode;
 
 /// Drafting state for the smart `dim` command. Single-tool flow that
 /// auto-decides the sub-kind based on what the first click hits:
@@ -3154,6 +3517,34 @@ pub enum RectSub {
     Width,                 // awaiting pen width (type it, or click the 1st point)
     WidthP2(Vec2),         // width by 2 points: 1st point picked, awaiting 2nd
 }
+
+/// AutoCAD POLYGON fit: the circle the radius refers to.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PolyFit { Inscribed, Circumscribed }
+impl PolyFit {
+    fn label(self) -> &'static str {
+        match self { PolyFit::Inscribed => "Inscribed", PolyFit::Circumscribed => "Circumscribed" }
+    }
+}
+
+/// POLYGON interaction phases (AutoCAD): side count → centre + fit + radius, or
+/// an Edge defined by two points. The side count lives in `poly_sides`, the fit
+/// in `poly_fit`; these states carry the picked centre / first edge point.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum PolygonState {
+    Off,
+    AwaitingSides,          // "number of sides <n>" (Enter = keep)
+    AwaitingCenterOrEdge,   // click centre, or [Edge / Width / Length]
+    AwaitingWidth,          // pen-width entry: type a value, or click two points
+    AwaitingMode(Vec2),     // centre picked: [Inscribed/Circumscribed], or click radius
+    AwaitingRadius(Vec2),   // centre + fit chosen: type radius, or click a point
+    AwaitingEdge1,          // Edge mode: click first edge endpoint
+    AwaitingEdge2(Vec2),    // Edge mode: first endpoint picked, click second
+    AwaitingLength,         // Length mode: type edge length, or click two points
+    AwaitingLengthP1,       // edge length locked: click the first vertex, or [Center]
+    AwaitingLengthDir(Vec2),// first vertex picked: click to aim the edge direction
+    AwaitingLengthCenter,   // edge length locked, Center chosen: click the centre
+}
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum AlignState {
     Off,
@@ -3326,6 +3717,326 @@ pub enum AciPickRequest {
     /// Picker is setting the Specs-rail CURRENT color for new dobjects
     /// (`doc.current_color`) — SPEC_RAIL_MENTOR §11, no-selection mode.
     CurrentColor,
+    /// Picker is setting the `plot_color` of the currently-selected plot styles
+    /// in the Plot Style Table Editor (targets = `CadApp.plotstyle_sel`).
+    PlotStyleColor,
+}
+
+// ===================================================================
+// Plot Style Table Editor — helpers (module-level, used by the editor
+// methods below). See PRINT_PLOT_MENTOR §8.
+// ===================================================================
+
+/// The common value of a plot-style field across a multi-selection, or `None`
+/// if the selected colors disagree (shown as "*Varies*").
+fn plotstyle_common<T: PartialEq + Copy>(
+    sel: &[u8],
+    table: &cad_kernel::plotstyle::PlotStyleTable,
+    f: impl Fn(&cad_kernel::plotstyle::PlotStyle) -> T,
+) -> Option<T> {
+    let mut it = sel.iter().map(|&a| f(table.style(a)));
+    let first = it.next()?;
+    if it.all(|v| v == first) { Some(first) } else { None }
+}
+
+/// Pending edits collected while rendering the property panel; applied to every
+/// selected style after the frame (avoids borrow conflicts with the read side).
+#[derive(Default)]
+struct PlotStyleEdit {
+    plot_color:  Option<cad_kernel::plotstyle::PlotColor>,
+    dither:      Option<bool>,
+    grayscale:   Option<bool>,
+    pen:         Option<cad_kernel::plotstyle::PenNum>,
+    vpen:        Option<cad_kernel::plotstyle::PenNum>,
+    screening:   Option<u8>,
+    linetype:    Option<cad_kernel::plotstyle::PlotLinetype>,
+    adaptive:    Option<bool>,
+    lineweight:  Option<cad_kernel::plotstyle::PlotWidth>,
+    end_style:   Option<cad_kernel::plotstyle::EndStyle>,
+    join_style:  Option<cad_kernel::plotstyle::JoinStyle>,
+    fill_style:  Option<cad_kernel::plotstyle::FillStyle>,
+}
+
+/// Label + optional swatch rgb for a plot color.
+fn lbl_plot_color(c: cad_kernel::plotstyle::PlotColor) -> (String, Option<(u8, u8, u8)>) {
+    use cad_kernel::plotstyle::PlotColor as PC;
+    match c {
+        PC::UseObject   => ("Use object color".into(), None),
+        PC::Black       => ("Black".into(), Some((0, 0, 0))),
+        PC::Aci(i)      => (format!("Color {}", i), Some(aci_palette(i))),
+        PC::Rgb(r, g, b) => (format!("RGB {},{},{}", r, g, b), Some((r, g, b))),
+    }
+}
+
+fn lbl_plot_width(w: cad_kernel::plotstyle::PlotWidth) -> String {
+    use cad_kernel::plotstyle::PlotWidth as PW;
+    match w { PW::UseObject => "Use object".into(), PW::Fixed(mm) => format!("{:.2} mm", mm) }
+}
+
+fn lbl_pen(p: cad_kernel::plotstyle::PenNum) -> String {
+    use cad_kernel::plotstyle::PenNum as PN;
+    match p { PN::Automatic => "Automatic".into(), PN::N(n) => format!("{}", n) }
+}
+
+/// Paper-size label for the Plot dialog dropdown.
+fn paper_label(p: cad_kernel::plotstyle::PaperSize) -> &'static str {
+    use cad_kernel::plotstyle::PaperSize as P;
+    match p {
+        P::A4 => "A4", P::A3 => "A3", P::A2 => "A2", P::A1 => "A1",
+        P::A0 => "A0", P::Letter => "Letter", P::Custom { .. } => "Custom",
+    }
+}
+
+fn lbl_end(e: cad_kernel::plotstyle::EndStyle) -> &'static str {
+    use cad_kernel::plotstyle::EndStyle as E;
+    match e { E::UseObject => "Use object", E::Butt => "Butt", E::Square => "Square", E::Round => "Round", E::Diamond => "Diamond" }
+}
+
+fn lbl_join(j: cad_kernel::plotstyle::JoinStyle) -> &'static str {
+    use cad_kernel::plotstyle::JoinStyle as J;
+    match j { J::UseObject => "Use object", J::Miter => "Miter", J::Bevel => "Bevel", J::Round => "Round", J::Diamond => "Diamond" }
+}
+
+fn lbl_fill(f: cad_kernel::plotstyle::FillStyle) -> &'static str {
+    use cad_kernel::plotstyle::FillStyle as F;
+    match f {
+        F::UseObject => "Use object", F::Solid => "Solid", F::Checkerboard => "Checkerboard",
+        F::Crosshatch => "Crosshatch", F::Diamonds => "Diamonds", F::HorizontalBars => "Horizontal bars",
+        F::SlantLeft => "Slant left", F::SlantRight => "Slant right", F::SquareDots => "Square dots",
+        F::VerticalBars => "Vertical bars",
+    }
+}
+
+/// An On/Off dropdown that shows "*Varies*" for a mixed selection and writes the
+/// picked bool to `out` (applied to all selected styles after the frame).
+fn on_off_combo(ui: &mut egui::Ui, id: &str, common: Option<bool>, out: &mut Option<bool>) {
+    let txt = match common { Some(true) => "On", Some(false) => "Off", None => "*Varies*" };
+    egui::ComboBox::from_id_source(id).width(150.0).selected_text(txt).show_ui(ui, |ui| {
+        if ui.selectable_label(false, "On").clicked() { *out = Some(true); }
+        if ui.selectable_label(false, "Off").clicked() { *out = Some(false); }
+    });
+}
+
+/// A pen-number field: a DragValue where 0 shows as "Auto" (PenNum::Automatic),
+/// 1..=max as the pen number. Writes the picked value to `out` on change.
+fn pen_field(ui: &mut egui::Ui, _id: &str, common: Option<cad_kernel::plotstyle::PenNum>,
+             max: u16, out: &mut Option<cad_kernel::plotstyle::PenNum>) {
+    use cad_kernel::plotstyle::PenNum;
+    let mut v: i32 = match common { Some(PenNum::N(n)) => n as i32, _ => 0 };
+    let r = ui.add(egui::DragValue::new(&mut v).clamp_range(0..=max as i32)
+        .custom_formatter(|n, _| if n <= 0.0 { "Auto".to_string() } else { format!("{}", n as i32) }));
+    if r.changed() {
+        *out = Some(if v <= 0 { PenNum::Automatic } else { PenNum::N(v as u16) });
+    }
+    if common.is_none() { r.on_hover_text("*Varies* — set to override all selected"); }
+}
+
+/// The 12 CTB properties in Form-View order — the single enum both the Form View
+/// and Table View iterate, so the two can never drift.
+#[derive(Clone, Copy, PartialEq)]
+enum PlotProp {
+    Color, Dither, Grayscale, Pen, VPen, Screening,
+    Linetype, Adaptive, Lineweight, EndStyle, JoinStyle, FillStyle,
+}
+
+impl PlotProp {
+    const ALL: [PlotProp; 12] = [
+        PlotProp::Color, PlotProp::Dither, PlotProp::Grayscale, PlotProp::Pen,
+        PlotProp::VPen, PlotProp::Screening, PlotProp::Linetype, PlotProp::Adaptive,
+        PlotProp::Lineweight, PlotProp::EndStyle, PlotProp::JoinStyle, PlotProp::FillStyle,
+    ];
+    fn label(self) -> &'static str {
+        match self {
+            PlotProp::Color => "Color", PlotProp::Dither => "Dither",
+            PlotProp::Grayscale => "Grayscale", PlotProp::Pen => "Pen #",
+            PlotProp::VPen => "Virtual pen #", PlotProp::Screening => "Screening",
+            PlotProp::Linetype => "Linetype", PlotProp::Adaptive => "Adaptive",
+            PlotProp::Lineweight => "Lineweight", PlotProp::EndStyle => "Line end style",
+            PlotProp::JoinStyle => "Line join style", PlotProp::FillStyle => "Fill style",
+        }
+    }
+    /// §1a store-only (round-trips + editable, but no plot effect yet).
+    fn store_only(self) -> bool {
+        matches!(self, PlotProp::Dither | PlotProp::Pen | PlotProp::VPen | PlotProp::Adaptive | PlotProp::FillStyle)
+    }
+}
+
+/// The COMPACT display value of a property for one style — a short label (fits a
+/// narrow grid cell) + optional swatch rgb. Used by every Table View cell.
+fn plotprop_cell(prop: PlotProp, s: &cad_kernel::plotstyle::PlotStyle,
+                 lt_list: &[(u32, String)]) -> (String, Option<(u8, u8, u8)>) {
+    use cad_kernel::plotstyle::{EndStyle as E, FillStyle as F, JoinStyle as J, PenNum, PlotColor as PC, PlotLinetype, PlotWidth};
+    let onoff = |b: bool| if b { "On".to_string() } else { "Off".to_string() };
+    let pen = |p: PenNum| match p { PenNum::Automatic => "Auto".to_string(), PenNum::N(n) => format!("{n}") };
+    match prop {
+        PlotProp::Color      => match s.plot_color {
+            PC::UseObject => ("Obj".to_string(), None),
+            PC::Black => ("Blk".to_string(), Some((0, 0, 0))),
+            PC::Aci(i) => (format!("C{i}"), Some(aci_palette(i))),
+            PC::Rgb(r, g, b) => ("RGB".to_string(), Some((r, g, b))),
+        },
+        PlotProp::Dither     => (onoff(s.dither), None),
+        PlotProp::Grayscale  => (onoff(s.grayscale), None),
+        PlotProp::Pen        => (pen(s.pen_number), None),
+        PlotProp::VPen       => (pen(s.virtual_pen), None),
+        PlotProp::Screening  => (format!("{}%", s.screening), None),
+        PlotProp::Linetype   => (match s.linetype {
+            PlotLinetype::UseObject => "Obj".to_string(),
+            PlotLinetype::Id(id) => lt_list.iter().find(|(i, _)| *i == id)
+                .map(|(_, n)| n.chars().take(6).collect::<String>()).unwrap_or_else(|| format!("LT{id}")),
+        }, None),
+        PlotProp::Adaptive   => (onoff(s.adaptive), None),
+        PlotProp::Lineweight => (match s.lineweight {
+            PlotWidth::UseObject => "Obj".to_string(),
+            PlotWidth::Fixed(mm) => format!("{:.2}", mm),
+        }, None),
+        PlotProp::EndStyle   => (match s.end_style {
+            E::UseObject => "Obj", E::Butt => "Butt", E::Square => "Sqr", E::Round => "Rnd", E::Diamond => "Dmd",
+        }.to_string(), None),
+        PlotProp::JoinStyle  => (match s.join_style {
+            J::UseObject => "Obj", J::Miter => "Mitr", J::Bevel => "Bevl", J::Round => "Rnd", J::Diamond => "Dmd",
+        }.to_string(), None),
+        PlotProp::FillStyle  => (match s.fill_style {
+            F::UseObject => "Obj", F::Solid => "Sld", F::Checkerboard => "Chk", F::Crosshatch => "Xhch",
+            F::Diamonds => "Dmd", F::HorizontalBars => "HBar", F::SlantLeft => "SlL", F::SlantRight => "SlR",
+            F::SquareDots => "SDot", F::VerticalBars => "VBar",
+        }.to_string(), None),
+    }
+}
+
+/// The INTERACTIVE editor control for one property — the single control shared
+/// by the Form View property panel AND the Table View row editor. Computes the
+/// common value across `sel` ("*Varies*" if mixed) and records the picked value
+/// into `edit` (applied to every selected color after the frame). `salt` keeps
+/// egui ids unique between the two views.
+#[allow(clippy::too_many_arguments)]
+fn plotprop_editor(
+    ui: &mut egui::Ui,
+    prop: PlotProp,
+    sel: &[u8],
+    table: &cad_kernel::plotstyle::PlotStyleTable,
+    ladder: &[f32],
+    lt_list: &[(u32, String)],
+    edit: &mut PlotStyleEdit,
+    open_color_picker: &mut bool,
+    salt: &str,
+) {
+    use cad_kernel::plotstyle::{EndStyle, FillStyle, JoinStyle, PlotColor, PlotLinetype, PlotWidth};
+    use crate::theme::color as tc;
+    let varies = "*Varies*";
+    match prop {
+        PlotProp::Color => {
+            let cc = plotstyle_common(sel, table, |s| s.plot_color);
+            ui.horizontal(|ui| {
+                // The swatch itself is clickable → opens the ACI colour picker.
+                let (rect, sresp) = ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::click());
+                if let Some(c) = cc {
+                    if let (_, Some((r, g, b))) = lbl_plot_color(c) {
+                        ui.painter().rect_filled(rect, 2.0, egui::Color32::from_rgb(r, g, b));
+                    }
+                }
+                let sbrd = if sresp.hovered() { tc::ACCENT } else { tc::BORDER };
+                ui.painter().rect_stroke(rect, 2.0, egui::Stroke::new(1.0, sbrd));
+                if sresp.clicked() {
+                    *open_color_picker = true;
+                    // Remember the swatch rect so the colour chart opens at its right (§2).
+                    ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("plotstyle_color_anchor"), rect));
+                }
+                if sresp.hovered() { ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
+                let txt = cc.map(|c| lbl_plot_color(c).0).unwrap_or_else(|| varies.into());
+                ui.menu_button(txt, |ui| {
+                    if ui.button("Use object color").clicked() { edit.plot_color = Some(PlotColor::UseObject); ui.close_menu(); }
+                    if ui.button("Black").clicked() { edit.plot_color = Some(PlotColor::Black); ui.close_menu(); }
+                    if ui.button("Select Color…").clicked() { *open_color_picker = true; ui.close_menu(); }
+                });
+            });
+        }
+        PlotProp::Dither => { let v = plotstyle_common(sel, table, |s| s.dither); on_off_combo(ui, &format!("{salt}_dith"), v, &mut edit.dither); }
+        PlotProp::Grayscale => { let v = plotstyle_common(sel, table, |s| s.grayscale); on_off_combo(ui, &format!("{salt}_gray"), v, &mut edit.grayscale); }
+        PlotProp::Pen => { let v = plotstyle_common(sel, table, |s| s.pen_number); pen_field(ui, &format!("{salt}_pen"), v, 32, &mut edit.pen); }
+        PlotProp::VPen => { let v = plotstyle_common(sel, table, |s| s.virtual_pen); pen_field(ui, &format!("{salt}_vpen"), v, 255, &mut edit.vpen); }
+        PlotProp::Screening => {
+            let sv = plotstyle_common(sel, table, |s| s.screening);
+            let mut sc = sv.unwrap_or(100) as i32;
+            let r = ui.add(egui::DragValue::new(&mut sc).clamp_range(0..=100).suffix(" %"));
+            if r.changed() { edit.screening = Some(sc.clamp(0, 100) as u8); }
+            if sv.is_none() { r.on_hover_text(varies); }
+        }
+        PlotProp::Linetype => {
+            let lv = plotstyle_common(sel, table, |s| s.linetype);
+            let txt = match lv {
+                Some(PlotLinetype::UseObject) => "Use object linetype".to_string(),
+                Some(PlotLinetype::Id(id)) => lt_list.iter().find(|(i, _)| *i == id)
+                    .map(|(_, n)| n.clone()).unwrap_or_else(|| format!("Linetype {id}")),
+                None => varies.to_string(),
+            };
+            egui::ComboBox::from_id_source(format!("{salt}_lt")).width(150.0).selected_text(txt).show_ui(ui, |ui| {
+                if ui.selectable_label(false, "Use object linetype").clicked() { edit.linetype = Some(PlotLinetype::UseObject); }
+                for (id, nm) in lt_list {
+                    if ui.selectable_label(false, nm).clicked() { edit.linetype = Some(PlotLinetype::Id(*id)); }
+                }
+            });
+        }
+        PlotProp::Adaptive => { let v = plotstyle_common(sel, table, |s| s.adaptive); on_off_combo(ui, &format!("{salt}_adap"), v, &mut edit.adaptive); }
+        PlotProp::Lineweight => {
+            let wv = plotstyle_common(sel, table, |s| s.lineweight);
+            let txt = wv.map(lbl_plot_width).unwrap_or_else(|| varies.into());
+            egui::ComboBox::from_id_source(format!("{salt}_lw")).width(150.0).selected_text(txt).show_ui(ui, |ui| {
+                if ui.selectable_label(false, "Use object lineweight").clicked() { edit.lineweight = Some(PlotWidth::UseObject); }
+                for &mm in ladder {
+                    if ui.selectable_label(false, format!("{:.2} mm", mm)).clicked() { edit.lineweight = Some(PlotWidth::Fixed(mm)); }
+                }
+            });
+        }
+        PlotProp::EndStyle => {
+            let ev = plotstyle_common(sel, table, |s| s.end_style);
+            let txt = ev.map(|e| lbl_end(e).to_string()).unwrap_or_else(|| varies.into());
+            egui::ComboBox::from_id_source(format!("{salt}_end")).width(150.0).selected_text(txt).show_ui(ui, |ui| {
+                for e in [EndStyle::UseObject, EndStyle::Butt, EndStyle::Square, EndStyle::Round, EndStyle::Diamond] {
+                    if ui.selectable_label(false, lbl_end(e)).clicked() { edit.end_style = Some(e); }
+                }
+            });
+        }
+        PlotProp::JoinStyle => {
+            let jv = plotstyle_common(sel, table, |s| s.join_style);
+            let txt = jv.map(|j| lbl_join(j).to_string()).unwrap_or_else(|| varies.into());
+            egui::ComboBox::from_id_source(format!("{salt}_join")).width(150.0).selected_text(txt).show_ui(ui, |ui| {
+                for j in [JoinStyle::UseObject, JoinStyle::Miter, JoinStyle::Bevel, JoinStyle::Round, JoinStyle::Diamond] {
+                    if ui.selectable_label(false, lbl_join(j)).clicked() { edit.join_style = Some(j); }
+                }
+            });
+        }
+        PlotProp::FillStyle => {
+            let fv = plotstyle_common(sel, table, |s| s.fill_style);
+            let txt = fv.map(|f| lbl_fill(f).to_string()).unwrap_or_else(|| varies.into());
+            egui::ComboBox::from_id_source(format!("{salt}_fill")).width(150.0).selected_text(txt).show_ui(ui, |ui| {
+                for f in [FillStyle::UseObject, FillStyle::Solid, FillStyle::Checkerboard, FillStyle::Crosshatch,
+                          FillStyle::Diamonds, FillStyle::HorizontalBars, FillStyle::SlantLeft, FillStyle::SlantRight,
+                          FillStyle::SquareDots, FillStyle::VerticalBars] {
+                    if ui.selectable_label(false, lbl_fill(f)).clicked() { edit.fill_style = Some(f); }
+                }
+            });
+        }
+    }
+}
+
+/// Apply the collected `PlotStyleEdit` to every color in `sel`.
+fn apply_plot_edit(table: &mut cad_kernel::plotstyle::PlotStyleTable, sel: &[u8], edit: &PlotStyleEdit) {
+    for &a in sel {
+        let st = table.style_mut(a);
+        if let Some(v) = edit.plot_color { st.plot_color = v; }
+        if let Some(v) = edit.dither { st.dither = v; }
+        if let Some(v) = edit.grayscale { st.grayscale = v; }
+        if let Some(v) = edit.pen { st.pen_number = v; }
+        if let Some(v) = edit.vpen { st.virtual_pen = v; }
+        if let Some(v) = edit.screening { st.screening = v; }
+        if let Some(v) = edit.linetype { st.linetype = v; }
+        if let Some(v) = edit.adaptive { st.adaptive = v; }
+        if let Some(v) = edit.lineweight { st.lineweight = v; }
+        if let Some(v) = edit.end_style { st.end_style = v; }
+        if let Some(v) = edit.join_style { st.join_style = v; }
+        if let Some(v) = edit.fill_style { st.fill_style = v; }
+    }
 }
 
 impl Default for CadApp {
@@ -3362,9 +4073,11 @@ impl Default for CadApp {
             cmd:                String::new(),
             history:            Vec::new(),
             current_prompt:     String::new(),
+            next_cmd_source:    None,
             last_command:       None,
             empty_enter_count_in_select: 0,
             grip_drag: None,
+            hot_grip: None,
             last_render_stats:   RenderStats::default(),
             screen_stats_open:   false,
             screen_stats_was_open: false,
@@ -3386,6 +4099,8 @@ impl Default for CadApp {
             dim_rail_open:       env.DmRail,
             dim_icons:           DimIcon::default_set(),
             canvas_rail_order:   canvas_rail_order_decode(&env.CnvRlO),
+            canvas_grip_menu:    None,
+            canvas_add_picker:   None,
             specs_rail_open:     true,
             specs_box_order:     vec![SpecsBox::Layer, SpecsBox::Linetype,
                                       SpecsBox::Color, SpecsBox::Pen],
@@ -3394,6 +4109,7 @@ impl Default for CadApp {
             pens_window_open:    false,
             info_window_open:    false,
             inspector_dock_state: crate::dock::DockState::Docked(crate::dock::DockRegion::Right),
+            dock_order: vec!["inspector", "hatch", "text", "array", "divmeasure"],
             props_layout_capture: false,
             ui_inspect:          false,
             ui_inspect_log:      Vec::new(),
@@ -3468,6 +4184,34 @@ impl Default for CadApp {
             array_rows:     10,
             array_dx:       50.0,
             array_dy:       50.0,
+            divmeasure_open: false,
+            divmeasure_dock_state:
+                crate::dock::DockState::Floating(egui::pos2(720.0, 96.0)),
+            divmeasure_is_measure: false,
+            divmeasure_count: 6,
+            divmeasure_dist:  10.0,
+            divmeasure_use_block: false,
+            divmeasure_block_idx: None,
+            divmeasure_group: false,
+            divmeasure_break: false,
+            divmeasure_remove: false,
+            divmeasure_anchor: PathAnchor::Start,
+            array_method:   ArrayMethod::Linear,
+            array_path_idx: None,
+            array_pick_path: false,
+            array_path_align: true,
+            array_path_measure: false,
+            array_path_dist: 50.0,
+            array_path_anchor: PathAnchor::Start,
+            array_copy:     true,
+            array_group:    false,
+            array_dock_state:
+                crate::dock::DockState::Floating(egui::pos2(720.0, 96.0)),
+            array_center:   Vec2::new(0.0, 0.0),
+            array_count:    6,
+            array_fill_deg: 360.0,
+            array_rotate_items: true,
+            array_pick_center: false,
             intersect_pending_click: false,
             intersect_view_pending:  false,
             last_visible:            None,
@@ -3492,6 +4236,8 @@ impl Default for CadApp {
             selection:          Vec::new(),
             window_first:       None,
             armed_window_inside: None,
+            fence_armed:        false,
+            fence_first:        None,
             select_remove_mode: false,
             selection_prev:     Vec::new(),
             move_state:         MoveState::Off,
@@ -3521,12 +4267,81 @@ impl Default for CadApp {
             index_label: String::new(),
             render_mode:  RenderMode::Cpu,
             hatch_cache: HashMap::new(),
+            gpu_reverted_to_cpu: false,
             debug_open:   false,
             gpu_renderer: StdArc::new(Mutex::new(GpuShapeRenderer::default())),
+            font_manager: std::cell::RefCell::new(cad_text::FontManager::new()),
+            sel_mask:     Vec::new(),
+            last_viewport_count: 0,
+            p_test_phase:   PTestPhase::Idle,
+            p_test_step:    0,
+            p_test_fps_min: f32::INFINITY,
+            p_test_fps_sum: 0.0,
+            p_test_frames:  0,
+            p_test_ext_sum:    0.0,
+            p_test_ext_frames: 0,
+            p_test_pan_sum:    0.0,
+            p_test_pan_frames: 0,
+            frame_build_us:  0,
+            frame_gpu_us:    0,
+            p_test_build_us: 0,
+            p_test_gpu_us:   0,
+            p_test_drag_sum:    0.0,
+            p_test_drag_frames: 0,
+            gpu_geom_epoch:  0,
+            gpu_cache_sig:   0,
+            gpu_cache_valid: false,
             gpu_dirty:    true,
             layer_panel_open:   true,
+            plotstyle_open:     false,
+            plotstyle_edit_anchor: None,
+            plot_dialog_rect:   None,
+            plotstyle_editor_rect: None,
+            prev_plotstyle_open:    false,
+            prev_plot_ladder_open:  false,
+            prev_plot_preview_open: false,
+            plotstyle_open_seq:    0,
+            plot_ladder_open_seq:  0,
+            plot_preview_open_seq: 0,
+            plotstyle_body_h:   320.0,
+            plotstyle_return_to_plot: false,
+            plotstyle_return_after_sub: false,
+            plotstyle_footer_rect: None,
+            plotstyle_sel:      vec![1],
+            plotstyle_anchor:   Some(1),
+            plotstyle_tab:      2,               // open on Form View
+            plotstyle_ladder_open: false,
+            plotstyle_ladder_work: Vec::new(),
+            plotstyle_ladder_sel:  None,
+            plotstyle_ladder_inch: false,
+            plotstyle_pst_io:      None,
+
+            plot_dialog_open:   false,
+            plot_pdf_path:      String::new(),
+            plot_paper:         cad_kernel::plotstyle::PaperSize::A4,
+            plot_landscape:     true,
+            plot_area_kind:     0,
+            plot_window:        None,
+            plot_offset_center: true,
+            plot_offset_x:      0.0,
+            plot_offset_y:      0.0,
+            plot_scale_fit:     true,
+            plot_scale_n:       100.0,
+            plot_scale_lw:      false,
+            plot_with_styles:   true,
+            plot_object_lw:     true,
+            plot_win_pick:      0,
+            plot_win_p1:        None,
+            plot_pdf_browse:    false,
+            plot_unit_inch:     false,
+            plot_run_after_save: false,
+            plot_preview_open:  false,
             layer_rename:       None,
             layer_rename_buf:   String::new(),
+            layer_selection:    Vec::new(),
+            layer_sel_anchor:   None,
+            layer_search:       String::new(),
+            layer_glyph_tex:    std::collections::HashMap::new(),
             layer_rename_focus_pending: false,
             layer_name_counter: 0,
             pen_panel_open:     true,
@@ -3537,6 +4352,7 @@ impl Default for CadApp {
             scale_copy:   false,
             scale_state:  ScaleState::Off,
             mirror_state: MirrorState::Off,
+            mirror_copy:  true,   // MIRROR defaults to keeping a copy
             undo_stack:   Vec::new(),
             redo_stack:   Vec::new(),
             matchprops_state: MatchPropsState::Off,
@@ -3575,6 +4391,7 @@ impl Default for CadApp {
             dim_force:      DimForce::Auto,
             pending_text:   None,
             text_waiting_height: false,
+            text_waiting_angle: false,
             wall_waiting_thickness: false,
             text_style_dialog: None,
             dim_style_dialog:  None,
@@ -3592,21 +4409,32 @@ impl Default for CadApp {
             text_input_dialog_height:   0.0,
             text_input_dialog_style_id: cad_kernel::TextStyleTable::STANDARD,
             text_input_dialog_style_count_before: usize::MAX,
+            text_dialog_dock_state:
+                crate::dock::DockState::Floating(egui::pos2(720.0, 96.0)),
+            text_dialog_oblique_deg: 0.0,
+            text_dialog_angle_deg: 0.0,
+            font_picker_highlight: 0,
+            font_picker_orig: None,
+            text_dialog_halign: cad_kernel::TextHAlign::Left,
+            text_list_mode: TextListMode::None,
             dbg: crate::dbg_recorder::DbgRecorder::default(),
             dbg_window_open: false,
             dbg_note_buf:    String::new(),
             dbg_last_watched: None,
+            dbg_ui_scale: String::new(),
             dbg_press_pos:       None,
-            dbg_ui_zoom:         1.0,
-            dbg_ui_ppp:          1.0,
             dbg_press_hit:       None,
             dbg_press_sel:       Vec::new(),
             dbg_pending_gesture: None,
             offset_erase:        false,
-            offset_layer_src:    false,
+            offset_layer_current:    false,
             offset_applied_count: 0,
+            offset_dist_pick:    OffsetDistPick::Off,
+            offset_dist_combined: false,
+            join_layer_current:  false,
             lengthen_state: LengthenState::Off,
             break_state:    BreakState::Off,
+            ptdist_state:   PtDistribState::Off,
             align_state:    AlignState::Off,
             stretch_state:  StretchState::Off,
             fillet_state:   FilletState::Off,
@@ -3622,7 +4450,18 @@ impl Default for CadApp {
             rect_cham: (0.0, 0.0),
             rect_width: 0.0,
             rect_sub: RectSub::None,
+            value_pick_p1: None,
             rect_dim: None,
+            poly_sides: 4,
+            poly_fit: PolyFit::Inscribed,
+            poly_width: 0.0,
+            poly_edge_len: 0.0,
+            polygon_state: PolygonState::Off,
+            current_point_style: 0,
+            current_point_size: -5.0,
+            point_style_picker_open: false,
+            point_style_picker_pos: None,
+            point_style_picker_just_opened: false,
             trim_state:     TrimState::Off,
             extend_state:   ExtendState::Off,
             pre_op_selection: Vec::new(),
@@ -3632,6 +4471,12 @@ impl Default for CadApp {
             hatch_debug_open: false,
             trim_debug_frame: 0,
         };
+        // Owner request: the built-in base layer reads "Base layer" (the kernel
+        // default name is "LAYER B" and layer 0 is reserved from rename(); set the
+        // instance name directly here — app layer only, no kernel edit).
+        if let Some(l0) = s.doc.layers.get_mut(LayerTable::LAYER_ZERO) {
+            l0.name = "Base layer".into();
+        }
         // Demo layers so the Layer panel has visible content at first
         // launch. ACI palette colors keep these out of the truecolor
         // table (per the "ACI is primary" memo + the storage refactor
@@ -3648,38 +4493,8 @@ impl Default for CadApp {
         s.doc.layers.active = walls;
 
         // Demo dobjects so the canvas is never empty on first launch.
-        s.doc.push(Line {
-            a: Vec2::new(-40.0, -20.0), b: Vec2::new(40.0, 20.0),
-        }.into());
-        s.doc.push(Circle {
-            center: Vec2::new(0.0, 0.0), radius: 30.0,
-        }.into());
-        s.doc.push(Arc {
-            center: Vec2::new(0.0, 0.0), radius: 45.0,
-            start_angle: 0.0, sweep_angle: std::f64::consts::PI,
-        }.into());
-        // Demo ellipse — tilted so its rotated QUA points are visible
-        s.doc.push(Ellipse {
-            center: Vec2::new(-60.0, -30.0),
-            major:  Vec2::new(25.0, 12.0),    // semi-major ≈ 27.7, rotation ≈ 25.6°
-            ratio:  0.55,                     // semi-minor ≈ 15.2
-        }.into());
-        // Demo point + polyline (Slice E preview).
-        s.doc.push(Point {
-            location: Vec2::new(60.0, -40.0), style: 0, size: 0.0,
-        }.into());
-        s.doc.push(Polyline {
-            vertices: vec![
-                PolyVertex { pos: Vec2::new(50.0,  40.0), bulge: 0.0 },
-                PolyVertex { pos: Vec2::new(70.0,  60.0), bulge: 0.0 },
-                PolyVertex { pos: Vec2::new(90.0,  40.0), bulge: 0.0 },
-                PolyVertex { pos: Vec2::new(80.0,  20.0), bulge: 0.0 },
-                PolyVertex { pos: Vec2::new(55.0,  25.0), bulge: 0.0 },
-            ],
-            closed: true,
-            widths: Vec::new(),
-        }.into());
-        s.recompute();
+        // (Shared with the P-Test macro so a re-run starts identical.)
+        s.seed_demo_scene();
         s.history.push("RUST_CAD math workbench — three demo dobjects loaded.".into());
         s.history.push("Pick a tool from the top toolbar, or type 'help'.".into());
         s
@@ -3711,6 +4526,11 @@ toolbar:
 /// returns (handled), reports "nothing left", or falls back to global undo.
 enum CmdUndo { Handled, NothingLeft, NoCommand }
 
+/// P-Test benchmark macro phase. The scripted zoom sweep advances one step
+/// per frame (see `tick_p_test`) so the recorder logs clean per-frame timings.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PTestPhase { Idle, ZoomOut, Extents, ZoomIn, MovePan }
+
 impl CadApp {
     // ---- commands & math -----------------------------------------------
 
@@ -3732,12 +4552,14 @@ impl CadApp {
             || self.mirror_state     != MirrorState::Off
             || self.align_state      != AlignState::Off
             || self.break_state      != BreakState::Off
+            || self.ptdist_state     != PtDistribState::Off
             || self.lengthen_state   != LengthenState::Off
             || self.offset_state     != OffsetState::Off
             || self.stretch_state    != StretchState::Off
             || self.matchprops_state != MatchPropsState::Off
             || self.fillet_state     != FilletState::Off
             || self.chamfer_state    != ChamferState::Off
+            || self.polygon_state    != PolygonState::Off
             || self.picking_source
             || self.intersect_pending_click
     }
@@ -3903,10 +4725,20 @@ impl CadApp {
     /// string clears it. Replaces history-pushed prompts so the user sees
     /// only the CURRENT instruction, not a growing pile.
     fn set_prompt<S: Into<String>>(&mut self, s: S) {
-        self.current_prompt = s.into();
+        let s = s.into();
+        // Recorder: log what the command line now DISPLAYS — but only on an
+        // actual change, so a tool re-setting the same prompt per frame can't
+        // flood the dump.
+        if s != self.current_prompt {
+            crate::dbg_event!(self, crate::dbg_recorder::DbgEvent::PromptChange { text: s.clone() });
+        }
+        self.current_prompt = s;
         self.empty_enter_count_in_select = 0;
     }
     fn clear_prompt(&mut self) {
+        if !self.current_prompt.is_empty() {
+            crate::dbg_event!(self, crate::dbg_recorder::DbgEvent::PromptChange { text: String::new() });
+        }
         self.current_prompt.clear();
         self.empty_enter_count_in_select = 0;
     }
@@ -3921,6 +4753,15 @@ impl CadApp {
     /// per-op history spam. ZOOM is deliberately absent: it is a transparent
     /// view op that must survive across commands. See KERNEL_EDITS.md #002.
     fn supersede_active_command(&mut self) {
+        // A2: a NEW command must cancel any in-flight hatch-trace worker and
+        // drop its result (Background-Ops I-3) — else a trace that finishes
+        // after the switch drops invisible boundary polylines into the doc and
+        // re-enters the hatch prompt. This runs BEFORE the `active` guard on
+        // purpose: an async hatch trace leaves `tool == None` and every guarded
+        // `*_state` Off (there is no `Tool::Hatch`), so `active` is false and
+        // the early-return below would otherwise skip the cancel entirely.
+        self.cancel_hatch_worker();
+
         // Nothing running → do nothing. Crucially this leaves a bare pickfirst
         // selection untouched (no active session), so `select` then `move`
         // keeps its selection.
@@ -3942,9 +4783,15 @@ impl CadApp {
             || self.align_state != AlignState::Off
             || self.fillet_state != FilletState::Off
             || self.chamfer_state != ChamferState::Off
+            || self.polygon_state != PolygonState::Off
             || self.stretch_state != StretchState::Off
             || !matches!(self.trim_state, TrimState::Off)
-            || !matches!(self.extend_state, ExtendState::Off);
+            || !matches!(self.extend_state, ExtendState::Off)
+            // C1/C2 (WP1.1/WP1.2): a PARKED block-definition (WaitingForBase) or
+            // insert (WaitingForPoint) also owns the next click — without these the
+            // new command's first click was hijacked into the block/insert.
+            || self.block_def_state != BlockDefState::Off
+            || self.insert_state != InsertState::Off;
         if !active { return; }
 
         // KEEP an in-progress PLINE/SPLINE draft — commit it as an OPEN dobject
@@ -3968,11 +4815,14 @@ impl CadApp {
         // RECTANGLE: drop the in-progress sub-command + one-shot dimension lock.
         // The corner STYLE + pen width persist as the current mode (AutoCAD).
         self.rect_sub = RectSub::None;
+        self.value_pick_p1 = None;
         self.rect_dim = None;
+        self.polygon_state = PolygonState::Off;
         self.dim_draft = DimDraftState::Off;
         self.text_draft = TextDraftState::Off;
         self.pending_text = None;
         self.text_waiting_height = false;
+        self.text_waiting_angle = false;
         self.picking_source = false;
         self.snap_override = None;
 
@@ -3982,13 +4832,16 @@ impl CadApp {
         self.paste_state = PasteState::Off;
         self.rotate_state = RotateState::Off; self.rotate_copy = false;
         self.scale_state  = ScaleState::Off;  self.scale_copy  = false;
-        self.mirror_state = MirrorState::Off;
+        self.mirror_state = MirrorState::Off; self.mirror_copy = true;
         self.matchprops_state = MatchPropsState::Off;
         self.offset_state = OffsetState::Off;
-        self.offset_erase = false; self.offset_layer_src = false; self.offset_applied_count = 0;
+        self.offset_erase = false; self.offset_layer_current = false; self.offset_applied_count = 0;
+        self.offset_dist_pick = OffsetDistPick::Off; self.offset_dist_combined = false;
         self.dist_state = DistState::Off;
+        if self.plot_win_pick != 0 { self.plot_win_pick = 0; self.plot_win_p1 = None; }
         self.lengthen_state = LengthenState::Off;
         self.break_state = BreakState::Off;
+        self.ptdist_state = PtDistribState::Off;
         self.align_state = AlignState::Off;
         self.fillet_state = FilletState::Off;
         self.fillet_multiple = false; self.fillet_waiting_radius = false; self.fillet_poly_all = false;
@@ -3998,6 +4851,12 @@ impl CadApp {
         self.stretch_state = StretchState::Off;
         self.stretch_window_box = None;
 
+        // C1/C2 (WP1.1/WP1.2): reset a parked BLOCK-definition / INSERT pick —
+        // WaitingForBase / WaitingForPoint is the leak that hijacked the next
+        // click. Mirrors the Esc handler; no history spam (KERNEL_EDITS #002).
+        self.block_def_state = BlockDefState::Off;
+        self.insert_state = InsertState::Off;
+
         // Trim / extend: drop the stashed-selection ghosts (same as Esc — only
         // on cancel, never on a successful finalise).
         let te = !matches!(self.trim_state, TrimState::Off)
@@ -4006,13 +4865,60 @@ impl CadApp {
         self.extend_state = ExtendState::Off;
         if te { self.pre_op_selection.clear(); self.selection.clear(); }
 
-        // An active selection SESSION (a modify op mid-pick) is aborted too —
-        // this clears its basket + queued op. The early return above means a
-        // bare pickfirst selection (no session) never gets here.
-        if self.select_mode != SelectMode::Off { self.cancel_selection(); }
+        // A ForSelect session (the plain `select` command, OR a modify op's
+        // pick step) has built a basket in `self.selection`. CARRY it to the new
+        // command instead of cancelling — so `select … then move/copy/rotate/…`
+        // accepts the selection and moves straight to the next step (owner
+        // request; matches the "select then move keeps its selection" intent,
+        // now without needing an explicit Enter to finish `select`). Just end the
+        // session + drop any partial window/fence arming; `self.selection` stays.
+        // Other select modes (list / trim cutting-edges / extend boundary-edges)
+        // are still fully cancelled — their basket isn't the user's selection.
+        match self.select_mode {
+            SelectMode::Off => {}
+            SelectMode::ForSelect => {
+                self.select_mode         = SelectMode::Off;
+                self.queued_op           = QueuedOp::None;
+                self.window_first        = None;
+                self.armed_window_inside = None;
+                self.fence_armed         = false;
+                self.fence_first         = None;
+                self.select_remove_mode  = false;
+            }
+            _ => self.cancel_selection(),
+        }
+
+        // The superseded command may still OWN the command-line prompt (e.g.
+        // `stretch` set "stretch: crossing window …"). If the new command uses
+        // `history.push` instead of `set_prompt` (Copy/Mirror did), the stale
+        // text kept painting the OLD command's name in the pill. We're past the
+        // active-guard, so a genuinely running command is being abandoned —
+        // clear its prompt; the new command re-sets its own right after. Safe:
+        // reached only when something WAS active (idle early-returns above).
+        self.clear_prompt();
     }
 
+    /// Timing wrapper — measures how long a command takes to EXECUTE and stamps
+    /// it onto the `CmdRun` event, so a dump answers "what made the app hang?"
+    /// instead of only "what was typed". Wrapping is required: the dispatcher has
+    /// ~27 early-return intercepts, so there is no single tail to time.
+    ///
+    /// Re-entrancy safe: `run_command` calls ITSELF (46 sites — a select session
+    /// rewrites `p`/`l`/`d` into `run_command("previous")` &co). We remember the
+    /// event index BEFORE the inner call pushes its `CmdRun`, then patch from
+    /// there. A nested call stamps its own event; the outer stamps its own, whose
+    /// time legitimately INCLUDES the nested one.
+    ///
+    /// Ported from 3D_Factory `5aaa09e`.
     fn run_command(&mut self, raw: &str) {
+        let t0   = std::time::Instant::now();
+        let from = self.dbg.events.len();
+        self.run_command_inner(raw);
+        let us = t0.elapsed().as_micros() as u64;
+        self.dbg.patch_cmd_elapsed_at(from, us);
+    }
+
+    fn run_command_inner(&mut self, raw: &str) {
         // Echo the line into the history. A TOP-LEVEL command (typed at the
         // idle "command:" prompt) reads "command: circle"; a reply to an
         // active prompt reads "> 50". Both then stack upward in the history.
@@ -4024,17 +4930,32 @@ impl CadApp {
         let trimmed = raw.trim();
         // Any non-empty input cancels the 2-stage-Enter notice.
         self.empty_enter_count_in_select = 0;
+        // A typed / chip command abandons a pending HOT-grip edit (the grip
+        // relocation is click-driven, never via run_command).
+        self.hot_grip = None;
+        // A typed value (or any command) resolves / abandons a half-finished
+        // "value by two points" pick, so the leftover first point can't be
+        // mistaken for the start of the next measurement. The 2-point path
+        // itself clears this before it synthesises the measured value, so this
+        // never fires mid-measurement.
+        self.value_pick_p1 = None;
         // SESSION RECORDER — capture every cmd-line invocation BEFORE
         // the intercepts run. The parsed result is recorded only after
         // parsing succeeds; pre-parser intercepts (text body, fillet
         // radius, etc.) emit their own events from within their arms.
+        // Tag the source (typed vs icon/rail/menu press). Consume the hint set
+        // by a non-typed dispatch; default Typed. Taken unconditionally so it
+        // never leaks to the next command even when the recorder is off.
+        let cmd_src = self.next_cmd_source.take()
+            .unwrap_or(crate::dbg_recorder::CmdSource::Typed);
         crate::dbg_event!(self, crate::dbg_recorder::DbgEvent::CmdRun {
             raw:           raw.to_string(),
             parsed_debug:  match cad_kernel::parser::parse(trimmed) {
                 Ok(c)  => format!("{:?}", c),
                 Err(e) => format!("ParseErr({})", e),
             },
-            source:        crate::dbg_recorder::CmdSource::Typed,
+            source:        cmd_src,
+            elapsed_us:    None, // stamped by the `run_command` wrapper once it returns
         });
 
         // ---- SYSVAR value entry (after `setvar NAME` or a bare var name) ----
@@ -4064,6 +4985,64 @@ impl CadApp {
                 }
             }
             return;
+        }
+
+        // ---- WALL sub-options: thickness (typed OR 2-point) + corners toggle.
+        // Consumed before the parser so "t", "corners", a bare thickness, etc.
+        // reach the wall tool instead of erroring as commands.
+        if self.tool == Tool::Wall {
+            let low = trimmed.to_ascii_lowercase();
+            let mut set_thk: Option<f64> = None;
+            if low == "t" || low == "thickness" {
+                self.wall_waiting_thickness = true;
+                let p = self.wall_prompt();
+                self.set_prompt(p);
+                return;
+            } else if low == "centerline" || low == "cl" || low == "center" {
+                self.env.WlCnL = !self.env.WlCnL;
+                let _ = self.env.save();
+                self.history.push(format!("  wall: centerline {}",
+                    if self.env.WlCnL { "ON" } else { "OFF" }));
+                let p = self.wall_prompt();
+                self.set_prompt(p);
+                return;
+            } else if let Some(rest) = low.strip_prefix('t') {
+                // `t5` / `t 5` — set directly.
+                if let Ok(v) = rest.trim().parse::<f64>() { set_thk = Some(v); }
+            } else if self.wall_waiting_thickness {
+                // Armed: a bare number (typed OR the 2-point pick) sets it.
+                if let Ok(v) = trimmed.parse::<f64>() { set_thk = Some(v); }
+            }
+            if let Some(v) = set_thk {
+                if v > 1e-9 {
+                    self.env.WlThk = v;
+                    let _ = self.env.save();
+                    self.history.push(format!("  wall: thickness = {}", v));
+                } else {
+                    self.history.push("  ! wall: thickness must be positive".into());
+                }
+                self.wall_waiting_thickness = false;
+                let p = self.wall_prompt();
+                self.set_prompt(p);
+                return;
+            }
+        }
+
+        // ---- POINT: the [ Style ] chip (or typing `style`) opens the picker.
+        if self.tool == Tool::Point && trimmed.eq_ignore_ascii_case("style") {
+            self.point_style_picker_open = true;
+            self.point_style_picker_just_opened = true;
+            if self.point_style_picker_pos.is_none() {
+                self.point_style_picker_pos = Some(egui::pos2(90.0, 200.0));
+            }
+            return;
+        }
+
+        // ---- POLYGON typed input (side count / Edge / fit / radius) ------
+        // Consumed before the parser so "3", "e", "i", a radius, etc. reach the
+        // polygon phase instead of being parsed as commands.
+        if self.polygon_state != PolygonState::Off {
+            if self.polygon_run_input(trimmed) { return; }
         }
 
         // ---- Dim sub-command: force the next dimension's TYPE ------------
@@ -4138,12 +5117,20 @@ impl CadApp {
         }
 
         // ---- In-hatch subcommands (live-prompt keywords) -----------------
-        // While the Hatch panel is open, its command-bar keywords route to the
-        // PANEL, not the global command line: Select / Pick arm a method, Undo
-        // pops the last designated boundary, Apply commits. (The panel is a live
-        // designation flow, not a `Tool`, so it must catch these before the
-        // command-internal-undo + parser below — else `u` would do a doc undo.)
-        if self.hatch_dialog_open {
+        // While the Hatch command is RUNNING (its live prompt + chips are up),
+        // its command-bar keywords route to the PANEL, not the global command
+        // line: Select / Pick arm a method, Undo pops the last designated
+        // boundary, Apply commits. (The panel is a live designation flow, not a
+        // `Tool`, so it must catch these before the command-internal-undo +
+        // parser below — else `u` would do a doc undo.)
+        // Gate on `hatch_running`, NOT merely `hatch_dialog_open`: once the box
+        // goes idle (Esc, or after a boundary set) the user can type `select`,
+        // `pick`, etc. as NORMAL commands with the box still docked open — the
+        // dialog's own Select/Pick GLYPHS re-arm it (they call arm_hatch_method
+        // directly), and the chips only appear while it's running anyway. This is
+        // what stopped hatch from hijacking typed commands (owner: "clashing when
+        // starting other commands with the hatch box open").
+        if self.hatch_running {
             match trimmed.to_ascii_lowercase().as_str() {
                 "select"             => { self.arm_hatch_method(HatchMethod::Select); return; }
                 "pick" | "pickpoint" => { self.arm_hatch_method(HatchMethod::PickPoint); return; }
@@ -4182,6 +5169,10 @@ impl CadApp {
         // undo-stack depth + dobject count so its own "U" can reverse only its
         // own results. Skipped for replies to an active prompt (prompt set).
         if self.current_prompt.is_empty() && !trimmed.is_empty() {
+            // Collapse the PREVIOUS command's per-result snapshots into one undo
+            // entry before starting this one, so each command is a single main-
+            // undo step (its own in-command "U" already stepped per result).
+            self.finalize_cmd_undo_group();
             self.cmd_undo_base = Some(self.undo_stack.len());
             self.cmd_base_objs = Some(self.doc.dobjects.len());
         }
@@ -4330,6 +5321,11 @@ impl CadApp {
                 match trimmed.parse::<f64>() {
                     Ok(v) if v > 1e-9 => {
                         self.env.TxHt = v;
+                        // Keep the DIALOG's height field in sync — commit_text_
+                        // dialog reads `text_input_dialog_height`, so without this
+                        // the pill set a new height but the placed text kept the
+                        // old one (angle stays synced because it shares one field).
+                        self.text_input_dialog_height = v;
                         let _ = self.env.save();
                         self.history.push(format!(
                             "  text: height → {}", v));
@@ -4340,9 +5336,30 @@ impl CadApp {
                         "  ! text: '{}' is not a number", trimmed)),
                 }
             }
-            self.set_prompt(format!(
-                "text: click anchor (H for height={}, Esc cancels)",
-                self.env.TxHt));
+            let p = self.text_anchor_prompt(false);
+            self.set_prompt(p);
+            return;
+        }
+
+        // (a2) `text_waiting_angle` was armed by a bare `angle`; this input IS
+        //      the rotation angle in degrees (blank = keep).
+        if self.text_waiting_angle {
+            self.text_waiting_angle = false;
+            if trimmed.is_empty() {
+                self.history.push(format!(
+                    "  text: angle kept at {}\u{00B0}", self.text_dialog_angle_deg));
+            } else {
+                match trimmed.parse::<f64>() {
+                    Ok(v) => {
+                        self.text_dialog_angle_deg = v;
+                        self.history.push(format!("  text: angle → {}\u{00B0}", v));
+                    }
+                    Err(_) => self.history.push(format!(
+                        "  ! text: '{}' is not a number", trimmed)),
+                }
+            }
+            let p = self.text_anchor_prompt(false);
+            self.set_prompt(p);
             return;
         }
 
@@ -4384,30 +5401,50 @@ impl CadApp {
         if self.text_draft == TextDraftState::WaitingForPosition {
             let lc = trimmed.to_ascii_lowercase();
             let toks: Vec<&str> = lc.split_whitespace().collect();
-            if !toks.is_empty() && (toks[0] == "h" || toks[0] == "height") {
+            let kw = toks.first().copied().unwrap_or("");
+            // HEIGHT sub-command chip / keyword.
+            if kw == "h" || kw == "height" {
                 if toks.len() == 1 {
-                    // Bare H — arm the next input as the value.
                     self.text_waiting_height = true;
-                    self.set_prompt(format!(
-                        "text: enter height <{}>:  [Enter to keep]",
-                        self.env.TxHt));
+                    self.set_prompt(format!("text: enter height <{}>", self.env.TxHt));
                 } else {
                     match toks[1].parse::<f64>() {
                         Ok(v) if v > 1e-9 => {
-                            self.env.TxHt = v;
+                            self.env.TxHt = v; self.text_input_dialog_height = v;
                             let _ = self.env.save();
-                            self.history.push(format!(
-                                "  text: height → {}", v));
-                            self.set_prompt(format!(
-                                "text: click anchor (H for height={}, Esc cancels)",
-                                self.env.TxHt));
+                            self.history.push(format!("  text: height → {}", v));
                         }
-                        Ok(_) => self.history.push(
-                            "  ! text: height must be positive".into()),
-                        Err(_) => self.history.push(format!(
-                            "  ! text: '{}' is not a number", toks[1])),
+                        Ok(_) => self.history.push("  ! text: height must be positive".into()),
+                        Err(_) => self.history.push(format!("  ! text: '{}' is not a number", toks[1])),
                     }
+                    let p = self.text_anchor_prompt(false);
+                    self.set_prompt(p);
                 }
+                return;
+            }
+            // ANGLE sub-command chip / keyword (rotation, degrees).
+            if kw == "a" || kw == "angle" {
+                if toks.len() == 1 {
+                    self.text_waiting_angle = true;
+                    self.set_prompt(format!(
+                        "text: enter angle\u{00B0} <{}>", self.text_dialog_angle_deg));
+                } else {
+                    match toks[1].parse::<f64>() {
+                        Ok(v) => {
+                            self.text_dialog_angle_deg = v;
+                            self.history.push(format!("  text: angle → {}\u{00B0}", v));
+                        }
+                        Err(_) => self.history.push(format!("  ! text: '{}' is not a number", toks[1])),
+                    }
+                    let p = self.text_anchor_prompt(false);
+                    self.set_prompt(p);
+                }
+                return;
+            }
+            // CLOSE chip / keyword — end the text session (mirrors grip→Close).
+            if kw == "close" {
+                self.close_text_dialog(true);
+                self.history.push("  text: finished".into());
                 return;
             }
         }
@@ -4560,7 +5597,7 @@ impl CadApp {
                     } else {
                         let b = Vec2::new(a.x + w, a.y + h);
                         let g = self.rect_geom(a, b);
-                        self.add_dobject(g, "canvas (W×H)");
+                        self.add_dobject_undoable(g, "canvas (W×H)");
                         self.history.push(format!(
                             "  ▭ rectangle {}×{} from ({:.3},{:.3})",
                             w, h, a.x, a.y));
@@ -4573,27 +5610,17 @@ impl CadApp {
             // Not two numbers — fall through (user may be switching tools).
         }
 
-        // ---- Mirror keep-original answer ---------------------------
-        // After the axis is set the user answers Y (keep a copy — the
-        // default) or n/no/ni (erase the original). Must run before the
-        // main parser so "no"/"n" aren't treated as commands. The empty
-        // Enter = keep is handled in the empty-Enter cascade.
-        if let MirrorState::AwaitingKeep(a, b) = self.mirror_state {
-            let t = trimmed.to_ascii_lowercase();
-            let keep = match t.as_str() {
-                "" | "y" | "yes" | "keep" => Some(true),
-                "n" | "no" | "ni"         => Some(false),
-                _ => None,
-            };
-            match keep {
-                Some(k) => {
-                    self.mirror_state = MirrorState::Off;
-                    self.apply_mirror(a, b, k);
-                    self.clear_prompt();
-                }
-                None => self.history.push(
-                    "  ! mirror: answer Y (keep a copy) or n (erase original) — Esc cancels".into()),
-            }
+        // ---- Mirror COPY toggle (during axis picking) --------------
+        // Like rotate/scale: `[ Copy ]` flips whether MIRROR leaves a copy
+        // (originals kept) or flips in place. Defaults ON; the second axis
+        // click commits with the current state. Must run before the main
+        // parser so "copy"/"c" isn't treated as a command.
+        if matches!(self.mirror_state, MirrorState::WaitingForA | MirrorState::WaitingForB(_))
+            && matches!(trimmed.to_ascii_lowercase().as_str(), "c" | "cp" | "copy")
+        {
+            self.mirror_copy = !self.mirror_copy;
+            let p = self.mirror_prompt();
+            self.set_prompt(p);
             return;
         }
 
@@ -4617,43 +5644,51 @@ impl CadApp {
                     Some(base)
                 } else { None };
             if let Some(anchor) = dde_anchor {
-                if let Ok(dist) = trimmed.parse::<f64>() {
+                // Resolve the NEXT point from a typed value:
+                //   @dx,dy / @len<angle → RELATIVE offset from the anchor (AutoCAD
+                //     polar/cartesian; the angle is explicit so no cursor needed),
+                //   bare number         → DDE: `dist` along the current cursor
+                //     direction (CARD-locked if ortho is on).
+                let resolved: Option<Vec2> = if let Some(off) = parse_relative_offset(trimmed) {
+                    Some(anchor + off)
+                } else if let Ok(dist) = trimmed.parse::<f64>() {
                     match self.last_cursor_raw_world {
                         Some(raw) => {
-                            let constrained = self.apply_constraints(raw);
-                            let dir = constrained - anchor;
+                            let dir = self.apply_constraints(raw) - anchor;
                             if dir.len() > EPS {
-                                let p = anchor + dir / dir.len() * dist;
-                                if self.tool == Tool::Line {
-                                    self.last_point = Some(p);
-                                    self.pending.push(p);
-                                    self.try_finalise();
-                                } else if let MoveState::WaitingForDest(base)
-                                    = self.move_state
-                                {
-                                    self.apply_move(p - base);
-                                    self.move_state = MoveState::Off;
-                                    self.clear_prompt();
-                                } else if let CopyState::WaitingForDest(base)
-                                    = self.copy_state
-                                {
-                                    self.apply_copy(p - base);
-                                    self.copy_state = CopyState::Off;
-                                    self.clear_prompt();
-                                } else if let StretchState::WaitingForDest(wmin, wmax, base)
-                                    = self.stretch_state
-                                {
-                                    self.apply_stretch(wmin, wmax, base, p);
-                                    self.stretch_state = StretchState::Off;
-                                    self.clear_prompt();
-                                }
+                                Some(anchor + dir / dir.len() * dist)
                             } else {
                                 self.history.push(
                                     "  ! move the cursor to set a direction, then type the distance".into());
+                                return;
                             }
                         }
-                        None => self.history.push(
-                            "  ! hover the canvas to set a direction, then type the distance".into()),
+                        None => {
+                            self.history.push(
+                                "  ! hover the canvas to set a direction, then type the distance".into());
+                            return;
+                        }
+                    }
+                } else {
+                    None
+                };
+                if let Some(p) = resolved {
+                    if self.tool == Tool::Line {
+                        self.last_point = Some(p);
+                        self.pending.push(p);
+                        self.try_finalise();
+                    } else if let MoveState::WaitingForDest(base) = self.move_state {
+                        self.apply_move(p - base);
+                        self.move_state = MoveState::Off;
+                        self.clear_prompt();
+                    } else if let CopyState::WaitingForDest(base) = self.copy_state {
+                        self.apply_copy(p - base);
+                        self.copy_state = CopyState::Off;
+                        self.clear_prompt();
+                    } else if let StretchState::WaitingForDest(wmin, wmax, base) = self.stretch_state {
+                        self.apply_stretch(wmin, wmax, base, p);
+                        self.stretch_state = StretchState::Off;
+                        self.clear_prompt();
                     }
                     return;
                 }
@@ -4800,10 +5835,23 @@ impl CadApp {
                         }
                     }
                 };
+                // A first distance of 0 = a clean SHARP CORNER (AutoCAD-style):
+                // auto-set d2 = 0 and SKIP the second-distance prompt — no point
+                // asking, and it goes straight to picking the two objects.
+                if d1 < cad_kernel::EPS {
+                    self.env.ChmDs1 = 0.0;
+                    self.env.ChmDs2 = 0.0;
+                    let _ = self.env.save();
+                    self.chamfer_state = ChamferState::WaitingForFirst(0.0, 0.0);
+                    self.chamfer_dist_wait = ChamferDistWait::Off;
+                    self.history.push("  chamfer: first distance 0 → sharp corner (d2 = 0)".into());
+                    self.refresh_chamfer_prompt();
+                    return;
+                }
                 self.chamfer_dist_wait = ChamferDistWait::WaitingD2(d1);
-                self.history.push(format!("  chamfer: first distance → {}", d1));
+                self.history.push(format!("  chamfer: first distance → {}", Self::fmt_r(d1)));
                 self.set_prompt(format!(
-                    "chamfer: second distance <{}> (Enter = same as first)  [Esc=cancel]", d1));
+                    "chamfer: type second distance <{}>", Self::fmt_r(d1)));
                 return;
             }
             ChamferDistWait::WaitingD2(d1) => {
@@ -4965,7 +6013,7 @@ impl CadApp {
                 "c" | "close" => {
                     if self.pending.len() >= 2 {
                         let (verts, widths) = self.drain_pline_pending(true);
-                        self.add_dobject(Geom::Polyline(Polyline {
+                        self.add_dobject_undoable(Geom::Polyline(Polyline {
                             vertices: verts, closed: true, widths,
                         }), "canvas");
                         // Exit the tool — the next command starts from idle.
@@ -5085,16 +6133,15 @@ impl CadApp {
                     self.refresh_fillet_prompt();
                     return;
                 }
+                // Multiple is now ALWAYS on — fillet loops on every click and
+                // ends only on Enter/Space/Esc. `m` is kept as a harmless no-op
+                // so it can never fall through and start MOVE/MIRROR mid-fillet.
                 Some("m") | Some("multiple") => {
-                    self.fillet_multiple = !self.fillet_multiple;
-                    self.history.push(format!(
-                        "  fillet: multiple mode → {}",
-                        if self.fillet_multiple { "ON (loops after each fillet, Esc to exit)" }
-                        else { "OFF (one fillet then exit)" }));
-                    self.refresh_fillet_prompt();
+                    self.history.push(
+                        "  fillet repeats on every click — press Enter, Space, or Esc to end.".into());
                     return;
                 }
-                Some("p") | Some("polyline") => {
+                Some("p") | Some("poly") | Some("polyline") => {
                     self.fillet_poly_all = !self.fillet_poly_all;
                     self.history.push(format!(
                         "  fillet: polyline mode → {}",
@@ -5124,8 +6171,19 @@ impl CadApp {
                     // above and sets the radius.
                     self.fillet_waiting_radius = true;
                     self.set_prompt(format!(
-                        "fillet: radius <{}> (Enter = keep)  [Esc=cancel]",
-                        self.env.FltRad));
+                        "fillet: type radius <{}>", Self::fmt_r(self.env.FltRad)));
+                    return;
+                }
+                // A bare NUMBER typed at the main fillet prompt sets the radius
+                // DIRECTLY — no need to click Radius / type `r` first. Accepts
+                // on the single Enter that submits the number.
+                _ if parse_dist_lenient(trimmed).is_some() => {
+                    let v = parse_dist_lenient(trimmed).unwrap();
+                    self.env.FltRad = v;
+                    let _ = self.env.save();
+                    self.fillet_state = FilletState::WaitingForFirst(v);
+                    self.history.push(format!("  fillet: radius → {}", Self::fmt_r(v)));
+                    self.refresh_fillet_prompt();
                     return;
                 }
                 _ => {}
@@ -5152,15 +6210,15 @@ impl CadApp {
                     self.refresh_chamfer_prompt();
                     return;
                 }
+                // Multiple is ALWAYS on — chamfer loops on every click, ends on
+                // Enter/Space/Esc. `m` is a harmless no-op so it can't fall through
+                // and start MOVE/MIRROR mid-chamfer.
                 Some("m") | Some("multiple") => {
-                    self.chamfer_multiple = !self.chamfer_multiple;
-                    self.history.push(format!(
-                        "  chamfer: multiple mode → {}",
-                        if self.chamfer_multiple { "ON" } else { "OFF" }));
-                    self.refresh_chamfer_prompt();
+                    self.history.push(
+                        "  chamfer repeats on every click — press Enter, Space, or Esc to end.".into());
                     return;
                 }
-                Some("p") | Some("polyline") => {
+                Some("p") | Some("poly") | Some("polyline") => {
                     self.chamfer_poly_all = !self.chamfer_poly_all;
                     self.history.push(format!(
                         "  chamfer: polyline mode → {}",
@@ -5169,7 +6227,7 @@ impl CadApp {
                     self.refresh_chamfer_prompt();
                     return;
                 }
-                Some("d") | Some("distance") => {
+                Some("d") | Some("dist") | Some("distance") => {
                     // Inline form, lenient about separators:
                     //   d 2 3        → (2, 3)
                     //   d 2,3        → (2, 3)
@@ -5195,12 +6253,41 @@ impl CadApp {
                     // each step keeps the current default.
                     self.chamfer_dist_wait = ChamferDistWait::WaitingD1;
                     self.set_prompt(format!(
-                        "chamfer: first distance <{}> (Enter = keep)  [Esc=cancel]",
-                        self.env.ChmDs1));
+                        "chamfer: type first distance <{}>", Self::fmt_r(self.env.ChmDs1)));
+                    return;
+                }
+                // A bare NUMBER at the main chamfer prompt sets BOTH distances
+                // directly (equal), no need to type `d` first — mirrors fillet.
+                _ if parse_dist_lenient(trimmed).is_some() => {
+                    let v = parse_dist_lenient(trimmed).unwrap();
+                    self.env.ChmDs1 = v;
+                    self.env.ChmDs2 = v;
+                    let _ = self.env.save();
+                    self.chamfer_state = ChamferState::WaitingForFirst(v, v);
+                    self.history.push(format!("  chamfer: distances → ({}, {})", Self::fmt_r(v), Self::fmt_r(v)));
+                    self.refresh_chamfer_prompt();
                     return;
                 }
                 _ => {}
             }
+        }
+
+        // ---- JOIN sub-command intercept: [ Layer ] toggle --------------
+        // While the JOIN select session is active, `layer` toggles whether the
+        // MERGED result adopts the CURRENT layer's specs (ON) or preserves the
+        // source dobjects' specs (OFF, default) — same meaning as offset's
+        // Layer. Must run before the main parser so `layer` isn't taken as the
+        // LAYER command. Only the full word (the chip) — `l` stays free for a
+        // future selection method.
+        if self.queued_op == QueuedOp::Join && self.select_mode != SelectMode::Off
+            && trimmed.eq_ignore_ascii_case("layer")
+        {
+            self.join_layer_current = !self.join_layer_current;
+            self.history.push(format!(
+                "  join: result specs → {}",
+                if self.join_layer_current { "CURRENT layer (adopt)" }
+                else { "ORIGINAL dobjects (preserve)" }));
+            return;
         }
 
         // ---- Offset sub-command intercept ------------------------------
@@ -5217,6 +6304,9 @@ impl CadApp {
             match toks.next() {
                 Some("t") | Some("through") => {
                     self.offset_state = OffsetState::WaitingForObject(OffsetMode::Through);
+                    // Through has no distance — cancel any armed 2-point pick.
+                    self.offset_dist_pick = OffsetDistPick::Off;
+                    self.offset_dist_combined = false;
                     self.history.push("  offset: mode → THROUGH (next click after object = through-point)".into());
                     self.refresh_offset_prompt();
                     return;
@@ -5230,10 +6320,14 @@ impl CadApp {
                     return;
                 }
                 Some("l") | Some("layer") => {
-                    self.offset_layer_src = !self.offset_layer_src;
+                    self.offset_layer_current = !self.offset_layer_current;
                     self.history.push(format!(
-                        "  offset: result layer → {}",
-                        if self.offset_layer_src {"SOURCE"} else {"CURRENT"}));
+                        "  offset: result specs → {}",
+                        if self.offset_layer_current {
+                            "CURRENT layer (adopt)"
+                        } else {
+                            "ORIGINAL dobject (preserve)"
+                        }));
                     self.refresh_offset_prompt();
                     return;
                 }
@@ -5241,7 +6335,16 @@ impl CadApp {
                     if self.offset_applied_count == 0 {
                         self.history.push("  ! offset: nothing to undo in this command".into());
                     } else if let Some(prev) = self.undo_stack.pop() {
+                        // FIX B: mirror do_undo — stash the current doc on the redo
+                        // stack (bounded) BEFORE restoring, so the offset `u` no
+                        // longer breaks redo. Then clear the picks (the restored
+                        // older doc invalidates them). Offset re-picks its source by
+                        // click, so this doesn't break offsetting again.
+                        if self.redo_stack.len() >= UNDO_STACK_CAP { self.redo_stack.remove(0); }
+                        self.redo_stack.push(self.doc.clone());
                         self.doc = prev;
+                        self.selection.clear();
+                        self.selected = None;
                         self.offset_applied_count -= 1;
                         self.intersections.clear();
                         self.index_dirty = true;
@@ -5261,10 +6364,12 @@ impl CadApp {
                     }
                     return;
                 }
-                Some("d") | Some("distance") => {
-                    // AutoCAD "D" = Distance option. Accept an inline value
-                    // ("d 5") or, with none, switch to Distance mode and ask
-                    // for the number (the Some(num) arm below consumes it).
+                Some("d") | Some("dist") | Some("distance") => {
+                    // `[ Dist ]` = set the offset distance TWO ways: type a value
+                    // (inline "dist 5" or the next typed number) OR click two
+                    // points on the canvas. An inline value applies immediately;
+                    // otherwise we switch to Distance mode and ARM the 2-point
+                    // pick (a subsequent typed number still works and disarms it).
                     if let Some(v) = toks.next().and_then(|s| s.parse::<f64>().ok()) {
                         if v.abs() < 1e-12 {
                             self.history.push(
@@ -5272,15 +6377,22 @@ impl CadApp {
                         } else {
                             self.env.OfsDis = v;
                             let _ = self.env.save();
+                            self.offset_dist_pick = OffsetDistPick::Off;
+                            self.offset_dist_combined = false;
                             self.offset_state =
                                 OffsetState::WaitingForObject(OffsetMode::Distance(v));
                             self.history.push(format!("  offset: distance → {}", v));
                         }
                     } else {
+                        // Explicit [Dist] mid-command: PURE 2-point measure
+                        // (combined = false → clicks are always points, never a
+                        // dobject offset).
                         self.offset_state = OffsetState::WaitingForObject(
                             OffsetMode::Distance(self.env.OfsDis));
-                        self.history.push(format!(
-                            "  offset: type the offset distance  <{}>", self.env.OfsDis));
+                        self.offset_dist_pick = OffsetDistPick::WaitingP1;
+                        self.offset_dist_combined = false;
+                        self.history.push(
+                            "  offset: distance — type a value or click two points".into());
                     }
                     self.refresh_offset_prompt();
                     return;
@@ -5293,6 +6405,8 @@ impl CadApp {
                     }
                     self.env.OfsDis = v;
                     let _ = self.env.save();
+                    self.offset_dist_pick = OffsetDistPick::Off;
+                    self.offset_dist_combined = false;
                     self.offset_state = OffsetState::WaitingForObject(OffsetMode::Distance(v));
                     self.history.push(format!("  offset: distance → {}", v));
                     self.refresh_offset_prompt();
@@ -5318,9 +6432,8 @@ impl CadApp {
                 "c" | "cp" | "copy" => {
                     self.rotate_copy = !self.rotate_copy;
                     self.set_prompt(format!(
-                        "rotate (pivot=({:.2},{:.2})): copy {} — click to pick angle, type number, R=reference",
-                        pivot.x, pivot.y,
-                        if self.rotate_copy { "ON" } else { "off" }));
+                        "rotate: specify angle   <copy {}>   [ Reference / Copy ]",
+                        if self.rotate_copy { "on" } else { "off" }));
                     return;
                 }
                 _ => {
@@ -5352,9 +6465,8 @@ impl CadApp {
                 "c" | "cp" | "copy" => {
                     self.scale_copy = !self.scale_copy;
                     self.set_prompt(format!(
-                        "scale (pivot=({:.2},{:.2})): copy {} — click for factor, type number, R=reference",
-                        pivot.x, pivot.y,
-                        if self.scale_copy { "ON" } else { "off" }));
+                        "scale: specify scale factor   <copy {}>   [ Reference / Copy ]",
+                        if self.scale_copy { "on" } else { "off" }));
                     return;
                 }
                 _ => {
@@ -5395,6 +6507,31 @@ impl CadApp {
                 return;
             }
         }
+        // ---- TRIM / EXTEND edge-mode toggle (any phase) ----
+        // `EdgMod` (implied cutter extension) ON/OFF. Typing `e`/`edge` (or the
+        // [ Edge ] chip) flips it — turn OFF to trim only against REAL edges, no
+        // calculated extension. Runs before the selection/parse so `e` never
+        // starts a command mid-trim.
+        if (!matches!(self.trim_state, TrimState::Off) || !matches!(self.extend_state, ExtendState::Off))
+            && matches!(raw.trim().to_ascii_lowercase().as_str(), "e" | "edge")
+        {
+            self.env.EdgMod = !self.env.EdgMod;
+            let _ = self.env.save();
+            self.history.push(format!("  trim: edge-mode = {} (implied extension)",
+                if self.env.EdgMod { "extend (on)" } else { "real edges (off)" }));
+            if matches!(self.trim_state,
+                TrimState::PickingTargets(_) | TrimState::PickingTargetsAll)
+            {
+                let p = self.trim_target_prompt();
+                self.set_prompt(p);
+            } else if matches!(self.extend_state,
+                ExtendState::PickingTargets(_) | ExtendState::PickingTargetsAll)
+            {
+                let p = self.extend_target_prompt();
+                self.set_prompt(p);
+            }
+            return;
+        }
         // ---- Selection-mode shortcut intercept ----
         //
         // While a select session is active, single-letter input is a
@@ -5406,15 +6543,87 @@ impl CadApp {
             match lc.as_str() {
                 "w"                                => "window".to_string(),
                 "c" | "cr"                         => "crossing".to_string(),
+                "f"                                => "fence".to_string(),
                 "a"                                => "all".to_string(),
                 "b" | "bef"                        => "before".to_string(),
                 "l"                                => "last".to_string(),
                 "n"                                => "none".to_string(),
+                "r" | "rem"                        => "remove".to_string(),
                 _                                  => raw.to_string(),
             }
         } else {
             raw.to_string()
         };
+        // ---- TRIM / EXTEND target phase: still the RUNNING command --------
+        // Typed input is a sub-command (Fence / Undo), NOT a new command — no
+        // hijack (typing `f` mustn't jump to Fillet, `line` mustn't start Line).
+        let in_trim_target = matches!(self.trim_state,
+            TrimState::PickingTargets(_) | TrimState::PickingTargetsAll);
+        let in_ext_target = matches!(self.extend_state,
+            ExtendState::PickingTargets(_) | ExtendState::PickingTargetsAll);
+        if in_trim_target || in_ext_target {
+            match raw.trim().to_ascii_lowercase().as_str() {
+                "f" | "fence" => {   // arm a trim / extend fence
+                    self.fence_armed = true;
+                    self.fence_first = None;
+                    self.set_prompt(if in_ext_target {
+                        "extend: fence — click first point"
+                    } else {
+                        "trim: fence — click first point"
+                    });
+                    return;
+                }
+                // undo/redo stay live so a bad cut can be fixed without leaving.
+                "u" | "undo" | "redo" | "" => {}
+                _ => {   // swallow — never launch a new command mid-trim/extend
+                    self.history.push(if in_ext_target {
+                        "  (still extending — click a target, Fence, or Enter/Esc to finish)".into()
+                    } else {
+                        "  (still trimming — click a target, Fence, or Enter/Esc to finish)".into()
+                    });
+                    return;
+                }
+            }
+        }
+        // `array` opens the Array dialog — it's a UI special, not a parser
+        // command, so typing it (and the rail's `run_command("array")`) must be
+        // intercepted here or it hits the parser and fails "unknown command".
+        // The menu path goes through `dispatch_base` which already does this.
+        if effective.eq_ignore_ascii_case("array") {
+            self.array_open = true;
+            return;
+        }
+
+        // ---- DIVIDE / MEASURE value entry ---------------------------------
+        // The START verbs (`divide`/`measure`) are real parser Commands handled
+        // in the `match parsed` block below. But once an object is picked, the
+        // typed COUNT / DISTANCE must be intercepted BEFORE the parser (a bare
+        // number would otherwise be read as a coordinate / rejected).
+        {
+            // Value entry while an object is picked (a typed shortcut for the
+            // flyout's value box — also closes the flyout).
+            if let PtDistribState::DivideValue(idx) = self.ptdist_state {
+                if let Ok(n) = trimmed.parse::<usize>() {
+                    self.divmeasure_count = n.max(2);
+                    self.apply_divmeasure(idx);
+                    self.close_divmeasure_dialog();
+                } else {
+                    self.history.push("  ! divide: type a whole number of segments (≥ 2)".into());
+                }
+                return;
+            }
+            if let PtDistribState::MeasureValue(idx) = self.ptdist_state {
+                if let Some(d) = parse_dist_lenient(trimmed) {
+                    self.divmeasure_dist = d;
+                    self.apply_divmeasure(idx);
+                    self.close_divmeasure_dialog();
+                } else {
+                    self.history.push("  ! measure: type the segment length".into());
+                }
+                return;
+            }
+        }
+
         let parsed = parse(&effective);
         // Commit-on-interrupt: starting a real command while a PLINE/SPLINE draw
         // is in progress FINISHES it — placed vertices are never discarded.
@@ -5437,7 +6646,23 @@ impl CadApp {
         // re-ran `1` and printed "unknown command '1'" forever. The
         // user's rule (2026-06-06): Enter-on-empty must repeat the
         // last VALID command, never a sub-command and never a typo.
-        if !trimmed.is_empty() && parsed.is_ok() {
+        // A select SUB-command (all/before/none/remove/addmode/window/cross/
+        // fence/last) is NOT a repeatable top-level command — it operates on the
+        // running selection. Excluding it here is what makes idle Enter repeat
+        // the REAL command (e.g. `move`), not the last method chip clicked
+        // during that command's select step. (The comment above always intended
+        // this — the guard was just never written.)
+        let is_sel_sub = matches!(&parsed, Ok(
+            Command::SelectAll | Command::SelectPrevious | Command::SelectNone
+            | Command::SelectRemoveMode | Command::SelectAddMode
+            | Command::SelectWindow | Command::SelectCrossing
+            | Command::SelectFence | Command::SelectLast));
+        // A snap override (END/MID/PER/NEA/…) typed DURING a draw is a transient
+        // pick modifier, not a repeatable command. It must not overwrite
+        // last_command, or idle-Enter repeats the snap instead of the real
+        // command (e.g. after `wall` + `nea` + click, Enter must repeat WALL).
+        let is_snap_override = matches!(&parsed, Ok(Command::SnapOverride(_)));
+        if !trimmed.is_empty() && parsed.is_ok() && !is_sel_sub && !is_snap_override {
             self.last_command = Some(trimmed.to_string());
         }
         // Echo the canonical command name into the history "log book"
@@ -5465,20 +6690,34 @@ impl CadApp {
         // are mid-pick, not new commands — excluded, matching the pline/spline
         // commit guard just above. ZOOM is transparent too and never reaches
         // here (its state intercepts earlier). See KERNEL_EDITS.md #002.
-        if matches!(&parsed, Ok(c) if !matches!(c, Command::SnapOverride(_))) {
+        // A select SUB-command (all/before/none/remove/addmode) issued DURING an
+        // active selection session is NOT a new top-level command — it operates
+        // ON the session (add all, re-add previous, clear, flip add/remove mode).
+        // So it must NOT supersede, which would cancel the very session it acts
+        // on (leaving the handler to see select_mode == Off and error). When no
+        // session is active it stays superseded (and the handler no-ops).
+        let is_select_subcmd = self.select_mode != SelectMode::Off && matches!(&parsed, Ok(
+            Command::SelectAll | Command::SelectPrevious | Command::SelectNone
+            | Command::SelectRemoveMode | Command::SelectAddMode
+            | Command::SelectWindow | Command::SelectCrossing
+            | Command::SelectFence | Command::SelectLast));
+        if matches!(&parsed, Ok(c) if !matches!(c, Command::SnapOverride(_))) && !is_select_subcmd {
             self.supersede_active_command();
-            // A new non-Hatch command DISARMS the hatch input methods (so its
-            // clicks/Enter go to the new command) but LEAVES the panel open with
-            // its boundary intact — the hatch boundary is decoupled from general
-            // selection, so the two coexist (owner design).
+            // A new non-Hatch command DISARMS the hatch input methods AND puts the
+            // command to sleep (`hatch_running = false`) so its live prompt does
+            // NOT re-grab the command line when the new command finishes — the box
+            // stays open with its boundary intact (re-arm via the Select/Pick
+            // glyph). Owner: after running `erase` with the box open, the hatch
+            // prompt kept coming back on the next run until Esc.
             if self.hatch_dialog_open
                 && !matches!(&parsed, Ok(Command::Hatch { .. })) {
                 self.hatch_select_armed = false;
                 self.hatch_pick_point_armed = false;
+                self.hatch_running = false;
             }
         }
         match parsed {
-            Ok(Command::Add(e))   => self.add_dobject(e, "command"),
+            Ok(Command::Add(e))   => self.add_dobject_undoable(e, "command"),
             Ok(Command::Delete(i)) => {
                 if i < self.doc.dobjects.len() {
                     self.doc.dobjects.remove(i);
@@ -5493,6 +6732,25 @@ impl CadApp {
             Ok(Command::Clear) => {
                 self.clear_all();
                 self.history.push("  cleared".into());
+            }
+            Ok(Command::PlotStyle) => {
+                // Open the Plot Style Table Editor (CTB color->pen editor). App
+                // dialog only — no geometry, no undo.
+                self.plotstyle_open = true;
+                if self.plotstyle_sel.is_empty() { self.plotstyle_sel = vec![1]; self.plotstyle_anchor = Some(1); }
+                self.history.push("  plot style table editor".into());
+            }
+            Ok(Command::Plot) => {
+                // Open the Plot dialog (paper/area/scale + table -> PDF). App
+                // dialog only — read-only on the doc, no undo.
+                self.plot_dialog_open = true;
+                self.plot_win_pick = 0;   // defensive: never reopen mid-pick (parked)
+                self.plot_win_p1 = None;
+                if self.plot_pdf_path.is_empty() {
+                    self.plot_pdf_path = self.default_plot_pdf_path();
+                }
+                self.set_prompt("plot — set paper / area / scale in the dialog, then Plot");
+                self.history.push("  plot".into());
             }
             Ok(Command::Help) => {
                 for line in HELP.lines() {
@@ -5516,10 +6774,19 @@ impl CadApp {
                     ToolKind::Polyline   => Tool::Polyline,
                     ToolKind::Spline     => Tool::Spline,
                     ToolKind::Rectangle  => Tool::Rectangle,
+                    ToolKind::Polygon    => Tool::Polygon,
                 };
                 self.pending.clear();
                 self.line_chain_start = None;   // fresh LINE chain
-                if self.tool == Tool::Rectangle {
+                if self.tool == Tool::Polygon {
+                    self.start_polygon();       // AutoCAD POLYGON: ask side count first
+                } else if self.tool == Tool::Point {
+                    let p = self.point_prompt();   // shows current style + [ Style ] chip
+                    self.set_prompt(p);
+                } else if self.tool == Tool::Wall {
+                    let p = self.wall_prompt();     // current thickness/corners + chips
+                    self.set_prompt(p);
+                } else if self.tool == Tool::Rectangle {
                     // Fresh command → fillet/chamfer reset to 0 (owner rule); only
                     // pen WIDTH persists. Also drop any half-typed option + the
                     // one-shot Dimension lock. Then show the corner prompt + tag.
@@ -5674,6 +6941,20 @@ impl CadApp {
                         "    crossing armed — click FIRST corner, then OPPOSITE. Any dobject TOUCHING the box is added.".into());
                 }
             }
+            Ok(Command::SelectFence) => {
+                if self.select_mode == SelectMode::Off {
+                    self.history.push("  ! `fence` only works during a select session (run `select` or a modify command first)".into());
+                } else {
+                    // Arm the two-click fence line. Clear any half-started
+                    // window so the corner state can't bleed in.
+                    self.window_first = None;
+                    self.armed_window_inside = None;
+                    self.fence_armed = true;
+                    self.fence_first = None;
+                    self.history.push(
+                        "    fence armed — click FIRST point, then SECOND. Any dobject the line crosses is added (Alt / remove-mode subtracts).".into());
+                }
+            }
             Ok(Command::SelectLast) => {
                 if self.select_mode == SelectMode::Off {
                     self.history.push("  ! `last` / `l` only works during a select session".into());
@@ -5702,8 +6983,10 @@ impl CadApp {
                 if self.selection.is_empty() {
                     self.begin_selection(SelectMode::ForSelect);
                     self.queued_op = QueuedOp::Copy;
-                    self.history.push(
-                        "  copy — Select dobjects to copy, Enter to continue (Esc cancels)".into());
+                    // set_prompt (not history.push) so the pill reads COPY and
+                    // gets the select sub-command row — matches Move/Rotate/Scale.
+                    self.set_prompt(
+                        "copy: select dobjects");
                 } else {
                     self.copy_state = CopyState::WaitingForBase;
                     self.history.push(format!(
@@ -5717,11 +7000,11 @@ impl CadApp {
                     self.begin_selection(SelectMode::ForSelect);
                     self.queued_op = QueuedOp::Rotate;
                     self.set_prompt(
-                        "rotate: select dobjects, Enter to continue  [Esc=cancel]");
+                        "rotate: select dobjects");
                 } else {
                     self.rotate_state = RotateState::WaitingForPivot;
                     self.set_prompt(format!(
-                        "rotate ({} dobject(s)): click PIVOT point  [Esc=cancel]",
+                        "rotate ({} dobject(s)): click pivot point",
                         self.selection.len()));
                 }
             }
@@ -5731,11 +7014,11 @@ impl CadApp {
                     self.begin_selection(SelectMode::ForSelect);
                     self.queued_op = QueuedOp::Scale;
                     self.set_prompt(
-                        "scale: select dobjects, Enter to continue  [Esc=cancel]");
+                        "scale: select dobjects");
                 } else {
                     self.scale_state = ScaleState::WaitingForPivot;
                     self.set_prompt(format!(
-                        "scale ({} dobject(s)): click PIVOT (base point)  [Esc=cancel]",
+                        "scale ({} dobject(s)): click base point",
                         self.selection.len()));
                 }
             }
@@ -5743,13 +7026,15 @@ impl CadApp {
                 if self.selection.is_empty() {
                     self.begin_selection(SelectMode::ForSelect);
                     self.queued_op = QueuedOp::Mirror;
-                    self.history.push(
-                        "  mirror — Select dobjects, Enter to continue (Esc cancels)".into());
+                    // set_prompt (not history.push) so the pill reads MIRROR and
+                    // gets the select sub-command row — matches Move/Rotate/Scale.
+                    self.set_prompt(
+                        "mirror: select dobjects");
                 } else {
                     self.mirror_state = MirrorState::WaitingForA;
-                    self.history.push(format!(
-                        "  mirror — {} dobject(s) selected. Click FIRST axis point",
-                        self.selection.len()));
+                    self.mirror_copy  = true;   // default: keep a copy
+                    let p = self.mirror_prompt();
+                    self.set_prompt(p);
                 }
             }
             Ok(Command::DeleteSelected) => {
@@ -5760,8 +7045,7 @@ impl CadApp {
                 if self.selection.is_empty() {
                     self.begin_selection(SelectMode::ForSelect);
                     self.queued_op = QueuedOp::Erase;
-                    self.set_prompt(
-                        "erase: select dobjects to delete, Enter to commit  [Esc=cancel]");
+                    self.set_prompt("erase: select dobjects");
                 } else {
                     self.snapshot_doc();
                     // Remove from highest index downward so earlier indices stay valid.
@@ -5920,16 +7204,43 @@ impl CadApp {
                 self.pending.clear();
                 self.text_draft = TextDraftState::WaitingForPosition;
                 self.text_waiting_height = false;
+                self.text_waiting_angle = false;
                 if let Some(string) = s_opt {
                     self.pending_text = Some(string.clone());
                     self.set_prompt(format!(
-                        "text: click anchor to place \"{}\"  (H for height={}, Esc cancels)",
-                        string, self.env.TxHt));
+                        "text: click anchor to place \"{}\"   h={}  a={}\u{00B0}   [ Height / Angle ]",
+                        string, self.env.TxHt, self.text_dialog_angle_deg));
                 } else {
                     self.pending_text = None;
-                    self.set_prompt(format!(
-                        "text: click anchor, then type the string  (H for height={}, Esc cancels)",
-                        self.env.TxHt));
+                    // Dockable command dialogs are MUTUALLY EXCLUSIVE — close the
+                    // Hatch panel before opening Text (two open at once caused a
+                    // hang; see TEXT_DIALOG_DESIGN.md). No-op if it isn't open.
+                    if self.hatch_dialog_open { self.close_hatch_dialog(); }
+                    // Open the dockable Text editor panel (TEXT_DIALOG_DESIGN.md).
+                    // It stays open across placements; the first canvas click sets
+                    // the anchor, then the user types + Apply. Seed style/height/
+                    // oblique from the sticky style so the panel opens configured.
+                    self.text_input_dialog_open   = true;
+                    self.text_input_dialog_anchor = None;
+                    // Seed the dialog height from the sticky TxHt so the pill note,
+                    // the dialog field, and the placed text all agree from the start.
+                    self.text_input_dialog_height = self.env.TxHt.max(1e-3);
+                    // The write box takes focus only AFTER the anchor click
+                    // (WaitingForString). Before that, the command line owns the
+                    // keyboard so Height/Angle sub-commands can be typed.
+                    self.text_input_dialog_focus  = false;
+                    self.text_input_dialog_buf.clear();
+                    if (self.text_input_dialog_style_id as usize)
+                        >= self.doc.text_styles.len()
+                    {
+                        self.text_input_dialog_style_id =
+                            cad_kernel::TextStyleTable::STANDARD;
+                    }
+                    self.text_input_dialog_height = self.env.TxHt.max(1e-3);
+                    let sid = self.text_input_dialog_style_id;
+                    self.seed_text_dialog_from_style(sid);
+                    let p = self.text_anchor_prompt(false);
+                    self.set_prompt(p);
                 }
             }
             Ok(Command::Dim) => {
@@ -6071,9 +7382,10 @@ impl CadApp {
                 }
                 self.tool = Tool::Wall;
                 self.pending.clear();
-                self.history.push(format!(
-                    "  wall: thickness {} — click first centerline endpoint  [Esc cancels]",
-                    self.env.WlThk));
+                // Show the FULL live prompt (glyph + WALL + step + chips) from the
+                // start — not just after the first click.
+                let p = self.wall_prompt();
+                self.set_prompt(p);
             }
             Ok(Command::Offset(d_opt)) => {
                 // AutoCAD-style flow:
@@ -6092,8 +7404,13 @@ impl CadApp {
                 let d = self.env.OfsDis;
                 // Transient command-scoped flags start clean each invocation.
                 self.offset_erase        = false;
-                self.offset_layer_src    = false;
+                self.offset_layer_current    = false;
                 self.offset_applied_count = 0;
+                // Combined first step: pick a dobject to offset (current
+                // distance) OR click two empty points to set a new distance
+                // OR type a value. The pick is auto-armed but hit-test aware.
+                self.offset_dist_pick    = OffsetDistPick::WaitingP1;
+                self.offset_dist_combined = true;
                 self.offset_state = OffsetState::WaitingForObject(OffsetMode::Distance(d));
                 self.refresh_offset_prompt();
             }
@@ -6108,13 +7425,40 @@ impl CadApp {
                 }
             }
             Ok(Command::Break) => {
+                // Universal selection model: empty basket → open a select
+                // session and queue the op (like Move/Copy/Align); a pre-
+                // selected basket skips straight to the cut-point click.
                 if self.selection.is_empty() {
-                    self.history.push("  ! break: empty basket — `select` first".into());
+                    self.begin_selection(SelectMode::ForSelect);
+                    self.queued_op = QueuedOp::Break;
+                    self.set_prompt("break: select dobjects");
                 } else {
                     self.break_state = BreakState::WaitingForPoint;
-                    self.history.push(format!(
-                        "  break — {} in basket. Click CUT point (Esc cancels)",
-                        self.selection.len()));
+                    self.set_prompt(format!(
+                        "break ({} dobject(s)): click cut point", self.selection.len()));
+                }
+            }
+            Ok(Command::Divide) => {
+                self.divmeasure_open = true;
+                self.divmeasure_is_measure = false;
+                // Pre-selected dobject → use it as the curve; else arm the pick.
+                if let Some(&i) = self.selection.first() {
+                    self.ptdist_state = PtDistribState::DivideValue(i);
+                    self.clear_prompt();
+                } else {
+                    self.ptdist_state = PtDistribState::DivideObject;
+                    self.set_prompt("divide: select a curve to divide");
+                }
+            }
+            Ok(Command::Measure) => {
+                self.divmeasure_open = true;
+                self.divmeasure_is_measure = true;
+                if let Some(&i) = self.selection.first() {
+                    self.ptdist_state = PtDistribState::MeasureValue(i);
+                    self.clear_prompt();
+                } else {
+                    self.ptdist_state = PtDistribState::MeasureObject;
+                    self.set_prompt("measure: select a curve to measure");
                 }
             }
             Ok(Command::Align) => {
@@ -6125,7 +7469,7 @@ impl CadApp {
                     self.begin_selection(SelectMode::ForSelect);
                     self.queued_op = QueuedOp::Align;
                     self.set_prompt(
-                        "align: select dobjects, Enter to continue  [Esc=cancel]");
+                        "align: select dobjects");
                 } else {
                     self.align_state = AlignState::WaitingForSrc1;
                     self.set_prompt(format!(
@@ -6146,14 +7490,13 @@ impl CadApp {
                     self.begin_selection(SelectMode::ForSelect);
                     self.queued_op = QueuedOp::Stretch;
                     self.set_prompt(
-                        "stretch: crossing window to select (Shift-click excludes), \
-                         Enter when done  [Esc=cancel]");
+                        "stretch: crossing window to select");
                 } else {
                     // Select-first (pickfirst): no crossing box → the whole
                     // selection's bbox is the test region (whole-object move).
                     let (mn, mx) = self.selection_bbox();
                     self.stretch_state = StretchState::WaitingForBase(mn, mx);
-                    self.set_prompt("stretch: click BASE point  [Esc=cancel]");
+                    self.set_prompt("stretch: click base point");
                 }
             }
             Ok(Command::Trim) => {
@@ -6161,27 +7504,27 @@ impl CadApp {
                 self.trim_dbg_session_start("TRIM");
                 self.trim_state = TrimState::SelectingCutters;
                 self.begin_selection(SelectMode::ForCuttingEdges);
-                self.set_prompt(
-                    "trim: pick CUTTING edges (Enter = all)  [w/c/a/b/l/n  Esc=cancel]");
+                // The selection-method chips are auto-appended while a select
+                // session is active — don't duplicate them (or Esc/Enter text) here.
+                self.set_prompt("trim: select dobjects");
             }
             Ok(Command::Extend) => {
                 self.pre_op_selection = std::mem::take(&mut self.selection);
                 self.trim_dbg_session_start("EXTEND");
                 self.extend_state = ExtendState::SelectingBoundaries;
                 self.begin_selection(SelectMode::ForBoundaryEdges);
-                self.set_prompt(
-                    "extend: pick BOUNDARY edges (Enter = all)  [w/c/a/b/l/n  Esc=cancel]");
+                self.set_prompt("extend: select dobjects");
             }
             Ok(Command::Move) => {
                 if self.selection.is_empty() {
                     self.begin_selection(SelectMode::ForSelect);
                     self.queued_op = QueuedOp::Move;
                     self.set_prompt(
-                        "move: select dobjects, Enter to continue  [Esc=cancel]");
+                        "move: select dobjects");
                 } else {
                     self.move_state = MoveState::WaitingForBase;
                     self.set_prompt(format!(
-                        "move ({} dobject(s)): click BASE point  [Esc=cancel]",
+                        "move ({} dobject(s)): click base point",
                         self.selection.len()));
                 }
             }
@@ -6212,6 +7555,9 @@ impl CadApp {
                 if pattern.is_none() && (scale - 1.0).abs() < 1e-9
                     && angle_deg.abs() < 1e-9
                 {
+                    // Mutually exclusive with the Text panel (see above) — close
+                    // it before opening Hatch so the two never coexist.
+                    if self.text_input_dialog_open { self.close_text_dialog(true); }
                     self.hatch_dialog_open = true;
                     self.hatch_running = true;
                     // Pickfirst — a selection made BEFORE running `hatch` seeds
@@ -6257,12 +7603,15 @@ impl CadApp {
                 self.pending.clear();
                 let r = self.env.FltRad;
                 self.fillet_state = FilletState::WaitingForFirst(r);
-                // Continuous by default: keep filleting pair after pair until
-                // Esc. `R` changes the radius mid-command (persists as the new
-                // default); `M` toggles back to single-shot; `P` = polyline
-                // (round every corner of one picked polyline).
+                // FILLET always loops: it keeps filleting pair after pair until
+                // the user ends it with Enter / Space / Esc. `Radius` changes the
+                // radius mid-command (persists as the new default); `Trim` toggles
+                // trim mode; `Poly` = round every corner of one picked polyline.
                 self.fillet_multiple = true;
                 self.fillet_poly_all = false;
+                self.history.push(format!(
+                    "  fillet — radius {}. Click dobjects to round corner after corner; Enter / Space / Esc to end.",
+                    r));
                 self.refresh_fillet_prompt();
             }
             Ok(Command::Chamfer(opt)) => {
@@ -6277,19 +7626,26 @@ impl CadApp {
                 let d1 = self.env.ChmDs1;
                 let d2 = self.env.ChmDs2;
                 self.chamfer_state = ChamferState::WaitingForFirst(d1, d2);
-                // Continuous by default (like fillet): chamfer pair after pair
-                // until Esc. `D` changes distances mid-command; `M` toggles
-                // back to single-shot; `P` = polyline (bevel every corner).
+                // CHAMFER always loops: it keeps bevelling pair after pair until the
+                // user ends it with Enter / Space / Esc. `Dist` changes distances
+                // mid-command; `Trim` toggles trim mode; `Poly` = bevel every corner
+                // of one picked polyline.
                 self.chamfer_multiple = true;
                 self.chamfer_poly_all = false;
+                self.history.push(format!(
+                    "  chamfer — distances {},{}. Click dobjects to bevel corner after corner; Enter / Space / Esc to end.",
+                    Self::fmt_r(d1), Self::fmt_r(d2)));
                 self.refresh_chamfer_prompt();
             }
             Ok(Command::Join) => {
                 if self.selection.is_empty() {
                     self.begin_selection(SelectMode::ForSelect);
                     self.queued_op = QueuedOp::Join;
-                    self.set_prompt(
-                        "join: select dobjects to merge, Enter to apply  [Esc=cancel]");
+                    self.join_layer_current = false;   // OFF = preserve source specs
+                    // No "Enter to apply / Esc=cancel" text (both still work); no
+                    // selection-method chips (drag / typed w-c-f still work). Just
+                    // the [ Layer ] toggle. The pill's join branch appends it.
+                    self.set_prompt("join: select dobjects to merge");
                 } else {
                     self.apply_join();
                 }
@@ -6324,6 +7680,57 @@ impl CadApp {
 
     // ---- selection helpers (list / select commands) -------------------
 
+    /// DISPLAY-ONLY sub-command chips for an active selection session, shown in
+    /// the command-line pill. This string is NEVER written to `current_prompt`
+    /// — doing so would couple it to the `running`/Enter-repeat-last-command
+    /// gate (the bug that broke idle-Enter last time). The chips route through
+    /// `run_command`; all five words are real parser tokens
+    /// (all / before / none / remove / addmode), so each round-trips.
+    /// The clickable sub-command bracket shown during ANY select step. Each word
+    /// is a real parser token (all / before / none / remove / addmode) that
+    /// `render_prompt_inline` lowercases and routes through `run_command`. Kept
+    /// as one place so `select` (no prompt) and the operation commands
+    /// (move/copy/rotate/mirror/…, which own `current_prompt`) show the same row.
+    fn select_choices_bracket() -> &'static str {
+        "[ Window / Cross / Fence / All / Before / None / Remove / AddMode ]"
+    }
+
+    fn select_choices_prompt(&self, mode: SelectMode) -> String {
+        let lead = match mode {
+            SelectMode::ForCuttingEdges  => "trim: pick cutting edges (Enter = all)",
+            SelectMode::ForBoundaryEdges => "extend: pick boundary edges (Enter = all)",
+            _ => "select: pick dobjects",
+        };
+        format!("{}  {}", lead, Self::select_choices_bracket())
+    }
+
+    /// When a selection METHOD is armed (window / crossing / fence), the live
+    /// step to show IN the pill instead of the generic "select dobjects" — so
+    /// "click FIRST corner / OPPOSITE corner / SECOND point" reads in the
+    /// command line, not just the history above it. None = no method armed.
+    fn select_method_step(&self) -> Option<String> {
+        if self.fence_armed {
+            return Some(if self.fence_first.is_some() {
+                "fence: click SECOND point".into()
+            } else {
+                "fence: click FIRST point".into()
+            });
+        }
+        match self.armed_window_inside {
+            Some(true) => Some(if self.window_first.is_some() {
+                "window: click OPPOSITE corner (fully-inside)".into()
+            } else {
+                "window: click FIRST corner (fully-inside)".into()
+            }),
+            Some(false) => Some(if self.window_first.is_some() {
+                "crossing: click OPPOSITE corner (touching)".into()
+            } else {
+                "crossing: click FIRST corner (touching)".into()
+            }),
+            None => None,
+        }
+    }
+
     fn begin_selection(&mut self, mode: SelectMode) {
         // A fresh selection session — abandon any in-progress draw / pick /
         // move. The session starts empty; the user can grow it with clicks,
@@ -6331,6 +7738,8 @@ impl CadApp {
         self.select_mode  = mode;
         self.selection.clear();
         self.window_first = None;
+        self.fence_armed  = false;
+        self.fence_first  = None;
         self.select_remove_mode = false;
         self.tool         = Tool::None;
         self.pending.clear();
@@ -6343,6 +7752,8 @@ impl CadApp {
         self.selection.clear();
         self.window_first       = None;
         self.armed_window_inside = None;
+        self.fence_armed        = false;
+        self.fence_first        = None;
         self.select_remove_mode = false;
         let had_queued = self.queued_op != QueuedOp::None;
         self.queued_op          = QueuedOp::None;
@@ -6407,6 +7818,7 @@ impl CadApp {
                     self.history.push(
                         "  trim — every dobject is a cutter (warm orange). Click each TARGET to cut. Enter / Esc to finish.".into());
                     self.trim_state = TrimState::PickingTargetsAll;
+                    { let p = self.trim_target_prompt(); self.set_prompt(p); }
                     return;
                 }
                 self.trim_dbg(format!(
@@ -6420,6 +7832,7 @@ impl CadApp {
                     "  trim — {} cutter(s) ready (warm orange). Click each TARGET to cut. Enter / Esc to finish.",
                     cutters.len()));
                 self.trim_state = TrimState::PickingTargets(cutters);
+                { let p = self.trim_target_prompt(); self.set_prompt(p); }
                 return;
             }
             SelectMode::ForBoundaryEdges => {
@@ -6443,6 +7856,7 @@ impl CadApp {
                     self.history.push(
                         "  extend — every dobject is a boundary (warm amber). Click each TARGET END. Enter / Esc to finish.".into());
                     self.extend_state = ExtendState::PickingTargetsAll;
+                    { let p = self.extend_target_prompt(); self.set_prompt(p); }
                     return;
                 }
                 self.trim_dbg(format!(
@@ -6451,6 +7865,7 @@ impl CadApp {
                     "  extend — {} boundary edge(s) ready (warm amber). Click each TARGET END to extend. Enter / Esc to finish.",
                     bounds.len()));
                 self.extend_state = ExtendState::PickingTargets(bounds);
+                { let p = self.extend_target_prompt(); self.set_prompt(p); }
                 return;
             }
         }
@@ -6486,32 +7901,32 @@ impl CadApp {
             QueuedOp::Move => {
                 self.move_state = MoveState::WaitingForBase;
                 self.set_prompt(format!(
-                    "move ({} dobject(s)): click BASE point  [Esc=cancel]",
+                    "move ({} dobject(s)): click base point",
                     self.selection.len()));
             }
             QueuedOp::Copy => {
                 self.copy_state = CopyState::WaitingForBase;
                 self.set_prompt(format!(
-                    "copy ({} dobject(s)): click BASE point  [Esc=cancel]",
+                    "copy ({} dobject(s)): click base point",
                     self.selection.len()));
             }
             QueuedOp::Rotate => {
                 self.rotate_state = RotateState::WaitingForPivot;
                 self.set_prompt(format!(
-                    "rotate ({} dobject(s)): click PIVOT  [Esc=cancel]",
+                    "rotate ({} dobject(s)): click pivot point",
                     self.selection.len()));
             }
             QueuedOp::Scale => {
                 self.scale_state = ScaleState::WaitingForPivot;
                 self.set_prompt(format!(
-                    "scale ({} dobject(s)): click PIVOT  [Esc=cancel]",
+                    "scale ({} dobject(s)): click base point",
                     self.selection.len()));
             }
             QueuedOp::Mirror => {
                 self.mirror_state = MirrorState::WaitingForA;
-                self.set_prompt(format!(
-                    "mirror ({} dobject(s)): click FIRST axis point  [Esc=cancel]",
-                    self.selection.len()));
+                self.mirror_copy  = true;   // default: keep a copy
+                let p = self.mirror_prompt();
+                self.set_prompt(p);
             }
             QueuedOp::Join => {
                 self.apply_join();
@@ -6545,9 +7960,14 @@ impl CadApp {
                     "align ({} dobject(s)): click SOURCE point 1  [Esc=cancel]",
                     self.selection.len()));
             }
+            QueuedOp::Break => {
+                self.break_state = BreakState::WaitingForPoint;
+                self.set_prompt(format!(
+                    "break ({} dobject(s)): click cut point", self.selection.len()));
+            }
             QueuedOp::BlockDef(name) => {
                 self.set_prompt(format!(
-                    "block '{}' ({} dobject(s)): click BASE point  [Esc=cancel]",
+                    "block '{}' ({} dobject(s)): click base point",
                     name, self.selection.len()));
                 self.block_def_state = BlockDefState::WaitingForBase { name };
             }
@@ -6567,7 +7987,7 @@ impl CadApp {
                     .unwrap_or_else(|| self.selection_bbox());
                 self.stretch_state = StretchState::WaitingForBase(mn, mx);
                 self.set_prompt(format!(
-                    "stretch ({} dobject(s)): click BASE point  [Esc=cancel]",
+                    "stretch ({} dobject(s)): click base point",
                     self.selection.len()));
             }
             QueuedOp::Explode => {
@@ -6605,33 +8025,19 @@ impl CadApp {
     /// user deleted a boundary) are silently skipped, so the hatch
     /// just shrinks rather than crashing.
     fn resolve_hatch_loops(&self, h: &cad_kernel::Hatch) -> Vec<Vec<Vec2>> {
-        let mut loops: Vec<Vec<Vec2>> = Vec::with_capacity(h.boundary_handles.len());
-        for handle in &h.boundary_handles {
-            let Some(d) = self.doc.find_by_handle(*handle) else { continue; };
-            // Any closed boundary dobject is fair game now —
-            // Polyline (closed), Circle, Ellipse. Open dobjects and
-            // arcs would need boundary-traversal (chain into a loop);
-            // queued for the pick-point slice.
-            let loop_verts: Option<Vec<Vec2>> = match &d.geom {
-                Geom::Polyline(p) if polyline_is_effectively_closed(p) => {
-                    Some(closed_dobject_polygon(&d.geom))
-                }
-                Geom::Circle(c) => {
-                    Some(tessellate_circle_loop(c.center, c.radius, 64))
-                }
-                Geom::Ellipse(e) => {
-                    Some(tessellate_ellipse_loop(e, 64))
-                }
-                Geom::Spline(s) if spline_is_effectively_closed(s) => {
-                    Some(closed_dobject_polygon(&d.geom))
-                }
-                _ => None,
-            };
-            if let Some(v) = loop_verts {
-                loops.push(v);
-            }
-        }
-        loops
+        // Delegates to the SHARED kernel resolver (cad_kernel::resolve_hatch_loops)
+        // so on-screen RENDER and DXF EXPORT compute hatch fill loops from the
+        // exact same code — the whole point of promoting it to the kernel.
+        //
+        // TODO(consolidate): the app still keeps its own copies of the loop
+        // helpers — closed_dobject_polygon / tessellate_circle_loop /
+        // tessellate_ellipse_loop / polyline_is_effectively_closed /
+        // spline_is_effectively_closed / append_arc_world_samples — because the
+        // island detector, pattern renderer and pick-point finder also use them
+        // (~37 call sites). Fold those onto the kernel versions in a follow-up
+        // (flagged to the kernel mentor). The kernel resolver is a verbatim lift
+        // of the loop above, so behavior is unchanged.
+        cad_kernel::resolve_hatch_loops(h, &self.doc)
     }
 
     /// Paint a hatch — solid fill of its resolved boundary loops with
@@ -6801,6 +8207,156 @@ impl CadApp {
                 s += spacing;
             }
         }
+    }
+
+    /// The hatch's named-pattern fill LINES as world-space segments, clipped to
+    /// the boundary via even-odd — the SAME segments `render_hatch_pattern`
+    /// draws. Used so a hatch selected as a trim cutting edge cuts along its
+    /// visible pattern lines, not only its outline (owner request). Family
+    /// patterns only; tile patterns / Solid return empty (cut on the boundary).
+    fn hatch_pattern_segments(&self, h: &cad_kernel::Hatch) -> Vec<(Vec2, Vec2)> {
+        let mut out: Vec<(Vec2, Vec2)> = Vec::new();
+        let (name, user_scale, user_angle_deg) = match &h.pattern {
+            cad_kernel::HatchPattern::Pattern { name, scale, angle_deg } =>
+                (name.as_str(), *scale, *angle_deg),
+            cad_kernel::HatchPattern::Solid => return out,
+        };
+        // Family patterns → parallel-line families; Tile patterns → a repeated
+        // finite-segment cell. Both produce cutting segments below.
+        let (families, tile) = match cad_kernel::patterns::lookup(name) {
+            cad_kernel::patterns::Pattern::Families(fs) => (fs, None),
+            cad_kernel::patterns::Pattern::Tile { period_x, period_y, segments, .. } =>
+                (Vec::new(), Some((period_x, period_y, segments))),
+        };
+        let loops = self.resolve_hatch_loops(h);
+        let mut min = Vec2::new(f64::INFINITY, f64::INFINITY);
+        let mut max = Vec2::new(f64::NEG_INFINITY, f64::NEG_INFINITY);
+        for l in &loops { for v in l {
+            if v.x < min.x { min.x = v.x; }  if v.y < min.y { min.y = v.y; }
+            if v.x > max.x { max.x = v.x; }  if v.y > max.y { max.y = v.y; }
+        }}
+        if !min.x.is_finite() || !max.x.is_finite() { return out; }
+        // CUTTING over-extension: the pattern lines are clipped to the boundary
+        // POLYLINE (a tessellation of whatever smooth curve the boundary traced),
+        // whose chords sit slightly INSIDE the true curve. A tip that lands on a
+        // chord therefore falls short of a coincident smooth target (e.g. the
+        // circle a hatch was traced from), so it registers no cut. Push each cut
+        // segment a hair past the boundary — ~0.5% of the boundary bbox diagonal,
+        // enough to bridge the tessellation sagitta — so every pattern line
+        // reliably crosses the boundary curve and the arc breaks line-to-line.
+        let over = (max - min).len() * 0.005;
+        let user_angle = user_angle_deg.to_radians();
+        for fam in &families {
+            let theta = fam.angle + user_angle;
+            let spacing = fam.spacing * user_scale.abs().max(1e-9);
+            if spacing < 1e-9 { continue; }
+            let (cos, sin) = (theta.cos(), theta.sin());
+            let u = Vec2::new(cos, sin);
+            let n = Vec2::new(-sin, cos);
+            let corners = [
+                Vec2::new(min.x, min.y), Vec2::new(max.x, min.y),
+                Vec2::new(min.x, max.y), Vec2::new(max.x, max.y),
+            ];
+            let base = Vec2::new(fam.base_x, fam.base_y);
+            let (mut s_min, mut s_max) = (f64::INFINITY, f64::NEG_INFINITY);
+            for c in &corners { let s = (*c - base).dot(n); if s < s_min { s_min = s; } if s > s_max { s_max = s; } }
+            if ((s_max - s_min) / spacing).ceil() > 10_000.0 { continue; }   // runaway guard
+            let mut s = (s_min / spacing).ceil() * spacing;
+            while s <= s_max + 1e-9 {
+                let line_origin = base + n * s;
+                let mut hits: Vec<f64> = Vec::new();
+                for l in &loops {
+                    let m = l.len();
+                    if m < 2 { continue; }
+                    for i in 0..m {
+                        let a = l[i];
+                        let b = l[(i + 1) % m];
+                        if let Some(t) = line_segment_intersect_t(line_origin, u, a, b) { hits.push(t); }
+                    }
+                }
+                if hits.len() >= 2 {
+                    hits.sort_by(|x, y| x.partial_cmp(y).unwrap_or(std::cmp::Ordering::Equal));
+                    let mut i = 0;
+                    while i + 1 < hits.len() {
+                        let (t0, t1) = (hits[i], hits[i + 1]);
+                        if (t1 - t0).abs() > 1e-6 {
+                            out.push((line_origin + u * (t0 - over),
+                                      line_origin + u * (t1 + over)));
+                        }
+                        i += 2;
+                    }
+                }
+                s += spacing;
+            }
+        }
+        // TILE patterns — tile the finite-segment cell across the boundary bbox
+        // and clip each segment to the loops (even-odd), same as `render_hatch_tile`
+        // (segments only; pattern circles are not used as cutting edges in v1).
+        if let Some((period_x, period_y, segments)) = tile {
+            let sc = user_scale.abs().max(1e-9);
+            let (px, py) = (period_x * sc, period_y * sc);
+            if px >= 1e-9 && py >= 1e-9 {
+                let (cos, sin) = (user_angle.cos(), user_angle.sin());
+                let corners_world = [
+                    Vec2::new(min.x, min.y), Vec2::new(max.x, min.y),
+                    Vec2::new(max.x, max.y), Vec2::new(min.x, max.y),
+                ];
+                let mut pmin = Vec2::new(f64::INFINITY, f64::INFINITY);
+                let mut pmax = Vec2::new(f64::NEG_INFINITY, f64::NEG_INFINITY);
+                for c in &corners_world {
+                    let px_w = c.x * cos + c.y * sin;      // inverse rotation
+                    let py_w = -c.x * sin + c.y * cos;
+                    if px_w < pmin.x { pmin.x = px_w; }  if py_w < pmin.y { pmin.y = py_w; }
+                    if px_w > pmax.x { pmax.x = px_w; }  if py_w > pmax.y { pmax.y = py_w; }
+                }
+                let i0 = (pmin.x / px).floor() as i64 - 1;
+                let i1 = (pmax.x / px).ceil()  as i64 + 1;
+                let j0 = (pmin.y / py).floor() as i64 - 1;
+                let j1 = (pmax.y / py).ceil()  as i64 + 1;
+                if (i1 - i0).max(0) * (j1 - j0).max(0) <= 200_000 {
+                    for j in j0..=j1 { for i in i0..=i1 {
+                        let (ox, oy) = ((i as f64) * px, (j as f64) * py);
+                        for seg in &segments {
+                            let ax_p = ox + seg.x1 * sc;  let ay_p = oy + seg.y1 * sc;
+                            let bx_p = ox + seg.x2 * sc;  let by_p = oy + seg.y2 * sc;
+                            let a = Vec2::new(ax_p * cos - ay_p * sin, ax_p * sin + ay_p * cos);
+                            let b = Vec2::new(bx_p * cos - by_p * sin, bx_p * sin + by_p * cos);
+                            let dvec = b - a;
+                            let len2 = dvec.x * dvec.x + dvec.y * dvec.y;
+                            if len2 < 1e-18 { continue; }
+                            let mut hits: Vec<f64> = Vec::new();
+                            for l in &loops {
+                                let m = l.len();
+                                if m < 2 { continue; }
+                                for k in 0..m {
+                                    if let Some(t) = line_segment_intersect_t(a, dvec, l[k], l[(k + 1) % m]) {
+                                        if t > -1e-9 && t < 1.0 + 1e-9 { hits.push(t.clamp(0.0, 1.0)); }
+                                    }
+                                }
+                            }
+                            let a_in = loops.iter().fold(false,
+                                |acc, l| acc ^ point_in_polygon(a, l.iter().copied()));
+                            let ov = over / len2.sqrt();     // over-extension in t-units
+                            if hits.is_empty() {
+                                if a_in { out.push((a, b)); }
+                                continue;
+                            }
+                            hits.sort_by(|x, y| x.partial_cmp(y).unwrap_or(std::cmp::Ordering::Equal));
+                            let (mut inside, mut t_prev) = (a_in, 0.0_f64);
+                            let mut intervals: Vec<(f64, f64)> = Vec::new();
+                            for &t in &hits { if inside { intervals.push((t_prev, t)); } inside = !inside; t_prev = t; }
+                            if inside { intervals.push((t_prev, 1.0)); }
+                            for (t0, t1) in intervals {
+                                if t1 - t0 > 1e-6 {
+                                    out.push((a + dvec * (t0 - ov), a + dvec * (t1 + ov)));
+                                }
+                            }
+                        }
+                    }}
+                }
+            }
+        }
+        out
     }
 
     /// Tile-pattern renderer — tiles a finite-segment cell across the
@@ -7444,6 +9000,39 @@ impl CadApp {
         self.render_hatch_fill(painter, rect, &temp, col);
     }
 
+    /// HATCH — while a boundary INPUT method is armed (Select / Pick point),
+    /// highlight the boundary the cursor is over so the user sees exactly what a
+    /// click would designate (owner: "while pointing the boundary should be
+    /// highlighted"). Select → the dobject under the cursor; Pick point → the
+    /// smallest enclosing closed region (+ its islands). Accent outline, pulsing.
+    fn render_hatch_hover_highlight(&self, painter: &egui::Painter, rect: egui::Rect) {
+        if !self.hatch_dialog_open { return; }
+        if !(self.hatch_select_armed || self.hatch_pick_point_armed) { return; }
+        let Some(cur) = painter.ctx().input(|i| i.pointer.hover_pos()) else { return; };
+        if !rect.contains(cur) { return; }
+        let seed = self.s2w(cur, rect);
+        let mut targets: Vec<usize> = Vec::new();
+        if self.hatch_select_armed {
+            if let Some(i) = self.nearest_entity_under(seed, 10.0 / self.scale as f64) {
+                targets.push(i);
+            }
+        } else if let Some(i) = self.find_smallest_containing_closed_scoped(seed, None) {
+            targets.push(i);
+            targets.extend(self.collect_islands_inside_scoped(i, seed, None));
+        }
+        if targets.is_empty() { return; }
+        // Pulsing accent outline so the hover cue reads at a glance.
+        let t = painter.ctx().input(|i| i.time) as f32;
+        let a = (150.0 + 90.0 * (0.5 + 0.5 * (t * 4.0).sin())) as u8;
+        let acc = crate::theme::color::ACCENT;
+        let col = egui::Color32::from_rgba_unmultiplied(acc.r(), acc.g(), acc.b(), a);
+        for i in targets {
+            if let Some(d) = self.doc.dobjects.get(i) {
+                draw_dobject(painter, rect, self, &d.geom, col);
+            }
+        }
+    }
+
     fn apply_hatch(&mut self) {
         self.hatch_dbg(format!(
             "apply_hatch() entry — selection.len() = {}, idx = {:?}",
@@ -7560,10 +9149,14 @@ impl CadApp {
             self.hatch_dbg(format!(
                 "  pushing Hatch dobject: pattern={}, scale={:.3}, angle={:.2}, {} boundary handle(s)",
                 pattern_label, pat_scale, pat_angle, loop_count));
-            self.doc.push(cad_kernel::Hatch {
+            // §5/WP6.1: a fresh HATCH is an interactive draw → stamp current
+            // specs + active layer here (moved out of the now-dumb Document::push).
+            let mut hd: DObject = cad_kernel::Hatch {
                 boundary_handles: handles,
                 pattern,
-            }.into());
+            }.into();
+            self.stamp_fresh_style(&mut hd.style);
+            self.doc.push(hd);
             self.gpu_dirty = true;
             self.index_dirty = true;
             self.hatch_last_idx = Some(self.doc.dobjects.len() - 1);
@@ -7607,6 +9200,25 @@ impl CadApp {
     /// `poll_hatch_worker` drains the result the frame after the
     /// worker finishes.
     ///
+    /// Cancel any in-flight hatch-trace worker and DROP its receiver, so a
+    /// completed-but-undrained `Success` can never materialize after the user
+    /// cancelled — the Background-Ops invariant I-3 ("cancel = drop the
+    /// result"). Setting `op_cancel` only makes the worker exit sooner; dropping
+    /// the receiver (`hatch_worker = None`) is what guarantees `poll_hatch_worker`
+    /// won't apply the stale result (it early-returns when `hatch_worker` is
+    /// None). Single-sourced so Esc, `supersede_active_command`, and
+    /// spawn-replace all cancel identically. Returns whether a worker was
+    /// actually running (cheap no-op when idle). See `Background_Ops_Pattern.md`.
+    fn cancel_hatch_worker(&mut self) -> bool {
+        if self.hatch_worker.is_some() {
+            self.op_cancel.store(true, Ordering::Relaxed);
+            self.hatch_worker = None;
+            true
+        } else {
+            false
+        }
+    }
+
     /// Replaces any existing in-flight worker (cancel old + spawn
     /// new). The previous worker's result is silently discarded — its
     /// receiver gets dropped.
@@ -7620,9 +9232,7 @@ impl CadApp {
         // If a worker is already running, cancel it. The old thread
         // will exit at its next cancel-check; its send will fail
         // harmlessly because we drop the receiver here.
-        if self.hatch_worker.is_some() {
-            self.op_cancel.store(true, Ordering::Relaxed);
-            self.hatch_worker = None;
+        if self.cancel_hatch_worker() {
             self.hatch_dbg("  (cancelled previous in-flight hatch worker)");
         }
         // Build the pattern args from the current pick-point session
@@ -7672,38 +9282,56 @@ impl CadApp {
         // consumes the trace's vertex loops, not the src indices.
         let scope_for_thread: Vec<usize> = (0..scoped_n).collect();
         thread::spawn(move || {
-            let mut log: Vec<String> = Vec::new();
-            log.push(format!(
-                "  worker started: seed=({:.3},{:.3}), {} dobjects in viewport scope ({} total)",
-                seed.x, seed.y, scope_for_thread.len(), doc_snapshot.dobjects.len()));
-            // Single end-to-end call — tessellates only viewport dobjects,
-            // splits at intersections, traces. Cancellable between phases.
-            let tb = crate::hatch_trace::trace_boundary_at_in_view_cancellable(
-                &doc_snapshot, &scope_for_thread, seed, &cancel_for_thread);
-            if cancel_for_thread.load(Ordering::Relaxed) {
-                let _ = tx.send(HatchWorkerResult::Cancelled { log_lines: log });
-                return;
-            }
-            match tb {
-                Some(tb) => {
-                    log.push(format!(
-                        "  worker: traced outer {} verts, {} island(s)",
-                        tb.outer.len(), tb.islands.len()));
-                    let mut loops = Vec::with_capacity(1 + tb.islands.len());
-                    loops.push(tb.outer);
-                    loops.extend(tb.islands);
-                    let _ = tx.send(HatchWorkerResult::Success {
-                        loops, log_lines: log,
-                    });
+            // A3: run the PURE trace under catch_unwind so a panic in the
+            // geometry surfaces as a Failure the main thread can fall back from,
+            // instead of the worker thread dying silently and the hatch just
+            // vanishing. The body only READS doc_snapshot and RETURNS a value —
+            // nothing is left half-written (invariant I-1), so AssertUnwindSafe
+            // is sound. Exactly one `tx.send` happens, outside the unwind guard.
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let mut log: Vec<String> = Vec::new();
+                log.push(format!(
+                    "  worker started: seed=({:.3},{:.3}), {} dobjects in viewport scope ({} total)",
+                    seed.x, seed.y, scope_for_thread.len(), doc_snapshot.dobjects.len()));
+                // Single end-to-end call — tessellates only viewport dobjects,
+                // splits at intersections, traces. Cancellable between phases.
+                let tb = crate::hatch_trace::trace_boundary_at_in_view_cancellable(
+                    &doc_snapshot, &scope_for_thread, seed, &cancel_for_thread);
+                if cancel_for_thread.load(Ordering::Relaxed) {
+                    return HatchWorkerResult::Cancelled { log_lines: log };
                 }
-                None => {
-                    log.push("  worker: trace produced no boundary".to_string());
-                    let _ = tx.send(HatchWorkerResult::Failure {
-                        reason: "trace returned None".into(),
-                        log_lines: log,
-                    });
+                match tb {
+                    Some(tb) => {
+                        log.push(format!(
+                            "  worker: traced outer {} verts, {} island(s)",
+                            tb.outer.len(), tb.islands.len()));
+                        let mut loops = Vec::with_capacity(1 + tb.islands.len());
+                        loops.push(tb.outer);
+                        loops.extend(tb.islands);
+                        HatchWorkerResult::Success { loops, log_lines: log }
+                    }
+                    None => {
+                        log.push("  worker: trace produced no boundary".to_string());
+                        HatchWorkerResult::Failure {
+                            reason: "trace returned None".into(),
+                            log_lines: log,
+                        }
+                    }
                 }
-            }
+            }));
+            let result = match outcome {
+                Ok(r) => r,
+                Err(panic) => {
+                    let msg = panic.downcast_ref::<&str>().map(|s| (*s).to_string())
+                        .or_else(|| panic.downcast_ref::<String>().cloned())
+                        .unwrap_or_else(|| "unknown panic".to_string());
+                    HatchWorkerResult::Failure {
+                        reason: format!("hatch worker panicked: {}", msg),
+                        log_lines: vec![format!("  worker PANIC: {}", msg)],
+                    }
+                }
+            };
+            let _ = tx.send(result);
         });
         self.hatch_worker = Some(HatchWorker {
             seed, pattern, active_layer, cancel, rx,
@@ -7725,11 +9353,16 @@ impl CadApp {
             Ok(r) => r,
             Err(mpsc::TryRecvError::Empty) => return,
             Err(mpsc::TryRecvError::Disconnected) => {
-                // Worker thread died without sending (e.g. panic).
-                // Clear the field and log; don't fall back blindly.
-                self.hatch_dbg("  worker disconnected without result (likely cancelled or panicked)");
-                self.hatch_worker = None;
-                return;
+                // A3: the worker died WITHOUT sending a result. With the
+                // catch_unwind wrapper a panic now sends Failure, so a bare
+                // disconnect is rare — but treat it as a Failure (not a silent
+                // clear) so the cheap-path (auto-islands) fallback still runs,
+                // instead of the hatch just vanishing.
+                self.hatch_dbg("  worker disconnected without result — treating as failure (panic?)");
+                HatchWorkerResult::Failure {
+                    reason: "hatch worker disconnected (panicked?)".into(),
+                    log_lines: Vec::new(),
+                }
             }
         };
         // Take ownership of the worker so we can mutate `self.doc` etc.
@@ -8091,6 +9724,7 @@ impl CadApp {
             crate::dbg_recorder::DbgEvent::SelectChange {
                 basket_before,
                 basket_after: self.selection.clone(),
+                n_before: 0, n_after: 0,   // stamped by push() from the real vec lengths
                 cause: format!("click_select(i={}, shift={}, alt={}, fresh={})",
                     i, shift, alt, fresh),
             });
@@ -8106,7 +9740,14 @@ impl CadApp {
     fn apply_move(&mut self, v: Vec2) {
         if v.len() < EPS { return; }
         self.snapshot_doc();
-        for &i in &self.selection {
+        // A Hatch has NO geometry of its own — it references its boundary
+        // dobjects by handle, so `Geom::Hatch::translated` is a no-op (see
+        // geom.rs: "Hatch transforms are NO-OPS … do that automatically at the
+        // app level — TODO"). Fulfil that TODO: when a selected object is a
+        // hatch, ALSO translate its boundary dobjects so the fill moves with it.
+        // The hatch and its boundary stay SEPARATE dobjects — nothing is merged.
+        let targets = self.transform_targets_with_hatch_boundaries();
+        for &i in &targets {
             if let Some(d) = self.doc.dobjects.get_mut(i) {
                 *d = d.translated(v);
             }
@@ -8119,6 +9760,36 @@ impl CadApp {
         self.intersections.clear();
         self.index_dirty = true;
         self.gpu_dirty   = true;
+    }
+
+    /// The selection PLUS the boundary dobjects of any selected hatch (resolved
+    /// by handle, de-duplicated). A hatch can't transform itself — its fill is
+    /// defined by these boundary dobjects — so any transform (move/rotate/scale/
+    /// mirror) of a hatch must also transform them. They remain separate
+    /// dobjects; this only widens WHICH dobjects the transform touches.
+    ///
+    /// Used by every IN-PLACE transform: `apply_move`, `apply_rotate`,
+    /// `apply_scale`, and `apply_mirror`'s `keep_original == false` branch.
+    /// The COPY branches deliberately do NOT use it — a hatch copied alone
+    /// still references the ORIGINAL boundary (see `duplicate_dobjects`).
+    fn transform_targets_with_hatch_boundaries(&self) -> Vec<usize> {
+        let mut targets: Vec<usize> = self.selection.clone();
+        let mut seen: std::collections::HashSet<usize> =
+            self.selection.iter().copied().collect();
+        let mut extra: Vec<cad_kernel::Handle> = Vec::new();
+        for &i in &self.selection {
+            if let Some(d) = self.doc.dobjects.get(i) {
+                if let Geom::Hatch(h) = &d.geom {
+                    extra.extend(h.boundary_handles.iter().copied());
+                }
+            }
+        }
+        for handle in extra {
+            if let Some(bi) = self.doc.index_of_handle(handle) {
+                if seen.insert(bi) { targets.push(bi); }
+            }
+        }
+        targets
     }
 
     /// Add every dobject index to the selection. Used by the `all` sub-command.
@@ -8211,20 +9882,31 @@ impl CadApp {
         let cand_count = cands.len();
         let mut verdicts: Vec<String> = Vec::new();
 
+        // Mirror the current basket for O(1) dedup (see the loop below). The
+        // previous Vec::contains / iter().position() dedup was O(N²) and cost
+        // 18.6 s selecting 465k dobjects at 1.5M (P-Test #1 hotspot).
+        let mut in_basket: std::collections::HashSet<usize> =
+            self.selection.iter().copied().collect();
         let mut changed = 0usize;
         for i in &cands {
             let i = *i;
-            // Match the render loop: an individually-hidden dobject (e.g. a
-            // synthetic hatch-boundary polyline) is invisible, so it must not be
-            // window-selectable either.
-            if !self.doc.dobjects[i].style.visible {
-                if verdicts.len() < 20 { verdicts.push(format!("#{}: hidden → skip", i)); }
+            // Selection tracks what's VISIBLE on screen: hidden dobjects and
+            // FROZEN-layer objects (both invisible) are not selectable. LOCKED
+            // layers ARE selectable — you can pick them to inspect their specs;
+            // they just get no grips and can't be edited (see editable_grip_targets).
+            if !self.doc.is_visible(i) {
+                if verdicts.len() < 20 { verdicts.push(format!("#{}: hidden/frozen → skip", i)); }
                 continue;
             }
             // BlockRefs resolve their real extent through the block table
-            // (the kernel bbox is just the insertion point).
+            // (the kernel bbox is just the insertion point). A HATCH is the same
+            // case — it holds only boundary handles, so its kernel bbox is a
+            // degenerate point at the origin; resolve its extent from the boundary
+            // so window/crossing selection tests the hatch's ACTUAL area (was:
+            // "selected" only when the window happened to cover the origin).
             let (emin, emax) = match &self.doc.dobjects[i].geom {
                 Geom::BlockRef(br) => self.resolved_blockref_bbox(br),
+                Geom::Hatch(h)     => self.resolved_hatch_bbox(h),
                 _ => self.doc.dobjects[i].bbox(),
             };
             let bbox_inside = emin.x >= bbox_min.x && emax.x <= bbox_max.x
@@ -8253,15 +9935,19 @@ impl CadApp {
                     if inside { "HIT" } else { "miss" }));
             }
             if !inside { continue; }
+            // O(1) membership via `in_basket` (was O(N²) Vec::contains). Adds
+            // push in candidate order (identical basket contents + order);
+            // removes update the set and the Vec is rebuilt once, below.
             if want_remove {
-                if let Some(pos) = self.selection.iter().position(|&x| x == i) {
-                    self.selection.remove(pos);
-                    changed += 1;
-                }
-            } else if !self.selection.contains(&i) {
+                if in_basket.remove(&i) { changed += 1; }
+            } else if in_basket.insert(i) {
                 self.selection.push(i);
                 changed += 1;
             }
+        }
+        if want_remove && changed > 0 {
+            // Rebuild the basket once, order-preserving — O(N), not O(N²) removes.
+            self.selection.retain(|x| in_basket.contains(x));
         }
         self.history.push(format!(
             "    {} {} dobject(s) via {} window (current: {})",
@@ -8291,6 +9977,7 @@ impl CadApp {
             crate::dbg_recorder::DbgEvent::SelectChange {
                 basket_before,
                 basket_after: self.selection.clone(),
+                n_before: 0, n_after: 0,   // stamped by push() from the real vec lengths
                 cause: format!(
                     "add_window_selection  p1=({:.3},{:.3}) p2=({:.3},{:.3})  \
                      window_bbox=({:.3},{:.3})→({:.3},{:.3})  shift={} remove_mode={} \
@@ -8307,6 +9994,79 @@ impl CadApp {
                     else { "spatial index" },
                     verdict_dump),
             });
+    }
+
+    /// FENCE selection: add every dobject the line segment p→q crosses to the
+    /// basket (Alt or remove-mode subtracts instead). The segment's bbox culls
+    /// candidates via the spatial index; `fence_hits` does the exact per-dobject
+    /// test. Mirrors `add_window_selection`'s add/remove + O(1) dedup discipline.
+    fn add_fence_selection(&mut self, p: Vec2, q: Vec2, shift: bool, alt: bool) {
+        let basket_before = self.selection.clone();
+        let want_remove = alt || (self.select_remove_mode && !shift);
+        let fmin = Vec2::new(p.x.min(q.x), p.y.min(q.y));
+        let fmax = Vec2::new(p.x.max(q.x), p.y.max(q.y));
+        // A line crossing an object ⟹ their bboxes overlap, so the segment-bbox
+        // query is a safe (superset) cull; `fence_hits` filters precisely.
+        let cands: Vec<usize> = match (self.index.as_ref(), self.index_dirty) {
+            (Some(g), false) => g.query_bbox(fmin, fmax)
+                .into_iter().map(|u| u as usize).collect(),
+            _ => (0..self.doc.dobjects.len()).collect(),
+        };
+        let fence = Geom::Line(Line { a: p, b: q });
+        let mut in_basket: std::collections::HashSet<usize> =
+            self.selection.iter().copied().collect();
+        let mut changed = 0usize;
+        for &i in &cands {
+            // Match window/click: hidden / frozen (invisible) → not pickable.
+            // Locked IS selectable (inspect only, no grips).
+            if !self.doc.is_visible(i) { continue; }
+            if !self.fence_hits(i, p, q, &fence) { continue; }
+            if want_remove {
+                if in_basket.remove(&i) { changed += 1; }
+            } else if in_basket.insert(i) {
+                self.selection.push(i);
+                changed += 1;
+            }
+        }
+        if want_remove && changed > 0 {
+            self.selection.retain(|x| in_basket.contains(x));
+        }
+        self.history.push(format!(
+            "    {} {} dobject(s) via fence (current: {})",
+            if want_remove { "−" } else { "+" }, changed, self.selection.len()));
+        crate::dbg_event!(self,
+            crate::dbg_recorder::DbgEvent::SelectChange {
+                basket_before,
+                basket_after: self.selection.clone(),
+                n_before: 0, n_after: 0,
+                cause: format!(
+                    "add_fence_selection  p=({:.3},{:.3}) q=({:.3},{:.3})  \
+                     shift={} remove_mode={}  candidates={}",
+                    p.x, p.y, q.x, q.y, shift, self.select_remove_mode, cands.len()),
+            });
+    }
+
+    /// Does the fence segment p→q cross dobject `i`? For geoms the kernel
+    /// `intersect` handles exactly (line/arc/circle/ellipse/polyline) we require
+    /// a real stroke crossing (avoids the long-diagonal false positive a bbox
+    /// test gives). Everything else (point/text/dim/spline/hatch/block/wall) has
+    /// no exact support → cross the resolved bbox instead.
+    fn fence_hits(&self, i: usize, p: Vec2, q: Vec2, fence: &Geom) -> bool {
+        let g = &self.doc.dobjects[i].geom;
+        match g {
+            Geom::Line(_) | Geom::Arc(_) | Geom::Circle(_)
+            | Geom::Ellipse(_) | Geom::EllipseArc(_) | Geom::Polyline(_) => {
+                !intersect(g, fence).is_empty()
+            }
+            _ => {
+                let (emin, emax) = match g {
+                    Geom::BlockRef(br) => self.resolved_blockref_bbox(br),
+                    Geom::Hatch(h)     => self.resolved_hatch_bbox(h),
+                    _ => self.doc.dobjects[i].bbox(),
+                };
+                seg_crosses_bbox(p, q, emin, emax)
+            }
+        }
     }
 
     // ===================================================================
@@ -8412,6 +10172,7 @@ impl CadApp {
     fn run_zoom_icon(&mut self, ic: ZoomIcon) {
         match ic {
             ZoomIcon::Extents  => self.zoom_extents(),
+            ZoomIcon::All      => self.zoom_all(),         // == Extents today (§5)
             ZoomIcon::Window   => self.zoom_start("w"),   // ZOOM Window → WinFirst
             ZoomIcon::Previous => self.zoom_previous(),   // view-history back
             ZoomIcon::Selected => self.zoom_start("o"),   // ZOOM Object → ObjectSel
@@ -8456,6 +10217,7 @@ impl CadApp {
         let mut close_rail: Option<CanvasRail> = None;
         let mut reset_rail: Option<CanvasRail> = None;
         let mut reorder:    Option<(usize, usize)> = None;
+        let mut open_grip:  Option<(CanvasRail, egui::Pos2)> = None;
 
         // RESERVED top dock above the canvas (§1) — the horizontal analog of the
         // left Draw rail. Rendered at this point in the panel order (after the
@@ -8475,7 +10237,7 @@ impl CadApp {
                 ui.horizontal(|ui| {
                     for (slot, rail) in open.iter().copied().enumerate() {
                         self.render_canvas_rail(ui, rail, slot, &mut run, &mut close_icon,
-                            &mut close_rail, &mut reset_rail, &mut reorder);
+                            &mut close_rail, &mut reset_rail, &mut reorder, &mut open_grip);
                     }
                 });
             });
@@ -8518,6 +10280,107 @@ impl CadApp {
                 }
             }
         }
+
+        // --- Grip menu (Close / Add / Reset) — the same styled flyout as the
+        //     Draw rail; opened by a grip click. ---
+        if let Some(g) = open_grip { self.canvas_grip_menu = Some(g); self.canvas_add_picker = None; }
+        if let Some((rail, anchor)) = self.canvas_grip_menu {
+            let (action, over) = self.render_rail_grip_menu(
+                ctx, egui::Id::new(("cr_grip_menu", rail as u8)), anchor);
+            match action {
+                Some(0) => {   // Close rail
+                    match rail {
+                        CanvasRail::Zoom => { self.zoom_rail_open = false; self.env.ZmRail = false; }
+                        CanvasRail::Dimension => { self.dim_rail_open = false; self.env.DmRail = false; }
+                    }
+                    let _ = self.env.save();
+                    self.canvas_grip_menu = None;
+                }
+                Some(1) => {   // Add → the canvas add picker
+                    self.canvas_add_picker = Some((rail, anchor));
+                    self.canvas_grip_menu = None;
+                }
+                Some(_) => {   // Reset → default icon set
+                    match rail {
+                        CanvasRail::Zoom => self.zoom_icons = ZoomIcon::default_set(),
+                        CanvasRail::Dimension => self.dim_icons = DimIcon::default_set(),
+                    }
+                    self.canvas_grip_menu = None;
+                }
+                None => {
+                    if ctx.input(|i| i.pointer.any_pressed()) && !over && open_grip.is_none() {
+                        self.canvas_grip_menu = None;
+                    }
+                }
+            }
+        }
+        if let Some((rail, anchor)) = self.canvas_add_picker {
+            self.render_canvas_add_picker(ctx, rail, anchor);
+        }
+    }
+
+    /// Canvas-rail Add picker — a row of the rail's full icon set; icons already
+    /// on the rail are greyed, clicking a missing one adds it back (in default
+    /// order). Reached from the grip menu's "Add glyph".
+    fn render_canvas_add_picker(&mut self, ctx: &egui::Context, rail: CanvasRail, anchor: egui::Pos2) {
+        use egui::{Color32, Stroke, Rounding, vec2, pos2, Sense};
+        let full: Vec<RailIcon> = match rail {
+            CanvasRail::Zoom => ZoomIcon::default_set().into_iter().map(RailIcon::Zoom).collect(),
+            CanvasRail::Dimension => DimIcon::default_set().into_iter().map(RailIcon::Dim).collect(),
+        };
+        let present: Vec<RailIcon> = rail.icons(self);
+        let is_here = |ic: RailIcon| present.iter().any(|p| p.key() == ic.key());
+        let surf = Color32::from_rgb(0x2A, 0x37, 0x44);
+        let brd  = Color32::from_rgb(0x34, 0x41, 0x4B);
+        let band = Color32::from_rgb(0x22, 0x2B, 0x34);
+        let ink  = Color32::from_rgb(0xC2, 0xCA, 0xD2);
+        let muted = Color32::from_rgb(0x5A, 0x66, 0x72);
+        let (cell, pad) = (30.0_f32, 6.0_f32);
+        let n = full.len();
+        let (w, h) = (pad * 2.0 + n as f32 * cell, pad * 2.0 + cell);
+        let mut add: Option<RailIcon> = None;
+        let mut over = false;
+        egui::Area::new(egui::Id::new(("cr_add_picker", rail as u8)))
+            .order(egui::Order::Foreground)
+            .fixed_pos(anchor + vec2(0.0, 26.0)).constrain(true)
+            .show(ctx, |ui| {
+                let (rect, _) = ui.allocate_exact_size(vec2(w, h), Sense::hover());
+                ui.painter().rect_filled(rect.translate(vec2(0.0, 2.0)).expand(1.5),
+                    Rounding::same(6.0), Color32::from_black_alpha(50));
+                ui.painter().rect(rect, Rounding::same(6.0), surf, Stroke::new(1.0, brd));
+                over = ui.rect_contains_pointer(rect);
+                let mut cx = rect.left() + pad;
+                for &ic in &full {
+                    let cr = egui::Rect::from_min_size(pos2(cx, rect.top() + pad), vec2(cell, cell));
+                    let here = is_here(ic);
+                    let resp = ui.interact(cr, ui.id().with(("cradd", ic.key())), Sense::click());
+                    if !here && resp.hovered() {
+                        ui.painter().rect_filled(cr.shrink(2.0), Rounding::same(4.0), band);
+                    }
+                    let tone = if here { muted } else if resp.hovered() { Color32::WHITE } else { ink };
+                    ic.paint(ui.painter(), egui::Rect::from_center_size(cr.center(), vec2(20.0, 20.0)), tone);
+                    if !here && resp.clicked() { add = Some(ic); }
+                    cx += cell;
+                }
+            });
+        if let Some(ic) = add {
+            match ic {
+                RailIcon::Zoom(z) => {
+                    let mut set = self.zoom_icons.clone();
+                    if !set.contains(&z) { set.push(z); }
+                    self.zoom_icons = ZoomIcon::default_set().into_iter().filter(|d| set.contains(d)).collect();
+                }
+                RailIcon::Dim(d0) => {
+                    let mut set = self.dim_icons.clone();
+                    if !set.contains(&d0) { set.push(d0); }
+                    self.dim_icons = DimIcon::default_set().into_iter().filter(|d| set.contains(d)).collect();
+                }
+            }
+        }
+        // Dismiss on an outside press.
+        if ctx.input(|i| i.pointer.any_pressed()) && !over && add.is_none() {
+            self.canvas_add_picker = None;
+        }
     }
 
     /// Render ONE canvas rail into the top-dock strip (CANVAS_RAIL §1/§2). Tray +
@@ -8530,7 +10393,9 @@ impl CadApp {
         run: &mut Option<RailIcon>, close_icon: &mut Option<RailIcon>,
         close_rail: &mut Option<CanvasRail>, reset_rail: &mut Option<CanvasRail>,
         reorder: &mut Option<(usize, usize)>,
+        open_grip: &mut Option<(CanvasRail, egui::Pos2)>,
     ) {
+        let _ = (&close_rail, &reset_rail);   // now driven via the grip menu
         use crate::theme::color as tc;
         let tray_h    = SPECS_TRAY_H;
         let icon_w    = 30.0_f32;   // §2 comfortable hit width per icon
@@ -8571,6 +10436,13 @@ impl CadApp {
                 egui::Sense::click_and_drag());
             if ir.hovered() {
                 p.rect_filled(cell.shrink(3.0), egui::Rounding::same(crate::theme::radius::SM), hover_bg);
+                // Accent underline — the draw-rail's cyan hover bar rotated to this
+                // horizontal rail: a 2px ACCENT bar along the cell's bottom edge, so
+                // the hovered zoom/dim icon reads clearly (owner: hover not notable).
+                let under = egui::Rect::from_min_size(
+                    egui::pos2(cell.left() + 3.0, cell.bottom() - 3.0),
+                    egui::vec2(icon_w - 6.0, 2.0));
+                p.rect_filled(under, egui::Rounding::ZERO, tc::ACCENT);
             }
             let tone = if ir.hovered() { tc::TEXT_PRIMARY } else { icon_tone };
             let gr = egui::Rect::from_center_size(
@@ -8593,13 +10465,11 @@ impl CadApp {
         let gresp = ui.interact(grip, ui.id().with(("cr_grip", slot)), egui::Sense::click_and_drag());
         paint_rail_grip(&p, tray, grip_edge, ui.ctx().pixels_per_point());
         gresp.dnd_set_drag_payload(CanvasRailDnd { from: slot });
-        let railc = rail;
-        gresp.context_menu(|ui| {
-            if ui.button(format!("Close {} rail", railc.label())).clicked() {
-                *close_rail = Some(railc); ui.close_menu();
-            }
-            if ui.button("Reset").clicked() { *reset_rail = Some(railc); ui.close_menu(); }
-        });
+        // Grip click → the styled 3-row menu (Close / Add / Reset), like the Draw
+        // rail. Drops just under the grip.
+        if gresp.clicked() || gresp.secondary_clicked() {
+            *open_grip = Some((rail, egui::pos2(grip.left() - 8.0, grip.bottom() + 2.0)));
+        }
 
         // Drag a whole rail to reorder (§1): every surface (icons, grip, padding)
         // is a drag SOURCE carrying this rail's slot; the tray is the drop TARGET —
@@ -8609,6 +10479,12 @@ impl CadApp {
             if src.from != slot { *reorder = Some((src.from, slot)); }
         }
     }
+
+    /// Sentinel for "By Layer" in the CURRENT linetype spec — `current_linetype`
+    /// is a plain `u32` (no ByLayer variant like colour/lineweight have), so this
+    /// marks "follow the active layer's linetype". New dobjects resolve it to the
+    /// layer's linetype at draw time (see `stamp_current_style`).
+    const LT_BYLAYER: u32 = cad_kernel::LinetypeTable::BYLAYER;
 
     fn specs_rail(&mut self, ui: &mut egui::Ui) {
         use crate::theme::color as tc;
@@ -8623,6 +10499,13 @@ impl CadApp {
         let has_sel = !targets.is_empty();
         let active = self.doc.layers.active;
 
+        // Owner-SVG status glyphs (same textures as the Layer Manager).
+        self.ensure_layer_glyph_textures(ui.ctx());
+        let gt = |k: &str| self.layer_glyph_tex.get(k).map(|t| (t.id(), t.size_vec2()));
+        let (gx_on, gx_off) = (gt("on"), gt("off"));
+        let (gx_frozen, gx_thawed) = (gt("frozen"), gt("thawed"));
+        let (gx_locked, gx_unlocked) = (gt("locked"), gt("unlocked"));
+
         let trunc8 = |s: &str| -> String {
             if s.chars().count() > 8 { s.chars().take(8).collect::<String>() + "…" } else { s.to_string() }
         };
@@ -8635,9 +10518,9 @@ impl CadApp {
                           self.resolve_color32(Color::ByLayer, lid)),
             None => ("Various".to_string(), tc::TEXT_MUTED),
         };
-        let (lvis, lfrz, llck) = match shown_layer.and_then(|lid| self.doc.layers.get(lid)) {
-            Some(l) => (l.visible, l.frozen, l.locked),
-            None => (true, false, false),
+        let (lvis, lfrz, llck, lplot) = match shown_layer.and_then(|lid| self.doc.layers.get(lid)) {
+            Some(l) => (l.visible, l.frozen, l.locked, l.plottable),
+            None => (true, false, false, true),
         };
         let toggles_on = shown_layer.is_some();   // Various → dim + disabled (§4)
 
@@ -8655,7 +10538,16 @@ impl CadApp {
         } else {
             // §11 no-selection: the CURRENT color for new dobjects (live).
             match self.doc.current_color {
-                Color::ByLayer => ("By Layer".to_string(), self.resolve_color32(Color::ByLayer, active), true),
+                // By Layer → resolved swatch + the layer's ACI number + "(B.L)" (owner).
+                Color::ByLayer => {
+                    let cc = self.resolve_color32(Color::ByLayer, active);
+                    let lbl = match self.doc.layers.get(active).map(|l| l.color) {
+                        Some(Color::Aci(i)) => format!("ACI {} (B.L)", i),
+                        Some(Color::TrueColorRef(_)) => format!("#{:02X}{:02X}{:02X} (B.L)", cc.r(), cc.g(), cc.b()),
+                        _ => "By Layer (B.L)".to_string(),
+                    };
+                    (lbl, cc, true)
+                }
                 Color::ByBlock => ("By Block".to_string(), egui::Color32::from_rgb(140,140,160), true),
                 Color::Aci(i)  => (format!("ACI {}", i), self.resolve_color32(Color::Aci(i), active), true),
                 c @ Color::TrueColorRef(_) => { let cc = self.resolve_color32(c, active);
@@ -8665,15 +10557,24 @@ impl CadApp {
 
         let (lt_label, lt_pattern, lt_edit) = if has_sel {
             match self.shared_style(&targets, |s| s.linetype) {
-                Some(id) => (self.doc.linetypes.get(id).map(|l| trunc8(&l.name)).unwrap_or_else(|| "Continuous".into()),
+                Some(id) => (self.doc.linetypes.get(id).map(|l| compact_lt_name(&l.name)).unwrap_or_else(|| "Continuous".into()),
                              self.doc.linetypes.get(id).map(|l| l.pattern.clone()).unwrap_or_default(), true),
                 None => ("Various".to_string(), Vec::new(), true),
             }
         } else {
-            // §11 no-selection: the CURRENT linetype (id 0 = default → "By Layer").
-            let id = self.doc.current_linetype;
-            let label = if id == 0 { "By Layer".to_string() }
-                        else { self.doc.linetypes.get(id).map(|l| trunc8(&l.name)).unwrap_or_else(|| "?".into()) };
+            // No selection → the CURRENT linetype for NEW dobjects (like `color` uses
+            // current_color). NOT the active layer — the rail must not edit the layer
+            // (owner). LT_BYLAYER → follow the active layer's linetype, labelled
+            // "(B.L)" so the user knows it's by-layer (owner req #2).
+            let clt = self.doc.current_linetype;
+            let id = if clt == Self::LT_BYLAYER {
+                self.doc.layers.get(active).map(|l| l.linetype).unwrap_or(0)
+            } else { clt };
+            let full = self.doc.linetypes.get(id).map(|l| l.name.clone()).unwrap_or_else(|| "Continuous".into());
+            // Compact name ("Dot (small)" → "Dot(S)", §3); by layer → + "(B.L)".
+            let label = if clt == Self::LT_BYLAYER {
+                format!("{} (B.L)", compact_lt_name(&full))
+            } else { compact_lt_name(&full) };
             (label, self.doc.linetypes.get(id).map(|l| l.pattern.clone()).unwrap_or_default(), true)
         };
 
@@ -8681,16 +10582,27 @@ impl CadApp {
             match self.shared_style(&targets, |s| s.lineweight) {
                 Some(Lineweight::ByLayer)    => ("By Layer".to_string(), 0.25, true),
                 Some(Lineweight::ByBlock)    => ("By Block".to_string(), 0.25, true),
-                Some(Lineweight::Default)    => ("Default".to_string(), 0.25, true),
+                // Default → 0.10 mm (owner: default line width = 0.1 mm).
+                Some(Lineweight::Default)    => ("0.10 mm".to_string(), 0.1, true),
                 Some(Lineweight::Custom(mm)) => (format!("{:.2} mm", mm), mm, true),
                 None => ("Various".to_string(), 0.25, true),
             }
         } else {
-            // §11 no-selection: the CURRENT pen (lineweight) for new dobjects.
+            // No selection → the CURRENT lineweight for NEW dobjects (like `color`).
+            // NOT the active layer (owner). Only dobjects drawn after this adopt it.
             match self.doc.current_lineweight {
-                Lineweight::ByLayer    => ("By Layer".to_string(), 0.25, true),
+                // By Layer → preview (resolved layer width) + width value + "(B.L)".
+                // The layer's Default resolves to 0.10 mm (owner: default = 0.1).
+                Lineweight::ByLayer    => {
+                    let mm = match self.doc.layers.get(active).map(|l| l.lineweight) {
+                        Some(Lineweight::Custom(m)) => m,
+                        Some(Lineweight::Default)   => 0.1,
+                        _ => 0.0,
+                    };
+                    (format!("{:.2} (B.L)", mm), mm, true)
+                }
                 Lineweight::ByBlock    => ("By Block".to_string(), 0.25, true),
-                Lineweight::Default    => ("Default".to_string(), 0.25, true),
+                Lineweight::Default    => ("0.10 mm".to_string(), 0.1, true),
                 Lineweight::Custom(mm) => (format!("{:.2} mm", mm), mm, true),
             }
         };
@@ -8698,8 +10610,13 @@ impl CadApp {
         // snapshots for popups
         let layer_names: Vec<(u32, String)> = self.doc.layers.layers.iter().enumerate()
             .map(|(i, l)| (i as u32, l.name.clone())).collect();
-        let lt_list: Vec<(u32, String)> = self.doc.linetypes.linetypes.iter().enumerate()
-            .map(|(i, l)| (i as u32, l.name.clone())).collect();
+        // (id, dash pattern, name) — the pattern drives the dropdown preview (§1).
+        let lt_list: Vec<(u32, Vec<f32>, String)> = self.doc.linetypes.linetypes.iter().enumerate()
+            .map(|(i, l)| (i as u32, l.pattern.clone(), l.name.clone())).collect();
+        // Pattern the "By Layer" entry resolves to (the active layer's linetype).
+        let bl_pat: Vec<f32> = self.doc.layers.get(active)
+            .and_then(|l| self.doc.linetypes.get(l.linetype)).map(|lt| lt.pattern.clone()).unwrap_or_default();
+        let cur_lt = self.doc.current_linetype;
         let lw_presets: [f32; 10] = [0.05, 0.13, 0.18, 0.25, 0.35, 0.5, 0.7, 1.0, 1.4, 2.0];
 
         let order: Vec<SpecsBox> = self.specs_box_order.iter().copied()
@@ -8736,7 +10653,7 @@ impl CadApp {
         let mut set_color_bylayer = false;
         let mut apply_lt: Option<u32> = None;
         let mut apply_lw: Option<Lineweight> = None;
-        let (mut tog_vis, mut tog_frz, mut tog_lck) = (false, false, false);
+        let (mut tog_vis, mut tog_frz, mut tog_lck, mut tog_plot) = (false, false, false, false);
         let mut close_box:  Option<SpecsBox> = None;
         let mut reset_rail = false;
         let mut reorder:    Option<(usize, usize)> = None;
@@ -8759,15 +10676,21 @@ impl CadApp {
                     let sw = egui::pos2(inner_l + 6.5, cy);
                     p.circle_filled(sw, 6.5, lcolor);
                     p.circle_stroke(sw, 6.5, egui::Stroke::new(1.0, tc::BORDER));
-                    // 3 state toggles — doubled spacing (§4), 8px before them (fix 3)
+                    // 4 state toggles — On · Frz · Lck · Plot (same order as the
+                    // Layer menu), doubled spacing (§4), 8px before them (fix 3).
                     let t_gap = 28.0;
-                    let lck_c = egui::pos2(arrow_rect.left() - 8.0 - 8.0, cy);
+                    // 32px from the print glyph to the ▼ arrow (owner).
+                    let plot_c = egui::pos2(arrow_rect.left() - 32.0, cy);
+                    let lck_c = egui::pos2(plot_c.x - t_gap, cy);
                     let frz_c = egui::pos2(lck_c.x - t_gap, cy);
                     let vis_c = egui::pos2(frz_c.x - t_gap, cy);
                     if toggles_on {
-                        paint_bulb(&p, vis_c, lvis);
-                        paint_snowflake(&p, frz_c, lfrz);
-                        paint_lock(&p, lck_c, llck);
+                        let cell = |c: egui::Pos2| egui::Rect::from_center_size(c, egui::vec2(16.0, 16.0));
+                        blit_layer_glyph(&p, cell(vis_c), if lvis { gx_on } else { gx_off }, egui::Color32::WHITE);
+                        blit_layer_glyph(&p, cell(frz_c), if lfrz { gx_frozen } else { gx_thawed }, egui::Color32::WHITE);
+                        blit_layer_glyph(&p, cell(lck_c), if llck { gx_locked } else { gx_unlocked }, egui::Color32::WHITE);
+                        // Plot = hand-drawn line-art, same as the Layer menu.
+                        lyr_glyph_plot(&p, cell(plot_c), lplot);
                     } else {
                         // Various → dim + disabled: faint outlines only
                         let dim = egui::Stroke::new(1.0, tc::BORDER);
@@ -8777,6 +10700,7 @@ impl CadApp {
                             p.line_segment([frz_c - d * 5.0, frz_c + d * 5.0], dim); }
                         p.rect_stroke(egui::Rect::from_min_max(lck_c + egui::vec2(-4.0, -1.0),
                             lck_c + egui::vec2(4.0, 5.5)), 1.0, dim);
+                        p.rect_stroke(egui::Rect::from_center_size(plot_c, egui::vec2(9.0, 7.0)), 1.0, dim);
                     }
                     // truncated name (≤8 letters, fix 3), 8px before the toggles
                     let name_col = if toggles_on { tc::TEXT_PRIMARY } else { tc::TEXT_MUTED };
@@ -8793,6 +10717,7 @@ impl CadApp {
                             } else if toggles_on && near(vis_c) { tog_vis = true; }
                             else if toggles_on && near(frz_c) { tog_frz = true; }
                             else if toggles_on && near(lck_c) { tog_lck = true; }
+                            else if toggles_on && near(plot_c) { tog_plot = true; }
                         }
                     }
                     egui::popup_below_widget(ui, egui::Id::new("specs_layer_popup"), &resp,
@@ -8832,28 +10757,49 @@ impl CadApp {
                 }
                 SpecsBox::Linetype => {
                     let name_col = if lt_label == "Various" || !lt_edit { tc::TEXT_MUTED } else { tc::TEXT_PRIMARY };
-                    ui.painter_at(egui::Rect::from_x_y_ranges(inner_l..=(inner_l + 60.0), brect.y_range()))
-                        .text(egui::pos2(inner_l, cy), egui::Align2::LEFT_CENTER, &lt_label,
+                    // ALWAYS [preview] [name] (owner §2 — same order in every state).
+                    // The preview spans inner_l..inner_l+PREVIEW_LEN — the SAME length
+                    // as the pen-weight preview (§1). Then the name (compact, §3),
+                    // clipped to the box so "(B.L)" fits.
+                    paint_lt_preview(&p, inner_l, inner_l + PREVIEW_LEN, cy, &lt_pattern, tc::TEXT_PRIMARY);
+                    let nx = inner_l + PREVIEW_LEN + 8.0;
+                    ui.painter_at(egui::Rect::from_x_y_ranges(nx..=(brect.right() - 16.0), brect.y_range()))
+                        .text(egui::pos2(nx, cy), egui::Align2::LEFT_CENTER, &lt_label,
                               crate::theme::typ::body(), name_col);
-                    // dash preview — shared PREVIEW_LEN (§3)
-                    let (dl, dr) = (inner_l + 66.0, inner_l + 66.0 + PREVIEW_LEN);
-                    let st = egui::Stroke::new(1.5, tc::TEXT_PRIMARY);
-                    if lt_pattern.is_empty() {
-                        p.line_segment([egui::pos2(dl, cy), egui::pos2(dr, cy)], st);
-                    } else {
-                        let mut dx = dl;
-                        while dx < dr { let e = (dx + 5.0).min(dr);
-                            p.line_segment([egui::pos2(dx, cy), egui::pos2(e, cy)], st); dx += 8.0; }
-                    }
                     if lt_edit {
                         if resp.clicked() { ui.memory_mut(|m| m.toggle_popup(egui::Id::new("specs_lt_popup"))); }
                         egui::popup_below_widget(ui, egui::Id::new("specs_lt_popup"), &resp,
                             egui::PopupCloseBehavior::CloseOnClick, |ui| {
-                                ui.set_min_width(150.0);
-                                if ui.selectable_label(false, "By Layer").clicked() { apply_lt = Some(0); }
+                                ui.set_min_width(210.0);
+                                ui.spacing_mut().item_spacing.y = 1.0;
+                                // One dropdown row: a dash-pattern PREVIEW (§1) then the
+                                // name; the CURRENT linetype row is highlighted (§3).
+                                let mut lt_row = |ui: &mut egui::Ui, pat: &[f32], name: &str, sel: bool| -> bool {
+                                    let (rr, rp) = ui.allocate_exact_size(
+                                        egui::vec2(ui.available_width().max(200.0), 20.0), egui::Sense::click());
+                                    if sel { ui.painter().rect_filled(rr, 3.0, tc::SURFACE_3); }
+                                    else if rp.hovered() { ui.painter().rect_filled(rr, 3.0, tc::SURFACE_2); }
+                                    let cy = rr.center().y;
+                                    // Actual rendered pattern (scaled to fit) so each
+                                    // linetype is visually distinct (§1).
+                                    let dr = rr.left() + 8.0 + 42.0;
+                                    let prev = egui::Rect::from_min_max(
+                                        egui::pos2(rr.left() + 8.0, cy - 2.0), egui::pos2(dr, cy + 2.0));
+                                    // Preview + name; the CURRENT row is ACCENT-coloured
+                                    // (same weight, more notable than bold — owner #1).
+                                    paint_linetype_sample(ui.painter(), prev,
+                                        pat, if sel { tc::ACCENT } else { tc::TEXT_PRIMARY });
+                                    ui.painter().text(egui::pos2(dr + 12.0, cy), egui::Align2::LEFT_CENTER,
+                                        name, crate::theme::typ::body(),
+                                        if sel { tc::ACCENT } else { tc::TEXT_SECONDARY });
+                                    rp.clicked()
+                                };
+                                if lt_row(ui, &bl_pat, "By Layer", cur_lt == Self::LT_BYLAYER) {
+                                    apply_lt = Some(Self::LT_BYLAYER);
+                                }
                                 ui.separator();
-                                for (id, nm) in &lt_list {
-                                    if ui.selectable_label(false, nm).clicked() { apply_lt = Some(*id); }
+                                for (id, pat, nm) in &lt_list {
+                                    if lt_row(ui, pat, nm, cur_lt == *id) { apply_lt = Some(*id); }
                                 }
                             });
                     }
@@ -8935,18 +10881,23 @@ impl CadApp {
         }
         if let Some(id) = apply_lt {
             if has_sel { self.props_apply(&targets, true, |d| d.style.linetype = id); }
+            // No selection → set the CURRENT linetype for NEW dobjects; do NOT touch
+            // the active layer (owner: rail must not change the layer's specs).
             else { self.doc.current_linetype = id; }
         }
         if let Some(lw) = apply_lw {
             if has_sel { self.props_apply(&targets, true, |d| d.style.lineweight = lw); }
+            // No selection → set the CURRENT lineweight for NEW dobjects; do NOT
+            // touch the active layer.
             else { self.doc.current_lineweight = lw; }
         }
-        if tog_vis || tog_frz || tog_lck {
+        if tog_vis || tog_frz || tog_lck || tog_plot {
             if let Some(lid) = shown_layer {
                 if let Some(l) = self.doc.layers.get_mut(lid) {
                     if tog_vis { l.visible = !l.visible; }
                     if tog_frz { l.frozen = !l.frozen; }
                     if tog_lck { l.locked = !l.locked; }
+                    if tog_plot { l.plottable = !l.plottable; }
                 }
             }
         }
@@ -9011,30 +10962,44 @@ impl CadApp {
             dock_region: crate::dock::DockRegion::Right,
             alt_region: Some(crate::dock::DockRegion::Left),
             rail_header: true,                       // §1 rail-style header
+            collapsible: true,                       // header chevron → minimise
+
             size: 264.0, min: 264.0, max: 340.0,     // §1 width 264
             resizable: false, flush_body: true, float_w: 264.0, float_max_h_frac: 0.9,
         };
         let mut state = self.hatch_dialog_dock_state;
         let mut open = true;
-        crate::dock::HOST.show(ctx, &cfg, &mut state, &mut open, |ui, _cap| {
-            // flush_body → paint our own 16px side padding (§1/§6).
-            egui::Frame::none()
-                .inner_margin(egui::Margin { left: 16.0, right: 16.0, top: 12.0, bottom: 14.0 })
-                .show(ui, |ui| { self.hatch_panel_body(ui); });
-        });
+        // DOCKED panels are drawn by `render_dock_columns` (shared per-side
+        // column, DIALOG_STANDARD §1b); this per-panel path draws only the
+        // FLOATING case + handles the float→dock drag transition.
+        if matches!(state, crate::dock::DockState::Floating(_)) {
+            crate::dock::HOST.show(ctx, &cfg, &mut state, &mut open, |ui, _cap| {
+                // flush_body → paint our own 16px side padding (§1/§6).
+                egui::Frame::none()
+                    .inner_margin(egui::Margin { left: 16.0, right: 16.0, top: 12.0, bottom: 14.0 })
+                    .show(ui, |ui| { self.hatch_panel_body(ui); });
+            });
+        }
         self.hatch_dialog_dock_state = state;
         // Grip → "Close" fully shuts the panel and drops any un-applied boundary
         // (the ONLY close path — Apply and Esc leave the box open, per owner).
         if !open {
-            self.hatch_dialog_open = false;
-            self.hatch_running = false;
-            self.hatch_dialog_edit_mode = false;
-            self.hatch_select_armed = false;
-            self.hatch_pick_point_armed = false;
-            self.hatch_pick_point_session = None;
-            self.hatch_boundary.clear();
-            self.clear_prompt();
+            self.close_hatch_dialog();
         }
+    }
+
+    /// Fully shut the Hatch panel (grip → Close path, and when another dockable
+    /// command dialog opens — the two are mutually exclusive so they never
+    /// coexist). Drops any un-applied boundary + the live prompt.
+    fn close_hatch_dialog(&mut self) {
+        self.hatch_dialog_open = false;
+        self.hatch_running = false;
+        self.hatch_dialog_edit_mode = false;
+        self.hatch_select_armed = false;
+        self.hatch_pick_point_armed = false;
+        self.hatch_pick_point_session = None;
+        self.hatch_boundary.clear();
+        if self.current_prompt.starts_with("hatch:") { self.clear_prompt(); }
     }
 
     /// The Hatch panel's body (HATCH_DIALOG §2–§4). Method glyphs, Maintain-
@@ -9070,7 +11035,10 @@ impl CadApp {
                 }
                 match m {
                     HatchMethod::Select    => hatch_select_glyph(&p, gc, col),
-                    HatchMethod::PickPoint => hatch_pick_glyph(&p, gc, col),
+                    // §2 (owner): the crosshair stays grey; only the centre dot
+                    // goes accent when Pick point is the active method.
+                    HatchMethod::PickPoint => hatch_pick_glyph(&p, gc, grey,
+                        if active { cyan } else { grey }),
                 }
                 p.text(egui::pos2(rect.center().x, rect.top() + 34.0),
                     egui::Align2::CENTER_CENTER, name, crate::theme::typ::caption(), col);
@@ -9079,28 +11047,24 @@ impl CadApp {
         });
         if let Some(m) = arm { self.arm_hatch_method(m); }
 
-        ui.add_space(6.0);
-        // ── §2 Maintain boundary — own row, default ON ─────────────────────
-        hatch_checkbox_row(ui, &mut self.hatch_maintain_boundary, "Maintain boundary");
-
-        ui.add_space(12.0);
-        // ── §3 HATCH STYLE ─────────────────────────────────────────────────
-        hatch_section_header(ui, "HATCH STYLE");
-        ui.add_space(6.0);
-        self.hatch_style_grid(ui);
-
-        ui.add_space(12.0);
-        // ── §4 PARAMETER ──────────────────────────────────────────────────
-        hatch_section_header(ui, "PARAMETER");
         ui.add_space(8.0);
-        self.hatch_parameter_section(ui);
+        // ── §3 HATCH STYLE · §4 PARAMETER — collapsible Inspector sections
+        //    (chevron toggles; divider above each). ──────────────────────────
+        pp_section(ui, "hatch_style_sec", "HATCH STYLE", true, true, |ui| {
+            self.hatch_style_grid(ui);
+        });
+        pp_section(ui, "hatch_param_sec", "PARAMETER", true, true, |ui| {
+            self.hatch_parameter_section(ui);
+        });
 
         // ── §5 Apply — the clear COMMIT action (also Enter). Greyed when no
         //    boundary is designated yet.
         ui.add_space(14.0);
         let has_boundary = !self.hatch_boundary.is_empty();
+        // Height = a value box (24); HALF-round (radius 12 → pill ends) so it
+        // reads as the primary action.
         let (rect, resp) = ui.allocate_exact_size(
-            egui::vec2(ui.available_width(), 30.0), egui::Sense::click());
+            egui::vec2(ui.available_width(), 24.0), egui::Sense::click());
         let p = ui.painter_at(rect);
         let (fill, txt) = if has_boundary {
             let f = if resp.hovered() { tc::ACCENT }
@@ -9109,7 +11073,7 @@ impl CadApp {
         } else {
             (tc::SURFACE_2, tc::TEXT_DISABLED)
         };
-        p.rect_filled(rect, 6.0, fill);
+        p.rect_filled(rect, 12.0, fill);
         let label = if has_boundary {
             format!("Apply  ({} boundary)", self.hatch_boundary.len())
         } else { "Apply".to_string() };
@@ -9119,9 +11083,605 @@ impl CadApp {
         if has_boundary && resp.hovered() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
-        ui.add_space(2.0);
-        ui.label(egui::RichText::new("Enter = Apply · Esc = cancel")
-            .font(crate::theme::typ::hint()).color(tc::TEXT_MUTED));
+        ui.add_space(4.0);
+        // hint — centered under the button.
+        let (hr, _) = ui.allocate_exact_size(
+            egui::vec2(ui.available_width(), 14.0), egui::Sense::hover());
+        ui.painter().text(hr.center(), egui::Align2::CENTER_CENTER,
+            "Enter = Apply · Esc = cancel", crate::theme::typ::hint(), tc::TEXT_MUTED);
+    }
+
+    /// ARRAY dialog — Inspector panel on the DIALOG_STANDARD shell (mirrors
+    /// `render_hatch_dialog`). Two method glyphs (Linear / Polar) pick the mode;
+    /// the parameter section swaps between the grid params and the polar params.
+    /// Hidden while a source-pick selection session is running.
+    fn render_array_dialog(&mut self, ctx: &egui::Context) {
+        if !self.array_open { return; }
+        // Hide the panel during the "Select sources" pick session; it re-shows
+        // when QueuedOp::Array finalises (same flow as before).
+        let in_pick = self.queued_op == QueuedOp::Array
+            && self.select_mode != SelectMode::Off;
+        if in_pick { return; }
+
+        let cfg = crate::dock::DockConfig {
+            id: "array", title: "Array", badge: None,
+            dock_region: crate::dock::DockRegion::Right,
+            alt_region: Some(crate::dock::DockRegion::Left),
+            rail_header: true,
+            collapsible: true,
+            size: 264.0, min: 264.0, max: 340.0,
+            resizable: false, flush_body: true, float_w: 264.0, float_max_h_frac: 0.9,
+        };
+        let mut state = self.array_dock_state;
+        let mut open = true;
+        if matches!(state, crate::dock::DockState::Floating(_)) {
+            crate::dock::HOST.show(ctx, &cfg, &mut state, &mut open, |ui, _cap| {
+                egui::Frame::none()
+                    .inner_margin(egui::Margin { left: 16.0, right: 16.0, top: 12.0, bottom: 14.0 })
+                    .show(ui, |ui| { self.array_panel_body(ui); });
+            });
+        }
+        self.array_dock_state = state;
+        if !open { self.array_open = false; }
+    }
+
+    /// The Array panel body — method glyphs, a SOURCES section, the mode's
+    /// PARAMETER section, a count preview, and the Apply button.
+    fn array_panel_body(&mut self, ui: &mut egui::Ui) {
+        use crate::theme::color as tc;
+        let cyan = tc::ACCENT;
+        let grey = tc::TEXT_MUTED;
+        let cw = ui.available_width();
+        // Small caption label (Geist 11) — the field captions above each box.
+        let cap = |s: &str, c: egui::Color32| egui::RichText::new(s.to_string())
+            .font(crate::theme::typ::caption()).color(c);
+
+        // ── method row — Linear (grid) / Polar (ring) / Path (curve), name
+        //    beneath, hover backfill, active = accent (like hatch §2). ────────
+        let btn_w = cw / 3.0;
+        let mut set_method: Option<ArrayMethod> = None;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            for (m, name) in [(ArrayMethod::Linear, "Linear"),
+                              (ArrayMethod::Polar,  "Polar"),
+                              (ArrayMethod::Path,   "Path")] {
+                let (rect, resp) = ui.allocate_exact_size(
+                    egui::vec2(btn_w, 46.0), egui::Sense::click());
+                let active = self.array_method == m;
+                let col = if active { cyan } else { grey };
+                let p = ui.painter_at(rect);
+                let gc = egui::pos2(rect.center().x, rect.top() + 15.0);
+                if resp.hovered() {
+                    p.rect_filled(egui::Rect::from_center_size(gc, egui::vec2(20.0, 20.0)),
+                        4.0, tc::SURFACE_3);
+                }
+                // Use the SAME glyph fn + scale (1.3) as the modify rail so the
+                // dialog method icons are pixel-identical in shape AND size.
+                let key = match m {
+                    ArrayMethod::Linear => "rect",
+                    ArrayMethod::Polar  => "polar",
+                    ArrayMethod::Path   => "path",
+                };
+                draw_method_glyph(&p, gc, "array", key,
+                    egui::Stroke::new(1.4, col), col, col, 1.3);
+                p.text(egui::pos2(rect.center().x, rect.top() + 34.0),
+                    egui::Align2::CENTER_CENTER, name, crate::theme::typ::caption(), col);
+                if resp.clicked() { set_method = Some(m); }
+            }
+        });
+        if let Some(m) = set_method {
+            self.array_method = m;
+            self.array_pick_center = false;
+            self.array_pick_path = false;
+        }
+
+        ui.add_space(8.0);
+
+        // ── SOURCES — pick the dobjects to array. ──────────────────────────
+        let n_src = self.selection.len();
+        let mut start_pick = false;
+        pp_section(ui, "array_src_sec", "SOURCES", true, true, |ui| {
+            ui.horizontal(|ui| {
+                if ui.button("Select sources ↓")
+                    .on_hover_text("Click dobjects, Enter to finish")
+                    .clicked() { start_pick = true; }
+                if n_src == 0 {
+                    ui.colored_label(tc::DANGER, "none");
+                } else {
+                    ui.label(format!("{} source(s)", n_src));
+                }
+            });
+        });
+
+        // ── PARAMETER — per-method params. ─────────────────────────────────
+        let method = self.array_method;
+        let mut arm_pick_center = false;
+        let mut arm_pick_path = false;
+        pp_section(ui, "array_param_sec", "PARAMETER", true, true, |ui| {
+            let bw = (ui.available_width() - 8.0) * 0.5;
+            match method {
+                ArrayMethod::Linear => {
+                    ui.horizontal(|ui| {
+                        ui.vertical(|ui| {
+                            ui.label(cap("columns", grey));
+                            let mut c = self.array_cols as f64;
+                            hatch_num_box(ui, bw, &mut c, 1.0, 1.0..=3000.0, "");
+                            self.array_cols = c.round().max(1.0) as usize;
+                        });
+                        ui.add_space(8.0);
+                        ui.vertical(|ui| {
+                            ui.label(cap("rows", grey));
+                            let mut r = self.array_rows as f64;
+                            hatch_num_box(ui, bw, &mut r, 1.0, 1.0..=3000.0, "");
+                            self.array_rows = r.round().max(1.0) as usize;
+                        });
+                    });
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        ui.vertical(|ui| {
+                            ui.label(cap("dx (col spacing)", grey));
+                            hatch_num_box(ui, bw, &mut self.array_dx, 1.0, -1e6..=1e6, "");
+                        });
+                        ui.add_space(8.0);
+                        ui.vertical(|ui| {
+                            ui.label(cap("dy (row spacing)", grey));
+                            hatch_num_box(ui, bw, &mut self.array_dy, 1.0, -1e6..=1e6, "");
+                        });
+                    });
+                }
+                ArrayMethod::Polar => {
+                    // Centre is PICKED (no coordinate boxes, per owner).
+                    let pick_label = if self.array_pick_center { "Picking… click centre" }
+                                     else { "Pick centre ⌖" };
+                    if ui.button(pick_label).clicked() { arm_pick_center = true; }
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        ui.vertical(|ui| {
+                            ui.label(cap("item count", grey));
+                            let mut n = self.array_count as f64;
+                            hatch_num_box(ui, bw, &mut n, 1.0, 2.0..=4096.0, "");
+                            self.array_count = n.round().max(2.0) as usize;
+                            ui.add_space(6.0);
+                            ui.label(cap("fill angle", grey));
+                            hatch_num_box(ui, bw, &mut self.array_fill_deg, 1.0, -360.0..=360.0, "°");
+                        });
+                        ui.add_space(8.0);
+                        hatch_angle_dial(ui, &mut self.array_fill_deg, 88.0);
+                    });
+                    ui.add_space(6.0);
+                    ui.checkbox(&mut self.array_rotate_items, "rotate items");
+                }
+                ArrayMethod::Path => {
+                    let path_label = if self.array_pick_path { "Picking… click the path" }
+                        else if self.array_path_idx.is_some() { "Path ✓ — re-pick" }
+                        else { "Pick path ⌖" };
+                    if ui.button(path_label).clicked() { arm_pick_path = true; }
+                    ui.add_space(8.0);
+                    // Spacing: Divide (count fills the path) vs Measure (fixed
+                    // distance, as many as fit).
+                    ui.checkbox(&mut self.array_path_measure, "measure (fixed distance)");
+                    ui.add_space(6.0);
+                    if self.array_path_measure {
+                        ui.label(cap("distance", grey));
+                        hatch_num_box(ui, bw, &mut self.array_path_dist, 1.0, 0.001..=1e6, "");
+                    } else {
+                        ui.label(cap("item count", grey));
+                        let mut n = self.array_count as f64;
+                        hatch_num_box(ui, bw, &mut n, 1.0, 2.0..=4096.0, "");
+                        self.array_count = n.round().max(2.0) as usize;
+                    }
+                    ui.add_space(6.0);
+                    ui.checkbox(&mut self.array_path_align, "align to path");
+
+                    // Arrange-on-path — three glyph buttons (Left / Middle /
+                    // Right), each the M-path with that node lit accent. ONLY in
+                    // measure mode: in divide mode the items fill the whole path,
+                    // so there is nothing to anchor (owner).
+                    if self.array_path_measure {
+                        ui.add_space(8.0);
+                        ui.label(cap("arrange on path", grey));
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            for (a, tip) in [(PathAnchor::Start, "Left"),
+                                             (PathAnchor::Middle, "Middle"),
+                                             (PathAnchor::End, "Right")] {
+                                let (r, resp) = ui.allocate_exact_size(
+                                    egui::vec2(40.0, 28.0), egui::Sense::click());
+                                let active = self.array_path_anchor == a;
+                                let pp = ui.painter_at(r);
+                                if active {
+                                    pp.rect(r, crate::theme::radius::SM,
+                                        tc::SURFACE_3, egui::Stroke::new(1.0, cyan));
+                                } else if resp.hovered() {
+                                    pp.rect_filled(r, crate::theme::radius::SM,
+                                        tc::SURFACE_3.gamma_multiply(0.5));
+                                }
+                                array_arrange_glyph(&pp, r.center(), a, grey, cyan);
+                                if resp.hovered() { resp.clone().on_hover_text(tip); }
+                                if resp.clicked() { self.array_path_anchor = a; }
+                            }
+                        });
+                    }
+                }
+            }
+        });
+        if arm_pick_center {
+            self.array_pick_center = !self.array_pick_center;
+            self.array_pick_path = false;
+            if self.array_pick_center {
+                self.set_prompt("array (polar): click the centre point");
+            } else if self.current_prompt.starts_with("array (") { self.clear_prompt(); }
+        }
+        if arm_pick_path {
+            self.array_pick_path = !self.array_pick_path;
+            self.array_pick_center = false;
+            if self.array_pick_path {
+                self.set_prompt("array (path): click the path dobject");
+            } else if self.current_prompt.starts_with("array (") { self.clear_prompt(); }
+        }
+
+        // ── shared toggles — keep source (copy) + group the result. ─────────
+        ui.add_space(4.0);
+        ui.checkbox(&mut self.array_copy, "keep source (copy)");
+        ui.checkbox(&mut self.array_group, "group the result");
+
+        // ── count preview ──────────────────────────────────────────────────
+        let path_items = if method == ArrayMethod::Path {
+            self.array_path_idx
+                .and_then(|pi| self.doc.dobjects.get(pi).map(|d| d.geom.clone()))
+                .map(|g| self.path_array_placements(&g).len())
+                .unwrap_or(0)
+        } else { 0 };
+        let new_dobjects = match method {
+            ArrayMethod::Linear =>
+                (self.array_cols * self.array_rows).saturating_sub(1) * n_src.max(1),
+            ArrayMethod::Polar =>
+                self.array_count.saturating_sub(1) * n_src.max(1),
+            ArrayMethod::Path =>
+                path_items * n_src.max(1),
+        };
+        let total_after = self.doc.dobjects.len() + new_dobjects;
+        // Array-centric count (NOT the whole-document total, which confused the
+        // owner): copies produced + the resulting item count in the array.
+        let items_in_array = if self.array_copy { new_dobjects + n_src } else { new_dobjects };
+        ui.add_space(6.0);
+        ui.label(cap(
+            &format!("{} new · {} item(s) in array", new_dobjects, items_in_array), grey));
+        if total_after > 50_000 {
+            ui.colored_label(tc::WARNING, "• >50k may lag the painter");
+        }
+
+        // ── Apply — greyed when no source selected (copy of hatch §5). ─────
+        ui.add_space(14.0);
+        let has_src = n_src > 0;
+        let (rect, resp) = ui.allocate_exact_size(
+            egui::vec2(ui.available_width(), 24.0), egui::Sense::click());
+        let p = ui.painter_at(rect);
+        let (fill, txt) = if has_src {
+            let f = if resp.hovered() { tc::ACCENT } else { tc::ACCENT.gamma_multiply(0.88) };
+            (f, tc::ON_ACCENT)
+        } else { (tc::SURFACE_2, tc::TEXT_DISABLED) };
+        p.rect_filled(rect, 12.0, fill);
+        p.text(rect.center(), egui::Align2::CENTER_CENTER, "Apply",
+            crate::theme::typ::body_strong(), txt);
+        let mut do_generate = false;
+        if has_src && resp.clicked() { do_generate = true; }
+        if has_src && resp.hovered() { ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
+
+        // ── deferred actions (outside the closures) ────────────────────────
+        if start_pick {
+            self.queued_op = QueuedOp::Array;
+            self.begin_selection(SelectMode::ForSelect);
+            self.set_prompt("array: pick source dobject(s), Enter to finish");
+        }
+        if do_generate { self.apply_array(); }
+    }
+
+    /// DIVIDE / MEASURE flyout — Inspector panel on the DIALOG_STANDARD shell.
+    /// Method glyphs (Divide/Measure), a curve pick, the count / distance value,
+    /// the point type + size, and the point color + layer, then Apply.
+    fn render_divmeasure_dialog(&mut self, ctx: &egui::Context) {
+        if !self.divmeasure_open { return; }
+        let cfg = crate::dock::DockConfig {
+            id: "divmeasure", title: "Divide / Measure", badge: None,
+            dock_region: crate::dock::DockRegion::Right,
+            alt_region: Some(crate::dock::DockRegion::Left),
+            rail_header: true, collapsible: true,
+            size: 264.0, min: 264.0, max: 380.0,
+            resizable: false, flush_body: true, float_w: 264.0, float_max_h_frac: 0.9,
+        };
+        let mut state = self.divmeasure_dock_state;
+        let mut open = true;
+        if matches!(state, crate::dock::DockState::Floating(_)) {
+            crate::dock::HOST.show(ctx, &cfg, &mut state, &mut open, |ui, _cap| {
+                egui::Frame::none()
+                    .inner_margin(egui::Margin { left: 16.0, right: 16.0, top: 12.0, bottom: 14.0 })
+                    .show(ui, |ui| { self.divmeasure_panel_body(ui); });
+            });
+        }
+        self.divmeasure_dock_state = state;
+        if !open { self.close_divmeasure_dialog(); }
+    }
+
+    fn close_divmeasure_dialog(&mut self) {
+        self.divmeasure_open = false;
+        self.ptdist_state = PtDistribState::Off;
+        if self.current_prompt.starts_with("divide") || self.current_prompt.starts_with("measure") {
+            self.clear_prompt();
+        }
+    }
+
+    fn divmeasure_panel_body(&mut self, ui: &mut egui::Ui) {
+        use crate::theme::color as tc;
+        let cyan = tc::ACCENT;
+        let grey = tc::TEXT_MUTED;
+        let cw = ui.available_width();
+        let cap = |s: &str, c: egui::Color32| egui::RichText::new(s.to_string())
+            .font(crate::theme::typ::caption()).color(c);
+        // Hoverable on/off toggle — label ACCENT when on, grey when off.
+        let toggle = |ui: &mut egui::Ui, label: &str, on: bool| -> bool {
+            let col = if on { cyan } else { grey };
+            let r = ui.add(egui::Label::new(
+                egui::RichText::new(label).font(crate::theme::typ::body()).color(col))
+                .sense(egui::Sense::click()));
+            if r.hovered() { ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
+            r.clicked()
+        };
+        // A 1px section divider line (#34414B), matching pp_section's rule.
+        let divider = |ui: &mut egui::Ui| {
+            ui.add_space(8.0);
+            let y = ui.cursor().min.y;
+            let r = ui.max_rect();
+            ui.painter().hline(r.left()..=r.right(), y,
+                egui::Stroke::new(1.0, egui::Color32::from_rgb(0x34, 0x41, 0x4B)));
+            ui.add_space(8.0);
+        };
+
+        // ── method row — Divide (equal) / Measure (stepped) glyphs. ─────────
+        let btn_w = cw * 0.5;
+        let mut set_measure: Option<bool> = None;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            for (is_meas, name) in [(false, "Divide"), (true, "Measure")] {
+                let (rect, resp) = ui.allocate_exact_size(
+                    egui::vec2(btn_w, 46.0), egui::Sense::click());
+                let active = self.divmeasure_is_measure == is_meas;
+                let col = if active { cyan } else { grey };
+                let p = ui.painter_at(rect);
+                let gc = egui::pos2(rect.center().x, rect.top() + 15.0);
+                if resp.hovered() {
+                    p.rect_filled(egui::Rect::from_center_size(gc, egui::vec2(20.0, 20.0)),
+                        4.0, tc::SURFACE_3);
+                }
+                let key = if is_meas { "measure" } else { "divide" };
+                draw_cmd_glyph(&p, gc, if is_meas { GlyphKind::Measure } else { GlyphKind::Divide },
+                    egui::Stroke::new(1.0, col), |_q| {}, col, col, 1.1);
+                let _ = key;
+                p.text(egui::pos2(rect.center().x, rect.top() + 34.0),
+                    egui::Align2::CENTER_CENTER, name, crate::theme::typ::caption(), col);
+                if resp.clicked() { set_measure = Some(is_meas); }
+            }
+        });
+        if let Some(m) = set_measure {
+            if self.divmeasure_is_measure != m {
+                self.divmeasure_is_measure = m;
+                // Re-arm the pick in the new mode, drop any picked object.
+                self.ptdist_state = if m { PtDistribState::MeasureObject } else { PtDistribState::DivideObject };
+            }
+        }
+        divider(ui);
+
+        // ── Select glyph (left col) + value box (right col, = layer width). ─
+        let picked: Option<usize> = match self.ptdist_state {
+            PtDistribState::DivideValue(i) | PtDistribState::MeasureValue(i) => Some(i),
+            _ => None,
+        };
+        let is_meas = self.divmeasure_is_measure;
+        let arming = matches!(self.ptdist_state,
+            PtDistribState::DivideObject | PtDistribState::MeasureObject);
+        let mut toggle_pick = false;
+        let colw = (cw - 8.0) * 0.5;
+        ui.horizontal(|ui| {
+            // Left column — Select-curve glyph (accent while armed).
+            ui.vertical(|ui| {
+                ui.set_width(colw);
+                let (gr, gresp) = ui.allocate_exact_size(egui::vec2(colw, 40.0), egui::Sense::click());
+                let gcol = if arming { cyan } else { grey };
+                let gp = ui.painter_at(gr);
+                let gc = egui::pos2(gr.center().x, gr.top() + 13.0);
+                if gresp.hovered() || arming {
+                    gp.rect_filled(egui::Rect::from_center_size(gc, egui::vec2(22.0, 22.0)), 4.0, tc::SURFACE_3);
+                }
+                hatch_select_glyph(&gp, gc, gcol);
+                gp.text(egui::pos2(gr.center().x, gr.top() + 31.0),
+                    egui::Align2::CENTER_CENTER, "Select", crate::theme::typ::caption(), gcol);
+                if gresp.hovered() {
+                    gresp.clone().on_hover_text(match picked {
+                        Some(i) => format!("Curve #{} — click to pick another", i),
+                        None => "Select the curve".to_string() });
+                }
+                if gresp.clicked() { toggle_pick = true; }
+            });
+            ui.add_space(8.0);
+            // Right column — value box (same width as the layer box below).
+            ui.vertical(|ui| {
+                ui.set_width(colw);
+                if is_meas {
+                    ui.label(cap("segment length", grey));
+                    hatch_num_box(ui, colw, &mut self.divmeasure_dist, 1.0, 0.001..=1e6, "");
+                } else {
+                    ui.label(cap("segments", grey));
+                    let mut n = self.divmeasure_count as f64;
+                    hatch_num_box(ui, colw, &mut n, 1.0, 2.0..=4096.0, "");
+                    self.divmeasure_count = n.round().max(2.0) as usize;
+                }
+            });
+        });
+        if toggle_pick {
+            if arming {
+                self.ptdist_state = PtDistribState::Off;
+                if self.current_prompt.starts_with("divide") || self.current_prompt.starts_with("measure") {
+                    self.clear_prompt();
+                }
+            } else {
+                self.ptdist_state = if is_meas { PtDistribState::MeasureObject } else { PtDistribState::DivideObject };
+                self.set_prompt(if is_meas { "measure: select a curve" } else { "divide: select a curve" });
+            }
+        }
+
+        // ── Measure: arrange-on-path (Left / Middle / Right) glyphs. ────────
+        if is_meas {
+            ui.add_space(8.0);
+            ui.label(cap("arrange on path", grey));
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                for (a, tip) in [(PathAnchor::Start, "Left"), (PathAnchor::Middle, "Middle"), (PathAnchor::End, "Right")] {
+                    let (r, resp) = ui.allocate_exact_size(egui::vec2(40.0, 28.0), egui::Sense::click());
+                    let active = self.divmeasure_anchor == a;
+                    let pp = ui.painter_at(r);
+                    if active { pp.rect(r, crate::theme::radius::SM, tc::SURFACE_3, egui::Stroke::new(1.0, cyan)); }
+                    else if resp.hovered() { pp.rect_filled(r, crate::theme::radius::SM, tc::SURFACE_3.gamma_multiply(0.5)); }
+                    array_arrange_glyph(&pp, r.center(), a, grey, cyan);
+                    if resp.hovered() { resp.clone().on_hover_text(tip); }
+                    if resp.clicked() { self.divmeasure_anchor = a; }
+                }
+            });
+        }
+
+        divider(ui);
+
+        // ── point / block accordion toggles — click opens that section. ────
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 16.0;
+            if toggle(ui, "point", !self.divmeasure_use_block) { self.divmeasure_use_block = false; }
+            if toggle(ui, "block", self.divmeasure_use_block)  { self.divmeasure_use_block = true; }
+        });
+        ui.add_space(4.0);
+        if !self.divmeasure_use_block {
+            // Point type grid + size.
+            let bw = (cw - 8.0) * 0.5;
+            ui.label(cap("point type", grey));
+            const STYLES: [u8; 8] = [0, 2, 3, 32, 35, 64, 67, 96];
+            let mut set_style: Option<u8> = None;
+            egui::Grid::new("dm_pt_grid").spacing(egui::vec2(4.0, 4.0)).show(ui, |ui| {
+                for (k, pd) in STYLES.iter().enumerate() {
+                    let (rect, resp) = ui.allocate_exact_size(egui::vec2(28.0, 28.0), egui::Sense::click());
+                    let is_cur = self.current_point_style == *pd;
+                    ui.painter().rect(rect, crate::theme::radius::SM, tc::SURFACE_0,
+                        egui::Stroke::new(if is_cur { 2.0 } else { 1.0 }, if is_cur { cyan } else { tc::BORDER }));
+                    paint_point_style(ui.painter(), rect.center(), *pd, 7.0,
+                        egui::Stroke::new(RAIL_ICON_STROKE, if is_cur { cyan } else { tc::TEXT_PRIMARY }));
+                    if resp.clicked() { set_style = Some(*pd); }
+                    if (k + 1) % 4 == 0 { ui.end_row(); }
+                }
+            });
+            if let Some(pd) = set_style { self.current_point_style = pd; }
+            ui.add_space(6.0);
+            ui.label(cap("size %", grey));
+            let mut pct = (-self.current_point_size).clamp(1.0, 20.0) as f64;
+            if hatch_num_box(ui, bw, &mut pct, 0.5, 1.0..=20.0, "%").changed() {
+                self.current_point_size = -(pct as f32);
+            }
+        } else {
+            // Block dropdown.
+            ui.label(cap("block", grey));
+            let blocks: Vec<(u32, String)> = self.doc.blocks.blocks.iter().enumerate()
+                .map(|(i, b)| (i as u32, b.name.clone())).collect();
+            if blocks.is_empty() {
+                ui.colored_label(tc::WARNING, "no blocks defined — make one first");
+            } else {
+                let cur_name = self.divmeasure_block_idx
+                    .and_then(|i| blocks.iter().find(|(id, _)| *id == i as u32).map(|(_, n)| n.clone()))
+                    .unwrap_or_else(|| "— choose —".to_string());
+                let br = pp_dropdown_box(ui, cw, &cur_name, true);
+                let bid = egui::Id::new("divmeasure_block_popup");
+                if br.clicked() { ui.memory_mut(|m| m.toggle_popup(bid)); }
+                let mut set_block: Option<usize> = None;
+                egui::popup_below_widget(ui, bid, &br, egui::PopupCloseBehavior::CloseOnClick, |ui| {
+                    ui.set_min_width(150.0);
+                    for (id, nm) in &blocks {
+                        if ui.selectable_label(self.divmeasure_block_idx == Some(*id as usize), nm).clicked() {
+                            set_block = Some(*id as usize);
+                        }
+                    }
+                });
+                if let Some(b) = set_block { self.divmeasure_block_idx = Some(b); }
+            }
+        }
+
+        // ── group / break toggles (accent when on). ────────────────────────
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 16.0;
+            if toggle(ui, "group", self.divmeasure_group) { self.divmeasure_group = !self.divmeasure_group; }
+            if toggle(ui, "break", self.divmeasure_break) { self.divmeasure_break = !self.divmeasure_break; }
+            if self.divmeasure_break
+                && toggle(ui, "remove marks", self.divmeasure_remove) { self.divmeasure_remove = !self.divmeasure_remove; }
+        });
+
+        // ── APPEARANCE — color + layer, one line, two columns. ─────────────
+        let active_layer = self.doc.layers.active;
+        let ccolor = self.resolve_color32(self.doc.current_color, active_layer);
+        let clabel = match self.doc.current_color {
+            Color::ByLayer => "ByLayer".to_string(),
+            Color::ByBlock => "ByBlock".to_string(),
+            Color::Aci(i)  => format!("ACI {}", i),
+            c @ Color::TrueColorRef(_) => { let cc = self.resolve_color32(c, active_layer);
+                format!("#{:02X}{:02X}{:02X}", cc.r(), cc.g(), cc.b()) }
+        };
+        let lname = self.doc.layers.get(active_layer).map(|l| l.name.clone()).unwrap_or_else(|| "0".into());
+        let lcolor = self.resolve_color32(Color::ByLayer, active_layer);
+        let layer_list: Vec<(u32, String)> = self.doc.layers.layers.iter().enumerate()
+            .map(|(i, l)| (i as u32, l.name.clone())).collect();
+        let mut open_color = false;
+        let mut set_layer: Option<u32> = None;
+        pp_section(ui, "dm_appear_sec", "APPEARANCE", true, true, |ui| {
+            let colw = (ui.available_width() - 8.0) * 0.5;
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.set_width(colw);
+                    ui.label(cap("color", grey));
+                    if hatch_spec_bar(ui, ccolor, &clabel).clicked() { open_color = true; }
+                });
+                ui.add_space(8.0);
+                ui.vertical(|ui| {
+                    ui.set_width(colw);
+                    ui.label(cap("layer", grey));
+                    let lr = hatch_spec_bar(ui, lcolor, &lname);
+                    let lid = egui::Id::new("divmeasure_layer_popup");
+                    if lr.clicked() { ui.memory_mut(|m| m.toggle_popup(lid)); }
+                    egui::popup_below_widget(ui, lid, &lr, egui::PopupCloseBehavior::CloseOnClick, |ui| {
+                        ui.set_min_width(150.0);
+                        for (id, nm) in &layer_list {
+                            if ui.selectable_label(*id == active_layer, nm).clicked() { set_layer = Some(*id); }
+                        }
+                    });
+                });
+            });
+        });
+        if open_color { self.aci_pick_request = Some(AciPickRequest::CurrentColor); }
+        if let Some(id) = set_layer { self.doc.layers.active = id; }
+
+        // ── Apply — greyed until a curve is picked. ────────────────────────
+        ui.add_space(14.0);
+        let has_curve = picked.is_some();
+        let (rect, resp) = ui.allocate_exact_size(
+            egui::vec2(ui.available_width(), 24.0), egui::Sense::click());
+        let p = ui.painter_at(rect);
+        let (fill, txt) = if has_curve {
+            let f = if resp.hovered() { tc::ACCENT } else { tc::ACCENT.gamma_multiply(0.88) };
+            (f, tc::ON_ACCENT)
+        } else { (tc::SURFACE_2, tc::TEXT_DISABLED) };
+        p.rect_filled(rect, 12.0, fill);
+        p.text(rect.center(), egui::Align2::CENTER_CENTER, "Apply",
+            crate::theme::typ::body_strong(), txt);
+        if has_curve && resp.hovered() { ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
+        let do_apply = has_curve && resp.clicked();
+
+        if do_apply {
+            if let Some(i) = picked { self.apply_divmeasure(i); }
+            self.close_divmeasure_dialog();
+        }
     }
 
     /// The Hatch panel's live command-bar prompt (COMMAND_BAR live-prompt rule):
@@ -9151,6 +11711,21 @@ impl CadApp {
     /// doing normal selection. Only one method is armed at a time; nothing
     /// commits until **Apply / Enter**.
     fn arm_hatch_method(&mut self, m: HatchMethod) {
+        // A HATCH and a draw tool can't be active at once — cancel any in-progress
+        // draw tool so the command pill/prompt read HATCH, not the stale tool
+        // (owner: pill showed the LINE glyph + name while the chips were hatch's).
+        if self.tool != Tool::None {
+            self.commit_active_draw();
+            self.tool = Tool::None;
+            self.pending.clear();
+            self.pending_bulges.clear();
+            self.pending_widths.clear();
+            self.line_chain_start = None;
+            self.cmd_flow = None;
+        }
+        // HATCH driven purely from the dialog still counts as the last command, so
+        // an empty Enter repeats it (owner: "after ending hatch, Enter ran erase").
+        self.last_command = Some("hatch".into());
         self.hatch_method = m;
         self.hatch_running = true;   // re-engage the command (drives the live prompt)
         match m {
@@ -9196,6 +11771,7 @@ impl CadApp {
                 "hatch: no boundary yet — pick Select/Pick point and click, or select then run hatch  [Esc=cancel]".to_string());
             return;
         }
+        self.last_command = Some("hatch".into());   // Enter repeats HATCH after a commit
         self.pending_hatch_pattern = self.current_hatch_pattern();
         // apply_hatch reads self.selection — feed it the hatch boundary, then
         // restore whatever the user had selected for other work.
@@ -9229,8 +11805,9 @@ impl CadApp {
         let cols = 4usize;
         let col_gap = 6.0f32;
         let name_h = 14.0f32;
+        let name_gap = 6.0f32;              // swatch → name gap (owner: more room)
         let sw_h = 36.0f32;                 // §3 rectangular (~48×36)
-        let cell_h = sw_h + name_h + 6.0;   // swatch + name + gap
+        let cell_h = sw_h + name_h + name_gap + 10.0;   // + row gap (owner: more space)
         egui::ScrollArea::vertical()
             .id_salt("hatch_style_grid")
             .max_height(cell_h * 3.0)       // §3 max 3 rows visible
@@ -9262,14 +11839,16 @@ impl CadApp {
                     } else {
                         // §3 fix: normalize each swatch to ~the same repeat count
                         // (a thumbnail of the pattern, not its drawing-scale
-                        // density) so the grid reads as one uniform family.
-                        paint_pattern_preview(p, inner, name, 1.0, 0.0,
+                        // density). Clip to `inner` so patterns with circles
+                        // (CONCENTRIC) don't spill past the swatch backfill.
+                        let cp = p.with_clip_rect(inner);
+                        paint_pattern_preview(&cp, inner, name, 1.0, 0.0,
                             tc::TEXT_SECONDARY, hatch_swatch_ppu(name, inner), 1.2);
                     }
                     let (bw, bc) = if selected { (2.0, tc::ACCENT) } else { (1.0, tc::BORDER) };
                     p.rect_stroke(sw_rect, 2.0, egui::Stroke::new(bw, bc));
                     let name_col = if selected { tc::ACCENT } else { tc::TEXT_MUTED };
-                    p.text(egui::pos2(sw_rect.center().x, sw_rect.bottom() + name_h * 0.5 + 1.0),
+                    p.text(egui::pos2(sw_rect.center().x, sw_rect.bottom() + name_gap + name_h * 0.5),
                         egui::Align2::CENTER_CENTER, *name,
                         crate::theme::typ::caption(), name_col);
                     if resp.clicked() {
@@ -9302,18 +11881,35 @@ impl CadApp {
             .map(|(i, l)| (i as u32, l.name.clone())).collect();
         let mut set_active: Option<u32> = None;
         let mut open_color = false;
+        let cap = |t: &str| egui::RichText::new(t)
+            .font(crate::theme::typ::caption()).color(tc::TEXT_MUTED);
+        let col_gap = 8.0;
+        let col_w = ((ui.available_width() - col_gap) / 2.0).floor();
         ui.horizontal_top(|ui| {
-            // col 1 — angle dial
-            hatch_angle_dial(ui, &mut self.hatch_dialog_angle, 96.0);
-            ui.add_space(8.0);
-            // col 2 — scale / layer / color, 8px vertical gaps (§4)
+            ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
+            // col 1 — Angle subsection: dial + centred editable value.
             ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing.y = 8.0;
-                ui.label(egui::RichText::new("Scale")
-                    .font(crate::theme::typ::caption()).color(tc::TEXT_MUTED));
-                ui.add(egui::DragValue::new(&mut self.hatch_dialog_scale)
-                    .speed(0.01).range(0.05..=100.0).max_decimals(2));
-                // Layer bar (no label) — click → layer popup.
+                ui.set_width(col_w);
+                ui.label(cap("Angle"));
+                ui.add_space(4.0);
+                // Dial height = col-2's three stacked fields (Scale + Layer +
+                // Color = 3×24 + 2×8) so the dial BOTTOM aligns with the Color
+                // bar bottom. Square, centred in the column.
+                let ds = (3.0 * PP_ROW_H + 2.0 * 8.0).min(col_w);
+                ui.horizontal(|ui| {
+                    ui.add_space(((col_w - ds) * 0.5).max(0.0));
+                    hatch_angle_dial(ui, &mut self.hatch_dialog_angle, ds);
+                });
+            });
+            ui.add_space(col_gap);
+            // col 2 — Scale subsection + Layer + Color.
+            ui.vertical(|ui| {
+                ui.set_width(col_w);
+                ui.label(cap("Scale"));
+                ui.add_space(4.0);
+                hatch_num_box(ui, col_w, &mut self.hatch_dialog_scale, 0.01, 0.05..=100.0, "");
+                ui.add_space(8.0);
+                // Layer bar — click → layer popup.
                 let lr = hatch_spec_bar(ui, lcolor, &lname);
                 let lid = egui::Id::new("hatch_layer_popup");
                 if lr.clicked() { ui.memory_mut(|m| m.toggle_popup(lid)); }
@@ -9326,7 +11922,8 @@ impl CadApp {
                             }
                         }
                     });
-                // Color bar (no label) — click → ACI wheel on current color.
+                ui.add_space(8.0);
+                // Color bar — click → ACI wheel on the current colour.
                 let crr = hatch_spec_bar(ui, ccolor, &clabel);
                 if crr.clicked() { open_color = true; }
             });
@@ -9573,9 +12170,11 @@ impl CadApp {
         // Snapshot available font names. v1 has exactly one ("standard");
         // when the LFF parser lands every loaded .lff joins this list
         // and the combo picks up new entries with no UI changes.
-        // Font choices the renderer can actually render today. When the
-        // LFF / SHX font loader lands these get appended automatically.
-        let font_choices: Vec<&'static str> = vec!["standard", "monospace"];
+        // Font choices: the two egui built-ins (CPU fallback) + every installed
+        // system font from the TTF engine.
+        let mut font_choices: Vec<String> =
+            vec!["standard".to_string(), "monospace".to_string()];
+        font_choices.extend(self.font_manager.borrow().names());
         egui::Window::new(if dialog.editing_id.is_some() {
                 "Edit Text Style"
             } else { "New Text Style" })
@@ -9602,12 +12201,46 @@ impl CadApp {
                             .selected_text(&dialog.font_name)
                             .width(220.0)
                             .show_ui(ui, |ui| {
-                                for f in &font_choices {
-                                    ui.selectable_value(
-                                        &mut dialog.font_name,
-                                        (*f).to_string(),
-                                        *f);
+                                // First-letter type-ahead: a typed letter jumps
+                                // the selection to the next matching font.
+                                let mut ch: Option<char> = None;
+                                ui.input_mut(|i| {
+                                    i.events.retain(|e| match e {
+                                        egui::Event::Text(t) => {
+                                            if let Some(c) = t.chars().next_back() {
+                                                ch = Some(c);
+                                            }
+                                            false
+                                        }
+                                        _ => true,
+                                    });
+                                });
+                                if let (Some(c), false) =
+                                    (ch, font_choices.is_empty())
+                                {
+                                    let lc = c.to_ascii_lowercase();
+                                    let n = font_choices.len();
+                                    let cur = font_choices.iter()
+                                        .position(|f| f == &dialog.font_name)
+                                        .unwrap_or(0);
+                                    for k in 1..=n {
+                                        let idx = (cur + k) % n;
+                                        if font_choices[idx].to_lowercase()
+                                            .starts_with(lc) {
+                                            dialog.font_name = font_choices[idx].clone();
+                                            break;
+                                        }
+                                    }
                                 }
+                                egui::ScrollArea::vertical().max_height(280.0).show(ui, |ui| {
+                                    for f in &font_choices {
+                                        let r = ui.selectable_value(
+                                            &mut dialog.font_name, f.clone(), f);
+                                        if *f == dialog.font_name {
+                                            r.scroll_to_me(Some(egui::Align::Center));
+                                        }
+                                    }
+                                });
                             });
                         ui.end_row();
 
@@ -9693,6 +12326,10 @@ impl CadApp {
                 width_factor:   1.0,
                 oblique:        0.0,
                 default_height: dialog.default_height,
+                bold:           false,
+                outline_only:   false,
+                outline_width:  0.0,
+                underline:      false,
             };
             match dialog.editing_id {
                 Some(id) => {
@@ -10329,7 +12966,7 @@ impl CadApp {
         let loc = std::panic::Location::caller();
         let undo_d = self.undo_stack.len();
         let redo_d = self.redo_stack.len();
-        self.dbg.take_snapshot(&self.doc, "session start", undo_d, redo_d, loc);
+        self.dbg.take_snapshot(&self.doc, "session start", undo_d, redo_d, describe_verbose, loc);
         self.history.push(format!(
             "  🛰 recording started — every action will be captured"));
     }
@@ -10350,6 +12987,11 @@ impl CadApp {
         WatchedState {
             tool:               format!("{:?}", self.tool),
             select_mode:        format!("{:?}", self.select_mode),
+            move_state:         format!("{:?}", self.move_state),
+            copy_state:         format!("{:?}", self.copy_state),
+            rotate_state:       format!("{:?}", self.rotate_state),
+            scale_state:        format!("{:?}", self.scale_state),
+            mirror_state:       format!("{:?}", self.mirror_state),
             trim_state:         format!("{:?}", self.trim_state),
             extend_state:       format!("{:?}", self.extend_state),
             fillet_state:       format!("{:?}", self.fillet_state),
@@ -10366,7 +13008,8 @@ impl CadApp {
             insert_state:       format!("{:?}", self.insert_state),
             block_pick_base:    self.block_dialog_pick_base,
             grip_drag:          self.grip_drag.is_some(),
-            selection:          self.selection.clone(),
+            // (no `selection` — it was an un-diffed per-frame clone; selection
+            // changes are recorded at the source as SelectChange. 3D_Factory 0bb22a6)
             queued_op:          format!("{:?}", self.queued_op),
             armed_window_inside: format!("{:?}", self.armed_window_inside),
             window_first:       format!("{:?}", self.window_first),
@@ -10396,11 +13039,7 @@ impl CadApp {
                 self.env.OfsDis, self.env.FltRad, self.env.TrmMd,
                 self.env.EdgMod, self.env.GrpEnb, self.env.LodAnc,
                 self.env.UcsIcn),
-            // Cached each frame from the egui Context (this fn has no `ctx`).
-            ui_scale: format!(
-                "zoom={:.2}x ppp={:.2} (native={:.2})",
-                self.dbg_ui_zoom, self.dbg_ui_ppp,
-                if self.dbg_ui_zoom.abs() > 1e-6 { self.dbg_ui_ppp / self.dbg_ui_zoom } else { 0.0 }),
+            ui_scale: self.dbg_ui_scale.clone(),
         }
     }
 
@@ -10490,6 +13129,7 @@ impl CadApp {
                 active_tool:      format!("{:?}", self.tool),
                 selection_before: p.selection_before,
                 selection_after,
+                n_before: 0, n_after: 0,   // stamped by push() from the real vec lengths
                 app_action_taken: action_taken,
                 outcome_summary:  verdict,
             });
@@ -10523,6 +13163,7 @@ impl CadApp {
                 "auto cadence",
                 undo_d,
                 redo_d,
+                describe_verbose,
                 std::panic::Location::caller(),
             );
         }
@@ -10534,12 +13175,15 @@ impl CadApp {
     /// anchor so the dialog reads as "type your text HERE". The cmd-
     /// line path stays alive in parallel for power users — but only
     /// when this dialog is closed.
+    /// The dockable Text editor panel (TEXT_DIALOG_DESIGN.md) — an Inspector-
+    /// style dialog on the shared dialog template (`DIALOG_UI_TEMPLATE.md`).
+    /// Replaces the old floating "Enter text" popup. Reuses the
+    /// `text_input_dialog_*` state; the panel stays open across placements
+    /// (Apply commits + re-arms for the next anchor click; grip → Close /
+    /// Esc end the command).
     fn render_text_input_dialog(&mut self, ctx: &egui::Context) {
         if !self.text_input_dialog_open { return; }
-        // Auto-select-newest: if "+ New…" armed the count sentinel and
-        // a new style has since been added, pick it. Disarm whether the
-        // count grew or not (Cancel from the style dialog leaves count
-        // unchanged) so we don't keep watching forever.
+        // Auto-select-newest style after "+ New…" (same machinery as before).
         if self.text_input_dialog_style_count_before != usize::MAX
             && self.text_style_dialog.is_none()
         {
@@ -10547,160 +13191,780 @@ impl CadApp {
             if now > self.text_input_dialog_style_count_before {
                 let new_id = (now - 1) as u32;
                 self.text_input_dialog_style_id = new_id;
-                if let Some(s) = self.doc.text_styles.get(new_id) {
-                    if s.default_height > 1e-9 {
-                        self.text_input_dialog_height = s.default_height;
-                    }
-                }
+                self.seed_text_dialog_from_style(new_id);
             }
             self.text_input_dialog_style_count_before = usize::MAX;
         }
-        // Anchor the window near the canvas position the user clicked
-        // — but only on the FIRST frame after open (signaled by the
-        // same `focus` flag that requests TextEdit focus). After that,
-        // the user is free to drag the window anywhere; we don't
-        // override their position every frame.
-        let initial_pos = match (self.text_input_dialog_anchor,
-                                 self.canvas_screen_rect) {
-            (Some(world), Some(rect)) => {
-                let p = self.w2s(world, rect);
-                Some(egui::pos2(p.x + 12.0, p.y + 12.0))
-            }
-            _ => None,
+        // Dialog-template shell: rail header, collapsible, dockable R/L, ~276.
+        let cfg = crate::dock::DockConfig {
+            id: "text", title: "Text", badge: None,
+            dock_region: crate::dock::DockRegion::Right,
+            alt_region: Some(crate::dock::DockRegion::Left),
+            rail_header: true,
+            collapsible: true,
+            size: 276.0, min: 276.0, max: 340.0,
+            resizable: false, flush_body: true, float_w: 276.0, float_max_h_frac: 0.9,
         };
-        let mut open      = true;
-        let mut do_ok     = false;
-        let mut do_cancel = false;
-        // Snapshot style choices for the combo. We can't borrow
-        // self.doc while the window closure also borrows &mut self —
-        // hand the closure a Vec of (id, name) pairs.
-        let style_choices: Vec<(u32, String)> = self.doc.text_styles.styles
-            .iter().enumerate()
-            .map(|(i, s)| (i as u32, s.name.clone()))
-            .collect();
-        let mut window = egui::Window::new("Enter text")
-            .id(egui::Id::new("text_input_dialog"))
-            .open(&mut open)
-            .resizable(true)
-            .collapsible(false)
-            .movable(true)
-            .default_width(340.0);
-        // Force position only on the just-opened frame so the dialog
-        // appears AT the click anchor. After that we drop .current_pos
-        // and egui remembers the user's drags.
-        if self.text_input_dialog_focus {
-            if let Some(p) = initial_pos {
-                window = window.current_pos(p);
-            }
+        let mut state = self.text_dialog_dock_state;
+        let mut open = true;
+        // Dialogue-box height RULE: cap the body at (canvas height − 300px); if the
+        // content is taller, it scrolls. Keeps a tall dialog from overrunning the
+        // canvas. `canvas_screen_rect` is the drawing area; fall back to the window.
+        let canvas_h = self.canvas_screen_rect.map(|r| r.height())
+            .unwrap_or_else(|| ctx.screen_rect().height());
+        let max_body_h = (canvas_h - 300.0).max(200.0);
+        // DOCKED → drawn by `render_dock_columns`; here only the FLOATING case.
+        if matches!(state, crate::dock::DockState::Floating(_)) {
+            crate::dock::HOST.show(ctx, &cfg, &mut state, &mut open, |ui, _cap| {
+                egui::Frame::none()
+                    .inner_margin(egui::Margin { left: 14.0, right: 14.0, top: 12.0, bottom: 14.0 })
+                    .show(ui, |ui| {
+                        egui::ScrollArea::vertical()
+                            .max_height(max_body_h)
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| { self.text_dialog_body(ui); });
+                    });
+            });
         }
-        window.show(ctx, |ui| {
-            ui.label(egui::RichText::new(
-                "Type your text. Enter commits, Esc cancels. Drag the title bar to move.")
-                .small().weak());
-            ui.add_space(6.0);
-            let edit = egui::TextEdit::singleline(&mut self.text_input_dialog_buf)
-                .desired_width(320.0)
-                .hint_text("text...");
-            let resp = ui.add(edit);
-            if self.text_input_dialog_focus {
-                resp.request_focus();
-                self.text_input_dialog_focus = false;
+        self.text_dialog_dock_state = state;
+        // Grip → Close fully shuts the panel and ends the TEXT command.
+        if !open { self.close_text_dialog(true); }
+    }
+
+    /// Seed the panel's Height + Oblique from a text style (on open / style
+    /// pick / after "+ New…"). Height only overrides when the style forces one.
+    fn seed_text_dialog_from_style(&mut self, id: u32) {
+        if let Some(s) = self.doc.text_styles.get(id) {
+            if s.default_height > 1e-9 { self.text_input_dialog_height = s.default_height; }
+            self.text_dialog_oblique_deg = s.oblique.to_degrees();
+        }
+    }
+
+    /// Close the Text panel and (optionally) end the TEXT command.
+    fn close_text_dialog(&mut self, end_command: bool) {
+        self.text_input_dialog_open = false;
+        self.text_input_dialog_buf.clear();
+        self.text_input_dialog_anchor = None;
+        self.text_input_dialog_focus = false;
+        if end_command {
+            self.text_draft = TextDraftState::Off;
+            self.tool = Tool::None;
+            self.clear_prompt();
+        }
+    }
+
+    /// Live command-pill prompt for the text anchor step. Follows the COMMAND-
+    /// PILL RULE: current height/angle are plain NOTES; sub-commands are
+    /// clickable `[ … ]` chips (Height/Angle always; Close once a text was
+    /// placed, to end the multi-place session). Every chip word is handled by
+    /// the text intercepts in `run_command`.
+    fn text_anchor_prompt(&self, placed: bool) -> String {
+        let h = self.env.TxHt;
+        let a = self.text_dialog_angle_deg;
+        // Esc ends the session (after a placement) or cancels (before) — no
+        // Close chip needed. Height/Angle are the only sub-commands.
+        let verb = if placed { "click next anchor" } else { "click anchor position" };
+        format!("text: {verb}   h={h}  a={a}\u{00B0}   [ Height / Angle ]")
+    }
+
+    /// Body of the dockable Text dialog: STYLE / PARAMETER / PARAGRAPH-TOOLS
+    /// sections, then the Apply button, the "Write here" content box, and the
+    /// Enter/Esc hint. Also drives Apply(Enter) / Esc keyboard handling.
+    fn text_dialog_body(&mut self, ui: &mut egui::Ui) {
+        use crate::theme::color as tc;
+        // Snapshot style list once (owned, so the section closures can also
+        // borrow &mut self without aliasing self.doc).
+        let styles: Vec<(u32, String)> = self.doc.text_styles.styles.iter()
+            .enumerate().map(|(i, s)| (i as u32, s.name.clone())).collect();
+        let sid = self.text_input_dialog_style_id;
+        let cur = self.doc.text_styles.get(sid).cloned()
+            .unwrap_or_else(cad_kernel::TextStyle::standard);
+
+        // ── §1 STYLE ─────────────────────────────────────────────────────
+        pp_section(ui, "text_style_sec", "STYLE", true, false, |ui| {
+            self.text_style_section(ui, &styles, sid, &cur);
+        });
+        // ── §2 PARAMETER ─────────────────────────────────────────────────
+        pp_section(ui, "text_param_sec", "PARAMETER", true, true, |ui| {
+            self.text_parameter_section(ui, sid);
+        });
+        // ── §3 PARAGRAPH / TOOLS ─────────────────────────────────────────
+        pp_section(ui, "text_para_sec", "PARAGRAPH / TOOLS", true, true, |ui| {
+            self.text_paragraph_section(ui);
+        });
+        // Divider closes the paragraph section (before Apply).
+        pp_divider(ui);
+
+        // Content-box focus stored LAST frame — drives the Apply-enabled gate
+        // (owner #6: Apply turns on as soon as you click the box). Refreshed after
+        // the box renders below.
+        let te_id = egui::Id::new("text_dialog_content_edit");
+        let focus_key = egui::Id::new("text_dialog_content_focused");
+        let was_focused = ui.data(|d| d.get_temp::<bool>(focus_key)).unwrap_or(false);
+
+        // ── Apply — the ONLY commit (owner #3). Enter / Space / Shift+Enter just
+        //    edit text; nothing but this button places the text. Enabled once an
+        //    anchor is set AND the box is focused or already has text (owner #6).
+        ui.add_space(12.0);
+        let ready = self.text_input_dialog_anchor.is_some()
+            && (was_focused || !self.text_input_dialog_buf.trim().is_empty());
+        let aw = (ui.available_width() * 0.6).floor();
+        let mut do_apply = false;
+        ui.horizontal(|ui| {
+            ui.add_space(((ui.available_width() - aw) * 0.5).max(0.0));
+            let (rect, resp) = ui.allocate_exact_size(egui::vec2(aw, 24.0), egui::Sense::click());
+            let p = ui.painter_at(rect);
+            let (fill, txt) = if ready {
+                let f = if resp.hovered() { tc::ACCENT } else { tc::ACCENT.gamma_multiply(0.88) };
+                (f, tc::ON_ACCENT)
+            } else { (tc::SURFACE_2, tc::TEXT_DISABLED) };
+            p.rect_filled(rect, 12.0, fill);
+            p.text(rect.center(), egui::Align2::CENTER_CENTER, "Apply",
+                crate::theme::typ::body_strong(), txt);
+            if ready && resp.clicked() { do_apply = true; }
+            if ready && resp.hovered() { ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
+        });
+
+        // ── Content box — a multi-line editor. SHIFT+ENTER inserts a new line
+        //    (keep typing), plain ENTER = Apply, Space inserts a space. NOTE:
+        //    egui 0.30's multiline TextEdit only inserts a newline for its
+        //    `return_key` (default = plain Enter); Shift+Enter is otherwise
+        //    IGNORED. We consume plain Enter for Apply (below) AND remap the
+        //    return_key to Shift+Enter, so Shift+Enter makes the newline and
+        //    plain Enter never inserts one.
+        ui.add_space(10.0);
+        let sf = ui.style().override_font_id.clone();
+        let sw = ui.visuals().widgets.clone();
+        {
+            let vis = ui.visuals_mut();
+            for st in [&mut vis.widgets.inactive, &mut vis.widgets.hovered, &mut vis.widgets.active] {
+                st.bg_fill = tc::SURFACE_0;
+                st.weak_bg_fill = tc::SURFACE_0;
+                st.bg_stroke = egui::Stroke::new(1.0, tc::BORDER);
+                st.fg_stroke.color = tc::TEXT_PRIMARY;
             }
-            ui.add_space(4.0);
-            // Style picker — pulls from doc.text_styles. Selecting a
-            // style with a non-zero default_height seeds the Height
-            // field below so the dialog reflects the style's choice.
-            // The "+ New…" button opens the standard TextStyleDialog
-            // (the same one the `style` command uses) so the user can
-            // create Title / Dimension / Drawing-Title / etc. without
-            // closing this dialog. After the new style commits, the
-            // combo picks it up automatically next frame.
-            let mut open_new_style = false;
-            ui.horizontal(|ui| {
-                ui.label("Style:");
-                let cur_name = style_choices.iter()
-                    .find(|(i, _)| *i == self.text_input_dialog_style_id)
-                    .map(|(_, n)| n.clone())
-                    .unwrap_or_else(|| "STANDARD".to_string());
-                egui::ComboBox::from_id_salt("text_input_dialog_style")
-                    .selected_text(cur_name)
-                    .show_ui(ui, |ui| {
-                        for (id, name) in &style_choices {
-                            let prev = self.text_input_dialog_style_id;
-                            if ui.selectable_value(
-                                &mut self.text_input_dialog_style_id,
-                                *id, name).changed()
-                                && *id != prev
-                            {
-                                if let Some(s) = self.doc.text_styles.get(*id) {
-                                    if s.default_height > 1e-9 {
-                                        self.text_input_dialog_height = s.default_height;
-                                    }
+            vis.extreme_bg_color = tc::SURFACE_0;
+            vis.widgets.inactive.rounding = egui::Rounding::same(crate::theme::radius::SM);
+        }
+        // While the font popup is open, the write box must NOT keep keyboard
+        // focus. The box's TextEdit renders BEFORE the popup, so if it stays
+        // focused it swallows the letters the popup's first-letter type-ahead
+        // needs (the intermittent "type-ahead sometimes doesn't work"). Surrender
+        // focus so keystrokes reach the picker; the picker owns Enter here too.
+        if ui.memory(|m| m.is_popup_open(egui::Id::new("text_font_popup"))) {
+            ui.memory_mut(|m| m.surrender_focus(te_id));
+        }
+        // Enter (NO modifiers) = Apply — consume it BEFORE the TextEdit so it
+        // never becomes text. Shift+Enter falls THROUGH to the editor's
+        // `return_key` to make a new line.
+        // ⚠ egui's `consume_key(NONE, …)` matches *logically* — a bare NONE
+        // pattern also matches Shift+Enter (it only checks the pattern's required
+        // modifiers are present, not that no extra ones are). So we guard on "no
+        // modifiers held" ourselves, or Shift+Enter would apply too.
+        // Fire Apply whenever a draft is active (`WaitingForString`), NOT only
+        // when the box has focus: the box misses focus for the ONE frame right
+        // after the anchor click, which made the FIRST Enter a no-op ("first
+        // Enter doesn't apply"). Exclude the font popup (Enter commits a font).
+        let drafting = matches!(self.text_draft, TextDraftState::WaitingForString(_));
+        let font_popup = ui.memory(|m| m.is_popup_open(egui::Id::new("text_font_popup")));
+        if (ui.memory(|m| m.has_focus(te_id)) || drafting)
+            && !font_popup
+            && ui.input(|i| !i.modifiers.any())
+            && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter))
+        {
+            do_apply = true;
+        }
+        let edit = egui::TextEdit::multiline(&mut self.text_input_dialog_buf)
+            .id(te_id)
+            .desired_width(f32::INFINITY)
+            .desired_rows(3)
+            // Newline on SHIFT+Enter (not plain Enter — that's Apply).
+            .return_key(egui::KeyboardShortcut::new(
+                egui::Modifiers::SHIFT, egui::Key::Enter))
+            .hint_text("Write here");
+        let resp = ui.add_sized(egui::vec2(ui.available_width(), 72.0), edit);
+        ui.visuals_mut().widgets = sw;
+        ui.style_mut().override_font_id = sf;
+        // Store this frame's focus for next frame's Apply gate. Read has_focus()
+        // FIRST — egui's Context is one RwLock, so calling has_focus() (a read)
+        // INSIDE data_mut() (a write) self-deadlocks the whole app (HANG).
+        let content_focused = resp.has_focus();
+        ui.data_mut(|d| d.insert_temp(focus_key, content_focused));
+        if self.text_input_dialog_focus {
+            resp.request_focus();
+            self.text_input_dialog_focus = false;
+        }
+        // Owner feature: clicking into the write box RE-RUNS the text command —
+        // re-arm the tool so the next canvas click sets an anchor (no need to
+        // retype `text`). Only when it isn't already the active tool.
+        if (resp.gained_focus() || resp.clicked()) && self.tool != Tool::Text {
+            self.tool = Tool::Text;
+            self.text_draft = TextDraftState::WaitingForPosition;
+            let p = self.text_anchor_prompt(false);
+            self.set_prompt(p);
+        }
+
+        // ── Hint ─────────────────────────────────────────────────────────
+        ui.add_space(4.0);
+        let (hr, _) = ui.allocate_exact_size(
+            egui::vec2(ui.available_width(), 14.0), egui::Sense::hover());
+        ui.painter().text(hr.center(), egui::Align2::CENTER_CENTER,
+            "Shift+Enter = new line   ·   Enter or Apply = place",
+            crate::theme::typ::hint(), tc::TEXT_MUTED);
+
+        if do_apply { self.commit_text_dialog(); }
+    }
+
+    /// §1 STYLE — two columns: three equal-width left dropdowns (Style / Font /
+    /// Variant) + a right column of New / Set-current pills over a live preview
+    /// box, bottom-aligned with the left column.
+    fn text_style_section(&mut self, ui: &mut egui::Ui,
+        styles: &[(u32, String)], sid: u32, cur: &cad_kernel::TextStyle)
+    {
+        use crate::theme::color as tc;
+        let cw = ui.available_width();
+        let gap = 8.0;
+        let lw = (cw * 0.46).floor();
+        let rw = cw - lw - gap;
+        let col_h = 3.0 * PP_ROW_H + 2.0 * 8.0;     // left column total height
+        let cur_name = styles.iter().find(|(i, _)| *i == sid).map(|(_, n)| n.clone())
+            .unwrap_or_else(|| "STANDARD".into());
+        let mut pick_style: Option<u32> = None;
+        let mut set_font: Option<String> = None;
+        let mut do_new = false;
+        let mut do_set_current = false;
+        // Real installed fonts (from the cad_text engine) offered alongside the
+        // two egui built-ins. Fetched once, before the UI closures capture `ui`.
+        let sys_fonts = self.font_manager.borrow().names();
+        // Font-picker keyboard state pulled into locals (nested egui closures
+        // can't also borrow `self`). Written back after the layout closure.
+        let font_popup_id = egui::Id::new("text_font_popup");
+        let mut pf_highlight = self.font_picker_highlight;
+        let mut pf_commit = false;   // click a row → keep highlighted, close
+        let mut pf_live: Option<String> = None;   // highlighted font (apply live)
+        let mut pf_open_init = false;   // popup just opened this frame
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
+            // Left column — 3 equal boxes.
+            ui.vertical(|ui| {
+                ui.set_width(lw);
+                // Style dropdown.
+                let r = pp_dropdown_box(ui, lw, &cur_name, true);
+                let id = egui::Id::new("text_style_popup");
+                if r.clicked() { ui.memory_mut(|m| m.toggle_popup(id)); }
+                egui::popup_below_widget(ui, id, &r,
+                    egui::PopupCloseBehavior::CloseOnClick, |ui| {
+                        ui.set_min_width(lw.max(120.0));
+                        for (i, n) in styles {
+                            if ui.selectable_label(*i == sid, n).clicked() { pick_style = Some(*i); }
+                        }
+                    });
+                ui.add_space(8.0);
+                // Font dropdown — keyboard-navigable (↑/↓ + type-to-filter) with
+                // LIVE preview: the highlighted font is applied each frame so the
+                // canvas ghost updates as you move through the list.
+                let fr = pp_dropdown_box(ui, lw, &cur.font_name, true);
+                let fid = font_popup_id;
+                if fr.clicked() {
+                    ui.memory_mut(|m| m.toggle_popup(fid));
+                    // Just opened → arm the picker at the current font.
+                    if ui.memory(|m| m.is_popup_open(fid)) {
+                        pf_open_init = true;
+                    }
+                }
+                egui::popup_below_widget(ui, fid, &fr,
+                    egui::PopupCloseBehavior::CloseOnClickOutside, |ui| {
+                        ui.set_min_width(lw.max(180.0));
+                        // Full list (built-ins + all system fonts). No search box:
+                        // type a LETTER to jump to fonts starting with it.
+                        let mut choices: Vec<String> =
+                            vec!["standard".into(), "monospace".into()];
+                        choices.extend(sys_fonts.iter().cloned());
+                        let n = choices.len();
+                        // Keyboard, all CONSUMED so nothing leaks to the text box:
+                        //   letter → jump to next font starting with it (cycles)
+                        //   ↑/↓    → move one row
+                        //   Enter  → commit + close
+                        let mut kb = false;
+                        // First-letter type-ahead: read the pressed LETTER via
+                        // Event::Key. A focused TextEdit consumes Event::Text but
+                        // NOT letter Key events, so this fires reliably regardless
+                        // of what holds focus (the old Text-based path was racy).
+                        // Jump to the next font whose name starts with the letter.
+                        let typed: Option<char> = ui.input(|i| {
+                            i.events.iter().rev().find_map(|e| match e {
+                                egui::Event::Key { key, pressed: true, modifiers, .. }
+                                    if !modifiers.ctrl && !modifiers.command
+                                        && !modifiers.alt =>
+                                {
+                                    let b = key.name().as_bytes();
+                                    (b.len() == 1 && b[0].is_ascii_alphabetic())
+                                        .then(|| (b[0] as char).to_ascii_lowercase())
+                                }
+                                _ => None,
+                            })
+                        });
+                        if let Some(lc) = typed {
+                            for k in 1..=n {
+                                let idx = (pf_highlight + k) % n.max(1);
+                                if choices[idx].to_lowercase().starts_with(lc) {
+                                    pf_highlight = idx; kb = true; break;
                                 }
                             }
                         }
+                        ui.input_mut(|i| {
+                            if i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown) {
+                                pf_highlight += 1; kb = true;
+                            }
+                            if i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp) {
+                                pf_highlight = pf_highlight.saturating_sub(1); kb = true;
+                            }
+                            if i.consume_key(egui::Modifiers::NONE, egui::Key::Enter) {
+                                pf_commit = true;
+                            }
+                        });
+                        if pf_highlight >= n { pf_highlight = n.saturating_sub(1); }
+                        // Hover moves the highlight ONLY when the mouse actually
+                        // moves — otherwise a still pointer sitting over the list
+                        // would fight the arrow keys (kept snapping back).
+                        let mouse_moved =
+                            ui.input(|i| i.pointer.delta() != egui::Vec2::ZERO);
+                        egui::ScrollArea::vertical().max_height(280.0).show(ui, |ui| {
+                            for (i, f) in choices.iter().enumerate() {
+                                let resp = ui.selectable_label(i == pf_highlight, f);
+                                if mouse_moved && resp.hovered() { pf_highlight = i; }
+                                if resp.clicked() { pf_highlight = i; pf_commit = true; }
+                                // Auto-scroll only on KEYBOARD nav so the mouse
+                                // isn't fought by scroll-to-highlight.
+                                if kb && i == pf_highlight {
+                                    resp.scroll_to_me(Some(egui::Align::Center));
+                                }
+                            }
+                        });
+                        pf_live = choices.get(pf_highlight).cloned();
                     });
-                if ui.button("+ New…").on_hover_text(
-                    "Create a new text style (name, font, default height). \
-                     The new style will be auto-selected when you save it.")
-                    .clicked()
+                ui.add_space(8.0);
+                // Variant — STUB (Bold/Italic land with the font loader).
+                pp_dropdown_box(ui, lw, "Regular", false)
+                    .on_hover_text("Bold / Italic variants — coming with the font loader");
+            });
+            ui.add_space(gap);
+            // Right column — preview on TOP, then the New / Set-current buttons
+            // (their combined width + spacing spans the preview box width).
+            ui.vertical(|ui| {
+                ui.set_width(rw);
+                let ph = (col_h - PP_ROW_H - 8.0).max(24.0);
+                let (rect, _) = ui.allocate_exact_size(egui::vec2(rw, ph), egui::Sense::hover());
+                ui.painter().rect(rect, egui::Rounding::same(crate::theme::radius::SM),
+                    tc::SURFACE_0, egui::Stroke::new(1.0, tc::BORDER));
+                let p = ui.painter_at(rect);
+                // Preview in the ACTUAL selected font (+ italic/width); fall back
+                // to egui text when the engine has no fonts.
+                if !self.draw_ttf_swatch(&p, rect, "AaBbCc", &cur.font_name,
+                    cur.oblique, cur.width_factor, tc::TEXT_PRIMARY)
                 {
-                    open_new_style = true;
+                    let (letters, digits) = if cur.font_name == "monospace" {
+                        (egui::FontId::monospace(15.0), egui::FontId::monospace(12.0))
+                    } else {
+                        (egui::FontId::proportional(15.0), egui::FontId::proportional(12.0))
+                    };
+                    p.text(egui::pos2(rect.center().x, rect.center().y - 9.0),
+                        egui::Align2::CENTER_CENTER, "AaBbCc", letters, tc::TEXT_PRIMARY);
+                    p.text(egui::pos2(rect.center().x, rect.center().y + 9.0),
+                        egui::Align2::CENTER_CENTER, "0123456789", digits, tc::TEXT_MUTED);
                 }
+                ui.add_space(8.0);
+                // Pills sized to their OWN labels (original), left-aligned.
+                let neww = (ui.fonts(|f| f.layout_no_wrap("New".into(),
+                    crate::theme::typ::body(), tc::TEXT_PRIMARY).size().x) + 18.0).ceil();
+                let setw = (ui.fonts(|f| f.layout_no_wrap("Set current".into(),
+                    crate::theme::typ::body(), tc::TEXT_PRIMARY).size().x) + 18.0).ceil();
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(6.0, 0.0);
+                    if pp_pill(ui, neww, "New", true) { do_new = true; }
+                    if pp_pill(ui, setw, "Set current", false) { do_set_current = true; }
+                });
             });
-            if open_new_style && self.text_style_dialog.is_none() {
-                self.text_style_dialog = Some(TextStyleDialog::new_blank());
-                // Mark the count BEFORE the style dialog runs so that on
-                // a future frame, when count grows, we know which style
-                // was added and can auto-select it.
-                self.text_input_dialog_style_count_before =
-                    self.doc.text_styles.len();
+        });
+        if let Some(i) = pick_style {
+            self.text_input_dialog_style_id = i;
+            self.seed_text_dialog_from_style(i);
+        }
+        // ── Font-picker keyboard state: persist + live/commit/cancel ──────────
+        if pf_open_init {
+            // Arm at the current font: remember it (to restore on Esc) and put
+            // the highlight on it.
+            self.font_picker_orig = Some(cur.font_name.clone());
+            let mut list: Vec<String> = vec!["standard".into(), "monospace".into()];
+            list.extend(sys_fonts.iter().cloned());
+            pf_highlight = list.iter().position(|f| f == &cur.font_name).unwrap_or(0);
+        }
+        self.font_picker_highlight = pf_highlight;
+        let popup_open = ui.memory(|m| m.is_popup_open(font_popup_id));
+        if popup_open {
+            // LIVE preview: apply the highlighted font each frame so the canvas
+            // ghost updates as the arrow keys move through the list.
+            if let Some(f) = pf_live { set_font = Some(f); }
+        }
+        if pf_commit {
+            ui.memory_mut(|m| m.close_popup());
+            self.font_picker_orig = None;
+        }
+        if let Some(f) = set_font {
+            if let Some(s) = self.doc.text_styles.styles.get_mut(sid as usize) { s.font_name = f; }
+        }
+        if do_new && self.text_style_dialog.is_none() {
+            self.text_style_dialog = Some(TextStyleDialog::new_blank());
+            self.text_input_dialog_style_count_before = self.doc.text_styles.len();
+        }
+        if do_set_current {
+            if cur.default_height > 1e-9 { self.env.TxHt = cur.default_height; let _ = self.env.save(); }
+            self.history.push(format!("  text: '{}' set current", cur_name));
+        }
+    }
+
+    /// §2 PARAMETER — Layer / Color spec bars, then Height / Line-spacing and
+    /// Oblique / Tracking (each = a small icon + a value box, two per row).
+    fn text_parameter_section(&mut self, ui: &mut egui::Ui, sid: u32) {
+        use crate::theme::color as tc;
+        let active = self.doc.layers.active;
+        let lname = self.doc.layers.get(active).map(|l| l.name.clone())
+            .unwrap_or_else(|| "0".into());
+        let lcolor = self.resolve_color32(Color::ByLayer, active);
+        let ccolor = self.resolve_color32(self.doc.current_color, active);
+        let clabel = match self.doc.current_color {
+            Color::ByLayer => "By Layer".to_string(),
+            Color::ByBlock => "By Block".to_string(),
+            Color::Aci(i)  => format!("ACI {}", i),
+            c @ Color::TrueColorRef(_) => { let cc = self.resolve_color32(c, active);
+                format!("#{:02X}{:02X}{:02X}", cc.r(), cc.g(), cc.b()) }
+        };
+        let layer_list: Vec<(u32, String)> = self.doc.layers.layers.iter()
+            .enumerate().map(|(i, l)| (i as u32, l.name.clone())).collect();
+        let mut set_active: Option<u32> = None;
+        let mut open_color = false;
+        let gap = 8.0;
+        let col_w = ((ui.available_width() - gap) / 2.0).floor();
+        let icon_w = 20.0;
+        let box_w = col_w - icon_w - 6.0;
+
+        // Row 1 — Layer | Color (functional spec bars, like Hatch).
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
+            ui.vertical(|ui| {
+                ui.set_width(col_w);
+                let lr = hatch_spec_bar(ui, lcolor, &lname);
+                let lid = egui::Id::new("text_layer_popup");
+                if lr.clicked() { ui.memory_mut(|m| m.toggle_popup(lid)); }
+                egui::popup_below_widget(ui, lid, &lr,
+                    egui::PopupCloseBehavior::CloseOnClick, |ui| {
+                        ui.set_min_width(150.0);
+                        for (i, n) in &layer_list {
+                            if ui.selectable_label(*i == active, n).clicked() { set_active = Some(*i); }
+                        }
+                    });
+            });
+            ui.add_space(gap);
+            ui.vertical(|ui| {
+                ui.set_width(col_w);
+                if hatch_spec_bar(ui, ccolor, &clabel).clicked() { open_color = true; }
+            });
+        });
+        ui.add_space(8.0);
+        // Row 2 — Height | Line spacing (stub).
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
+            ui.vertical(|ui| {
+                ui.set_width(col_w);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(6.0, 0.0);
+                    let (ir, _) = ui.allocate_exact_size(egui::vec2(icon_w, PP_ROW_H), egui::Sense::hover());
+                    text_height_glyph(&ui.painter_at(ir), ir, tc::TEXT_MUTED);
+                    let hr = hatch_num_box(ui, box_w, &mut self.text_input_dialog_height, 0.05, 1e-3..=1e6, "");
+                    if hr.changed() {
+                        // Memorize as the text-height sysvar so it persists across
+                        // placements and the next `text` run.
+                        self.env.TxHt = self.text_input_dialog_height.max(1e-3);
+                    }
+                    if hr.drag_stopped() || hr.lost_focus() { let _ = self.env.save(); }
+                });
+            });
+            ui.add_space(gap);
+            ui.vertical(|ui| {
+                ui.set_width(col_w);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(6.0, 0.0);
+                    let (ir, _) = ui.allocate_exact_size(egui::vec2(icon_w, PP_ROW_H), egui::Sense::hover());
+                    text_linespacing_glyph(&ui.painter_at(ir), ir, tc::TEXT_DISABLED);
+                    pp_value_static(ui, box_w, "Auto", false)
+                        .on_hover_text("Line spacing — arrives with multi-line (MTEXT)");
+                });
+            });
+        });
+        ui.add_space(8.0);
+        // Row 3 — Rotation angle (per-placement, → Text.angle) | Tracking (stub).
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
+            ui.vertical(|ui| {
+                ui.set_width(col_w);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(6.0, 0.0);
+                    let (ir, _) = ui.allocate_exact_size(egui::vec2(icon_w, PP_ROW_H), egui::Sense::hover());
+                    text_oblique_glyph(&ui.painter_at(ir), ir, tc::TEXT_MUTED);
+                    hatch_num_box(ui, box_w, &mut self.text_dialog_angle_deg, 1.0, -360.0..=360.0, "°")
+                        .on_hover_text("Rotation angle for placed text");
+                });
+            });
+            ui.add_space(gap);
+            ui.vertical(|ui| {
+                ui.set_width(col_w);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(6.0, 0.0);
+                    let (ir, _) = ui.allocate_exact_size(egui::vec2(icon_w, PP_ROW_H), egui::Sense::hover());
+                    text_tracking_glyph(&ui.painter_at(ir), ir, tc::TEXT_DISABLED);
+                    pp_value_static(ui, box_w, "Auto", false)
+                        .on_hover_text("Letter spacing — not in the kernel yet");
+                });
+            });
+        });
+        ui.add_space(8.0);
+        // Row 4 — Bold + Italic | Outline mode + pen width (edit the style).
+        let (cur_bold, cur_italic, cur_outline, mut cur_owidth) = self.doc.text_styles.get(sid)
+            .map(|s| (s.bold, s.oblique.abs() > 1e-6, s.outline_only, s.outline_width))
+            .unwrap_or((false, false, false, 0.0));
+        // Standard synthetic-italic shear when the Italic toggle is on (~12°).
+        const ITALIC_RAD: f64 = 0.209_439_5;
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
+            ui.vertical(|ui| {
+                ui.set_width(col_w);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(6.0, 0.0);
+                    if ui.selectable_label(cur_bold, " Bold ").clicked() {
+                        if let Some(s) = self.doc.text_styles.styles.get_mut(sid as usize) {
+                            s.bold = !cur_bold;
+                        }
+                    }
+                    if ui.selectable_label(cur_italic, " Italic ").clicked() {
+                        if let Some(s) = self.doc.text_styles.styles.get_mut(sid as usize) {
+                            s.oblique = if cur_italic { 0.0 } else { ITALIC_RAD };
+                        }
+                    }
+                });
+            });
+            ui.add_space(gap);
+            ui.vertical(|ui| {
+                ui.set_width(col_w);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(6.0, 0.0);
+                    if ui.selectable_label(cur_outline, "Outline").clicked() {
+                        if let Some(s) = self.doc.text_styles.styles.get_mut(sid as usize) {
+                            s.outline_only = !cur_outline;
+                        }
+                    }
+                    let r = hatch_num_box(ui, box_w * 0.7, &mut cur_owidth, 0.1, 0.0..=100.0, "")
+                        .on_hover_text("Outline pen width (0 = hairline)");
+                    if r.changed() {
+                        if let Some(s) = self.doc.text_styles.styles.get_mut(sid as usize) {
+                            s.outline_width = cur_owidth.max(0.0);
+                        }
+                    }
+                });
+            });
+        });
+        if let Some(id) = set_active { self.doc.layers.active = id; }
+        if open_color { self.aci_pick_request = Some(AciPickRequest::CurrentColor); }
+    }
+
+    /// §3 PARAGRAPH / TOOLS — list + alignment + abc toggles (alignment L/C/R
+    /// wired to `h_align`; the rest are UI stubs), then Spell-check / @ / find,
+    /// then Edit-Dictionary. Everything but alignment is visibly disabled.
+    fn text_paragraph_section(&mut self, ui: &mut egui::Ui) {
+        let sz = 26.0;
+        let ha = self.text_dialog_halign;
+        let lm = self.text_list_mode;
+        let mut set_ha: Option<cad_kernel::TextHAlign> = None;
+        // Deferred (avoids borrowing self inside the closure): the click sets
+        // this, we apply it after the closure.
+        let mut set_list: Option<TextListMode> = None;
+        let mut toggle_underline = false;
+        let sid = self.text_input_dialog_style_id;
+        let cur_underline = self.doc.text_styles.get(sid)
+            .map(|s| s.underline).unwrap_or(false);
+        // Row 1 — grouped toggles.
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(4.0, 0.0);
+            // Lists — bulleted / numbered, mutually exclusive toggles. Clicking
+            // the active one turns the list OFF. Applied as a per-line marker in
+            // the ghost preview + at commit.
+            let num_on = matches!(lm, TextListMode::Numbered);
+            let bul_on = matches!(lm, TextListMode::Bulleted);
+            if pp_glyph_btn(ui, sz, num_on, true, |p, r, c| glyph_list(p, r, c, false))
+                .on_hover_text("Numbered list (1. 2. 3.)").clicked()
+            {
+                set_list = Some(if num_on { TextListMode::None } else { TextListMode::Numbered });
             }
-            ui.horizontal(|ui| {
-                ui.label("Height:");
-                ui.add(egui::DragValue::new(&mut self.text_input_dialog_height)
-                    .speed(0.05).range(1e-3..=1e6));
-            });
+            if pp_glyph_btn(ui, sz, bul_on, true, |p, r, c| glyph_list(p, r, c, true))
+                .on_hover_text("Bulleted list (•)").clicked()
+            {
+                set_list = Some(if bul_on { TextListMode::None } else { TextListMode::Bulleted });
+            }
             ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                if ui.button("OK").clicked()     { do_ok = true; }
-                if ui.button("Cancel").clicked() { do_cancel = true; }
-            });
-            if resp.lost_focus()
-                && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                do_ok = true;
+            // Alignment (L / C / R functional; justify stub).
+            for (mode, al) in [(0u8, Some(cad_kernel::TextHAlign::Left)),
+                               (1,  Some(cad_kernel::TextHAlign::Center)),
+                               (2,  Some(cad_kernel::TextHAlign::Right)),
+                               (3,  None)] {
+                let active = matches!((al, ha),
+                    (Some(cad_kernel::TextHAlign::Left),   cad_kernel::TextHAlign::Left)   |
+                    (Some(cad_kernel::TextHAlign::Center), cad_kernel::TextHAlign::Center) |
+                    (Some(cad_kernel::TextHAlign::Right),  cad_kernel::TextHAlign::Right));
+                let enabled = al.is_some();
+                let resp = pp_glyph_btn(ui, sz, active, enabled,
+                    move |p, r, c| glyph_align(p, r, c, mode));
+                if enabled && resp.clicked() { set_ha = al; }
+                if !enabled { resp.on_hover_text("Justify — arrives with multi-line (MTEXT)"); }
             }
-            if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-                do_cancel = true;
+            ui.add_space(6.0);
+            // abc — underline toggle (edits the current style; snapshot onto
+            // each placed Text at commit, like Bold).
+            if pp_glyph_btn(ui, sz, cur_underline, true, glyph_abc)
+                .on_hover_text("Underline").clicked()
+            {
+                toggle_underline = true;
             }
         });
-        if !open { do_cancel = true; }
-
-        if do_ok {
-            let body     = self.text_input_dialog_buf.trim().to_string();
-            let anchor   = self.text_input_dialog_anchor;
-            let height   = self.text_input_dialog_height.max(1e-3);
-            let style_id = self.text_input_dialog_style_id;
-            self.text_input_dialog_open = false;
-            self.text_input_dialog_buf.clear();
-            self.text_input_dialog_anchor = None;
-            if body.is_empty() {
-                self.history.push("  text: cancelled (empty body)".into());
-            } else if let Some(pos) = anchor {
-                self.commit_text_at_with_style(pos, &body, height, style_id);
+        ui.add_space(10.0);
+        // Row 2 — Spell check checkbox … @ · find.
+        ui.horizontal(|ui| {
+            pp_check_stub(ui, "Spell Check");
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(6.0, 0.0);
+                pp_glyph_btn(ui, sz, false, false, glyph_find)
+                    .on_hover_text("Find in text — not in the kernel yet");
+                pp_glyph_btn(ui, sz, false, false, |p, r, c| {
+                    p.text(r.center(), egui::Align2::CENTER_CENTER, "@",
+                        crate::theme::typ::body(), c);
+                }).on_hover_text("Insert field / symbol — not in the kernel yet");
+            });
+        });
+        ui.add_space(8.0);
+        // Row 3 — Edit Dictionary.
+        pp_check_stub(ui, "Edit Dictionary");
+        if let Some(al) = set_ha { self.text_dialog_halign = al; }
+        if let Some(m) = set_list { self.text_list_mode = m; }
+        if toggle_underline {
+            if let Some(s) = self.doc.text_styles.styles.get_mut(sid as usize) {
+                s.underline = !cur_underline;
             }
-            self.text_draft = TextDraftState::Off;
-            self.tool       = Tool::None;
-            self.clear_prompt();
-        } else if do_cancel {
-            self.text_input_dialog_open = false;
-            self.text_input_dialog_buf.clear();
-            self.text_input_dialog_anchor = None;
-            self.text_draft = TextDraftState::Off;
-            self.tool       = Tool::None;
-            self.clear_prompt();
-            self.history.push("  text: cancelled".into());
         }
+    }
+
+    /// Split a paragraph's RAW body into visible lines, each as
+    /// `(marker, body_text)`. `marker` is "" (None), "• " (Bulleted), or
+    /// "1. "/"2. "… (Numbered, counting only visible lines → auto-renumber).
+    /// The marker is a RENDER-time prefix and is NEVER stored in `Text.text`.
+    /// Keeping the marker separate lets the renderer underline the body only.
+    fn para_marked_lines(&self, body: &str, mode: cad_kernel::TextListKind)
+        -> Vec<(String, String)>
+    {
+        let mut out: Vec<(String, String)> = Vec::new();
+        let mut n = 1usize;
+        for line in body.split('\n') {
+            let t = line.trim_end();
+            if t.trim().is_empty() { continue; }
+            let marker = match mode {
+                cad_kernel::TextListKind::None     => String::new(),
+                cad_kernel::TextListKind::Bulleted => "• ".to_string(),
+                cad_kernel::TextListKind::Numbered => { let m = format!("{n}. "); n += 1; m }
+            };
+            out.push((marker, t.to_string()));
+        }
+        out
+    }
+
+    /// Shaped pen ADVANCE (world units) of `text` in the given font/height —
+    /// used to trim an underline past a list marker. 0 if the engine isn't ready.
+    fn ttf_advance(&self, text: &str, font_name: &str, height: f64,
+        slant: f64, x_scale: f64) -> f64
+    {
+        if text.is_empty() || !self.font_manager.borrow().is_ready() { return 0.0; }
+        let req = cad_text::TextRequest {
+            text, font_name, position: Vec2::ZERO, height, angle: 0.0,
+            h_align: cad_kernel::TextHAlign::Left,
+            v_align: cad_kernel::TextVAlign::Baseline,
+            fill_mode: cad_text::FillMode::Fill, slant,
+            x_scale: if x_scale.abs() < 1e-9 { 1.0 } else { x_scale },
+        };
+        self.font_manager.borrow_mut().render(&req).advance
+    }
+
+    /// Commit the panel's text at the current anchor as ONE paragraph dobject
+    /// (multi-line stored in a single `Text`; list markers are a render-time
+    /// property, never baked). Then STAY OPEN and re-arm for the next anchor
+    /// click (place-multiple, per the dialog template).
+    fn commit_text_dialog(&mut self) {
+        let Some(pos) = self.text_input_dialog_anchor else {
+            self.set_prompt(
+                "text: click anchor position".to_string());
+            return;
+        };
+        let raw = self.text_input_dialog_buf.clone();
+        if raw.trim().is_empty() { return; }
+        // Trim trailing blank lines / whitespace; keep interior line structure.
+        let body = raw.trim_end_matches(|c| c == '\n' || c == ' ' || c == '\t').to_string();
+        if body.trim().is_empty() { return; }
+        let height   = self.text_input_dialog_height.max(1e-3);
+        let style_id = self.text_input_dialog_style_id;
+        let halign   = self.text_dialog_halign;
+        // One undo entry, one dobject for the whole Apply.
+        self.snapshot_doc();
+        self.commit_text_line(pos, &body, height, style_id, halign);
+        // Stay open: clear the body + anchor, wait for the next anchor click.
+        self.text_input_dialog_buf.clear();
+        self.text_input_dialog_anchor = None;
+        self.text_draft = TextDraftState::WaitingForPosition;
+        self.tool = Tool::Text;
+        let p = self.text_anchor_prompt(true);
+        self.set_prompt(p);
+    }
+
+    /// Place ONE Text/paragraph dobject with an explicit horizontal alignment.
+    /// `string` may be multi-line ('\n'); the dialog's `list_mode` is stored as
+    /// a render-time PROPERTY (markers are never baked into the text). Snapshots
+    /// the style's render specs so the entity is independent.
+    fn commit_text_line(&mut self, pos: Vec2, string: &str, height: f64,
+        style_id: u32, halign: cad_kernel::TextHAlign)
+    {
+        if string.is_empty() || height <= 1e-9 { return; }
+        let style = if (style_id as usize) < self.doc.text_styles.len() {
+            style_id
+        } else { cad_kernel::TextStyleTable::STANDARD };
+        // SNAPSHOT the style's render specs onto the entity, so this text is
+        // independent — later edits to the style never retro-change it, and the
+        // next text placed can differ freely (owner: "individual, not related").
+        let s = self.doc.text_styles.get(style).cloned()
+            .unwrap_or_else(cad_kernel::TextStyle::standard);
+        self.add_dobject(
+            Geom::Text(cad_kernel::Text {
+                position: pos,
+                height,
+                angle:   self.text_dialog_angle_deg.to_radians(),
+                text:    string.into(),
+                h_align: halign,
+                v_align: cad_kernel::TextVAlign::Baseline,
+                style,
+                font_name:     s.font_name,
+                bold:          s.bold,
+                oblique:       s.oblique,
+                width_factor:  s.width_factor,
+                outline_only:  s.outline_only,
+                outline_width: s.outline_width,
+                underline:     s.underline,
+                list_mode:     self.text_list_mode,
+                line_spacing:  1.5,
+            }),
+            "canvas");
     }
 
     /// Floating Recorder window. Controls + live counters + buttons
@@ -10750,10 +14014,22 @@ impl CadApp {
                     let redo_d = self.redo_stack.len();
                     self.dbg.take_snapshot(
                         &self.doc, "manual snap",
-                        undo_d, redo_d,
+                        undo_d, redo_d, describe_verbose,
                         std::panic::Location::caller());
                 }
             });
+            ui.add_space(4.0);
+            // Count dobjects ONLY — for HEAVY tasks. A gesture prints its
+            // selection TWICE, so at 1M selected a dump is ~11 MB and cannot be
+            // pasted. On, the index lists are dropped AT CAPTURE and only the
+            // COUNT is kept, so the dump stays flat (~175 bytes) regardless of
+            // selection size — the geometry snapshot still carries real coords.
+            ui.checkbox(&mut self.dbg.counts_only,
+                "# Count dobjects ONLY (drop index lists — for million-dobject dumps)")
+                .on_hover_text(
+                    "Keeps the NUMBER of selected/affected dobjects, never the \
+                     lists. Turn on before recording a heavy-selection session so \
+                     the dump stays pasteable. Off by default.");
             ui.add_space(4.0);
             ui.label(format!(
                 "Status: {}  ·  {} events  ·  {} snapshots",
@@ -11202,300 +14478,2039 @@ impl CadApp {
         self.screen_stats_open = open;
     }
 
+    /// Build (once) the owner-SVG glyph textures the Layer Manager needs.
+    fn ensure_layer_glyph_textures(&mut self, ctx: &egui::Context) {
+        use crate::layer_glyphs as lg;
+        const E: &[(&str, &str)] = &[
+            ("on", lg::SVG_ON), ("off", lg::SVG_OFF),
+            ("frozen", lg::SVG_FROZEN), ("thawed", lg::SVG_THAWED),
+            ("locked", lg::SVG_LOCKED), ("unlocked", lg::SVG_UNLOCKED),
+            ("check", lg::SVG_CHECK), ("close", lg::SVG_CLOSE),
+            ("stack", lg::SVG_STACK), ("spark", lg::SVG_SPARKLE),
+            ("bcur", lg::SVG_BADGE_CUR), ("bdel", lg::SVG_BADGE_DEL),
+            ("reset", lg::SVG_RESET), ("gpick", lg::SVG_GLYPHPICK),
+            ("save", lg::SVG_SAVE), ("saveas", lg::SVG_SAVEAS),
+            ("new", lg::SVG_NEW), ("open", lg::SVG_OPEN),
+            ("import", lg::SVG_IMPORT), ("export", lg::SVG_EXPORT),
+        ];
+        for &(key, svg) in E {
+            if !self.layer_glyph_tex.contains_key(key) {
+                if let Some(t) = raster_layer_glyph(ctx, key, svg) {
+                    self.layer_glyph_tex.insert(key, t);
+                }
+            }
+        }
+    }
+
+    /// LAYER MANAGER — all-inline wide table on a DIALOG_STANDARD-style shell
+    /// with the owner's status glyphs (LAYER_DIALOG_MENTOR.md). Custom header
+    /// (title + Close ×, no chevron/grip); borderless hover-only toolbar; every
+    /// cell edits in place.
     fn render_layer_panel(&mut self, ctx: &egui::Context) {
-        let mut open = self.layers_window_open;
-        let win = egui::Window::new(format!("Layers ({})", self.doc.layers.len()))
-            .open(&mut open)
-            .default_pos(egui::pos2(10.0, 70.0))
-            .default_size(egui::vec2(320.0, 480.0))
-            .min_width(240.0)
+        if !self.layer_panel_open { return; }
+        self.ensure_layer_glyph_textures(ctx);
+        // Pre-fetch texture (id, px-size) so the render closure needs no self
+        // borrow for glyph blits.
+        let gt = |k: &str| self.layer_glyph_tex.get(k).map(|t| (t.id(), t.size_vec2()));
+        let (gx_on, gx_off) = (gt("on"), gt("off"));
+        let (gx_frozen, gx_thawed) = (gt("frozen"), gt("thawed"));
+        let (gx_locked, gx_unlocked) = (gt("locked"), gt("unlocked"));
+        let (gx_check, gx_close) = (gt("check"), gt("close"));
+        let gx_stack = gt("stack");
+        let (gx_spark, gx_bcur, gx_bdel) = (gt("spark"), gt("bcur"), gt("bdel"));
+        use crate::theme::color as tc;
+
+        // ---- deferred mutations (applied AFTER the borrow-heavy row loop) ----
+        let mut do_new = false;
+        let mut do_delete = false;
+        let mut do_setcurrent = false;
+        let mut set_active: Option<LayerId> = None;
+        // A row click that changes the selection, deferred with its modifiers so the
+        // range/toggle/remove logic runs after the borrow-heavy loop. NONE mods =
+        // plain single-select (also used by type-ahead).
+        let mut sel_click: Option<(LayerId, egui::Modifiers)> = None;
+        let mut toggle_change: Option<(LayerId, u8, bool)> = None;
+        let mut color_pick: Option<LayerId> = None;
+        let mut linetype_change: Vec<(LayerId, u32)> = Vec::new();
+        let mut lineweight_change: Vec<(LayerId, cad_kernel::Lineweight)> = Vec::new();
+        let mut rename_commit: Option<(LayerId, String)> = None;
+        let mut rename_cancel = false;
+        let mut close_panel = false;
+
+        // Snapshot of the linetype table for the inline samples + popups.
+        let lt_entries: Vec<(u32, Vec<f32>, String)> = self.doc.linetypes.linetypes
+            .iter().enumerate()
+            .map(|(i, lt)| (i as u32, lt.pattern.clone(), lt.name.clone()))
+            .collect();
+        // Lineweight popup presets (mm).
+        const LW_PRESETS: &[f32] = &[0.05, 0.09, 0.13, 0.18, 0.25, 0.30, 0.35,
+                                     0.40, 0.50, 0.70, 1.00, 1.40, 2.00];
+        let lw_code = |lw: cad_kernel::Lineweight| -> String {
+            match lw {
+                cad_kernel::Lineweight::Custom(mm) =>
+                    format!("{:03}", (mm * 100.0).round().clamp(0.0, 999.0) as i32),
+                _ => "def".to_string(),
+            }
+        };
+
+        let frame = egui::Frame::none()
+            .fill(tc::SURFACE_1)
+            .rounding(egui::Rounding::same(12.0))
+            .stroke(egui::Stroke::new(1.0, tc::BORDER))
+            .inner_margin(egui::Margin::ZERO);
+        // Open fully INSIDE the canvas — never over the left rails / category bar
+        // (those draw on top, so an overlapping panel reads as "transparent"). The
+        // height is capped to the canvas and the layer list scrolls past 12 rows
+        // (below). Still freely draggable/resizable.
+        let cr_opt = self.canvas_screen_rect;
+        let cr = cr_opt.unwrap_or_else(|| ctx.screen_rect());
+        let vmargin = 10.0;
+        // DEFAULT box height = 360px (owner) but RESIZABLE (grab the bottom). The
+        // list FILLS the box, so with few layers the extra becomes bottom padding
+        // instead of the window shrinking to content. Height capped to the canvas.
+        let canvas_cap = (cr.height() - 2.0 * vmargin).max(220.0);
+        let def_h = 360.0_f32.min(canvas_cap);
+        let box_sz = egui::vec2(672.0, def_h);
+        let open_pos = match cr_opt {
+            Some(c) => egui::pos2(
+                (c.center().x - box_sz.x * 0.5).clamp(c.min.x, (c.max.x - box_sz.x).max(c.min.x)),
+                (c.center().y - box_sz.y * 0.5).clamp(c.min.y, (c.max.y - box_sz.y).max(c.min.y)),
+            ),
+            None => egui::pos2(170.0, 120.0),   // startup frame (canvas rect not yet known)
+        };
+        let win = egui::Window::new("Layers")
+            // v2 Id: discards the stale persisted window size from earlier builds
+            // (which was overriding default_size and letting the panel grow to fit
+            // all rows). Fresh Id → default_size(360) applies; user resizes persist.
+            .id(egui::Id::new("layer_manager_panel_v3"))
+            .title_bar(false)
+            .frame(frame)
+            .default_pos(open_pos)
+            .default_size(box_sz)                    // 360px default, resizable below
+            .min_width(672.0).max_width(672.0)       // width fixed 672
+            .min_height(150.0).max_height(canvas_cap)
             .resizable(true)
-            .collapsible(true);
+            .movable(true);
         let win = self.apply_dock_pos("Layers", ctx, win);
         let resp = win.show(ctx, |ui| {
-                ui.separator();
+            ui.set_min_width(644.0);
+            let area = ui.max_rect();
+            let full_w = area.width();
+            let l = area.left() + 24.0;    // 24px fixed left margin
+            let r = area.right() - 24.0;   // 24px fixed right margin
+            let name_font = crate::theme::typ::body();
+            let cap_font = crate::theme::typ::caption();
+            let hdr_font = egui::TextStyle::Button.resolve(ui.style());
 
-                // ---- toolbar row: add + rename + delete -----------------
-                ui.horizontal(|ui| {
-                    if ui.button("➕ add").on_hover_text("Add a new layer").clicked() {
-                        self.layer_name_counter += 1;
-                        let mut name = format!("Layer{}", self.layer_name_counter);
-                        // Bump the counter until the name is unique.
-                        while self.doc.layers.find(&name).is_some() {
-                            self.layer_name_counter += 1;
-                            name = format!("Layer{}", self.layer_name_counter);
-                        }
-                        let id = self.doc.layers.add(Layer {
-                            name,
-                            ..Layer::layer_zero()
-                        });
-                        self.doc.layers.active = id;
-                        self.history.push(format!(
-                            "  + layer #{} (active)", id
-                        ));
-                    }
-                    let active = self.doc.layers.active;
-                    let can_delete = active != LayerTable::LAYER_ZERO;
-                    ui.add_enabled_ui(can_delete, |ui| {
-                        if ui.button("🗑 delete")
-                            .on_hover_text("Delete the ACTIVE layer (Dobjects on it are NOT deleted; reassign them first)")
-                            .clicked()
-                        {
-                            let name = self.doc.layers.get(active)
-                                .map(|l| l.name.clone()).unwrap_or_default();
-                            if self.doc.layers.remove(active) {
-                                self.history.push(format!(
-                                    "  - layer '{}' (#{}) deleted; active → 0", name, active
-                                ));
-                                // Reassign Dobjects on the removed layer to "0".
-                                // Layers above `active` shifted down by 1; we
-                                // need to remap their style.layer too.
-                                for d in self.doc.dobjects.iter_mut() {
-                                    if d.style.layer == active {
-                                        d.style.layer = LayerTable::LAYER_ZERO;
-                                    } else if d.style.layer > active {
-                                        d.style.layer -= 1;
-                                    }
+            // ===== shared column x-layout (search align + sticky header + rows) =====
+            let g = 19.0_f32; let gap = 24.0_f32;
+            let colw = 72.0_f32; let ltw = 48.0_f32; let lww = 56.0_f32;
+            let block_w = g * 4.0 + colw + ltw + lww + gap * 6.0;
+            let cluster0 = r - block_w;
+            let chk_x = l;
+            let name_x = chk_x + g + 12.0;                 // 12px check → name
+            let onoff_cx = cluster0 + g * 0.5;
+            // Name may run up to 8px before the On glyph (owner: keep ≥8px gap);
+            // beyond that it is clipped (drawn with a clip rect in the row loop).
+            // g*0.425 = half the 15%-smaller drawn glyph (gg = g*0.85).
+            let name_right = onoff_cx - g * 0.425 - 8.0;
+            let freeze_cx = onoff_cx + g + gap;
+            let lock_cx = freeze_cx + g + gap;
+            let plot_cx = lock_cx + g + gap;
+            let color_x0 = plot_cx + g * 0.5 + gap;
+            let lt_x0 = color_x0 + colw + gap;
+            let lw_x0 = lt_x0 + ltw + gap;
+            let last_col_right = lw_x0 + lww;
+
+            // ===== HEADER band (#34414B, title, Close ×; no chevron/grip) =====
+            let (hdr, _) = ui.allocate_exact_size(egui::vec2(full_w, 30.0), egui::Sense::hover());
+            {
+                let hp = ui.painter_at(hdr);
+                hp.rect_filled(hdr, egui::Rounding { nw: 12.0, ne: 12.0, sw: 0.0, se: 0.0 }, tc::BORDER);
+                hp.text(egui::pos2(l, hdr.center().y), egui::Align2::LEFT_CENTER,
+                    "Layers", hdr_font, tc::TEXT_PRIMARY);
+            }
+            let xr = egui::Rect::from_center_size(egui::pos2(r - 3.0, hdr.center().y), egui::vec2(13.5, 13.5));
+            let xresp = ui.interact(xr, egui::Id::new("layer_close_x"), egui::Sense::click());
+            {
+                let hp = ui.painter_at(hdr);
+                let xcol = if xresp.hovered() {
+                    hp.rect_filled(xr.expand(3.0), 4.0, egui::Color32::from_rgba_unmultiplied(0xE5, 0x48, 0x4D, 45));
+                    LYR_DANGER
+                } else { LYR_MUTED };
+                blit_layer_glyph(&hp, xr, gx_close, xcol);
+            }
+            if xresp.clicked() { close_panel = true; }
+            ui.add_space(6.0);
+
+            // ===== TOOLBAR — borderless hover-only New / Set-current / Delete + search =====
+            let has_sel = !self.layer_selection.is_empty();
+            {
+                let (tbar, _) = ui.allocate_exact_size(egui::vec2(full_w, 30.0), egui::Sense::hover());
+                let mut bx = name_x;   // toolbar left-aligned with the Name column
+                // Each button = the ink paper-stack base + a BIG bottom-right badge.
+                // Borderless — a background appears ONLY on hover (never at rest).
+                let mut tool_btn = |ui: &mut egui::Ui, bx: &mut f32, tip: &str,
+                                    badge: Option<(egui::TextureId, egui::Vec2)>, tag: u8, enabled: bool| -> bool {
+                    let rect = egui::Rect::from_min_size(
+                        egui::pos2(*bx, tbar.center().y - 15.0), egui::vec2(30.0, 30.0));
+                    *bx += 42.0;   // 30px button + 12px gap
+                    let resp = ui.interact(rect, egui::Id::new(("lyr_tool", tag)),
+                        if enabled { egui::Sense::click() } else { egui::Sense::hover() });
+                    if resp.hovered() { ui.painter().rect_filled(rect, 4.0, tc::SURFACE_3); }
+                    let gp = ui.painter_at(rect);
+                    let gr = egui::Rect::from_center_size(rect.center(), egui::vec2(25.0, 25.0));
+                    blit_layer_glyph(&gp, gr, gx_stack, egui::Color32::WHITE);
+                    let bsz = gr.width() * 0.66;
+                    let br = egui::Rect::from_center_size(
+                        egui::pos2(gr.right() - bsz * 0.34, gr.bottom() - bsz * 0.34), egui::vec2(bsz, bsz));
+                    blit_layer_glyph(&gp, br, badge, egui::Color32::WHITE);
+                    let resp = resp.on_hover_text(tip);
+                    resp.clicked() && enabled
+                };
+                if tool_btn(ui, &mut bx, "New layer — add (not made current)", gx_spark, 0, true) { do_new = true; }
+                if tool_btn(ui, &mut bx, "Set current — activate the selected layer", gx_bcur, 1, has_sel) { do_setcurrent = true; }
+                if tool_btn(ui, &mut bx, "Delete the selected layer (dobjects reassigned to 0)", gx_bdel, 2, has_sel) { do_delete = true; }
+                // current layer name — centred in the menu box, thin/light.
+                if let Some(nm) = self.doc.layers.get(self.doc.layers.active).map(|l| l.name.clone()) {
+                    ui.painter().text(egui::pos2(area.center().x, tbar.center().y),
+                        egui::Align2::CENTER_CENTER, nm, crate::theme::typ::hint(), tc::TEXT_SECONDARY);
+                }
+                // search — pill spans the Linetype column left edge to the LWt column
+                // right edge; a magnifier glyph replaces the "search" placeholder.
+                let s_right = last_col_right;
+                let s_left = lt_x0;
+                let s_rect = egui::Rect::from_min_max(
+                    egui::pos2(s_left, tbar.center().y - 12.0), egui::pos2(s_right, tbar.center().y + 12.0));
+                ui.painter().rect(s_rect, 11.0, tc::FIELD, egui::Stroke::new(1.0, tc::BORDER));
+                let mc = egui::pos2(s_left + 13.0, s_rect.center().y);
+                ui.painter().circle_stroke(egui::pos2(mc.x - 1.0, mc.y - 1.0), 4.0, egui::Stroke::new(1.4, tc::TEXT_MUTED));
+                ui.painter().line_segment([egui::pos2(mc.x + 2.0, mc.y + 2.0), egui::pos2(mc.x + 5.6, mc.y + 5.6)],
+                    egui::Stroke::new(1.4, tc::TEXT_MUTED));
+                let te = egui::Rect::from_min_max(
+                    egui::pos2(s_left + 25.0, s_rect.top()), egui::pos2(s_right - 8.0, s_rect.bottom()));
+                ui.allocate_ui_at_rect(te, |ui| {
+                    ui.add_sized(te.size(),
+                        egui::TextEdit::singleline(&mut self.layer_search).frame(false));
+                });
+            }
+            ui.add_space(6.0);
+
+            // ===== sticky header (column names) =====
+            {
+                let (hr, _) = ui.allocate_exact_size(egui::vec2(full_w, 18.0), egui::Sense::hover());
+                let hy = hr.center().y;
+                let hc = tc::COLUMN_HEADER;
+                let mut lbl = |x: f32, a: egui::Align2, t: &str| {
+                    ui.painter().text(egui::pos2(x, hy), a, t, cap_font.clone(), hc);
+                };
+                lbl(name_x, egui::Align2::LEFT_CENTER, "Name");
+                lbl(onoff_cx, egui::Align2::CENTER_CENTER, "On");
+                lbl(freeze_cx, egui::Align2::CENTER_CENTER, "Frz");
+                lbl(lock_cx, egui::Align2::CENTER_CENTER, "Lck");
+                lbl(plot_cx, egui::Align2::CENTER_CENTER, "Plot");
+                lbl(color_x0, egui::Align2::LEFT_CENTER, "Color");
+                lbl(lt_x0, egui::Align2::LEFT_CENTER, "Linetype");
+                lbl(lw_x0, egui::Align2::LEFT_CENTER, "LWt");
+                ui.painter().hline(egui::Rangef::new(area.left(), area.right()), hr.bottom(),
+                    egui::Stroke::new(1.0, tc::BORDER));
+            }
+            ui.add_space(8.0);   // 8px from the separation line to the first layer row
+
+            // ===== ROWS =====
+            let active = self.doc.layers.active;
+            let selection = self.layer_selection.clone();
+            let search = self.layer_search.to_ascii_lowercase();
+            let n = self.doc.layers.len();
+            // Alphabetical order, with the default layer 0 ("LAYER B") pinned top.
+            let mut order: Vec<LayerId> = (0..(n as LayerId)).collect();
+            order.sort_by(|&a, &b| {
+                if a == LayerTable::LAYER_ZERO { return std::cmp::Ordering::Less; }
+                if b == LayerTable::LAYER_ZERO { return std::cmp::Ordering::Greater; }
+                let na = self.doc.layers.get(a).map(|l| l.name.to_ascii_lowercase()).unwrap_or_default();
+                let nb = self.doc.layers.get(b).map(|l| l.name.to_ascii_lowercase()).unwrap_or_default();
+                na.cmp(&nb)
+            });
+            // Type-ahead: while the pointer is over the rows, a typed letter jumps to
+            // (selects + scrolls to) the first layer whose name starts with it. Consume
+            // the char so it doesn't also leak to the command line.
+            let rows_region = egui::Rect::from_min_max(
+                egui::pos2(area.left(), ui.cursor().top()), area.max);
+            // Type-ahead only when NOT editing a name and no widget owns focus —
+            // otherwise it steals the first keystroke each frame from the rename /
+            // search edit (which is why renaming appeared broken).
+            let over_rows = ui.rect_contains_pointer(rows_region)
+                && self.layer_rename.is_none()
+                && ui.memory(|m| m.focused().is_none());
+            let type_jump: Option<char> = if over_rows {
+                ui.input_mut(|i| {
+                    let mut c = None;
+                    i.events.retain(|e| {
+                        if let egui::Event::Text(t) = e {
+                            if c.is_none() {
+                                if let Some(ch) = t.chars().next().filter(|ch| ch.is_alphanumeric()) {
+                                    c = Some(ch); return false;
                                 }
                             }
                         }
+                        true
                     });
+                    c
+                })
+            } else { None };
+            let jump_target: Option<LayerId> = type_jump.and_then(|ch| {
+                let ch = ch.to_ascii_lowercase();
+                order.iter().copied().find(|&id| self.doc.layers.get(id)
+                    .map(|l| l.name.to_ascii_lowercase().starts_with(ch)).unwrap_or(false))
+            });
+            if let Some(t) = jump_target { sel_click = Some((t, egui::Modifiers::NONE)); }
+            // Shift+End / Shift+Home while hovering the rows → range-extend the
+            // selection from the anchor to the last / first layer (owner req #2).
+            if over_rows {
+                let (shift_end, shift_home) = ui.input(|i| (
+                    i.modifiers.shift && i.key_pressed(egui::Key::End),
+                    i.modifiers.shift && i.key_pressed(egui::Key::Home)));
+                if shift_end { if let Some(&t) = order.last()  { sel_click = Some((t, egui::Modifiers { shift: true, ..Default::default() })); } }
+                if shift_home { if let Some(&t) = order.first() { sel_click = Some((t, egui::Modifiers { shift: true, ..Default::default() })); } }
+            }
+            // ── List viewport sizing (owner spec — ROOT-CAUSE FIX) ───────────
+            // The viewport MUST always end on a whole-row boundary (never clip the
+            // last row), with ≥24px of empty space below it. Previous bug: the
+            // viewport was a multiple of the 22px row BAND, but egui inserts
+            // item_spacing between rows, so the true per-row PITCH is 25px — a
+            // viewport of N×22 fell mid-row (rows sit at 25px intervals) and
+            // clipped the last one. Fix: ROW_PITCH (band + separator) is the SINGLE
+            // source of truth; we zero egui's inter-row spacing and draw the
+            // separator ourselves, so the row pitch is EXACTLY ROW_PITCH and the
+            // viewport (an integer multiple of it) aligns with row boundaries.
+            // Computed from the live client area → adapts to resize / DPI (egui is
+            // in DPI-independent points) and to any row-height change (edit the
+            // ROW_BAND / ROW_SEP constants only; the maths follows automatically).
+            //
+            //   client      = ui.available_height()      // dialog − header − top pad
+            //   rows_fit    = floor((client − 24) / ROW_PITCH)
+            //   viewport_h  = rows_fit × ROW_PITCH
+            //   bottom_gap  = client − viewport_h         // always ≥ 24 by construction
+            const ROW_BAND: f32 = 22.0;                    // drawn row (band + cells)
+            const ROW_SEP:  f32 = 3.0;                     // separator drawn below each row
+            const ROW_PITCH: f32 = ROW_BAND + ROW_SEP;     // 25 — TRUE per-row height
+            const MIN_BOTTOM_GAP: f32 = 24.0;
+            let client = ui.available_height();
+            let rows_fit = ((client - MIN_BOTTOM_GAP) / ROW_PITCH).floor().max(0.0);
+            let viewport_h = rows_fit * ROW_PITCH;         // whole rows only
+            egui::ScrollArea::vertical().auto_shrink([false, false]).max_height(viewport_h).show(ui, |ui| {
+                // We own the inter-row gap (ROW_SEP add_space below) so the pitch is
+                // exactly ROW_PITCH and matches the viewport maths above.
+                ui.spacing_mut().item_spacing.y = 0.0;
+                let rowh = ROW_BAND;
+                for &id in &order {
+                    let (lname, rgb, is_aci, lvis, lfrz, llck, lplot, l_lt, l_lw) = {
+                        let ly = match self.doc.layers.get(id) { Some(l) => l, None => continue };
+                        if !search.is_empty()
+                            && !ly.name.to_ascii_lowercase().contains(&search) { continue; }
+                        let (rgb, is_aci) = match ly.color {
+                            Color::TrueColorRef(idx) => {
+                                let v = self.doc.truecolors.get(idx).unwrap_or(0xFFFFFF);
+                                ((((v >> 16) & 0xFF) as u8, ((v >> 8) & 0xFF) as u8, (v & 0xFF) as u8), None)
+                            }
+                            Color::Aci(i) => (aci_palette(i), Some(i)),
+                            _ => ((255, 255, 255), None),
+                        };
+                        (ly.name.clone(), rgb, is_aci, ly.visible, ly.frozen, ly.locked,
+                         ly.plottable, ly.linetype, ly.lineweight)
+                    };
+                    let is_current = id == active;
+                    let is_selected = selection.contains(&id);
+                    let (row, row_resp) = ui.allocate_exact_size(
+                        egui::vec2(ui.available_width(), rowh), egui::Sense::hover());
+                    if jump_target == Some(id) { row_resp.scroll_to_me(Some(egui::Align::Center)); }
+                    let hovered = ui.rect_contains_pointer(row);
+                    if is_selected { ui.painter().rect_filled(row, 3.0, tc::SURFACE_3); }
+                    else if hovered { ui.painter().rect_filled(row, 3.0, tc::SURFACE_2); }
+                    let cy = row.center().y;
+                    let dim = if lvis { tc::TEXT_SECONDARY } else { tc::TEXT_MUTED };
+
+                    // current-check slot.
+                    let chk = egui::Rect::from_center_size(egui::pos2(chk_x + g * 0.5, cy), egui::vec2(g, g));
+                    if is_current {
+                        // Current-layer check — 20% smaller than the cell.
+                        let ck = egui::Rect::from_center_size(chk.center(), egui::vec2(g * 0.8, g * 0.8));
+                        blit_layer_glyph(&ui.painter_at(ck), ck, gx_check, LYR_ACCENT);
+                    }
+                    if ui.interact(chk, egui::Id::new(("lyr_chk", id)), egui::Sense::click())
+                        .on_hover_text("Make current").clicked() { set_active = Some(id); }
+
+                    let cellr = |cx: f32| egui::Rect::from_center_size(egui::pos2(cx, cy), egui::vec2(g, g));
+                    let onoff_r = cellr(onoff_cx); let freeze_r = cellr(freeze_cx);
+                    let lock_r = cellr(lock_cx); let plot_r = cellr(plot_cx);
+                    // Drawn glyph 15% smaller than its cell (owner request); the full
+                    // cell stays the click target.
+                    let gg = g * 0.85;
+                    let gcellr = |cx: f32| egui::Rect::from_center_size(egui::pos2(cx, cy), egui::vec2(gg, gg));
+                    let (onoff_gr, freeze_gr, lock_gr, plot_gr) =
+                        (gcellr(onoff_cx), gcellr(freeze_cx), gcellr(lock_cx), gcellr(plot_cx));
+
+                    // name — flex, editable.
+                    let name_rect = egui::Rect::from_min_max(
+                        egui::pos2(name_x, row.top()),
+                        egui::pos2(name_right.max(name_x + 30.0), row.bottom()));
+                    if self.layer_rename == Some(id) {
+                        ui.allocate_ui_at_rect(name_rect, |ui| {
+                            let rr = ui.text_edit_singleline(&mut self.layer_rename_buf);
+                            if self.layer_rename_focus_pending {
+                                rr.request_focus(); self.layer_rename_focus_pending = false;
+                            }
+                            if rr.lost_focus() {
+                                if ui.input(|i| i.key_pressed(egui::Key::Escape)) { rename_cancel = true; }
+                                else { rename_commit = Some((id, self.layer_rename_buf.clone())); }
+                            }
+                        });
+                    } else {
+                        let nr = ui.interact(name_rect, egui::Id::new(("lyr_name", id)), egui::Sense::click());
+                        let name_col = if lvis { tc::TEXT_PRIMARY } else { tc::TEXT_MUTED };
+                        // Clip to the name column so a long name never overruns the
+                        // glyph cluster (keeps the ≥8px gap before the On glyph).
+                        ui.painter_at(name_rect).text(egui::pos2(name_rect.left(), cy),
+                            egui::Align2::LEFT_CENTER, &lname, name_font.clone(), name_col);
+                        if nr.clicked() { sel_click = Some((id, ui.input(|i| i.modifiers))); }
+                        if nr.double_clicked() && id != LayerTable::LAYER_ZERO {
+                            self.layer_rename = Some(id);
+                            self.layer_rename_focus_pending = true;
+                            self.layer_rename_buf = lname.clone();
+                        }
+                    }
+
+                    // cluster toggle glyphs (owner SVG textures; plot = line-art).
+                    blit_layer_glyph(&ui.painter_at(onoff_r), onoff_gr, if lvis { gx_on } else { gx_off }, egui::Color32::WHITE);
+                    if ui.interact(onoff_r, egui::Id::new(("lyr_v", id)), egui::Sense::click())
+                        .on_hover_text(if lvis { "On — click to turn off" } else { "Off — click to turn on" })
+                        .clicked() { toggle_change = Some((id, 0, !lvis)); }
+                    blit_layer_glyph(&ui.painter_at(freeze_r), freeze_gr, if lfrz { gx_frozen } else { gx_thawed }, egui::Color32::WHITE);
+                    if ui.interact(freeze_r, egui::Id::new(("lyr_f", id)), egui::Sense::click())
+                        .on_hover_text(if lfrz { "Frozen — click to thaw" } else { "Thawed — click to freeze" })
+                        .clicked() { toggle_change = Some((id, 1, !lfrz)); }
+                    blit_layer_glyph(&ui.painter_at(lock_r), lock_gr, if llck { gx_locked } else { gx_unlocked }, egui::Color32::WHITE);
+                    if ui.interact(lock_r, egui::Id::new(("lyr_l", id)), egui::Sense::click())
+                        .on_hover_text(if llck { "Locked — click to unlock" } else { "Unlocked — click to lock" })
+                        .clicked() { toggle_change = Some((id, 2, !llck)); }
+                    lyr_glyph_plot(&ui.painter_at(plot_r), plot_gr, lplot);
+                    if ui.interact(plot_r, egui::Id::new(("lyr_p", id)), egui::Sense::click())
+                        .on_hover_text(if lplot { "Plottable — click for no-plot" } else { "No-plot — click to plot" })
+                        .clicked() { toggle_change = Some((id, 3, !lplot)); }
+
+                    // color — rounded-square swatch + code text, name on hover → ACI picker.
+                    let swr = egui::Rect::from_center_size(egui::pos2(color_x0 + 8.0, cy), egui::vec2(13.5, 13.5));
+                    ui.painter().rect_filled(swr, 3.0, egui::Color32::from_rgb(rgb.0, rgb.1, rgb.2));
+                    ui.painter().rect_stroke(swr, 3.0, egui::Stroke::new(0.8, tc::BORDER));
+                    let code = match is_aci { Some(i) => format!("{}", i),
+                                              None => format!("{},{},{}", rgb.0, rgb.1, rgb.2) };
+                    ui.painter().text(egui::pos2(swr.right() + 6.0, cy),
+                        egui::Align2::LEFT_CENTER, code, cap_font.clone(), dim);
+                    let color_cell = egui::Rect::from_min_size(
+                        egui::pos2(color_x0, row.top()), egui::vec2(colw, rowh));
+                    let cname = match self.doc.layers.get(id).map(|l| l.color) {
+                        Some(Color::Aci(i)) => format!("ACI {}", i),
+                        Some(Color::TrueColorRef(_)) => format!("#{:02X}{:02X}{:02X}", rgb.0, rgb.1, rgb.2),
+                        _ => "By Layer".to_string(),
+                    };
+                    if ui.interact(color_cell, egui::Id::new(("lyr_c", id)), egui::Sense::click())
+                        .on_hover_text(cname).clicked() { color_pick = Some(id); }
+
+                    // linetype sample — name on hover → dropdown.
+                    let lt_r = egui::Rect::from_min_size(egui::pos2(lt_x0, row.top()), egui::vec2(ltw, rowh));
+                    let cur_lt = lt_entries.iter().find(|(i, _, _)| *i == l_lt);
+                    if let Some((_, pat, _)) = cur_lt {
+                        paint_linetype_sample(&ui.painter_at(lt_r),
+                            egui::Rect::from_min_max(egui::pos2(lt_x0, cy - 1.0), egui::pos2(lt_x0 + ltw, cy + 1.0)),
+                            pat, dim);
+                    }
+                    let lt_resp = ui.interact(lt_r, egui::Id::new(("lyr_lt", id)), egui::Sense::click())
+                        .on_hover_text(cur_lt.map(|(_, _, nm)| nm.clone()).unwrap_or_default());
+                    let lt_pop = egui::Id::new(("lyr_lt_pop", id));
+                    if lt_resp.clicked() { ui.memory_mut(|m| m.toggle_popup(lt_pop)); }
+                    egui::popup_below_widget(ui, lt_pop, &lt_resp, egui::PopupCloseBehavior::CloseOnClick, |ui| {
+                        ui.set_min_width(190.0);
+                        for (lid, pat, nm) in &lt_entries {
+                            let (rr, rp) = ui.allocate_exact_size(egui::vec2(184.0, 18.0), egui::Sense::click());
+                            if rp.hovered() { ui.painter().rect_filled(rr, 2.0, tc::SURFACE_3); }
+                            paint_linetype_sample(&ui.painter_at(rr),
+                                egui::Rect::from_min_max(egui::pos2(rr.left() + 4.0, rr.center().y - 1.0),
+                                    egui::pos2(rr.left() + 64.0, rr.center().y + 1.0)), pat, tc::TEXT_PRIMARY);
+                            ui.painter().text(egui::pos2(rr.left() + 72.0, rr.center().y),
+                                egui::Align2::LEFT_CENTER, nm, cap_font.clone(), tc::TEXT_PRIMARY);
+                            if rp.clicked() { linetype_change.push((id, *lid)); }
+                        }
+                    });
+
+                    // lineweight — real-thickness bar + mm value; full mm on hover → dropdown.
+                    let lw_r = egui::Rect::from_min_size(egui::pos2(lw_x0, row.top()), egui::vec2(lww, rowh));
+                    // Default/ByLayer/ByBlock → 0.00 (owner: default width = 0). Keeps
+                    // the menu value in sync with the Pen rail (which now also shows 0.00).
+                    let lw_mm = match l_lw { cad_kernel::Lineweight::Custom(mm) => mm, _ => 0.0 };
+                    let lw_px = (lw_mm / 0.25 * 1.4).clamp(1.0, 5.0);
+                    ui.painter().line_segment(
+                        [egui::pos2(lw_x0, cy), egui::pos2(lw_x0 + 22.0, cy)],
+                        egui::Stroke::new(lw_px, dim));
+                    ui.painter().text(egui::pos2(lw_x0 + 28.0, cy),
+                        egui::Align2::LEFT_CENTER, format!("{:.2}", lw_mm), cap_font.clone(), dim);
+                    let lw_tip = match l_lw {
+                        cad_kernel::Lineweight::Custom(mm) => format!("{:.2} mm", mm),
+                        cad_kernel::Lineweight::Default => "Default".to_string(),
+                        cad_kernel::Lineweight::ByLayer => "By Layer".to_string(),
+                        cad_kernel::Lineweight::ByBlock => "By Block".to_string(),
+                    };
+                    let lw_resp = ui.interact(lw_r, egui::Id::new(("lyr_lw", id)), egui::Sense::click())
+                        .on_hover_text(lw_tip);
+                    let lw_pop = egui::Id::new(("lyr_lw_pop", id));
+                    if lw_resp.clicked() { ui.memory_mut(|m| m.toggle_popup(lw_pop)); }
+                    egui::popup_below_widget(ui, lw_pop, &lw_resp, egui::PopupCloseBehavior::CloseOnClick, |ui| {
+                        ui.set_min_width(120.0);
+                        if ui.selectable_label(false, "Default").clicked() {
+                            lineweight_change.push((id, cad_kernel::Lineweight::Default));
+                        }
+                        for &mm in LW_PRESETS {
+                            if ui.selectable_label(false, format!("{:.2} mm", mm)).clicked() {
+                                lineweight_change.push((id, cad_kernel::Lineweight::Custom(mm)));
+                            }
+                        }
+                    });
+                    // Separator below the row → per-row pitch = ROW_BAND + ROW_SEP =
+                    // ROW_PITCH, matching the whole-row viewport maths (item_spacing
+                    // is zeroed above, so THIS is the only inter-row gap).
+                    ui.add_space(ROW_SEP);
+                }
+            });
+            // NO explicit bottom-gap filler here. The viewport (chrome + viewport_h)
+            // is already ≥24px SHORTER than the client area, and a resizable egui
+            // window keeps its user height while the content is shorter (it shows
+            // the empty space as the gap — same as the default 360px window). An
+            // explicit filler here would make content == window height, and egui
+            // refuses to shrink a window below its content → the drag snaps back.
+            // So the gap is the natural `client − viewport_h` (≥24 by construction),
+            // and shrinking the window recomputes `viewport_h` down one whole row at
+            // a time. (`client` and `MIN_BOTTOM_GAP` are consumed by the viewport
+            // maths above; no filler needed here.)
+
+            // ===== apply deferred mutations =====
+            if let Some(id) = set_active {
+                self.doc.layers.active = id;
+                self.history.push(format!("  active layer → #{}", id));
+            }
+            // ── Multi-select (owner req #1–5) ────────────────────────────────
+            // Plain = replace + set anchor · Shift = range anchor→id in `order`
+            // (inclusive) · Ctrl/Cmd = toggle one + set anchor · Alt = remove one.
+            if let Some((id, m)) = sel_click {
+                if m.shift {
+                    let anchor = self.layer_sel_anchor.unwrap_or(id);
+                    let ai = order.iter().position(|&x| x == anchor);
+                    let bi = order.iter().position(|&x| x == id);
+                    if let (Some(a), Some(b)) = (ai, bi) {
+                        let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+                        self.layer_selection = order[lo..=hi].to_vec();
+                    } else {
+                        self.layer_selection = vec![id];
+                        self.layer_sel_anchor = Some(id);
+                    }
+                } else if m.command || m.ctrl {
+                    match self.layer_selection.iter().position(|&x| x == id) {
+                        Some(p) => { self.layer_selection.remove(p); }
+                        None => self.layer_selection.push(id),
+                    }
+                    self.layer_sel_anchor = Some(id);
+                } else if m.alt {
+                    if let Some(p) = self.layer_selection.iter().position(|&x| x == id) {
+                        self.layer_selection.remove(p);
+                    }
+                } else {
+                    self.layer_selection = vec![id];
+                    self.layer_sel_anchor = Some(id);
+                }
+            }
+            if do_new {
+                self.layer_name_counter += 1;
+                let mut name = format!("Layer{}", self.layer_name_counter);
+                while self.doc.layers.find(&name).is_some() {
+                    self.layer_name_counter += 1;
+                    name = format!("Layer{}", self.layer_name_counter);
+                }
+                self.snapshot_doc();
+                // New layer defaults: 0.00 width, Continuous, On, thawed, unlocked,
+                // plottable (owner request).
+                let id = self.doc.layers.add(Layer {
+                    name,
+                    color: Color::Aci(7),
+                    linetype: 0,
+                    lineweight: cad_kernel::Lineweight::Custom(0.0),
+                    visible: true,
+                    locked: false,
+                    frozen: false,
+                    plottable: true,
                 });
-                ui.separator();
-
-                // ---- header row -----------------------------------------
-                egui::Grid::new("layer_header_grid")
-                    .num_columns(7)
-                    .spacing([6.0, 4.0])
-                    .show(ui, |ui| {
-                        ui.label(""); // active
-                        ui.label("👁");
-                        ui.label("❄");
-                        ui.label("🔒");
-                        ui.label("color");
-                        ui.label("linetype");
-                        ui.label("name");
-                        ui.end_row();
-                    });
-
-                // ---- one row per layer ----------------------------------
-                let active = self.doc.layers.active;
-                let mut new_active: Option<LayerId> = None;
-                let mut rename_commit: Option<(LayerId, String)> = None;
-                let mut rename_cancel = false;
-                // Color edits can't intern into self.doc.truecolors directly
-                // because the layer loop holds &mut self.doc.layers. Capture
-                // (layer_id, packed_rgb) here; intern + assign after the loop.
-                let mut color_change: Vec<(LayerId, u32)> = Vec::new();
-                // Pick-button captures the layer id the user clicked; the
-                // window-open assignment runs after the loop to stay clear
-                // of the &mut self borrow chain.
-                let mut pick_layer_color: Option<LayerId> = None;
-                // Linetype changes captured here, applied AFTER the loop —
-                // same pattern as color edits (can't borrow doc.linetypes
-                // while doc.layers is borrowed mutably).
-                let mut linetype_change: Vec<(LayerId, u32)> = Vec::new();
-                // Snapshot the available linetypes (id, pattern, name) so the
-                // graphical picker can render a sample per row without holding
-                // a borrow on self.doc.
-                let lt_entries: Vec<(u32, Vec<f32>, String)> = self.doc.linetypes.linetypes
-                    .iter().enumerate()
-                    .map(|(i, lt)| (i as u32, lt.pattern.clone(), lt.name.clone()))
-                    .collect();
-                let n = self.doc.layers.len();
-
-                egui::ScrollArea::vertical()
-                    .auto_shrink([false; 2])
-                    .show(ui, |ui| {
-                        egui::Grid::new("layer_rows")
-                            .num_columns(7)
-                            .spacing([6.0, 4.0])
-                            .striped(true)
-                            .show(ui, |ui| {
-                                for id in 0..(n as LayerId) {
-                                    // Read-only first: pull the current
-                                    // display color while no &mut layer
-                                    // borrow exists, so we can dereference
-                                    // self.doc.truecolors freely.
-                                    let cur_color = self.doc.layers.get(id).map(|l| l.color);
-                                    let rgb = match cur_color {
-                                        Some(Color::TrueColorRef(idx)) => {
-                                            let v = self.doc.truecolors.get(idx).unwrap_or(0xFFFFFF);
-                                            (((v >> 16) & 0xFF) as u8,
-                                             ((v >>  8) & 0xFF) as u8,
-                                             ( v        & 0xFF) as u8)
-                                        }
-                                        Some(Color::Aci(i)) => aci_palette(i),
-                                        _ => (255, 255, 255),
-                                    };
-                                    let layer = match self.doc.layers.get_mut(id) {
-                                        Some(l) => l, None => continue,
-                                    };
-
-                                    // ----- active radio -------------------
-                                    if ui.radio(id == active, "")
-                                        .on_hover_text("Click to make this the active layer")
-                                        .clicked()
-                                    {
-                                        new_active = Some(id);
-                                    }
-
-                                    // ----- visible toggle -----------------
-                                    let mut v = layer.visible;
-                                    if ui.checkbox(&mut v, "")
-                                        .on_hover_text("Visible")
-                                        .changed()
-                                    {
-                                        layer.visible = v;
-                                    }
-
-                                    // ----- freeze toggle ------------------
-                                    let mut f = layer.frozen;
-                                    if ui.checkbox(&mut f, "")
-                                        .on_hover_text("Frozen (like hidden, also skipped on regen)")
-                                        .changed()
-                                    {
-                                        layer.frozen = f;
-                                    }
-
-                                    // ----- lock toggle --------------------
-                                    let mut l = layer.locked;
-                                    if ui.checkbox(&mut l, "")
-                                        .on_hover_text("Locked — Dobjects render but can't be selected")
-                                        .changed()
-                                    {
-                                        layer.locked = l;
-                                    }
-
-                                    // ----- color swatch -------------------
-                                    // Clickable swatch — opens the polar ACI
-                                    // picker window for this layer. ACI is
-                                    // the primary picker (see memo
-                                    // `feedback_rust_cad_color_aci_primary`).
-                                    let (swatch_rect, swatch_resp) = ui.allocate_exact_size(
-                                        egui::vec2(22.0, 18.0), egui::Sense::click(),
-                                    );
-                                    ui.painter().rect_filled(
-                                        swatch_rect, 2.0,
-                                        egui::Color32::from_rgb(rgb.0, rgb.1, rgb.2),
-                                    );
-                                    ui.painter().rect_stroke(
-                                        swatch_rect, 2.0,
-                                        egui::Stroke::new(0.7, egui::Color32::from_rgb(70, 80, 95)),
-                                    );
-                                    if swatch_resp
-                                        .on_hover_text("Click to pick an ACI color")
-                                        .clicked()
-                                    {
-                                        pick_layer_color = Some(id);
-                                    }
-
-                                    // ----- linetype combo (graphical) -----
-                                    // Each row renders a SAMPLE of the pattern
-                                    // (line / dashes / dots) next to its name.
-                                    // Selecting one updates the layer's default
-                                    // linetype; dobjects on this layer pick it
-                                    // up via ByLayer in paint_dobject_with_style.
-                                    let cur_lt = layer.linetype;
-                                    if let Some(picked) = graphical_linetype_combo(
-                                        ui, ("layer_lt", id), cur_lt, &lt_entries)
-                                    {
-                                        linetype_change.push((id, picked));
-                                    }
-
-                                    // ----- name (click to rename) ---------
-                                    if self.layer_rename == Some(id) {
-                                        let resp = ui.text_edit_singleline(&mut self.layer_rename_buf);
-                                        // First frame after rename activation —
-                                        // steal focus from the always-listen
-                                        // command line so keystrokes land here.
-                                        if self.layer_rename_focus_pending {
-                                            resp.request_focus();
-                                            self.layer_rename_focus_pending = false;
-                                        }
-                                        // Commit on ANY focus loss (Enter, or
-                                        // clicking Add / another layer), not just
-                                        // Enter — otherwise a typed name is
-                                        // silently discarded and the layer falls
-                                        // back to its default name. Escape cancels.
-                                        if resp.lost_focus() {
-                                            if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-                                                rename_cancel = true;
-                                            } else {
-                                                rename_commit = Some((id, self.layer_rename_buf.clone()));
-                                            }
-                                        }
-                                    } else {
-                                        let mut label = layer.name.clone();
-                                        if id == LayerTable::LAYER_ZERO {
-                                            label.push_str("  (reserved)");
-                                        }
-                                        let resp = ui.selectable_label(false, label);
-                                        if resp.double_clicked() && id != LayerTable::LAYER_ZERO {
-                                            self.layer_rename = Some(id);
-                                            self.layer_rename_focus_pending = true;
-                                            self.layer_rename_buf = layer.name.clone();
-                                        }
-                                    }
-                                    ui.end_row();
-                                }
-                            });
-                    });
-
-                // Apply deferred mutations (made outside the borrow chain).
-                if let Some(id) = new_active {
+                // New layer is SELECTED (ready to rename/set-current) but does NOT
+                // become the current layer — owner request.
+                self.layer_selection = vec![id];
+                self.layer_sel_anchor = Some(id);
+                self.history.push(format!("  + layer #{}", id));
+            }
+            if do_setcurrent {
+                // Set-current takes ONE layer — the anchor (last clicked), else the
+                // first selected.
+                let target = self.layer_sel_anchor
+                    .filter(|a| self.layer_selection.contains(a))
+                    .or_else(|| self.layer_selection.first().copied());
+                if let Some(id) = target {
                     self.doc.layers.active = id;
                     self.history.push(format!("  active layer → #{}", id));
                 }
-                // Color edits captured during the layer loop — intern into
-                // the truecolor table, then assign the ref. Two stages
-                // because we couldn't borrow `doc.truecolors` mutably
-                // inside the &mut layer scope.
-                for (id, packed_rgb) in color_change.drain(..) {
-                    let idx = self.doc.truecolors.intern(packed_rgb);
-                    if let Some(l) = self.doc.layers.get_mut(id) {
-                        l.color = Color::TrueColorRef(idx);
-                    }
-                }
-                // Apply linetype changes (deferred to escape borrow chain).
-                for (id, lt_id) in linetype_change.drain(..) {
-                    if let Some(l) = self.doc.layers.get_mut(id) {
-                        let lt_name = self.doc.linetypes.get(lt_id)
-                            .map(|lt| lt.name.clone()).unwrap_or_default();
-                        l.linetype = lt_id;
-                        self.history.push(format!(
-                            "  layer '{}' linetype → '{}'", l.name, lt_name));
+            }
+            if do_delete {
+                let del = self.layer_sel_anchor
+                    .filter(|a| self.layer_selection.contains(a))
+                    .or_else(|| self.layer_selection.first().copied());
+                if let Some(del) = del {
+                    if del != LayerTable::LAYER_ZERO {
+                        let name = self.doc.layers.get(del).map(|l| l.name.clone()).unwrap_or_default();
+                        self.snapshot_doc();
+                        if self.doc.layers.remove(del) {
+                            self.history.push(format!("  - layer '{}' (#{}) deleted; active → 0", name, del));
+                            for d in self.doc.dobjects.iter_mut() {
+                                if d.style.layer == del { d.style.layer = LayerTable::LAYER_ZERO; }
+                                else if d.style.layer > del { d.style.layer -= 1; }
+                            }
+                        }
+                        self.layer_selection.clear();
+                        self.layer_sel_anchor = None;
                         self.gpu_dirty = true;
                     }
                 }
-                if let Some((id, new_name)) = rename_commit {
-                    let trimmed = new_name.trim().to_string();
-                    if !trimmed.is_empty() && self.doc.layers.rename(id, &trimmed) {
-                        self.history.push(format!("  layer #{} renamed → '{}'", id, trimmed));
-                    } else {
-                        self.history.push(format!(
-                            "  ! rename failed (empty or duplicate)"
-                        ));
-                    }
-                    // Only close the editor if we're still editing THIS layer —
-                    // the user may have clicked straight onto another layer's
-                    // name in the same frame, which already armed its rename.
-                    if self.layer_rename == Some(id) {
-                        self.layer_rename = None;
-                        self.layer_rename_buf.clear();
+            }
+            // Batch status toggle (owner): a toggle clicked on a row that's part of
+            // a multi-selection applies to ALL selected layers; otherwise just that
+            // row. The CURRENT layer can't be turned OFF or FROZEN — those are
+            // skipped for it and a message is logged; on/thaw/lock/plot are fine.
+            if let Some((clicked, which, val)) = toggle_change {
+                let targets: Vec<LayerId> =
+                    if self.layer_selection.contains(&clicked) && self.layer_selection.len() > 1 {
+                        self.layer_selection.clone()
+                    } else { vec![clicked] };
+                let current = self.doc.layers.active;
+                let restricted = (which == 0 && !val) || (which == 1 && val); // OFF or FREEZE
+                let mut skipped_current = false;
+                self.snapshot_doc();
+                for &lid in &targets {
+                    if restricted && lid == current { skipped_current = true; continue; }
+                    if let Some(layer) = self.doc.layers.get_mut(lid) {
+                        match which {
+                            0 => layer.visible = val,
+                            1 => layer.frozen = val,
+                            2 => layer.locked = val,
+                            _ => layer.plottable = val,
+                        }
                     }
                 }
-                if rename_cancel {
-                    self.layer_rename = None;
-                    self.layer_rename_buf.clear();
+                if skipped_current {
+                    let what = if which == 0 { "turned off" } else { "frozen" };
+                    self.history.push(format!(
+                        "! the current layer can't be {what} — applied to the other selected layer(s)"));
                 }
-                if let Some(id) = pick_layer_color {
-                    self.aci_pick_request = Some(AciPickRequest::Layer(id));
+                self.gpu_dirty = true;
+            }
+            // Linetype / width (lineweight) also batch across the selection when the
+            // edited row is part of a multi-selection (owner req).
+            if !linetype_change.is_empty() { self.snapshot_doc(); }
+            for (id, lt_id) in linetype_change.drain(..) {
+                let targets: Vec<LayerId> =
+                    if self.layer_selection.contains(&id) && self.layer_selection.len() > 1 {
+                        self.layer_selection.clone() } else { vec![id] };
+                for lid in targets { if let Some(l) = self.doc.layers.get_mut(lid) { l.linetype = lt_id; } }
+                self.gpu_dirty = true;
+            }
+            if !lineweight_change.is_empty() { self.snapshot_doc(); }
+            for (id, lw) in lineweight_change.drain(..) {
+                let targets: Vec<LayerId> =
+                    if self.layer_selection.contains(&id) && self.layer_selection.len() > 1 {
+                        self.layer_selection.clone() } else { vec![id] };
+                for lid in targets { if let Some(l) = self.doc.layers.get_mut(lid) { l.lineweight = lw; } }
+                self.gpu_dirty = true;
+            }
+            if let Some((id, new_name)) = rename_commit {
+                let trimmed = new_name.trim().to_string();
+                let will_change = !trimmed.is_empty()
+                    && self.doc.layers.get(id).map(|l| l.name != trimmed).unwrap_or(false)
+                    && self.doc.layers.find(&trimmed).is_none();
+                if will_change { self.snapshot_doc(); }
+                if !trimmed.is_empty() && self.doc.layers.rename(id, &trimmed) {
+                    self.history.push(format!("  layer #{} renamed → '{}'", id, trimmed));
+                }
+                if self.layer_rename == Some(id) {
+                    self.layer_rename = None; self.layer_rename_buf.clear();
+                }
+            }
+            if rename_cancel { self.layer_rename = None; self.layer_rename_buf.clear(); }
+            if let Some(id) = color_pick { self.aci_pick_request = Some(AciPickRequest::Layer(id)); }
+        });
+        self.raise_after_show("Layers", ctx, &resp);
+        // Keep the panel ABOVE the rail/command-bar drop-shadows (those paint on a
+        // Middle-order layer so they fall onto the canvas; without this the shadow
+        // bleeds over the panel when it's dragged onto a rail, looking transparent).
+        // Raise it to the top of its layer whenever the user is interacting with it.
+        if let Some(r) = &resp {
+            if r.response.hovered() || r.response.dragged() {
+                ctx.move_to_top(r.response.layer_id);
+            }
+        }
+        let _ = resp;
+        if close_panel { self.layer_panel_open = false; }
+    }
+
+    /// Multi-select handling for the plot-style color list / Table columns.
+    /// Alt = deselect, Shift = add the whole range from the anchor (union),
+    /// Ctrl/Cmd = toggle one, plain = single.
+    fn plotstyle_select(&mut self, n: u8, shift: bool, ctrl: bool, alt: bool) {
+        if alt {
+            if let Some(pos) = self.plotstyle_sel.iter().position(|&x| x == n) {
+                self.plotstyle_sel.remove(pos);
+            }
+            self.plotstyle_anchor = Some(n);
+        } else if shift {
+            // Add the in-between colors to the current selection (keep anchor so
+            // a further Shift+click keeps extending from the same start).
+            self.plotstyle_extend_to(n);
+        } else if ctrl {
+            if let Some(pos) = self.plotstyle_sel.iter().position(|&x| x == n) {
+                self.plotstyle_sel.remove(pos);
+            } else {
+                self.plotstyle_sel.push(n);
+            }
+            self.plotstyle_anchor = Some(n);
+        } else {
+            self.plotstyle_sel = vec![n];
+            self.plotstyle_anchor = Some(n);
+        }
+    }
+
+    /// Union every color between the anchor (or `n`) and `n` into the selection
+    /// (Shift+click / Shift+End / Shift+Home).
+    fn plotstyle_extend_to(&mut self, n: u8) {
+        let anchor = self.plotstyle_anchor.unwrap_or(n);
+        let (lo, hi) = if anchor <= n { (anchor, n) } else { (n, anchor) };
+        for c in lo..=hi {
+            if !self.plotstyle_sel.contains(&c) { self.plotstyle_sel.push(c); }
+        }
+    }
+
+    /// Select all 255 colors (Ctrl+A while the color list / grid is hovered).
+    fn plotstyle_select_all(&mut self) {
+        self.plotstyle_sel = (1..=255).collect();
+    }
+
+    /// Read the shared color-list keyboard shortcuts (gated by the caller on the
+    /// list/grid being hovered): Ctrl+A = all, Shift+End = extend to last,
+    /// Shift+Home = extend to first.
+    fn plotstyle_list_keys(&mut self, ui: &egui::Ui) {
+        let (all, to_last, to_first) = ui.input(|i| (
+            i.key_pressed(egui::Key::A) && (i.modifiers.command || i.modifiers.ctrl),
+            i.key_pressed(egui::Key::End) && i.modifiers.shift,
+            i.key_pressed(egui::Key::Home) && i.modifiers.shift,
+        ));
+        if all { self.plotstyle_select_all(); }
+        if to_last { self.plotstyle_extend_to(255); }
+        if to_first { self.plotstyle_extend_to(1); }
+    }
+
+    /// Plot Style Table Editor (AutoCAD CTB editor analog) — Form View (A2).
+    /// Standalone floating window with DIALOG_STANDARD chrome (like the Layer
+    /// Manager). Left = 255-color list (multi-select); right = the 12 CTB
+    /// properties, applied to every selected color. Edits `doc.plot_styles`.
+    /// Open a child dialog LOCKED to its parent's exact top-left, so it appears in
+    /// the SAME position as the current menu (owner §2b). The window gets a FRESH
+    /// Id per open (`base_id` + `seq`) so egui holds NO remembered position and
+    /// `default_pos(parent.min)` always wins — a stale remembered spot can't
+    /// hijack it (the reason `current_pos` alone failed). Within one open the Id is
+    /// stable, so the child stays freely draggable. No parent (opened straight from
+    /// a menu) → centre on the canvas.
+    fn place_child<'a>(win: egui::Window<'a>, base_id: &str, seq: u64,
+                       parent: Option<egui::Rect>, canvas: egui::Rect) -> egui::Window<'a> {
+        let win = win.id(egui::Id::new((base_id, seq)));
+        match parent {
+            Some(p) => win.pivot(egui::Align2::LEFT_TOP).default_pos(p.min),
+            None     => win.pivot(egui::Align2::CENTER_CENTER).default_pos(canvas.center()),
+        }
+    }
+
+    /// Clamp a desired centre so a `size`-big CENTER_CENTER-pivoted window sits
+    /// fully inside `cr`; if the window is bigger than the canvas on an axis, use
+    /// the canvas centre on that axis. Positioning §2a — main dialog stays in-canvas.
+    fn clamp_center_in(cr: egui::Rect, center: egui::Pos2, size: egui::Vec2) -> egui::Pos2 {
+        let (hx, hy) = (size.x * 0.5, size.y * 0.5);
+        let x = if cr.width()  >= size.x { center.x.clamp(cr.min.x + hx, cr.max.x - hx) } else { cr.center().x };
+        let y = if cr.height() >= size.y { center.y.clamp(cr.min.y + hy, cr.max.y - hy) } else { cr.center().y };
+        egui::pos2(x, y)
+    }
+
+    fn render_plot_style_editor(&mut self, ctx: &egui::Context) {
+        if !self.plotstyle_open { self.prev_plotstyle_open = false; return; }
+        let ed_just_opened = !self.prev_plotstyle_open;
+        self.prev_plotstyle_open = true;
+        if ed_just_opened { self.plotstyle_open_seq = self.plotstyle_open_seq.wrapping_add(1); }
+        self.ensure_layer_glyph_textures(ctx);
+        let gx_close = self.layer_glyph_tex.get("close").map(|t| (t.id(), t.size_vec2()));
+        use crate::theme::color as tc;
+
+        // Pre-clone the linetype list + ladder so the render closure needs no
+        // borrow of self.doc for them.
+        let ladder = self.doc.plot_styles.lineweight_ladder.clone();
+        let lt_list: Vec<(u32, String)> = self.doc.linetypes.linetypes.iter()
+            .enumerate().map(|(i, l)| (i as u32, l.name.clone())).collect();
+        let table_name = self.doc.plot_styles.name.clone();
+
+        let mut close_panel = false;
+        let mut open_color_picker = false;
+        let mut open_ladder = false;
+        let mut open_pst_save = false;
+        let mut open_pst_load = false;
+        let mut edit = PlotStyleEdit::default();
+
+        let frame = egui::Frame::none()
+            .fill(tc::SURFACE_1)
+            .rounding(egui::Rounding::same(12.0))
+            .stroke(egui::Stroke::new(1.0, tc::BORDER))
+            .inner_margin(egui::Margin::ZERO);
+        // §1/§2: FULLY FIXED size (NO auto-fit). body_h = Table View's 12 property
+        // rows + the "Set" corner + caption + 24px below Fill style. The window is
+        // header + tabs + body_h + footer — the SAME for all 3 tabs, and NOT linked
+        // to the Plot dialog. §5 opens in the dialog's place; §3 MOVABLE.
+        let ed_w = 600.0_f32;
+        let body_h = 24.0                    // "Set →" corner row
+            + 12.0 * 24.0 + 11.0 * 2.0       // 12 property rows @24 + 2px spacing
+            + 20.0                           // wrapped instruction caption + gap
+            + 24.0;                          // 24px below Fill style (owner)
+        let target_h = 30.0 + 34.0 + body_h + 78.0;   // header + tabs + body + footer
+        // §2b: open LOCKED to the PARENT's top-left (the Plot dialog it replaces),
+        // forced on the opening frame so a dragged parent carries the editor.
+        let cr = self.canvas_screen_rect.unwrap_or_else(|| ctx.screen_rect());
+        let win = egui::Window::new("Plot Style Table Editor")
+            .title_bar(false)
+            .frame(frame)
+            .fixed_size(egui::vec2(ed_w, target_h))
+            .movable(true);
+        let win = Self::place_child(win, "plot_style_editor", self.plotstyle_open_seq,
+                                    self.plot_dialog_rect, cr);
+        let resp = win.show(ctx, |ui| {
+            let area = ui.max_rect();
+            let full_w = area.width();
+            let hdr_font = egui::TextStyle::Button.resolve(ui.style());
+
+            // ===== header band (#34414B, title, Close ×) =====
+            let (hdr, _) = ui.allocate_exact_size(egui::vec2(full_w, 30.0), egui::Sense::hover());
+            {
+                let hp = ui.painter_at(hdr);
+                hp.rect_filled(hdr, egui::Rounding { nw: 12.0, ne: 12.0, sw: 0.0, se: 0.0 }, tc::BORDER);
+                hp.text(egui::pos2(area.left() + 14.0, hdr.center().y), egui::Align2::LEFT_CENTER,
+                    format!("Plot Style Table Editor — {}", table_name), hdr_font, tc::TEXT_PRIMARY);
+            }
+            let xr = egui::Rect::from_center_size(egui::pos2(area.right() - 13.0, hdr.center().y), egui::vec2(13.5, 13.5));
+            let xresp = ui.interact(xr, egui::Id::new("pse_close"), egui::Sense::click());
+            {
+                let hp = ui.painter_at(hdr);
+                let xcol = if xresp.hovered() {
+                    hp.rect_filled(xr.expand(3.0), 4.0, egui::Color32::from_rgba_unmultiplied(0xE5, 0x48, 0x4D, 45));
+                    LYR_DANGER
+                } else { LYR_MUTED };
+                blit_layer_glyph(&hp, xr, gx_close, xcol);
+            }
+            if xresp.clicked() { close_panel = true; }
+
+            // ===== tab bar: General | Table View | Form View =====
+            egui::Frame::none().inner_margin(egui::Margin { left: 14.0, right: 14.0, top: 4.0, bottom: 0.0 }).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    for (i, name) in ["General", "Table View", "Form View"].iter().enumerate() {
+                        if ui.selectable_label(self.plotstyle_tab == i as u8, *name).clicked() {
+                            self.plotstyle_tab = i as u8;
+                        }
+                    }
+                });
+            });
+            ui.separator();
+
+            // ===== the active tab body — fixed-height scroll so the WINDOW
+            //       height is identical across the 3 tabs (unified). =====
+            // The body fills the fixed `body_h` (computed above) — same for every
+            // tab; a tab that overflows scrolls. No measurement, so no runaway.
+            let _ = self.plotstyle_body_h;
+            egui::Frame::none().inner_margin(egui::Margin::symmetric(14.0, 6.0)).show(ui, |ui| {
+                egui::ScrollArea::vertical().auto_shrink([false, false]).max_height(body_h).show(ui, |ui| {
+                    match self.plotstyle_tab {
+                        0 => self.plotstyle_general_body(ui),
+                        1 => self.plotstyle_table_body(ui, area, &ladder, &lt_list, &mut edit, &mut open_color_picker),
+                        _ => self.plotstyle_form_body(ui, area, &ladder, &lt_list, &mut edit, &mut open_color_picker),
+                    }
+                });
+            });
+
+            // ===== shared footer — shown for ALL tabs (keeps the height unified). =====
+            ui.separator();
+            egui::Frame::none().inner_margin(egui::Margin::symmetric(14.0, 6.0)).show(ui, |ui| {
+                if self.plotstyle_tab != 0 {
+                    ui.label(egui::RichText::new(
+                        "Dither · Pen # · Virtual pen · Adaptive · Fill (marked *) are stored for CTB fidelity — no PDF effect yet (§1a).")
+                        .color(tc::TEXT_MUTED).small());
+                    ui.add_space(6.0);
+                }
+                ui.horizontal(|ui| {
+                    if ui.button("Edit Lineweights…").clicked() { open_ladder = true; }
+                    if ui.button("Load .pst…").clicked() { open_pst_load = true; }
+                    if ui.button("Save As .pst…").clicked() { open_pst_save = true; }
+                    // Save changes — edits already apply live to doc.plot_styles, so
+                    // this confirms + closes (returns to the Plot dialog, §5).
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let save = egui::Button::new(egui::RichText::new("Save changes").color(tc::ON_ACCENT).strong())
+                            .fill(tc::ACCENT).rounding(egui::Rounding::same(6.0));
+                        if ui.add(save).clicked() { close_panel = true; }
+                    });
+                });
+                self.plotstyle_footer_rect = Some(ui.min_rect());
+            });
+        });
+        self.plotstyle_editor_rect = resp.as_ref().map(|r| r.response.rect);
+        self.raise_after_show("PlotStyleEditor", ctx, &resp);
+        let _ = resp;
+
+        // ---- apply pending edits to every selected color ----
+        if open_color_picker {
+            self.aci_pick_request = Some(AciPickRequest::PlotStyleColor);
+        }
+        let sel = self.plotstyle_sel.clone();
+        apply_plot_edit(&mut self.doc.plot_styles, &sel, &edit);
+
+        // Edit Lineweights / .pst — each REPLACES the editor (§6 menu-stack): hide
+        // the editor now, mark it to return, and open the sub-dialog. The sub-
+        // dialog is rendered from the update loop, so it survives the editor hide;
+        // its own close handler reopens the editor (see render_plot_ladder_dialog
+        // and the file-dialog .pst completion).
+        if open_ladder {
+            self.plotstyle_ladder_open = true;
+            self.plotstyle_ladder_work = self.doc.plot_styles.lineweight_ladder.clone();
+            self.plotstyle_ladder_sel = None;
+            self.plotstyle_open = false;
+            self.plotstyle_return_after_sub = true;
+        }
+        if open_pst_save {
+            self.plotstyle_pst_io = Some(true);
+            self.open_file_dialog(FileDialogMode::Save, ".pst");
+            self.plotstyle_open = false;
+            self.plotstyle_return_after_sub = true;
+        }
+        if open_pst_load {
+            self.plotstyle_pst_io = Some(false);
+            self.open_file_dialog(FileDialogMode::Open, ".pst");
+            self.plotstyle_open = false;
+            self.plotstyle_return_after_sub = true;
+        }
+
+        if close_panel {
+            self.plotstyle_open = false;
+            // §5: return to the Plot dialog if the editor replaced it.
+            if self.plotstyle_return_to_plot {
+                self.plot_dialog_open = true;
+                self.plotstyle_return_to_plot = false;
+            }
+        }
+    }
+
+    /// Form View body — left color list + description; right = the 12 shared
+    /// property editors (`plotprop_editor`), applied to every selected color.
+    fn plotstyle_form_body(
+        &mut self, ui: &mut egui::Ui, area: egui::Rect, ladder: &[f32],
+        lt_list: &[(u32, String)], edit: &mut PlotStyleEdit, open_color_picker: &mut bool,
+    ) {
+        use crate::theme::color as tc;
+        let sel = self.plotstyle_sel.clone();
+        ui.horizontal_top(|ui| {
+            // ---- LEFT: color list + description ----
+            ui.vertical(|ui| {
+                ui.set_width(188.0);
+                ui.label(egui::RichText::new("Plot styles").color(tc::COLUMN_HEADER).small());
+                // Show ~9 colors, then a scroll bar (owner). Row = 18px.
+                let list_h = 12.0 * 18.0;
+                let out = egui::ScrollArea::vertical().id_source("pse_list")
+                    .max_height(list_h).auto_shrink([false, false]).show(ui, |ui| {
+                    let row_w = ui.available_width();
+                    for n in 1u8..=255 {
+                        let is_sel = sel.contains(&n);
+                        let (rect, resp) = ui.allocate_exact_size(egui::vec2(row_w, 18.0), egui::Sense::click());
+                        if is_sel { ui.painter().rect_filled(rect, 3.0, tc::SURFACE_3); }
+                        else if resp.hovered() { ui.painter().rect_filled(rect, 3.0, tc::SURFACE_2); }
+                        let (r, g, b) = aci_palette(n);
+                        let sw = egui::Rect::from_min_size(egui::pos2(rect.left() + 4.0, rect.center().y - 6.0), egui::vec2(12.0, 12.0));
+                        ui.painter().rect_filled(sw, 2.0, egui::Color32::from_rgb(r, g, b));
+                        ui.painter().rect_stroke(sw, 2.0, egui::Stroke::new(1.0, tc::BORDER));
+                        ui.painter().text(egui::pos2(sw.right() + 8.0, rect.center().y), egui::Align2::LEFT_CENTER,
+                            format!("Color {}", n), egui::TextStyle::Body.resolve(ui.style()),
+                            if is_sel { tc::TEXT_PRIMARY } else { tc::TEXT_SECONDARY });
+                        if resp.clicked() {
+                            let m = ui.input(|i| i.modifiers);
+                            self.plotstyle_select(n, m.shift, m.command || m.ctrl, m.alt);
+                        }
+                    }
+                });
+                // Keyboard shortcuts while the color list is hovered.
+                if ui.rect_contains_pointer(out.inner_rect) { self.plotstyle_list_keys(ui); }
+                ui.add_space(6.0);
+                ui.label(egui::RichText::new("Description").color(tc::COLUMN_HEADER).small());
+                ui.add(egui::TextEdit::multiline(&mut self.doc.plot_styles.description)
+                    .desired_rows(2).desired_width(184.0));
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.add_enabled(false, egui::Button::new("Add Style"))
+                        .on_disabled_hover_text("Color-dependent table — the 255 colors are fixed");
+                    ui.add_enabled(false, egui::Button::new("Delete Style"))
+                        .on_disabled_hover_text("Color-dependent table — the 255 colors are fixed");
+                });
+            });
+
+            ui.add_space(12.0);
+            ui.separator();
+            ui.add_space(8.0);
+
+            // ---- RIGHT: the 12 shared property editors ----
+            ui.vertical(|ui| {
+                ui.label(egui::RichText::new(format!("Properties  ({} color{} selected)",
+                    sel.len(), if sel.len() == 1 { "" } else { "s" }))
+                    .color(tc::COLUMN_HEADER).small());
+                ui.add_space(6.0);
+                if sel.is_empty() {
+                    ui.label("Select one or more colors on the left.");
+                    return;
+                }
+                egui::Grid::new("pse_form_props").num_columns(2).spacing([10.0, 7.0]).show(ui, |ui| {
+                    for prop in PlotProp::ALL {
+                        let mut name = prop.label().to_string();
+                        if prop.store_only() { name.push_str(" *"); }
+                        let l = ui.label(name);
+                        if prop.store_only() { l.on_hover_text("Stored — no plot effect yet (§1a)"); }
+                        plotprop_editor(ui, prop, &sel, &self.doc.plot_styles, ladder, lt_list, edit, open_color_picker, "form");
+                        ui.end_row();
+                    }
+                });
+            });
+        });
+    }
+
+    /// Table View body — rows = the 12 properties, columns = the 255 colors.
+    /// Left: property name + the SAME shared editor (`plotprop_editor`) applied
+    /// to the selected column range. Right: a virtualized value grid (only the
+    /// visible columns are painted). Click a column header to select (Shift =
+    /// range, Ctrl = toggle).
+    fn plotstyle_table_body(
+        &mut self, ui: &mut egui::Ui, area: egui::Rect, ladder: &[f32],
+        lt_list: &[(u32, String)], edit: &mut PlotStyleEdit, open_color_picker: &mut bool,
+    ) {
+        use crate::theme::color as tc;
+        let sel = self.plotstyle_sel.clone();
+        ui.label(egui::RichText::new(
+            "Click column headers to select colors (Shift = range, Ctrl = toggle), then set a property on the left — it applies to all selected columns.")
+            .color(tc::TEXT_MUTED).small());
+        ui.add_space(6.0);
+        let (row_h, header_h, col_w) = (24.0_f32, 24.0_f32, 52.0_f32);
+        let cap = egui::TextStyle::Small.resolve(ui.style());
+        ui.horizontal_top(|ui| {
+            // ---- LEFT: property name + shared editor per row ----
+            ui.vertical(|ui| {
+                ui.set_width(266.0);
+                ui.spacing_mut().item_spacing.y = 2.0;
+                let (corner, _) = ui.allocate_exact_size(egui::vec2(266.0, header_h), egui::Sense::hover());
+                ui.painter().text(egui::pos2(corner.left(), corner.center().y), egui::Align2::LEFT_CENTER,
+                    format!("Set →  ({} selected)", sel.len()), cap.clone(), tc::COLUMN_HEADER);
+                for prop in PlotProp::ALL {
+                    ui.allocate_ui_with_layout(egui::vec2(266.0, row_h),
+                        egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        let mut nm = prop.label().to_string();
+                        if prop.store_only() { nm.push_str(" *"); }
+                        let l = ui.add_sized([104.0, row_h - 2.0], egui::Label::new(nm).truncate());
+                        if prop.store_only() { l.on_hover_text("Stored — no plot effect yet (§1a)"); }
+                        if sel.is_empty() {
+                            ui.label("—");
+                        } else {
+                            plotprop_editor(ui, prop, &sel, &self.doc.plot_styles, ladder, lt_list, edit, open_color_picker, "tbl");
+                        }
+                    });
                 }
             });
-        self.raise_after_show("Layers", ctx, &resp);
-        self.process_dock_after_show("Layers", ctx, resp);
-        self.layers_window_open = open;
+            ui.add_space(6.0);
+
+            // ---- RIGHT: virtualized value grid ----
+            let grid_h = (area.height() - 220.0).max(180.0).min(header_h + 12.0 * row_h + 6.0);
+            egui::ScrollArea::horizontal().id_source("pse_tbl").max_height(grid_h)
+                .show_viewport(ui, |ui, vp| {
+                let ncol = 255usize;
+                let content = egui::vec2(ncol as f32 * col_w, header_h + 12.0 * row_h);
+                let (resp, p) = ui.allocate_painter(content, egui::Sense::click());
+                let o = resp.rect.min;
+                let first = ((vp.min.x / col_w).floor() as isize).max(0) as usize;
+                let last = (((vp.max.x / col_w).ceil() as usize) + 1).min(ncol);
+                for ci in first..last {
+                    let n = (ci + 1) as u8;
+                    let x = o.x + ci as f32 * col_w;
+                    let is_sel = sel.contains(&n);
+                    // header
+                    let hr = egui::Rect::from_min_size(egui::pos2(x, o.y), egui::vec2(col_w, header_h));
+                    if is_sel { p.rect_filled(hr, 0.0, tc::SURFACE_3); }
+                    p.rect_stroke(hr, 0.0, egui::Stroke::new(0.4, tc::BORDER));
+                    let (r, g, b) = aci_palette(n);
+                    let sw = egui::Rect::from_min_size(egui::pos2(x + 3.0, o.y + header_h / 2.0 - 5.0), egui::vec2(10.0, 10.0));
+                    p.rect_filled(sw, 2.0, egui::Color32::from_rgb(r, g, b));
+                    p.rect_stroke(sw, 2.0, egui::Stroke::new(0.5, tc::BORDER));
+                    p.text(egui::pos2(x + 16.0, o.y + header_h / 2.0), egui::Align2::LEFT_CENTER,
+                        format!("{n}"), cap.clone(), if is_sel { tc::TEXT_PRIMARY } else { tc::TEXT_SECONDARY });
+                    // value cells
+                    for (ri, prop) in PlotProp::ALL.iter().enumerate() {
+                        let y = o.y + header_h + ri as f32 * row_h;
+                        let cr = egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(col_w, row_h));
+                        if is_sel { p.rect_filled(cr, 0.0, tc::SURFACE_2); }
+                        p.rect_stroke(cr, 0.0, egui::Stroke::new(0.3, tc::BORDER));
+                        let (label, swrgb) = plotprop_cell(*prop, self.doc.plot_styles.style(n), lt_list);
+                        let mut tx = cr.left() + 4.0;
+                        if let Some((r, g, b)) = swrgb {
+                            let d = egui::Rect::from_min_size(egui::pos2(cr.left() + 3.0, cr.center().y - 5.0), egui::vec2(10.0, 10.0));
+                            p.rect_filled(d, 2.0, egui::Color32::from_rgb(r, g, b));
+                            tx = cr.left() + 16.0;
+                        }
+                        p.clone().with_clip_rect(cr).text(egui::pos2(tx, cr.center().y),
+                            egui::Align2::LEFT_CENTER, label, cap.clone(), tc::TEXT_SECONDARY);
+                    }
+                }
+                // click a header cell → select that column
+                if resp.clicked() {
+                    if let Some(pos) = resp.interact_pointer_pos() {
+                        if pos.y <= o.y + header_h {
+                            let ci = ((pos.x - o.x) / col_w).floor() as isize;
+                            if ci >= 0 && (ci as usize) < ncol {
+                                let n = (ci as u8).wrapping_add(1);
+                                let m = ui.input(|i| i.modifiers);
+                                self.plotstyle_select(n, m.shift, m.command || m.ctrl, m.alt);
+                            }
+                        }
+                    }
+                }
+                // Same keyboard shortcuts as the Form list when the grid is hovered.
+                if resp.hovered() { self.plotstyle_list_keys(ui); }
+            });
+        });
+    }
+
+    /// General tab — name (read-only), type, path, editable Description, and the
+    /// global-linetype-scale toggle + percent.
+    fn plotstyle_general_body(&mut self, ui: &mut egui::Ui) {
+        use crate::theme::color as tc;
+        egui::Grid::new("pse_general").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
+            ui.label("Table name");
+            ui.label(egui::RichText::new(self.doc.plot_styles.name.clone()).color(tc::TEXT_PRIMARY));
+            ui.end_row();
+            ui.label("Table type");
+            ui.label("Color-Dependent Plot Style Table");
+            ui.end_row();
+            ui.label("File");
+            ui.label(egui::RichText::new("— (not yet saved; .pst save/load in A4)").color(tc::TEXT_MUTED));
+            ui.end_row();
+            ui.label("Description");
+            ui.add(egui::TextEdit::multiline(&mut self.doc.plot_styles.description)
+                .desired_rows(3).desired_width(340.0));
+            ui.end_row();
+            ui.label("Linetypes");
+            ui.checkbox(&mut self.doc.plot_styles.apply_global_ltscale,
+                "Apply global scale factor to non-ISO linetypes");
+            ui.end_row();
+            ui.label("Scale factor");
+            let mut pct = self.doc.plot_styles.ltscale_percent as f64;
+            let enabled = self.doc.plot_styles.apply_global_ltscale;
+            if ui.add_enabled(enabled, egui::DragValue::new(&mut pct)
+                .clamp_range(1.0..=10000.0).suffix(" %")).changed() {
+                self.doc.plot_styles.ltscale_percent = pct as f32;
+            }
+            ui.end_row();
+        });
+    }
+
+    /// Edit Lineweights sub-dialog — edits the table's `lineweight_ladder` (the
+    /// mm set offered by every Lineweight dropdown). Values stored in mm; the
+    /// mm/inch toggle only changes the display. OK writes the sorted/deduped set
+    /// back to the table.
+    fn render_plot_ladder_dialog(&mut self, ctx: &egui::Context) {
+        if !self.plotstyle_ladder_open { self.prev_plot_ladder_open = false; return; }
+        let lad_just_opened = !self.prev_plot_ladder_open;
+        self.prev_plot_ladder_open = true;
+        if lad_just_opened { self.plot_ladder_open_seq = self.plot_ladder_open_seq.wrapping_add(1); }
+        use crate::theme::color as tc;
+        self.ensure_layer_glyph_textures(ctx);
+        let gx_close = self.layer_glyph_tex.get("close").map(|t| (t.id(), t.size_vec2()));
+        let mut commit = false;
+        let mut cancel = false;
+        // §2b: LOCK to the PARENT's top-left (the editor it replaces), forced on
+        // the opening frame so a dragged editor carries the ladder; §3 MOVABLE.
+        let lcr = self.canvas_screen_rect.unwrap_or_else(|| ctx.screen_rect());
+        let lframe = egui::Frame::none().fill(tc::SURFACE_1).rounding(egui::Rounding::same(12.0))
+            .stroke(egui::Stroke::new(1.0, tc::BORDER)).inner_margin(egui::Margin::ZERO);
+        let lwin = egui::Window::new("Edit Lineweights")
+            .title_bar(false).frame(lframe)
+            .default_size(egui::vec2(300.0, 440.0))
+            .resizable(false).movable(true);
+        Self::place_child(lwin, "plot_ladder_dialog", self.plot_ladder_open_seq,
+                          self.plotstyle_editor_rect, lcr)
+            .show(ctx, |ui| {
+                // ===== header band (#34414B, title + Close ×) — our design =====
+                let larea = ui.max_rect();
+                let lhf = egui::TextStyle::Button.resolve(ui.style());
+                let (lhdr, _) = ui.allocate_exact_size(egui::vec2(larea.width(), 30.0), egui::Sense::hover());
+                {
+                    let hp = ui.painter_at(lhdr);
+                    hp.rect_filled(lhdr, egui::Rounding { nw: 12.0, ne: 12.0, sw: 0.0, se: 0.0 }, tc::BORDER);
+                    hp.text(egui::pos2(larea.left() + 14.0, lhdr.center().y), egui::Align2::LEFT_CENTER,
+                        "Edit Lineweights", lhf, tc::TEXT_PRIMARY);
+                }
+                let lxr = egui::Rect::from_center_size(egui::pos2(larea.right() - 13.0, lhdr.center().y), egui::vec2(13.5, 13.5));
+                let lxresp = ui.interact(lxr, egui::Id::new("ladder_close"), egui::Sense::click());
+                {
+                    let hp = ui.painter_at(lhdr);
+                    let xcol = if lxresp.hovered() {
+                        hp.rect_filled(lxr.expand(3.0), 4.0, egui::Color32::from_rgba_unmultiplied(0xE5, 0x48, 0x4D, 45));
+                        LYR_DANGER
+                    } else { LYR_MUTED };
+                    blit_layer_glyph(&hp, lxr, gx_close, xcol);
+                }
+                if lxresp.clicked() { cancel = true; }   // × = close (discard)
+
+                egui::Frame::none().inner_margin(egui::Margin::symmetric(12.0, 8.0)).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label("Units:");
+                        ui.selectable_value(&mut self.plotstyle_ladder_inch, false, "mm");
+                        ui.selectable_value(&mut self.plotstyle_ladder_inch, true, "inch");
+                    });
+                    ui.separator();
+                    let inch = self.plotstyle_ladder_inch;
+                    egui::ScrollArea::vertical().max_height(300.0).auto_shrink([false, false]).show(ui, |ui| {
+                        let mut del: Option<usize> = None;
+                        for i in 0..self.plotstyle_ladder_work.len() {
+                            ui.horizontal(|ui| {
+                                let is_sel = self.plotstyle_ladder_sel == Some(i);
+                                if ui.selectable_label(is_sel, format!("{:>2}", i + 1)).clicked() {
+                                    self.plotstyle_ladder_sel = Some(i);
+                                }
+                                let (suffix, speed) = if inch { (" in", 0.001) } else { (" mm", 0.01) };
+                                let mut disp = if inch {
+                                    (self.plotstyle_ladder_work[i] / 25.4) as f64
+                                } else {
+                                    self.plotstyle_ladder_work[i] as f64
+                                };
+                                if ui.add(egui::DragValue::new(&mut disp).speed(speed)
+                                    .clamp_range(0.0..=100.0).suffix(suffix)).changed() {
+                                    self.plotstyle_ladder_work[i] =
+                                        if inch { (disp * 25.4) as f32 } else { disp as f32 };
+                                }
+                                if ui.small_button("✕").on_hover_text("Remove").clicked() { del = Some(i); }
+                            });
+                        }
+                        if let Some(i) = del {
+                            if self.plotstyle_ladder_work.len() > 1 {
+                                self.plotstyle_ladder_work.remove(i);
+                                self.plotstyle_ladder_sel = None;
+                            }
+                        }
+                    });
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        if ui.button("Add").clicked() {
+                            self.plotstyle_ladder_work.push(0.0);
+                            self.plotstyle_ladder_sel = Some(self.plotstyle_ladder_work.len() - 1);
+                        }
+                        if ui.button("Sort").clicked() {
+                            self.plotstyle_ladder_work
+                                .sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+                        }
+                        // §1: replace OK with a Save button; Cancel removed (× = close).
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let save = egui::Button::new(egui::RichText::new("Save").color(tc::ON_ACCENT).strong())
+                                .fill(tc::ACCENT).rounding(egui::Rounding::same(6.0));
+                            if ui.add(save).clicked() { commit = true; }
+                        });
+                    });
+                });
+            });
+        if commit {
+            let mut v = self.plotstyle_ladder_work.clone();
+            v.retain(|w| *w >= 0.0);
+            v.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            v.dedup_by(|a, b| (*a - *b).abs() < 1e-4);
+            if v.is_empty() { v.push(0.0); }
+            self.doc.plot_styles.lineweight_ladder = v;
+            self.plotstyle_ladder_open = false;
+        }
+        if cancel { self.plotstyle_ladder_open = false; }
+        // §6: when the ladder closes, reopen the editor it replaced.
+        if !self.plotstyle_ladder_open && self.plotstyle_return_after_sub {
+            self.plotstyle_open = true;
+            self.plotstyle_return_after_sub = false;
+        }
+    }
+
+    /// A sensible default PDF output path: the drawing's name with `.pdf`, else
+    /// `plot.pdf` in the last-used directory.
+    fn default_plot_pdf_path(&self) -> String {
+        if let Some(p) = &self.current_file {
+            let mut pb = p.clone();
+            pb.set_extension("pdf");
+            return pb.to_string_lossy().to_string();
+        }
+        let dir = self.file_dialog_dir.clone()
+            .or_else(|| std::env::current_dir().ok())
+            .unwrap_or_default();
+        dir.join("plot.pdf").to_string_lossy().to_string()
+    }
+
+    /// The Plot dialog (Section C-1, PRINT_PLOT_MENTOR §5) — standalone floating
+    /// window with DIALOG_STANDARD chrome. Builds a `PlotConfig` and calls
+    /// `cad_plot::plot`. Read-only on the doc.
+    fn render_plot_dialog(&mut self, ctx: &egui::Context) {
+        if !self.plot_dialog_open { return; }
+        // Parked while picking the Window area on the canvas.
+        if self.plot_win_pick != 0 { return; }
+        self.ensure_layer_glyph_textures(ctx);
+        let gx_close = self.layer_glyph_tex.get("close").map(|t| (t.id(), t.size_vec2()));
+        use crate::theme::color as tc;
+        use cad_kernel::plotstyle::PaperSize;
+
+        let table_name = self.doc.plot_styles.name.clone();
+        let mut close_panel = false;
+        let mut do_ok = false;
+        let mut open_editor = false;
+        let mut pick_window = false;
+        let mut load_pst = false;
+        let mut open_preview = false;
+        let mut edit_anchor: Option<egui::Rect> = None;
+        // Fit readout: model units per paper-mm (1 mm = N units), computed live.
+        let fit_units = self.plot_fit_units_per_mm();
+        // Paper-side unit (mm default / inch) for the scale readout + offset.
+        let unit_mm = if self.plot_unit_inch { 25.4_f64 } else { 1.0 };
+        let unit_name = if self.plot_unit_inch { "inch" } else { "mm" };
+
+        let frame = egui::Frame::none()
+            .fill(tc::SURFACE_1).rounding(egui::Rounding::same(12.0))
+            .stroke(egui::Stroke::new(1.0, tc::BORDER)).inner_margin(egui::Margin::ZERO);
+        // §2a: the main Plot dialog opens at the canvas centre, fully INSIDE the
+        // canvas — never over the category bar / rails. If the box is taller than
+        // the canvas, its height is CAPPED to the canvas and the body SCROLLS
+        // (owner). Its menu-stack children then lock to IT (§2b), not the canvas.
+        let cr = self.canvas_screen_rect.unwrap_or_else(|| ctx.screen_rect());
+        let vmargin = 10.0;
+        let max_h = (cr.height() - 2.0 * vmargin).max(220.0);
+        // Clamp the centre using the CAPPED height so the whole box fits in-canvas.
+        let box_h = self.plot_dialog_rect.map(|r| r.height()).unwrap_or(560.0).min(max_h);
+        let center = Self::clamp_center_in(cr, cr.center(), egui::vec2(724.0, box_h));
+        let win = egui::Window::new("Plot")
+            .id(egui::Id::new("plot_dialog"))
+            .title_bar(false).frame(frame)
+            .pivot(egui::Align2::CENTER_CENTER)
+            .default_pos(center)
+            .min_width(724.0).max_width(724.0)
+            .max_height(max_h).vscroll(true)
+            .resizable(false).movable(true);
+        let resp = win.show(ctx, |ui| {
+            let area = ui.max_rect();
+            let full_w = area.width();
+            let hdr_font = egui::TextStyle::Button.resolve(ui.style());
+            let cap = crate::theme::typ::caption();
+
+            // ===== header band (#34414B, "Plot" + Close ×) — like the Layer menu =====
+            let (hdr, _) = ui.allocate_exact_size(egui::vec2(full_w, 30.0), egui::Sense::hover());
+            {
+                let hp = ui.painter_at(hdr);
+                hp.rect_filled(hdr, egui::Rounding { nw: 12.0, ne: 12.0, sw: 0.0, se: 0.0 }, tc::BORDER);
+                hp.text(egui::pos2(area.left() + 14.0, hdr.center().y), egui::Align2::LEFT_CENTER,
+                    "Plot", hdr_font, tc::TEXT_PRIMARY);
+            }
+            let xr = egui::Rect::from_center_size(egui::pos2(area.right() - 13.0, hdr.center().y), egui::vec2(13.5, 13.5));
+            let xresp = ui.interact(xr, egui::Id::new("plot_close"), egui::Sense::click());
+            {
+                let hp = ui.painter_at(hdr);
+                let xcol = if xresp.hovered() {
+                    hp.rect_filled(xr.expand(3.0), 4.0, egui::Color32::from_rgba_unmultiplied(0xE5, 0x48, 0x4D, 45));
+                    LYR_DANGER
+                } else { LYR_MUTED };
+                blit_layer_glyph(&hp, xr, gx_close, xcol);
+            }
+            if xresp.clicked() { close_panel = true; }
+
+            // ---- reusable painters for a consistent, aligned look (match the agreed UI) ----
+            let body_font = crate::theme::typ::body();
+            let sh = |ui: &mut egui::Ui, t: &str, first: bool| {
+                if first {
+                    ui.add_space(2.0);
+                } else {
+                    ui.add_space(11.0);
+                    let xr = ui.max_rect().x_range();
+                    let y = ui.cursor().top();
+                    ui.painter().hline(xr, y, egui::Stroke::new(1.0, tc::BORDER));
+                    ui.add_space(10.0);
+                }
+                ui.label(egui::RichText::new(t).color(tc::COLUMN_HEADER).size(11.0).strong());
+                ui.add_space(8.0);
+            };
+            // Same primitive the Inspector uses (`pp_box`): 24px tall, radius 4,
+            // surface-0 fill, 1px border (accent on hover), body() 13px text,
+            // 8px pad, pp_arrow chevron — so the boxes are pixel-identical.
+            let field_box = |ui: &mut egui::Ui, w: f32, text: &str, chevron: bool, enabled: bool| -> egui::Response {
+                let (r, resp) = pp_box(ui, w, enabled);
+                ui.painter().text(egui::pos2(r.left() + crate::theme::space::INPUT_PAD, r.center().y),
+                    egui::Align2::LEFT_CENTER, text, body_font.clone(),
+                    if enabled { PP_TEXT } else { tc::TEXT_DISABLED });
+                if chevron { pp_arrow(&ui.painter_at(r), r); }
+                resp
+            };
+            let lbl = |ui: &mut egui::Ui, t: &str, en: bool| {
+                ui.add_sized([70.0, PP_ROW_H], egui::Label::new(
+                    egui::RichText::new(t).color(if en { tc::TEXT_MUTED } else { tc::TEXT_DISABLED })));
+            };
+            let check = |ui: &mut egui::Ui, w: f32, label: &str, checked: bool, en: bool| -> bool {
+                let (r, resp) = ui.allocate_exact_size(egui::vec2(w, 24.0), egui::Sense::click());
+                let bx = egui::Rect::from_min_size(egui::pos2(r.left(), r.center().y - 8.0), egui::vec2(16.0, 16.0));
+                if checked {
+                    ui.painter().rect_filled(bx, 4.0, if en { tc::ACCENT } else { tc::SURFACE_3 });
+                    let c = bx.center();
+                    ui.painter().add(egui::Shape::line(
+                        vec![egui::pos2(c.x - 3.5, c.y + 0.5), egui::pos2(c.x - 1.0, c.y + 3.0), egui::pos2(c.x + 4.0, c.y - 3.5)],
+                        egui::Stroke::new(1.9, if en { tc::ON_ACCENT } else { tc::TEXT_DISABLED })));
+                } else {
+                    ui.painter().rect_stroke(bx, 4.0, egui::Stroke::new(1.3, if en { tc::TEXT_MUTED } else { tc::TEXT_DISABLED }));
+                }
+                ui.painter().text(egui::pos2(bx.right() + 8.0, r.center().y), egui::Align2::LEFT_CENTER,
+                    label, body_font.clone(), if en { tc::TEXT_PRIMARY } else { tc::TEXT_DISABLED });
+                resp.clicked() && en
+            };
+            let icon_btn = |ui: &mut egui::Ui, kind: &str, en: bool| -> egui::Response {
+                let (r, resp) = ui.allocate_exact_size(egui::vec2(PP_ROW_H, PP_ROW_H), egui::Sense::click());
+                let brd = if en && resp.hovered() { tc::ACCENT } else { tc::BORDER };
+                ui.painter().rect(r, egui::Rounding::same(crate::theme::radius::SM), tc::SURFACE_1, egui::Stroke::new(1.0, brd));
+                let col = if en { tc::TEXT_MUTED } else { tc::TEXT_DISABLED };
+                let c = r.center();
+                let p = ui.painter();
+                match kind {
+                    "sliders" => {
+                        p.line_segment([egui::pos2(c.x - 6.0, c.y - 4.0), egui::pos2(c.x + 6.0, c.y - 4.0)], egui::Stroke::new(1.4, col));
+                        p.circle_filled(egui::pos2(c.x + 2.5, c.y - 4.0), 2.2, col);
+                        p.line_segment([egui::pos2(c.x - 6.0, c.y + 4.0), egui::pos2(c.x + 6.0, c.y + 4.0)], egui::Stroke::new(1.4, col));
+                        p.circle_filled(egui::pos2(c.x - 2.5, c.y + 4.0), 2.2, col);
+                    }
+                    "save" => {
+                        p.rect_stroke(egui::Rect::from_center_size(c, egui::vec2(12.0, 12.0)), 1.0, egui::Stroke::new(1.3, col));
+                        p.rect_filled(egui::Rect::from_min_size(egui::pos2(c.x - 3.0, c.y - 6.0), egui::vec2(6.0, 3.5)), 0.0, col);
+                    }
+                    "pencil" => {
+                        p.line_segment([egui::pos2(c.x - 4.5, c.y + 4.5), egui::pos2(c.x + 3.5, c.y - 3.5)], egui::Stroke::new(1.7, col));
+                        p.line_segment([egui::pos2(c.x - 5.5, c.y + 5.5), egui::pos2(c.x - 3.5, c.y + 3.5)], egui::Stroke::new(1.7, col));
+                    }
+                    _ => {}
+                }
+                resp
+            };
+            // Numeric field identical to the Inspector's (`pp_num_field`: the
+            // pp_box shell + a frameless mono-12 DragValue). 24px tall.
+            let num_box = |ui: &mut egui::Ui, w: f32, val: &mut f64, en: bool| {
+                let (r, _) = ui.allocate_exact_size(egui::vec2(w, PP_ROW_H), egui::Sense::hover());
+                if en {
+                    pp_num_field(ui, r, val);
+                } else {
+                    ui.painter().rect(r, egui::Rounding::same(crate::theme::radius::SM),
+                        PP_BG_LO, egui::Stroke::new(1.0, PP_BORDER));
+                    ui.painter().text(egui::pos2(r.left() + crate::theme::space::INPUT_PAD, r.center().y),
+                        egui::Align2::LEFT_CENTER, format!("{:.2}", val),
+                        crate::theme::typ::data_value(), tc::TEXT_DISABLED);
+                }
+            };
+
+            ui.horizontal_top(|ui| {
+                // ===================== LEFT column =====================
+                egui::Frame::none().inner_margin(egui::Margin { left: 18.0, right: 16.0, top: 8.0, bottom: 8.0 }).show(ui, |ui| {
+                  ui.vertical(|ui| {
+                    ui.set_width(392.0);
+                    ui.spacing_mut().item_spacing.y = 8.0;
+
+                    // ---- DESTINATION ----
+                    sh(ui, "DESTINATION", true);
+                    ui.horizontal(|ui| {
+                        lbl(ui, "Printer", true);
+                        field_box(ui, 244.0, "PDF (cad_plot)", true, true);
+                        ui.add_space(6.0);
+                        icon_btn(ui, "sliders", false).on_hover_text("Printer settings — later phase");
+                    });
+                    ui.horizontal(|ui| {
+                        lbl(ui, "Preset", false);
+                        field_box(ui, 244.0, "<None>", true, false);
+                        ui.add_space(6.0);
+                        icon_btn(ui, "save", false);
+                    });
+                    ui.horizontal(|ui| {
+                        let _ = check(ui, 100.0, "Plot to file", true, true);
+                        ui.label(egui::RichText::new("choose folder + name on Plot")
+                            .color(tc::TEXT_MUTED).small());
+                    });
+
+                    // ---- AREA & SCALE ----
+                    sh(ui, "AREA & SCALE", false);
+                    ui.horizontal(|ui| {
+                        lbl(ui, "What to plot", true);
+                        let r = field_box(ui, 244.0, ["Extents", "Window", "Display"][self.plot_area_kind.min(2) as usize], true, true);
+                        let pid = egui::Id::new("plot_what_pop");
+                        if r.clicked() { ui.memory_mut(|m| m.toggle_popup(pid)); }
+                        egui::popup_below_widget(ui, pid, &r, egui::PopupCloseBehavior::CloseOnClick, |ui| {
+                            ui.set_min_width(150.0);
+                            if ui.selectable_label(self.plot_area_kind == 0, "Extents").clicked() { self.plot_area_kind = 0; }
+                            if ui.selectable_label(self.plot_area_kind == 1, "Window").clicked() { self.plot_area_kind = 1; }
+                            if ui.selectable_label(self.plot_area_kind == 2, "Display").clicked() { self.plot_area_kind = 2; }
+                        });
+                    });
+                    if self.plot_area_kind == 1 {
+                        ui.horizontal(|ui| {
+                            lbl(ui, "", true);
+                            if ui.button("Pick window <").clicked() { pick_window = true; }
+                            // Full print preview (geometry + pens + linetypes +
+                            // Confirm), right next to the window pick (owner rule).
+                            if ui.button("Preview")
+                                .on_hover_text("Full preview of the plotted output, with a Confirm option")
+                                .clicked() { open_preview = true; }
+                            let t = match self.plot_window {
+                                Some((mn, mx)) => format!("({:.0},{:.0})–({:.0},{:.0})", mn.x, mn.y, mx.x, mx.y),
+                                None => "not picked yet".to_string(),
+                            };
+                            ui.label(egui::RichText::new(t).color(tc::TEXT_MUTED).small());
+                        });
+                    } else {
+                        // Extents / Display have no Pick-window row → put Preview on
+                        // the What-to-plot line so it's always reachable.
+                        ui.horizontal(|ui| {
+                            lbl(ui, "", true);
+                            if ui.button("Preview")
+                                .on_hover_text("Full preview of the plotted output, with a Confirm option")
+                                .clicked() { open_preview = true; }
+                        });
+                    }
+                    ui.horizontal(|ui| {
+                        if check(ui, 110.0, "Fit to paper", self.plot_scale_fit, true) { self.plot_scale_fit = !self.plot_scale_fit; }
+                        ui.label(egui::RichText::new("1").color(tc::TEXT_MUTED).small());
+                        // mm / inch unit selector (paper side of the scale; default mm).
+                        let ur = field_box(ui, 58.0, unit_name, true, true);
+                        let uid = egui::Id::new("plot_unit_pop");
+                        if ur.clicked() { ui.memory_mut(|m| m.toggle_popup(uid)); }
+                        egui::popup_below_widget(ui, uid, &ur, egui::PopupCloseBehavior::CloseOnClick, |ui| {
+                            ui.set_min_width(80.0);
+                            if ui.selectable_label(!self.plot_unit_inch, "mm").clicked() { self.plot_unit_inch = false; }
+                            if ui.selectable_label(self.plot_unit_inch, "inch").clicked() { self.plot_unit_inch = true; }
+                        });
+                        ui.label(egui::RichText::new("=").color(tc::TEXT_MUTED).small());
+                        if self.plot_scale_fit {
+                            let t = fit_units.map(|u| format!("{:.3}", u * unit_mm)).unwrap_or_else(|| "—".into());
+                            field_box(ui, 64.0, &t, false, false);
+                        } else {
+                            let mut n = self.plot_scale_n;
+                            num_box(ui, 64.0, &mut n, true);
+                            self.plot_scale_n = n.max(0.001);
+                        }
+                        ui.label(egui::RichText::new("units").color(tc::TEXT_MUTED).small());
+                    });
+                    ui.horizontal(|ui| {
+                        if check(ui, 110.0, "Center the plot", self.plot_offset_center, true) { self.plot_offset_center = !self.plot_offset_center; }
+                        let en = !self.plot_offset_center;
+                        ui.label(egui::RichText::new("X").color(tc::TEXT_MUTED));
+                        let mut x = self.plot_offset_x as f64;
+                        num_box(ui, 60.0, &mut x, en); self.plot_offset_x = x as f32;
+                        ui.label(egui::RichText::new("Y").color(tc::TEXT_MUTED));
+                        let mut y = self.plot_offset_y as f64;
+                        num_box(ui, 60.0, &mut y, en); self.plot_offset_y = y as f32;
+                    });
+
+                    // ---- PEN & QUALITY ----
+                    sh(ui, "PEN & QUALITY", false);
+                    ui.horizontal(|ui| {
+                        lbl(ui, "Plot style", true);
+                        let r = field_box(ui, 244.0, &table_name, true, true);
+                        let pid = egui::Id::new("plot_table_pop");
+                        if r.clicked() { ui.memory_mut(|m| m.toggle_popup(pid)); }
+                        egui::popup_below_widget(ui, pid, &r, egui::PopupCloseBehavior::CloseOnClick, |ui| {
+                            ui.set_min_width(180.0);
+                            let _ = ui.selectable_label(true, format!("{} (document)", table_name));
+                            if ui.selectable_label(false, "Load .pst…").clicked() { load_pst = true; }
+                        });
+                        ui.add_space(6.0);
+                        let pencil = icon_btn(ui, "pencil", true).on_hover_text("Edit the plot style table");
+                        edit_anchor = Some(pencil.rect);
+                        if pencil.clicked() { open_editor = true; }
+                    });
+                    ui.horizontal(|ui| {
+                        lbl(ui, "Quality", false);
+                        field_box(ui, 168.0, "Vector (N/A)", true, false);
+                        ui.add_space(6.0);
+                        ui.label(egui::RichText::new("DPI").color(tc::TEXT_DISABLED));
+                        field_box(ui, 44.0, "—", false, false);
+                    });
+                    ui.horizontal(|ui| {
+                        lbl(ui, "Shade plot", false);
+                        field_box(ui, 244.0, "As displayed (N/A)", true, false);
+                    });
+
+                    // ---- OPTIONS ----
+                    sh(ui, "OPTIONS", false);
+                    ui.horizontal(|ui| {
+                        if check(ui, 176.0, "Object lineweights", self.plot_object_lw, true) { self.plot_object_lw = !self.plot_object_lw; }
+                        if check(ui, 150.0, "Plot styles", self.plot_with_styles, true) { self.plot_with_styles = !self.plot_with_styles; }
+                    });
+                    ui.horizontal(|ui| {
+                        let _ = check(ui, 176.0, "Transparency", false, false);
+                        if check(ui, 150.0, "Scale lineweights", self.plot_scale_lw, true) { self.plot_scale_lw = !self.plot_scale_lw; }
+                    });
+                    ui.horizontal(|ui| {
+                        let _ = check(ui, 176.0, "Plot stamp", false, false);
+                        let _ = check(ui, 150.0, "Plot in background", false, false);
+                    });
+                  });
+                });
+
+                // vertical divider (fixed length to match the columns)
+                let (dv, _) = ui.allocate_exact_size(egui::vec2(1.0, 366.0), egui::Sense::hover());
+                ui.painter().vline(dv.center().x, dv.y_range(), egui::Stroke::new(1.0, tc::BORDER));
+
+                // ===================== RIGHT column =====================
+                egui::Frame::none().inner_margin(egui::Margin { left: 16.0, right: 16.0, top: 8.0, bottom: 8.0 }).show(ui, |ui| {
+                  ui.vertical(|ui| {
+                    ui.set_width(238.0);
+                    ui.spacing_mut().item_spacing.y = 8.0;
+                    let (pw, ph) = self.plot_paper.dims_mm();
+                    let (pw, ph) = if self.plot_landscape { (ph, pw) } else { (pw, ph) };
+                    sh(ui, &format!("PREVIEW · {} · {:.0}×{:.0} mm", paper_label(self.plot_paper), pw, ph), true);
+                    let (pv, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 208.0), egui::Sense::hover());
+                    ui.painter().rect(pv, egui::Rounding::same(8.0), tc::SURFACE_2, egui::Stroke::new(1.0, tc::BORDER));
+                    self.plot_preview_paint(&ui.painter_at(pv), pv, cap.clone(), false);
+
+                    // ---- ORIENTATION ----
+                    sh(ui, "ORIENTATION", false);
+                    ui.horizontal(|ui| {
+                        let bw = (ui.available_width() - 8.0) * 0.5;
+                        let mk = |sel: bool, t: &str| egui::Button::new(
+                            egui::RichText::new(t).color(if sel { tc::ON_ACCENT } else { tc::TEXT_PRIMARY }))
+                            .fill(if sel { tc::ACCENT } else { tc::SURFACE_1 })
+                            .stroke(egui::Stroke::new(1.0, tc::BORDER))
+                            .rounding(egui::Rounding::same(6.0));
+                        if ui.add_sized([bw, 34.0], mk(!self.plot_landscape, "Portrait")).clicked() { self.plot_landscape = false; }
+                        if ui.add_sized([bw, 34.0], mk(self.plot_landscape, "Landscape")).clicked() { self.plot_landscape = true; }
+                    });
+                    let _ = check(ui, 130.0, "Upside-down", false, false);
+
+                    // ---- COPIES (greyed) ----
+                    sh(ui, "COPIES", false);
+                    ui.horizontal(|ui| {
+                        icon_btn(ui, "", false);
+                        let (r, _) = ui.allocate_exact_size(egui::vec2(46.0, PP_ROW_H), egui::Sense::hover());
+                        ui.painter().rect(r, egui::Rounding::same(crate::theme::radius::SM), PP_BG_LO, egui::Stroke::new(1.0, PP_BORDER));
+                        ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, "1", body_font.clone(), tc::TEXT_DISABLED);
+                        icon_btn(ui, "", false);
+                    });
+
+                    // ---- PAPER SIZE ----
+                    sh(ui, "PAPER SIZE", false);
+                    let w = ui.available_width();
+                    let r = field_box(ui, w, paper_label(self.plot_paper), true, true);
+                    let pid = egui::Id::new("plot_paper_pop");
+                    if r.clicked() { ui.memory_mut(|m| m.toggle_popup(pid)); }
+                    egui::popup_below_widget(ui, pid, &r, egui::PopupCloseBehavior::CloseOnClick, |ui| {
+                        ui.set_min_width(200.0);
+                        for p in [PaperSize::A4, PaperSize::A3, PaperSize::A2, PaperSize::A1, PaperSize::A0, PaperSize::Letter] {
+                            let (w, h) = p.dims_mm();
+                            let lab = format!("{}    {:.0} × {:.0} mm", paper_label(p), w, h);
+                            if ui.selectable_label(self.plot_paper == p, lab).clicked() { self.plot_paper = p; }
+                        }
+                    });
+                  });
+                });
+            });
+
+            // ===== footer: Apply to layout · Cancel · Plot =====
+            ui.separator();
+            egui::Frame::none().inner_margin(egui::Margin::symmetric(18.0, 10.0)).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    let _ = ui.add(egui::Label::new(egui::RichText::new("Apply to layout").color(tc::ACCENT)).sense(egui::Sense::click()));
+                    ui.add_space((ui.available_width() - 170.0).max(0.0));
+                    let cancel = egui::Button::new("Cancel").min_size(egui::vec2(74.0, 32.0))
+                        .fill(tc::SURFACE_1).stroke(egui::Stroke::new(1.0, tc::BORDER)).rounding(egui::Rounding::same(6.0));
+                    if ui.add(cancel).clicked() { close_panel = true; }
+                    let plot = egui::Button::new(egui::RichText::new("Plot").color(tc::ON_ACCENT).strong())
+                        .min_size(egui::vec2(80.0, 32.0)).fill(tc::ACCENT).rounding(egui::Rounding::same(6.0));
+                    if ui.add(plot).clicked() { do_ok = true; }
+                });
+            });
+        });
+        self.plotstyle_edit_anchor = edit_anchor;
+        self.plot_dialog_rect = resp.as_ref().map(|r| r.response.rect);
+        self.raise_after_show("PlotDialog", ctx, &resp);
+        let _ = resp;
+
+        if pick_window {
+            self.plot_win_pick = 1;
+            self.plot_win_p1 = None;
+            self.set_prompt("plot: drag a window rectangle on the drawing  [Esc=cancel]");
+        }
+        if load_pst {
+            self.plotstyle_pst_io = Some(false);
+            self.open_file_dialog(FileDialogMode::Open, ".pst");
+        }
+        if open_editor {
+            self.plotstyle_open = true;
+            if self.plotstyle_sel.is_empty() { self.plotstyle_sel = vec![1]; self.plotstyle_anchor = Some(1); }
+            // Replace the Plot dialog with the editor (no menu-on-menu); the Plot
+            // dialog reappears when the editor closes.
+            self.plot_dialog_open = false;
+            self.plotstyle_return_to_plot = true;
+        }
+        if open_preview { self.plot_preview_open = true; }
+        if do_ok {
+            // Owner flow: pressing Plot asks the user for the output folder + file
+            // name (Save dialog), THEN writes the PDF and opens it (see the file-
+            // dialog confirm handler → run_plot). No standalone Browse.
+            self.plot_pdf_browse = true;
+            self.plot_run_after_save = true;
+            self.open_file_dialog(FileDialogMode::Save, ".pdf");
+        }
+        if close_panel { self.plot_dialog_open = false; self.clear_prompt(); }
+    }
+
+    /// The full print-preview window: renders the real plotted output (geometry,
+    /// pens, linetype dashes, window clip) at a large size, with a **Confirm →
+    /// Plot** button that proceeds to the Save+write+open flow.
+    fn render_plot_preview_window(&mut self, ctx: &egui::Context) {
+        if !self.plot_preview_open { self.prev_plot_preview_open = false; return; }
+        let pv_just_opened = !self.prev_plot_preview_open;
+        self.prev_plot_preview_open = true;
+        if pv_just_opened { self.plot_preview_open_seq = self.plot_preview_open_seq.wrapping_add(1); }
+        use crate::theme::color as tc;
+        self.ensure_layer_glyph_textures(ctx);
+        let gx_close = self.layer_glyph_tex.get("close").map(|t| (t.id(), t.size_vec2()));
+        let cap = crate::theme::typ::caption();
+        let (pw0, ph0) = self.plot_paper.dims_mm();
+        let (pw, ph) = if self.plot_landscape { (ph0, pw0) } else { (pw0, ph0) };
+        let title = format!("Print preview · {} · {:.0}×{:.0} mm", paper_label(self.plot_paper), pw, ph);
+        let mut close = false;
+        let mut confirm = false;
+        let frame = egui::Frame::none().fill(tc::SURFACE_1).rounding(egui::Rounding::same(12.0))
+            .stroke(egui::Stroke::new(1.0, tc::BORDER)).inner_margin(egui::Margin::ZERO);
+        // §2b: LOCK to the PARENT's top-left (the Plot dialog that spawned it),
+        // forced on the opening frame so a dragged Plot dialog carries the preview.
+        let pvcr = self.canvas_screen_rect.unwrap_or_else(|| ctx.screen_rect());
+        let win = egui::Window::new("Plot preview")
+            .title_bar(false).frame(frame)
+            .default_size(egui::vec2(620.0, 520.0)).resizable(true).movable(true);
+        let win = Self::place_child(win, "plot_preview_win", self.plot_preview_open_seq,
+                                    self.plot_dialog_rect, pvcr);
+        let resp = win.show(ctx, |ui| {
+            let area = ui.max_rect();
+            let full_w = area.width();
+            let hdr_font = egui::TextStyle::Button.resolve(ui.style());
+            let (hdr, _) = ui.allocate_exact_size(egui::vec2(full_w, 30.0), egui::Sense::hover());
+            {
+                let hp = ui.painter_at(hdr);
+                hp.rect_filled(hdr, egui::Rounding { nw: 12.0, ne: 12.0, sw: 0.0, se: 0.0 }, tc::BORDER);
+                hp.text(egui::pos2(area.left() + 14.0, hdr.center().y), egui::Align2::LEFT_CENTER,
+                    &title, hdr_font, tc::TEXT_PRIMARY);
+            }
+            let xr = egui::Rect::from_center_size(egui::pos2(area.right() - 13.0, hdr.center().y), egui::vec2(13.5, 13.5));
+            let xresp = ui.interact(xr, egui::Id::new("plot_preview_close"), egui::Sense::click());
+            {
+                let hp = ui.painter_at(hdr);
+                let xcol = if xresp.hovered() {
+                    hp.rect_filled(xr.expand(3.0), 4.0, egui::Color32::from_rgba_unmultiplied(0xE5, 0x48, 0x4D, 45));
+                    LYR_DANGER
+                } else { LYR_MUTED };
+                blit_layer_glyph(&hp, xr, gx_close, xcol);
+            }
+            if xresp.clicked() { close = true; }
+
+            egui::Frame::none().inner_margin(egui::Margin::same(12.0)).show(ui, |ui| {
+                ui.vertical(|ui| {
+                    let avail = ui.available_size();
+                    let box_h = (avail.y - 46.0).max(160.0);
+                    let (pv, _) = ui.allocate_exact_size(egui::vec2(avail.x, box_h), egui::Sense::hover());
+                    ui.painter().rect(pv, egui::Rounding::same(8.0), tc::SURFACE_2, egui::Stroke::new(1.0, tc::BORDER));
+                    self.plot_preview_paint(&ui.painter_at(pv), pv, cap.clone(), true);
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new("This is exactly what will print.").color(tc::TEXT_MUTED).small());
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let plot = egui::Button::new(egui::RichText::new("Confirm — Plot").color(tc::ON_ACCENT).strong())
+                                .min_size(egui::vec2(122.0, 30.0)).fill(tc::ACCENT).rounding(egui::Rounding::same(6.0));
+                            if ui.add(plot).clicked() { confirm = true; }
+                            let cancel = egui::Button::new("Close").min_size(egui::vec2(74.0, 30.0))
+                                .fill(tc::SURFACE_1).stroke(egui::Stroke::new(1.0, tc::BORDER)).rounding(egui::Rounding::same(6.0));
+                            if ui.add(cancel).clicked() { close = true; }
+                        });
+                    });
+                });
+            });
+        });
+        self.raise_after_show("PlotPreview", ctx, &resp);
+
+        if confirm {
+            self.plot_preview_open = false;
+            // Proceed to the plot flow: choose file → write → open.
+            self.plot_pdf_browse = true;
+            self.plot_run_after_save = true;
+            self.open_file_dialog(FileDialogMode::Save, ".pdf");
+        }
+        if close { self.plot_preview_open = false; }
+    }
+
+    /// Fit scale readout: model units per paper-mm (1 mm = N units) for the
+    /// current paper / orientation / area. None if there's nothing to fit.
+    fn plot_fit_units_per_mm(&self) -> Option<f64> {
+        let (mn, mx) = match self.plot_area_kind {
+            1 => self.plot_window?,
+            _ => self.doc_extents()?,
+        };
+        let (bw, bh) = ((mx.x - mn.x).max(1e-9), (mx.y - mn.y).max(1e-9));
+        let (pw, ph) = self.plot_paper.dims_mm();
+        let (pw, ph) = if self.plot_landscape { (ph as f64, pw as f64) } else { (pw as f64, ph as f64) };
+        let m = 5.0;
+        let (prw, prh) = ((pw - 2.0 * m).max(1.0), (ph - 2.0 * m).max(1.0));
+        // mm-on-paper per model-unit, then invert to model-units per paper-mm.
+        let s = (prw / bw).min(prh / bh);
+        if s <= 1e-12 { None } else { Some(1.0 / s) }
+    }
+
+    /// Paint the paper preview. `full = false` (the dialog's small pane) draws the
+    /// sheet + a single **red footprint rectangle** = the plotted area's
+    /// proportion + position on the paper (nothing inside). `full = true` (the
+    /// Preview window) renders the **real geometry** — pens, linetypes, window
+    /// clip — exactly as it will print.
+    fn plot_preview_paint(&self, p: &egui::Painter, box_rect: egui::Rect, cap: egui::FontId, full: bool) {
+        use crate::theme::color as tc;
+        let (pw, ph) = self.plot_paper.dims_mm();
+        let (pw, ph) = if self.plot_landscape { (ph, pw) } else { (pw, ph) };
+        // Asymmetric margins: extra on the left for the height label, extra on
+        // the bottom for the width label — so neither is clipped by the box.
+        let (lm, rm, tm, bm) = (30.0_f32, 14.0_f32, 14.0_f32, 24.0_f32);
+        let avail = egui::vec2((box_rect.width() - lm - rm).max(10.0),
+                               (box_rect.height() - tm - bm).max(10.0));
+        let s = (avail.x / pw).min(avail.y / ph);
+        let sheet = egui::vec2(pw * s, ph * s);
+        let region = egui::Rect::from_min_size(
+            egui::pos2(box_rect.left() + lm, box_rect.top() + tm), avail);
+        let sheet_rect = egui::Rect::from_center_size(region.center(), sheet);
+        // sheet
+        p.rect_filled(sheet_rect, 2.0, egui::Color32::from_rgb(0xE9, 0xE7, 0xE2));
+        p.rect_stroke(sheet_rect, 2.0, egui::Stroke::new(1.0, tc::BORDER));
+        // printable margin (5 mm inset)
+        let inner = sheet_rect.shrink(5.0 * s);
+        p.rect_stroke(inner, 0.0, egui::Stroke::new(0.8, egui::Color32::from_rgb(0x9A, 0xA4, 0xAD)));
+        if full {
+            // FULL render: build the REAL plot scene (same pipeline as run_plot)
+            // and draw it into the sheet — pens, linetype dashes, window clip. `s`
+            // is preview px per paper-mm; the page origin is bottom-left.
+            let default_table;
+            let table: &cad_kernel::plotstyle::PlotStyleTable = if self.plot_with_styles {
+                &self.doc.plot_styles
+            } else {
+                default_table = cad_kernel::plotstyle::PlotStyleTable::default();
+                &default_table
+            };
+            let cfg = self.plot_config(cad_kernel::plotstyle::PlotTarget::PdfFile(std::path::PathBuf::new()));
+            let scene = cad_plot::build_scene(&self.doc, table, &cfg);
+            let map = |x: f64, y: f64| egui::pos2(
+                sheet_rect.left() + (x as f32) * s,
+                sheet_rect.bottom() - (y as f32) * s);
+            for prim in &scene.prims {
+                match prim {
+                    cad_plot::Prim::Stroke { pts, closed, width_mm, rgb, dash_mm } => {
+                        let col = egui::Color32::from_rgb(rgb.0, rgb.1, rgb.2);
+                        let w = (*width_mm * s).max(0.6);      // floor so it's visible
+                        let mut pl: Vec<egui::Pos2> = pts.iter().map(|&(x, y)| map(x, y)).collect();
+                        if *closed { if let Some(&f) = pl.first() { pl.push(f); } }
+                        if dash_mm.is_empty() {
+                            p.add(egui::Shape::line(pl, egui::Stroke::new(w, col)));
+                        } else {
+                            let d = (dash_mm.first().copied().unwrap_or(1.0) * s).max(1.0);
+                            let g = (dash_mm.get(1).copied().unwrap_or(dash_mm[0]) * s).max(1.0);
+                            for seg in pl.windows(2) {
+                                for sh in egui::Shape::dashed_line(&[seg[0], seg[1]], egui::Stroke::new(w, col), d, g) {
+                                    p.add(sh);
+                                }
+                            }
+                        }
+                    }
+                    cad_plot::Prim::Fill { loops, rgb } => {
+                        let col = egui::Color32::from_rgb(rgb.0, rgb.1, rgb.2);
+                        if let Some(outer) = loops.first() {
+                            let poly: Vec<egui::Pos2> = outer.iter().map(|&(x, y)| map(x, y)).collect();
+                            p.add(egui::Shape::convex_polygon(poly, col, egui::Stroke::NONE));
+                        }
+                    }
+                    cad_plot::Prim::Tris { tris, rgb } => {
+                        let col = egui::Color32::from_rgb(rgb.0, rgb.1, rgb.2);
+                        for t in tris {
+                            let poly: Vec<egui::Pos2> = t.iter().map(|&(x, y)| map(x, y)).collect();
+                            p.add(egui::Shape::convex_polygon(poly, col, egui::Stroke::NONE));
+                        }
+                    }
+                }
+            }
+        } else {
+            // SMALL pane: just the plotted-area footprint = its proportion +
+            // position on the paper (placed like the real plot; nothing inside).
+            let m = 5.0_f32;
+            let prw = (pw - 2.0 * m).max(1.0);
+            let prh = (ph - 2.0 * m).max(1.0);
+            let plotted = if self.plot_area_kind == 1 { self.plot_window } else { self.doc_extents() };
+            if let Some((mn, mx)) = plotted {
+                let (bw, bh) = ((mx.x - mn.x).max(1e-9), (mx.y - mn.y).max(1e-9));
+                let unit_mm = if self.plot_unit_inch { 25.4_f64 } else { 1.0 };
+                let ps = if self.plot_scale_fit {
+                    (prw as f64 / bw).min(prh as f64 / bh)
+                } else {
+                    unit_mm / (self.plot_scale_n.max(1e-6))
+                };
+                let cw = (bw * ps) as f32;
+                let ch = (bh * ps) as f32;
+                let (ox, oy) = if self.plot_offset_center {
+                    (m + (prw - cw) * 0.5, m + (prh - ch) * 0.5)
+                } else {
+                    (m + (self.plot_offset_x as f64 * unit_mm) as f32,
+                     m + (self.plot_offset_y as f64 * unit_mm) as f32)
+                };
+                let fpr = egui::Rect::from_min_size(
+                    egui::pos2(sheet_rect.left() + ox * s, sheet_rect.bottom() - (oy + ch) * s),
+                    egui::vec2(cw * s, ch * s));
+                p.rect_stroke(fpr, 0.0, egui::Stroke::new(1.5, tc::DANGER));
+            }
+        }
+        // dimension labels: width under the sheet (horizontal), height in the
+        // left margin ROTATED 90° (reads bottom-to-top) with a mm suffix.
+        p.text(egui::pos2(sheet_rect.center().x, sheet_rect.bottom() + 8.0),
+            egui::Align2::CENTER_CENTER, format!("{:.0} mm", pw), cap.clone(), tc::TEXT_SECONDARY);
+        let galley = p.layout_no_wrap(format!("{:.0} mm", ph), cap.clone(), tc::TEXT_SECONDARY);
+        let (gw, gh) = (galley.size().x, galley.size().y);
+        let gx = sheet_rect.left() - 10.0;                 // just left of the sheet
+        let cy = sheet_rect.center().y;
+        let mut ts = egui::epaint::TextShape::new(
+            egui::pos2(gx - gh * 0.5, cy + gw * 0.5), galley, tc::TEXT_SECONDARY);
+        ts.angle = -std::f32::consts::FRAC_PI_2;           // −90° → reads upward
+        p.add(egui::Shape::Text(ts));
+    }
+
+    /// The `PlotConfig` for the current dialog state — shared by the live preview
+    /// and `run_plot` so they can never diverge. `output` is the only per-caller
+    /// field (the preview passes a dummy; run_plot the real path). Honours the
+    /// mm/inch unit on the ratio's paper side and the X/Y offset.
+    fn plot_config(&self, output: cad_kernel::plotstyle::PlotTarget) -> cad_kernel::plotstyle::PlotConfig {
+        use cad_kernel::plotstyle::{Offset, Orientation, PlotArea, PlotConfig, PlotScale};
+        let area = match self.plot_area_kind {
+            1 => match self.plot_window {
+                Some((mn, mx)) => PlotArea::Window { min: mn, max: mx },
+                None => PlotArea::Extents,
+            },
+            _ => PlotArea::Extents, // Display has no view rect here → Extents.
+        };
+        let unit_mm = if self.plot_unit_inch { 25.4_f64 } else { 1.0 };
+        let scale = if self.plot_scale_fit {
+            PlotScale::Fit
+        } else {
+            PlotScale::Ratio { model: self.plot_scale_n.max(1e-6), paper_mm: unit_mm }
+        };
+        let offset = if self.plot_offset_center {
+            Offset::Center
+        } else {
+            Offset::Xy {
+                x_mm: (self.plot_offset_x as f64 * unit_mm) as f32,
+                y_mm: (self.plot_offset_y as f64 * unit_mm) as f32,
+            }
+        };
+        // "Scale lineweights" OFF = physical mm (the ruling). ON = scale with the
+        // drawing (Ratio only). "Plot object lineweights" OFF forces hairline.
+        let mut lw_scale = if self.plot_scale_lw {
+            match scale { PlotScale::Ratio { model, paper_mm } => (paper_mm / model) as f32, PlotScale::Fit => 1.0 }
+        } else { 1.0 };
+        if !self.plot_object_lw { lw_scale = 0.0; }
+        PlotConfig {
+            output,
+            paper: self.plot_paper,
+            orientation: if self.plot_landscape { Orientation::Landscape } else { Orientation::Portrait },
+            area, scale, offset, lw_scale,
+            monochrome: false,
+            margins_mm: 5.0,
+        }
+    }
+
+    /// Open a written file with the OS default handler (the PDF viewer).
+    fn open_in_viewer(path: &std::path::Path) {
+        let p = path.to_string_lossy().to_string();
+        #[cfg(target_os = "windows")]
+        { let _ = std::process::Command::new("explorer").arg(&p).spawn(); }
+        #[cfg(target_os = "macos")]
+        { let _ = std::process::Command::new("open").arg(&p).spawn(); }
+        #[cfg(all(unix, not(target_os = "macos")))]
+        { let _ = std::process::Command::new("xdg-open").arg(&p).spawn(); }
+    }
+
+    /// Build a `PlotConfig` from the Plot dialog and run `cad_plot::plot`.
+    /// Read-only on the doc; reports the written PDF path in history, then opens
+    /// the PDF in the default viewer.
+    fn run_plot(&mut self) {
+        use cad_kernel::plotstyle::{PlotStyleTable, PlotTarget};
+        let raw = self.plot_pdf_path.trim().to_string();
+        if raw.is_empty() {
+            self.history.push("  ! plot: no output path — press Plot and choose a file.".into());
+            return;
+        }
+        let mut path = std::path::PathBuf::from(&raw);
+        if path.extension().map(|e| e.to_ascii_lowercase() != "pdf").unwrap_or(true) {
+            path.set_extension("pdf");
+        }
+        if self.plot_area_kind == 1 && self.plot_window.is_none() {
+            self.history.push("  ! plot: pick the Window area first".into());
+            return;
+        }
+        let cfg = self.plot_config(PlotTarget::PdfFile(path.clone()));
+
+        // Table: with plot styles → the doc's table; without → a default table so
+        // object lineweights drive.
+        let default_table;
+        let table: &PlotStyleTable = if self.plot_with_styles {
+            &self.doc.plot_styles
+        } else {
+            default_table = PlotStyleTable::default();
+            &default_table
+        };
+
+        match cad_plot::plot(&self.doc, table, &cfg) {
+            Ok(out) => {
+                let dims = if out.skipped_dims > 0 {
+                    format!(", {} dimension(s) skipped", out.skipped_dims)
+                } else { String::new() };
+                self.history.push(format!("  plot → {} ({} KB, {} prims{})",
+                    out.path.display(), (out.bytes + 512) / 1024, out.prim_count, dims));
+                // Open the finished PDF in the default viewer (owner request).
+                Self::open_in_viewer(&out.path);
+            }
+            Err(e) => {
+                // A locked/read-only target (PDF open in a viewer) is the common
+                // case — give a short, actionable line instead of the raw OS error.
+                let locked = if let cad_plot::PlotError::Io(io) = &e {
+                    let raw = io.raw_os_error();
+                    io.kind() == std::io::ErrorKind::PermissionDenied
+                        || raw == Some(32) || raw == Some(5)
+                } else { false };
+                if locked {
+                    self.history.push("  ! plot: the PDF is open in another program — close it, or Browse… to a new file name.".into());
+                } else {
+                    self.history.push(format!("  ! plot failed: {}", e));
+                }
+            }
+        }
+        self.plot_dialog_open = false;
+        self.clear_prompt();
     }
 
     // ===================================================================
@@ -11545,6 +16560,9 @@ impl CadApp {
             },
             AciPickRequest::BlockForm => "ACI color — block instance".to_string(),
             AciPickRequest::CurrentColor => "ACI color — current (new dobjects)".to_string(),
+            AciPickRequest::PlotStyleColor => {
+                format!("ACI color — plot color ({} styles)", self.plotstyle_sel.len())
+            }
         };
 
         let mut open = true;
@@ -11554,13 +16572,19 @@ impl CadApp {
         // rows write to it as the cursor moves over them.
         self.aci_picker.hovered_aci = None;
 
-        egui::Window::new(title)
+        // The plot-style colour chart opens CENTERED on the canvas — same spot as
+        // the editor (consistent positioning; no jumping around the screen).
+        let is_plot = matches!(target, AciPickRequest::PlotStyleColor);
+        let center = self.canvas_screen_rect.map(|r| r.center())
+            .unwrap_or_else(|| ctx.screen_rect().center());
+        let mut win = egui::Window::new(title)
             .id(egui::Id::new("aci_picker_window"))
             .open(&mut open)
             .default_size(egui::vec2(440.0, 640.0))
             .resizable(true)
-            .collapsible(true)
-            .show(ctx, |ui| {
+            .collapsible(false);   // no left-side collapse arrow
+        if is_plot { win = win.pivot(egui::Align2::CENTER_CENTER).default_pos(center); }
+        win.show(ctx, |ui| {
                 // Top control row — swap / reset / save.
                 ui.horizontal(|ui| {
                     let swap_label = if self.aci_picker.swap_mode {
@@ -11695,6 +16719,14 @@ impl CadApp {
                 AciPickRequest::CurrentColor => {
                     // §11 — set the current color for NEW dobjects (sticky).
                     self.doc.current_color = Color::Aci(aci);
+                }
+                AciPickRequest::PlotStyleColor => {
+                    // Set plot_color = Aci(picked) for every selected plot style.
+                    let sel = self.plotstyle_sel.clone();
+                    for a in sel {
+                        self.doc.plot_styles.style_mut(a).plot_color =
+                            cad_kernel::plotstyle::PlotColor::Aci(aci);
+                    }
                 }
             }
             self.aci_pick_request = None;
@@ -11839,28 +16871,116 @@ impl CadApp {
     //   2. Multi-Dobject selection (`self.selection`) → summary counts +
     //      bulk-edit layer / visibility / color.
 
+    /// The Inspector header type chip ("Line", "Line (3)", "Mixed (n)", or none).
+    /// Shared by the floating render and the docked-column dispatch.
+    fn inspector_badge_text(&self) -> Option<String> {
+        let mut t: Vec<usize> = if !self.selection.is_empty() { self.selection.clone() }
+            else if let Some(i) = self.selected { vec![i] } else { Vec::new() };
+        t.retain(|&i| i < self.doc.dobjects.len());
+        let cap1 = |s: &str| { let mut c = s.chars();
+            c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str())
+                .unwrap_or_default() };
+        if t.is_empty() { None }
+        else if t.len() == 1 {
+            self.doc.dobjects.get(t[0]).map(|d| cap1(dobject_kind_name(&d.geom)))
+        } else if self.targets_uniform_tag(&t).is_some() {
+            self.doc.dobjects.get(t[0])
+                .map(|d| format!("{} ({})", cap1(dobject_kind_name(&d.geom)), t.len()))
+        } else { Some(format!("Mixed ({})", t.len())) }
+    }
+
+    // ── Docked-panel STACKING (DIALOG_STANDARD §1b) — Phase 1 ────────────────
+    /// True when panel `id` is OPEN and docked to `region`.
+    fn dock_panel_open_docked(&self, id: &str, region: crate::dock::DockRegion) -> bool {
+        use crate::dock::DockState::Docked;
+        match id {
+            "inspector" => self.info_window_open && self.inspector_dock_state == Docked(region),
+            "hatch"     => self.hatch_dialog_open && self.hatch_dialog_dock_state == Docked(region),
+            "text"      => self.text_input_dialog_open && self.text_dialog_dock_state == Docked(region),
+            "array"     => self.array_open && self.array_dock_state == Docked(region),
+            "divmeasure"=> self.divmeasure_open && self.divmeasure_dock_state == Docked(region),
+            _ => false,
+        }
+    }
+
+    /// The `DockConfig` for a dockable dialog panel (used by the column cards).
+    fn dock_cfg(&self, id: &'static str) -> crate::dock::DockConfig<'static> {
+        use crate::dock::{DockConfig, DockRegion};
+        let base = |id, title, collapsible, w: f32, maxw: f32| DockConfig {
+            id, title, badge: None,
+            dock_region: DockRegion::Right, alt_region: Some(DockRegion::Left),
+            rail_header: true, collapsible,
+            size: w, min: w, max: maxw,
+            resizable: false, flush_body: true, float_w: w, float_max_h_frac: 0.9,
+        };
+        match id {
+            "inspector" => base("inspector", "Inspector", false, 264.0, 520.0),
+            "hatch"     => base("hatch", "Hatch", true, 264.0, 340.0),
+            "array"     => base("array", "Array", true, 264.0, 360.0),
+            "divmeasure"=> base("divmeasure", "Divide / Measure", true, 264.0, 380.0),
+            _           => base("text", "Text", true, 276.0, 340.0),
+        }
+    }
+
+    /// Render a docked panel's body inside its card (one at a time — borrow-safe).
+    fn dispatch_dock_body(&mut self, id: &str, ui: &mut egui::Ui) {
+        match id {
+            "inspector" => { let pill = self.inspector_badge_text();
+                             self.inspector_body(ui, None, pill.as_deref()); }
+            "hatch"     => self.hatch_panel_body(ui),
+            "text"      => self.text_dialog_body(ui),
+            "array"     => self.array_panel_body(ui),
+            "divmeasure"=> self.divmeasure_panel_body(ui),
+            _ => {}
+        }
+    }
+
+    /// Grip → Close for a docked panel.
+    fn close_dock_panel(&mut self, id: &str) {
+        match id {
+            "inspector" => self.info_window_open = false,
+            "hatch"     => self.close_hatch_dialog(),
+            "text"      => self.close_text_dialog(true),
+            "array"     => self.array_open = false,
+            "divmeasure"=> self.close_divmeasure_dialog(),
+            _ => {}
+        }
+    }
+
+    /// Render each side's docked-panel COLUMN (stacked cards). Called after the
+    /// rails so a LEFT column lands between the rails and the canvas. Each side's
+    /// members = `dock_order` filtered to panels open+docked there.
+    fn render_dock_columns(&mut self, ctx: &egui::Context) {
+        use crate::dock::DockRegion;
+        for region in [DockRegion::Right, DockRegion::Left] {
+            let members: Vec<&'static str> = self.dock_order.iter().copied()
+                .filter(|id| self.dock_panel_open_docked(id, region)).collect();
+            if members.is_empty() { continue; }
+            crate::dock::dock_column(ctx, region, 264.0, |ui| {
+                let n = members.len();
+                for (i, id) in members.iter().enumerate() {
+                    let cfg = self.dock_cfg(id);
+                    let w = ui.available_width();
+                    let res = crate::dock::dock_card(ui, &cfg, w, |ui| {
+                        self.dispatch_dock_body(id, ui);
+                    });
+                    if res.close { self.close_dock_panel(id); }
+                    if i + 1 < n { ui.add_space(8.0); }   // 8px gap between cards
+                }
+            });
+        }
+    }
+
     fn render_info_panel(&mut self, ctx: &egui::Context) {
         if !self.info_window_open { return; }
+        // Docked panels are drawn by `render_dock_columns` (the shared per-side
+        // column); this per-panel path now only draws the Inspector when FLOATING.
+        if !matches!(self.inspector_dock_state, crate::dock::DockState::Floating(_)) {
+            return;
+        }
         // Rendered through the UNIFIED dock host (dock.rs) — same docking
         // behaviour as every other dockable panel, and the engine is swappable.
-        // Type chip for the header (per the design: the dobject type shows in the
-        // header, not as a field). Single = "Line"; uniform many = "Line (3)";
-        // mixed = "Mixed (n)"; empty = none.
-        let badge_txt: Option<String> = {
-            let mut t: Vec<usize> = if !self.selection.is_empty() { self.selection.clone() }
-                else if let Some(i) = self.selected { vec![i] } else { Vec::new() };
-            t.retain(|&i| i < self.doc.dobjects.len());
-            let cap1 = |s: &str| { let mut c = s.chars();
-                c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str())
-                    .unwrap_or_default() };
-            if t.is_empty() { None }
-            else if t.len() == 1 {
-                self.doc.dobjects.get(t[0]).map(|d| cap1(dobject_kind_name(&d.geom)))
-            } else if self.targets_uniform_tag(&t).is_some() {
-                self.doc.dobjects.get(t[0])
-                    .map(|d| format!("{} ({})", cap1(dobject_kind_name(&d.geom)), t.len()))
-            } else { Some(format!("Mixed ({})", t.len())) }
-        };
+        let badge_txt: Option<String> = self.inspector_badge_text();
         let cfg = crate::dock::DockConfig {
             // INSPECTOR_DESIGN_MENTOR §2: the type pill is no longer in the header
             // — it's a centered full-width capsule below it, painted in
@@ -11872,6 +16992,7 @@ impl CadApp {
             // §Header band: rail-style header (#34414B, no hairline, category-font
             // title, grip→right-click→Close, no ×).
             rail_header: true,
+            collapsible: false,
             size: 264.0, min: 264.0, max: 520.0,
             // flush_body: the Inspector paints its own padding (panel-edge 16,
             // panel-header→content 24) per INSPECTOR_DESIGN §2.
@@ -12380,7 +17501,13 @@ impl CadApp {
     /// lives in `execute` (`command_method`), not here.
     fn dispatch_base(&mut self, cmd: &str) {
         match cmd {
-            "pointer" => { self.tool = Tool::None; }   // selection mode
+            // The Select/pointer glyph starts a real SELECT session (not just
+            // tool=None idle), so it reflects in the command bar with the
+            // sub-command row [ All / Before / None / Remove / AddMode ] — same
+            // as typing `select`. supersede in `execute` already dropped any
+            // draw tool before we get here. The finalised basket persists as a
+            // pickfirst selection for the next command.
+            "pointer" => self.run_command("select"),
             "array"   => self.array_open = true,
             other     => self.run_command(other),
         }
@@ -12425,10 +17552,15 @@ impl CadApp {
                 }
                 self.rail_active = "fillet".into();
             }
-            // Array — method remembered above; Polar geometry is a separate
-            // tool-layer task, so both methods run the base array command for now.
+            // Array — the rail sub-method selects Linear vs Polar; both open the
+            // dialog, which shows that mode's parameters.
             "array" => {
                 self.run_command("array");
+                self.array_method = match key {
+                    "polar" => ArrayMethod::Polar,
+                    "path"  => ArrayMethod::Path,
+                    _        => ArrayMethod::Linear,
+                };
                 self.rail_active = "array".into();
             }
             _ => self.dispatch_base(cmd),
@@ -12786,15 +17918,42 @@ impl CadApp {
         //     it (§1). Direct paint (no flow) keeps the pill fixed + the top line
         //     whole. Inset 32 (§6). ---
         let hist_bottom = pill_top - CMD_PAD_TOP;
-        let hp = ui.painter_at(egui::Rect::from_min_max(
-            egui::pos2(full.left(), full.top()), egui::pos2(full.right(), hist_bottom)));
+        // §4 history — a READ-ONLY *selectable* log (drag to select, Ctrl+C to
+        // copy; not editable). Bottom-anchored so the newest line sits just above
+        // the pill gap, exactly like the old direct-paint layout.
         let start = self.history.len().saturating_sub(CMD_HIST_LINES);
-        let mut hy = hist_bottom - line_h;              // newest just above the gap
-        for h in self.history[start..].iter().rev() {
-            if hy < full.top() - 0.5 { break; }
-            hp.text(egui::pos2(full.left() + inset, hy), egui::Align2::LEFT_TOP,
-                h, mono_id.clone(), tc::TEXT_MUTED);
-            hy -= line_h;
+        let lines = &self.history[start..];
+        if !lines.is_empty() {
+            let block_h = (lines.len() as f32 * line_h).min(hist_bottom - full.top());
+            let block_rect = egui::Rect::from_min_max(
+                egui::pos2(full.left() + inset, hist_bottom - block_h),
+                egui::pos2(full.right() - inset, hist_bottom));
+            // Build a per-line coloured job so REJECTION / ERROR lines paint in
+            // DANGER red while normal output stays muted — the log is still one
+            // selectable block (drag-select + Ctrl+C intact). Rule for ALL
+            // commands: a line whose first non-space char is `!` (the shared
+            // error marker, e.g. "  ! offset: edges cross …") is a rejection.
+            let mut job = egui::text::LayoutJob::default();
+            for (i, line) in lines.iter().enumerate() {
+                let col = if is_reject_line(line) { tc::DANGER } else { tc::TEXT_MUTED };
+                job.append(line, 0.0, egui::TextFormat {
+                    font_id: mono_id.clone(), color: col, ..Default::default() });
+                if i + 1 < lines.len() {
+                    job.append("\n", 0.0, egui::TextFormat {
+                        font_id: mono_id.clone(), color: tc::TEXT_MUTED, ..Default::default() });
+                }
+            }
+            // Left-top aligned child ui (ui.put centers — we want left align, as
+            // the old direct-paint did).
+            ui.allocate_ui_at_rect(block_rect, |ui| {
+                ui.set_max_width(block_rect.width());
+                // TRUNCATE (not Extend): a long line (e.g. a plot write error)
+                // stays on ONE line and is elided with … at the column width, so
+                // it can never overrun the command-bar box or wrap to 2+ lines.
+                ui.add(egui::Label::new(job)
+                    .selectable(true)
+                    .wrap_mode(egui::TextWrapMode::Truncate));
+            });
         }
 
         // --- §5 input pill: bottom-anchored above the panel bottom ---
@@ -12825,6 +17984,54 @@ impl CadApp {
         if self.hatch_dialog_open {
             if self.hatch_select_armed { active_method = Some("select".to_string()); }
             else if self.hatch_pick_point_armed { active_method = Some("pick".to_string()); }
+        }
+        // FILLET / CHAMFER poly mode: highlight the `Poly` chip in accent while
+        // poly mode is armed, so its ON/OFF state reads at a glance. Owner issue:
+        // the toggle was invisible, so after changing the distance it got
+        // re-clicked (turning it OFF then ON) — "needs 2-3 times". With the chip
+        // lit when active, the state is obvious.
+        if (matches!(self.fillet_state,
+                FilletState::WaitingForFirst(_) | FilletState::WaitingForSecond(..))
+                && self.fillet_poly_all)
+            || (matches!(self.chamfer_state,
+                ChamferState::WaitingForFirst(..) | ChamferState::WaitingForSecond(..))
+                && self.chamfer_poly_all)
+        {
+            active_method = Some("poly".to_string());
+        }
+        // ── TOGGLE / active sub-command chips light ACCENT when ON — the rule
+        //    for EVERY command: a chip whose on/off (active/inactive) state is
+        //    currently ON shows its label in accent, so the state reads at a
+        //    glance without a status word. Only one command runs at a time, so
+        //    collecting every command's live toggles here is safe — a label only
+        //    matches a chip that the active prompt actually renders. (Exclusive
+        //    "current method" chips — circle CR/3P/2P/TTR, hatch, fillet/chamfer
+        //    Poly — go through `active_method` above, same accent colour.)
+        let mut accent_chips: Vec<&str> = Vec::new();
+        // Trim (fillet / chamfer).
+        if self.env.TrmMd { accent_chips.push("trim"); }
+        // Edge mode (trim / extend `[ Edge ]`).
+        if self.env.EdgMod
+            && (!matches!(self.trim_state, TrimState::Off)
+                || !matches!(self.extend_state, ExtendState::Off))
+        { accent_chips.push("edge"); }
+        // Copy (mirror / rotate / scale `[ Copy ]`).
+        if (self.mirror_state != MirrorState::Off && self.mirror_copy)
+            || (self.rotate_state != RotateState::Off && self.rotate_copy)
+            || (self.scale_state  != ScaleState::Off  && self.scale_copy)
+        { accent_chips.push("copy"); }
+        // Offset toggles + Through mode.
+        if self.offset_state != OffsetState::Off {
+            if self.offset_erase         { accent_chips.push("erase"); }
+            if self.offset_layer_current { accent_chips.push("layer"); }
+            if matches!(self.offset_state,
+                OffsetState::WaitingForObject(OffsetMode::Through)
+                | OffsetState::WaitingForSide(OffsetMode::Through, _))
+            { accent_chips.push("through"); }
+        }
+        // Join Layer toggle.
+        if self.queued_op == QueuedOp::Join && self.join_layer_current {
+            accent_chips.push("layer");
         }
         // Remembered method of the running TOOL (arc), for the pill glyph (§ owner).
         let tool_method_key: Option<String> =
@@ -12862,8 +18069,30 @@ impl CadApp {
                 .split(|c: char| c == ':' || c.is_whitespace())
                 .find(|s| !s.is_empty()).unwrap_or("");
             if token.is_empty() { None }
-            else { Some((command_icon(token), token.to_ascii_uppercase(),
-                strip_leading_token(&self.current_prompt), false)) }
+            else {
+                let mut rest = strip_leading_token(&self.current_prompt);
+                // An operation command (move/copy/rotate/mirror/erase/…) that owns
+                // the prompt is STILL in its select step while select_mode != Off —
+                // append the same clickable sub-command row `select` gets below.
+                // DISPLAY ONLY: the prompt text isn't mutated, so Enter/repeat and
+                // the anti-hijack supersede exemption are untouched.
+                if self.select_mode != SelectMode::Off {
+                    // While a method (window/crossing/fence) is armed, show ITS
+                    // live step IN the pill instead of the generic "select
+                    // dobjects" — the step used to only appear in history above.
+                    if let Some(step) = self.select_method_step() { rest = step; }
+                    // JOIN owns its chip row: NO selection-method chips (owner —
+                    // the drag / typed w-c-f methods still work), just the
+                    // `[ Layer ]` toggle (adopt-current vs preserve, like offset).
+                    if token == "join" {
+                        if !rest.contains("[ Layer ]") { rest.push_str("   [ Layer ]"); }
+                    } else if !rest.contains(Self::select_choices_bracket()) {
+                        rest.push_str("   ");
+                        rest.push_str(Self::select_choices_bracket());
+                    }
+                }
+                Some((command_icon(token), token.to_ascii_uppercase(), rest, false))
+            }
         } else { None };
 
         let mut clicked_kw: Option<String> = None;
@@ -12880,7 +18109,19 @@ impl CadApp {
             painter.galley(egui::pos2(x, cy - gs.y * 0.5), g, tc::TEXT_PRIMARY);
             x += gs.x;
             x = render_prompt_inline(ui, &painter, &mono, rest, x, cy, text_right,
-                &mut clicked_kw, active_method.as_deref());
+                &mut clicked_kw, active_method.as_deref(), &accent_chips);
+        } else if self.select_mode != SelectMode::Off {
+            // Active selection with no explicit prompt set (select/list/copy/
+            // rotate/scale/mirror/erase/align/join) — show the sub-command
+            // choices as clickable chips. DISPLAY ONLY: `current_prompt` is NOT
+            // written, so the Enter/repeat-last-command gate is untouched.
+            // A method armed (window/crossing/fence) shows its live step first.
+            let disp = match self.select_method_step() {
+                Some(step) => format!("{}  {}", step, Self::select_choices_bracket()),
+                None => self.select_choices_prompt(self.select_mode),
+            };
+            x = render_prompt_inline(ui, &painter, &mono, &disp, x, cy, text_right,
+                &mut clicked_kw, active_method.as_deref(), &accent_chips);
         } else {
             let g = ui.fonts(|f| f.layout_no_wrap(">".to_owned(), mono.clone(), tc::TEXT_MUTED));
             let gs = g.size();
@@ -12896,7 +18137,11 @@ impl CadApp {
             .frame(false)
             .font(mono.clone())
             .desired_width(text_rect.width());
-        if chip.is_none() && !running {
+        // Show the idle hint whenever the pill isn't displaying a command chip or
+        // an active selection session — i.e. it's effectively idle. (Keying on
+        // `!running` alone missed the case where a stale/tokenless prompt lingers
+        // after an op like MOVE finishes, leaving a bare `>` with no hint.)
+        if chip.is_none() && self.select_mode == SelectMode::Off {
             te = te.hint_text("type a command");
         }
         let text_resp = ui.put(text_rect, te);
@@ -12915,15 +18160,53 @@ impl CadApp {
         let submit_via_space = space_pressed
             && !self.cmd.trim_end_matches(' ').is_empty() && !in_text_body;
         if submit_via_space { self.cmd = self.cmd.trim_end_matches(' ').to_string(); }
-        if enter_pressed || submit_via_space {
+        // AutoCAD: Space confirms like Enter. A non-empty cmd already submits via
+        // space (above); an EMPTY space at a default-accepting prompt (polygon
+        // side count / fit) should accept the default too — otherwise the space
+        // char is just inserted and nothing happens.
+        let poly_wants_default = matches!(self.polygon_state,
+            PolygonState::AwaitingSides | PolygonState::AwaitingMode(_));
+        let submit_default_via_space =
+            space_pressed && !in_text_body && self.cmd.trim().is_empty() && poly_wants_default;
+        // A modal file dialog (Save As / Open) OR the Text write box owns the
+        // keyboard — the command line must NOT submit while either is up, or the
+        // text you type (a filename, or the text body) runs as a command.
+        // Submit when the command line is closed-dialog, OR the command line
+        // itself explicitly HAS focus (the user clicked it) — so a text sub-
+        // command value (Height/Angle) can be typed while the Text panel is open.
+        // The write box owning focus still can't submit (its body is safe).
+        // Allow submit when the command line is closed-dialog, OR it is/was the
+        // active editor. `has_focus` alone fails on the ENTER frame — a singleline
+        // TextEdit SURRENDERS focus on Enter, so by this check it already reads
+        // `lost_focus`, not `has_focus`. Both mean "the user typed here + pressed
+        // Enter", so a text sub-command value (Height/Angle) submits correctly.
+        if (enter_pressed || submit_via_space || submit_default_via_space)
+            && self.file_dialog.is_none()
+            && (!self.text_input_dialog_open
+                || text_resp.has_focus() || text_resp.lost_focus()) {
             if !self.cmd.trim().is_empty() {
                 let c = std::mem::take(&mut self.cmd);
                 self.run_command(&c);
+            } else if poly_wants_default {
+                // Empty Enter / Space accepts the current default (side count /
+                // fit) and advances — the command line otherwise swallows empty
+                // submits, and a space would just be inserted as a character.
+                self.cmd.clear();   // drop any space char egui inserted this frame
+                self.run_command("");
             }
             self.refocus_cmd = true;
         }
         let other_focused = ui.ctx().memory(|m| m.focused().is_some_and(|id| id != text_resp.id));
-        let modal_textedit_active = self.layer_rename.is_some();
+        // The Text write box owns the keyboard ONLY while drafting the body
+        // (WaitingForString, after the anchor click). BEFORE the anchor
+        // (WaitingForPosition) the COMMAND LINE owns it, so the Height/Angle
+        // sub-command values can be typed. A layer-rename / file dialog is always
+        // modal.
+        let text_drafting_body =
+            matches!(self.text_draft, TextDraftState::WaitingForString(_));
+        let modal_textedit_active = self.layer_rename.is_some()
+            || self.file_dialog.is_some()
+            || (self.text_input_dialog_open && text_drafting_body);
         if modal_textedit_active {
             self.refocus_cmd = false;
         } else if self.refocus_cmd && !other_focused {
@@ -12939,6 +18222,8 @@ impl CadApp {
         // as typing it would (the parser already accepts these keywords). Run after
         // the input borrow is released.
         if let Some(kw) = clicked_kw {
+            // A pill sub-command CHIP was clicked (not typed).
+            self.next_cmd_source = Some(crate::dbg_recorder::CmdSource::Menu("pill chip"));
             self.run_command(&kw);
             self.refocus_cmd = true;
         }
@@ -13042,12 +18327,15 @@ impl CadApp {
         let mut open_grip = false;
         let mut grip_screen: Option<egui::Rect> = None;
         let mut open_method: Option<(String, egui::Rect)> = None;
+        // POINT glyph gets a method triangle too, but it opens the point-STYLE
+        // picker (a grid+size flyout), not a method list.
+        let mut open_point_picker: Option<egui::Rect> = None;
         let mut hover_tip: Option<(String, egui::Rect)> = None;
         let mut open_remove: Option<(crate::command::CommandId, String, egui::Rect)> = None;
         let mut drag_from: Option<usize> = None;
         let mut drag_release: Option<usize> = None;
         let mut reorder: Option<(usize, usize)> = None;
-        let mut toggle_add: Option<egui::Rect> = None;
+        let toggle_add: Option<egui::Rect> = None;   // `+` removed; Add is in the grip menu
         let mut header_bottom = 0.0_f32;   // header's bottom edge (§2 flyout anchor)
         let mut header_left = 0.0_f32;
         let mut rail_rect = egui::Rect::NOTHING;
@@ -13078,18 +18366,7 @@ impl CadApp {
                 header_bottom = hdr.bottom();   // §2 header flyouts drop from here
                 header_left = hdr.left();
                 rail_rect = full;               // §1 drop shadow (right full-height + bottom)
-                // `+` (left) — semi-bold, ~30% smaller than a glyph, press state.
-                let plus_c = pos2(hdr.left() + 13.0, hdr.center().y);
-                let plus_r = Rect::from_center_size(plus_c, vec2(20.0, 20.0));
-                let plus_resp = ui.interact(plus_r, ui.id().with("draw_rail_plus"), Sense::click());
-                if plus_resp.clicked() { toggle_add = Some(plus_r); }   // §9 Add picker
-                if plus_resp.hovered() { p.rect_filled(plus_r, 3.0, band_col); }
-                let pressed = plus_resp.is_pointer_button_down_on();
-                let sc = if pressed { 0.96 } else { 1.0 };
-                let pl = 5.0 * sc;
-                let pw = 2.1;
-                p.line_segment([plus_c - vec2(pl, 0.0), plus_c + vec2(pl, 0.0)], Stroke::new(pw, ink));
-                p.line_segment([plus_c - vec2(0.0, pl), plus_c + vec2(0.0, pl)], Stroke::new(pw, ink));
+                // `+` add button removed (owner) — Add glyph now lives in the grip menu.
                 // grip (right) — 5×(5×1.5px), 1.5 gap, surface-1, grip_edge 5.
                 let grip_w = 5.0;
                 let grip_x = hdr.right() - 5.0 - grip_w;
@@ -13103,7 +18380,7 @@ impl CadApp {
                 let grip_r = Rect::from_min_size(pos2(grip_x - 2.0, hdr.top()), vec2(grip_w + 4.0, hdr_h));
                 let grip_resp = ui.interact(grip_r, ui.id().with("draw_rail_grip"), Sense::click());
                 grip_screen = Some(grip_r);
-                if grip_resp.secondary_clicked() { open_grip = true; }   // §2 → Close-rail flyout
+                if grip_resp.clicked() || grip_resp.secondary_clicked() { open_grip = true; }   // → grip menu (Close/Add/Reset)
 
                 // ---- Body: glyph bands (§3), laid out in `cols` columns (§8) ---
                 let body_top = hdr.bottom();
@@ -13144,8 +18421,10 @@ impl CadApp {
                         }
                     }
                     // §4 method triangle (45° corner fold, bottom-right, 2px in).
+                    // POINT shows it too → opens the style picker.
+                    let has_tri = !methods.is_empty() || cmd == "point";
                     let mut tri_rect = Rect::NOTHING;
-                    if !methods.is_empty() && !dragging {
+                    if has_tri && !dragging {
                         // 10% smaller + shifted 2px further left (§ owner).
                         let (ins, sz) = (4.0, 5.4);
                         let (rx, by) = (band.right() - ins, band.bottom() - 2.0);
@@ -13162,10 +18441,12 @@ impl CadApp {
                     if resp.secondary_clicked() { open_remove = Some((id.clone(), name.clone(), band)); }
                     // Left-click: triangle → method flyout, body → run command.
                     if resp.clicked() {
-                        let on_tri = !methods.is_empty()
+                        let on_tri = has_tri
                             && resp.interact_pointer_pos().is_some_and(|q| tri_rect.contains(q));
-                        if on_tri { open_method = Some((cmd.to_string(), band)); }
-                        else { clicked = Some(id.clone()); }
+                        if on_tri {
+                            if cmd == "point" { open_point_picker = Some(band); }
+                            else { open_method = Some((cmd.to_string(), band)); }
+                        } else { clicked = Some(id.clone()); }
                     }
                     if dragging { drag_from = Some(i); }
                     if resp.drag_stopped() { drag_release = Some(i); }
@@ -13219,26 +18500,52 @@ impl CadApp {
             if moved { self.persist_tool_rail(is_draw); }
         }
 
-        // Grip right-click → "Close rail" flyout (§2/§10 — unified single-line,
-        // danger red). Click it hides the rail; a click elsewhere dismisses.
+        // Grip click → the 3-row grip menu (Close rail / Add glyph / Reset).
+        // Drops UNDER the header band, left edge aligned to the grip glyph.
         if open_grip {
             if is_draw { self.draw_rail_grip_menu = true; } else { self.modify_rail_grip_menu = true; }
         }
         let grip_menu_on = if is_draw { self.draw_rail_grip_menu } else { self.modify_rail_grip_menu };
         if grip_menu_on {
             if let Some(gr) = grip_screen {
-                // §2: a HEADER flyout — drops UNDER the header band, left edge
-                // aligned to the grip glyph (owner).
                 let anchor = egui::pos2(gr.left(), header_bottom + 2.0);
-                let (clk, over) = self.flyout_single_line(
-                    ctx, egui::Id::new((salt, "grip_menu")), anchor, "Close rail", false, false);
-                if clk {
-                    if is_draw { self.draw_rail_open = false; self.draw_rail_grip_menu = false; }
-                    else       { self.modify_rail_open = false; self.modify_rail_grip_menu = false; }
-                } else if ctx.input(|i| i.pointer.any_pressed()) && !over && !open_grip {
-                    if is_draw { self.draw_rail_grip_menu = false; } else { self.modify_rail_grip_menu = false; }
+                let (action, over) = self.render_rail_grip_menu(
+                    ctx, egui::Id::new((salt, "grip_menu")), anchor);
+                let close_menu = |app: &mut Self| {
+                    if is_draw { app.draw_rail_grip_menu = false; } else { app.modify_rail_grip_menu = false; }
+                };
+                match action {
+                    Some(0) => {   // Close rail
+                        if is_draw { self.draw_rail_open = false; } else { self.modify_rail_open = false; }
+                        close_menu(self);
+                    }
+                    Some(1) => {   // Add glyph → open the add picker
+                        if is_draw { self.draw_rail_add_menu = Some(gr); } else { self.modify_rail_add_menu = Some(gr); }
+                        close_menu(self);
+                    }
+                    Some(_) => {   // Reset → default order for this rail
+                        let ids: Vec<String> = if is_draw {
+                            DRAW_RAIL_DEFAULT.iter().map(|s| s.to_string()).collect()
+                        } else {
+                            self.command_registry.by_category(crate::command::CommandCategory::Modify)
+                        };
+                        if is_draw { self.draw_items = ids; } else { self.modify_items = ids; }
+                        self.persist_tool_rail(is_draw);
+                        close_menu(self);
+                    }
+                    None => {
+                        if ctx.input(|i| i.pointer.any_pressed()) && !over && !open_grip {
+                            close_menu(self);
+                        }
+                    }
                 }
             } else if is_draw { self.draw_rail_grip_menu = false; } else { self.modify_rail_grip_menu = false; }
+        }
+        // POINT style picker: the ▾ triangle toggles the grid+size flyout.
+        if let Some(band) = open_point_picker {
+            self.point_style_picker_open = !self.point_style_picker_open;
+            self.point_style_picker_pos = Some(egui::pos2(band.right() + 4.0, band.top()));
+            if self.point_style_picker_open { self.point_style_picker_just_opened = true; }
         }
         // §4 method flyout: opened by a triangle click; toggles if re-clicked.
         let opened_method_this_frame = open_method.is_some();
@@ -13512,6 +18819,61 @@ impl CadApp {
         (clicked, over)
     }
 
+    /// The rail grip menu — a 3-row flyout: **Close rail** (owner close-× glyph),
+    /// **Add glyph** (sparkle → the add picker), **Reset** (circular arrow →
+    /// default order). Returns `(Some(0=Close|1=Add|2=Reset), pointer_over)`.
+    fn render_rail_grip_menu(&mut self, ctx: &egui::Context, id: egui::Id, anchor: egui::Pos2)
+        -> (Option<u8>, bool)
+    {
+        use egui::{Color32, Stroke, Rounding, vec2, pos2, Sense, Align2, FontId};
+        self.ensure_layer_glyph_textures(ctx);
+        let gx_close = self.layer_glyph_tex.get("close").map(|t| (t.id(), t.size_vec2()));
+        let gx_gpick = self.layer_glyph_tex.get("gpick").map(|t| (t.id(), t.size_vec2()));
+        let gx_reset = self.layer_glyph_tex.get("reset").map(|t| (t.id(), t.size_vec2()));
+        let surf = Color32::from_rgb(0x2A, 0x37, 0x44);
+        let brd  = Color32::from_rgb(0x34, 0x41, 0x4B);
+        let band = Color32::from_rgb(0x22, 0x2B, 0x34);
+        let ink  = Color32::from_rgb(0xC2, 0xCA, 0xD2);
+        let danger = Color32::from_rgb(0xE5, 0x48, 0x4D);
+        let font = FontId::proportional(12.0);
+        let rows: [(u8, &str, Color32); 3] =
+            [(0, "Close rail", danger), (1, "Add glyph", ink), (2, "Reset", ink)];
+        let tw = rows.iter()
+            .map(|(_, l, _)| ctx.fonts(|f| f.layout_no_wrap(l.to_string(), font.clone(), ink).size().x))
+            .fold(0.0_f32, f32::max);
+        let rh = 24.0_f32;
+        let (w, h) = (12.0 + 16.0 + 8.0 + tw + 12.0, rh * rows.len() as f32);
+        let mut clicked: Option<u8> = None;
+        let mut over = false;
+        egui::Area::new(id).order(egui::Order::Foreground)
+            .fixed_pos(anchor).constrain(true)
+            .show(ctx, |ui| {
+                let (rect, _) = ui.allocate_exact_size(vec2(w, h), Sense::hover());
+                ui.painter().rect_filled(rect.translate(vec2(0.0, 2.0)).expand(1.5),
+                    Rounding::same(6.0), Color32::from_black_alpha(50));   // soft drop shadow
+                ui.painter().rect(rect, Rounding::same(4.0), surf, Stroke::new(1.0, brd));
+                over = ui.rect_contains_pointer(rect);
+                for (i, (rid, label, col)) in rows.iter().enumerate() {
+                    let rr = egui::Rect::from_min_size(
+                        pos2(rect.left(), rect.top() + i as f32 * rh), vec2(w, rh));
+                    let resp = ui.interact(rr, ui.id().with(("griprow", i)), Sense::click());
+                    if resp.hovered() {
+                        ui.painter().rect_filled(rr.shrink(1.0), Rounding::same(3.0), band);
+                    }
+                    let gc = pos2(rr.left() + 12.0 + 8.0, rr.center().y);
+                    // Close 15% smaller, Add-glyph 15% bigger (owner), Reset base.
+                    let sz = match rid { 0 => 16.0 * 0.85, 1 => 16.0 * 1.15, _ => 16.0 };
+                    let gr = egui::Rect::from_center_size(gc, vec2(sz, sz));
+                    let tex = match rid { 0 => gx_close, 1 => gx_gpick, _ => gx_reset };
+                    blit_layer_glyph(ui.painter(), gr, tex, *col);   // owner SVGs, tinted
+                    ui.painter().text(pos2(rr.left() + 12.0 + 16.0 + 8.0, rr.center().y),
+                        Align2::LEFT_CENTER, *label, font.clone(), *col);
+                    if resp.clicked() { clicked = Some(*rid); }
+                }
+            });
+        (clicked, over)
+    }
+
     fn render_command_rails(&mut self, _ctx: &egui::Context) {
         // Both the DRAW and MODIFY rails are the NEW vertical rails, rendered via
         // `render_draw_rail` / `render_modify_rail` (one `render_tool_rail` engine).
@@ -13696,6 +19058,43 @@ impl CadApp {
     /// lineweight / visible). Each control shows the shared value or
     /// `*VARIES*`; editing writes to EVERY target with one undo step.
     /// Resolve a `Color` to an on-screen swatch colour (ByLayer follows the
+    /// Fade an object's canvas colour toward the canvas background when its
+    /// layer is **locked** (AutoCAD-style lock fade). Locked layers stay visible
+    /// and print at full strength — this is a CANVAS-ONLY dim so the user reads
+    /// them as "there but not editable". No-op for unlocked layers.
+    fn lock_fade(&self, c: egui::Color32, layer: LayerId) -> egui::Color32 {
+        if self.doc.layers.get(layer).map(|l| l.locked).unwrap_or(false) {
+            const BG: egui::Color32 = egui::Color32::from_rgb(18, 22, 28); // canvas bg
+            let t = 0.55_f32; // blend toward the background
+            let mix = |a: u8, b: u8| (a as f32 + (b as f32 - a as f32) * t).round() as u8;
+            egui::Color32::from_rgb(mix(c.r(), BG.r()), mix(c.g(), BG.g()), mix(c.b(), BG.b()))
+        } else {
+            c
+        }
+    }
+
+    /// Concrete canvas colour for a dobject: resolve ByLayer/ByBlock → RGB, then
+    /// apply the locked-layer fade. Use in the render loops' normal-colour branch
+    /// (NOT for selection/snap highlights, which keep their own colour).
+    fn dobj_color32(&self, e: &DObject) -> egui::Color32 {
+        let (r, g, b) = resolve_color(
+            e.style.color, e.style.layer, &self.doc.layers, &self.doc.truecolors);
+        self.lock_fade(egui::Color32::from_rgb(r, g, b), e.style.layer)
+    }
+
+    /// Selected dobjects that may show grips / be edited: the selection minus any
+    /// on a **LOCKED** layer. Locked objects stay SELECTABLE (so their specs show
+    /// in the Inspector / Specs rail) but get **no grips** and can't be edited.
+    /// Frozen/hidden are already excluded from selection.
+    fn editable_grip_targets(&self) -> Vec<usize> {
+        let mut t: Vec<usize> = self.selection.clone();
+        if let Some(s) = self.selected { t.push(s); }
+        t.sort_unstable();
+        t.dedup();
+        t.retain(|i| self.doc.is_selectable(*i));  // drop locked-layer objects
+        t
+    }
+
     /// given layer's colour). App-layer only — for the Properties swatches.
     fn resolve_color32(&self, c: Color, layer: LayerId) -> egui::Color32 {
         let tc = |idx: u16| -> (u8, u8, u8) {
@@ -13734,13 +19133,22 @@ impl CadApp {
     /// (`V ± perp·half_w`): bounded by the half-width (no overshoot), straight-edged
     /// (no rounding), and it bridges the butt-cap gap → clean sharp corners like a
     /// polyline. Grouped per vertex + resolved colour; only wide lines participate.
-    fn paint_line_corner_fills(&self, painter: &egui::Painter, rect: egui::Rect) {
-        use std::collections::HashMap;
+    /// Vertex → cap-corner buckets for `paint_line_corner_fills`. Split out so
+    /// it is testable without an egui `Painter`.
+    ///
+    /// Perf #3: iterates the VIEWPORT CANDIDATES (already narrowed by the
+    /// spatial index at the call site), not the whole document — this ran over
+    /// every dobject every CPU frame. Every filter below is unchanged; only the
+    /// iteration set shrinks from N to viewport-visible.
+    fn line_corner_buckets(&self, rect: egui::Rect, candidates: &[usize])
+        -> HashMap<(i64, i64), Vec<(egui::Pos2, egui::Vec2, [u8; 4])>>
+    {
         // Quantize a world point to ~1/16 unit so shared endpoints bucket together.
         let q = |p: Vec2| ((p.x * 16.0).round() as i64, (p.y * 16.0).round() as i64);
         // vertex → (screen pos, perpendicular half-width offset, packed colour)
         let mut map: HashMap<(i64, i64), Vec<(egui::Pos2, egui::Vec2, [u8; 4])>> = HashMap::new();
-        for e in &self.doc.dobjects {
+        for &i in candidates {
+            let Some(e) = self.doc.dobjects.get(i) else { continue; };
             if !e.style.visible || !self.doc.layers.renders(e.style.layer) { continue; }
             let Geom::Line(l) = &e.geom else { continue; };
             let w = self.lineweight_px(e);
@@ -13758,6 +19166,13 @@ impl CadApp {
             map.entry(q(l.a)).or_default().push((a_s, perp, col));
             map.entry(q(l.b)).or_default().push((b_s, perp, col));
         }
+        map
+    }
+
+    fn paint_line_corner_fills(&self, painter: &egui::Painter, rect: egui::Rect,
+                               candidates: &[usize]) {
+        use std::collections::HashMap;
+        let map = self.line_corner_buckets(rect, candidates);
         for ends in map.values() {
             if ends.len() < 2 { continue; }
             // Group cap corners by colour; fill each colour with ≥2 lines.
@@ -14864,6 +20279,9 @@ impl CadApp {
     /// do_save.
     fn render_file_dialog(&mut self, ctx: &egui::Context) {
         let Some(mut dlg) = self.file_dialog.take() else { return; };
+        // Plot-style .pst targeting: Some(true)=save, Some(false)=load.
+        let pst_io = self.plotstyle_pst_io;
+        let pdf_browse = self.plot_pdf_browse;
         let mut open      = true;
         let mut do_confirm = false;
         let mut do_cancel  = false;
@@ -14905,6 +20323,9 @@ impl CadApp {
                     // Open shows every readable drawing type (.dxf/.rsm/.dwg);
                     // Save filters to the chosen output extension.
                     let shows = match dlg.mode {
+                        // Loading a .pst plot table → show .pst files instead.
+                        FileDialogMode::Open if pst_io == Some(false) =>
+                            lname.ends_with(".pst"),
                         FileDialogMode::Open =>
                             lname.ends_with(".dxf") || lname.ends_with(".rsm")
                             || lname.ends_with(".dwg"),
@@ -14930,6 +20351,9 @@ impl CadApp {
         }
 
         let title = match dlg.mode {
+            _ if pdf_browse            => "Plot output  ·  .pdf",
+            _ if pst_io == Some(true)  => "Save Plot Style Table  ·  .pst",
+            _ if pst_io == Some(false) => "Load Plot Style Table  ·  .pst",
             FileDialogMode::Open => "Open  .dxf / .rsm / .dwg",
             FileDialogMode::ImportImage  => "Open Image  ·  raster → vector",
             FileDialogMode::ImportRaster => "Open Image  ·  raster underlay",
@@ -14940,6 +20364,8 @@ impl CadApp {
         let screen = ctx.screen_rect();
         let max_h = (screen.height() - 80.0).max(320.0);
         let max_w = (screen.width()  - 80.0).max(420.0);
+        let fd_center = self.canvas_screen_rect.map(|r| r.center())
+            .unwrap_or_else(|| ctx.screen_rect().center());
         egui::Window::new(title)
             .id(egui::Id::new("file_dialog"))
             .open(&mut open)
@@ -14948,7 +20374,8 @@ impl CadApp {
             .default_size(egui::vec2(880.0_f32.min(max_w), 520.0_f32.min(max_h)))
             .max_height(max_h)
             .max_width(max_w)
-            .default_pos(egui::pos2(160.0, 60.0))
+            .pivot(egui::Align2::CENTER_CENTER)
+            .default_pos(fd_center)
             .show(ctx, |ui| {
                 // Layout = pinned TOP (path bar) + pinned BOTTOM (type/file/
                 // buttons) + filling CENTER (list + preview). Panels keep the
@@ -15019,8 +20446,16 @@ impl CadApp {
                                 FileDialogMode::Save => "Format",
                             });
                             let before = dlg.ext.clone();
-                            ui.selectable_value(&mut dlg.ext, ".dxf".to_string(), "DXF (*.dxf)");
-                            ui.selectable_value(&mut dlg.ext, ".rsm".to_string(), "Native (*.rsm)");
+                            // Format options depend on what the dialog is for:
+                            // PDF plot output, .pst plot-style table, or drawing I/O.
+                            if pdf_browse || dlg.ext == ".pdf" {
+                                ui.selectable_value(&mut dlg.ext, ".pdf".to_string(), "PDF (*.pdf)");
+                            } else if pst_io.is_some() || dlg.ext == ".pst" {
+                                ui.selectable_value(&mut dlg.ext, ".pst".to_string(), "Plot style (*.pst)");
+                            } else {
+                                ui.selectable_value(&mut dlg.ext, ".dxf".to_string(), "DXF (*.dxf)");
+                                ui.selectable_value(&mut dlg.ext, ".rsm".to_string(), "Native (*.rsm)");
+                            }
                             if dlg.mode == FileDialogMode::Open && dlg.ext != before
                                 && !dlg.filename.to_ascii_lowercase().ends_with(&dlg.ext)
                             {
@@ -15203,6 +20638,13 @@ impl CadApp {
         if !open || do_cancel {
             self.file_dialog_dir = Some(dlg.dir);
             self.file_preview = None;   // drop cached preview doc
+            self.plotstyle_pst_io = None;   // clear any .pst targeting
+            self.plot_pdf_browse = false;   // clear any PDF-path targeting
+            // §6: a .pst dialog launched from the editor → reopen the editor.
+            if self.plotstyle_return_after_sub {
+                self.plotstyle_open = true;
+                self.plotstyle_return_after_sub = false;
+            }
             self.history.push("  file: cancelled".into());
             return;
         }
@@ -15212,6 +20654,49 @@ impl CadApp {
             if name.is_empty() {
                 dlg.error = Some("enter or pick a file name".into());
                 self.file_dialog = Some(dlg);
+                return;
+            }
+            // Plot dialog output-path picker: capture the chosen path, and if it
+            // was launched by the Plot button, write the PDF now + open it.
+            if self.plot_pdf_browse {
+                self.plot_pdf_browse = false;
+                let l = name.to_ascii_lowercase();
+                let fname = if l.ends_with(".pdf") { name.to_string() } else { format!("{}.pdf", name) };
+                self.plot_pdf_path = dlg.dir.join(fname).to_string_lossy().to_string();
+                self.file_dialog_dir = Some(dlg.dir.clone());
+                self.file_preview = None;
+                if self.plot_run_after_save {
+                    self.plot_run_after_save = false;
+                    self.run_plot();   // writes the PDF, then opens it in the viewer
+                }
+                return;
+            }
+            // Plot-style .pst save/load intercepts the normal drawing I/O.
+            if let Some(save) = self.plotstyle_pst_io.take() {
+                let l = name.to_ascii_lowercase();
+                let fname = if l.ends_with(".pst") { name.to_string() } else { format!("{}.pst", name) };
+                let path = dlg.dir.join(fname);
+                if save {
+                    match cad_io::save_plot_table(&path, &self.doc.plot_styles) {
+                        Ok(()) => self.history.push(format!("  plot table saved → {}", path.display())),
+                        Err(e) => self.history.push(format!("  ! plot table save failed: {}", e)),
+                    }
+                } else {
+                    match cad_io::load_plot_table(&path) {
+                        Ok(t) => {
+                            self.doc.plot_styles = t;
+                            self.history.push(format!("  plot table loaded ← {}", path.display()));
+                        }
+                        Err(e) => self.history.push(format!("  ! plot table load failed: {}", e)),
+                    }
+                }
+                self.file_dialog_dir = Some(dlg.dir.clone());
+                self.file_preview = None;
+                // §6: .pst launched from the editor → reopen the editor.
+                if self.plotstyle_return_after_sub {
+                    self.plotstyle_open = true;
+                    self.plotstyle_return_after_sub = false;
+                }
                 return;
             }
             match dlg.mode {
@@ -15284,8 +20769,33 @@ impl CadApp {
             });
     }
 
+    /// Collapse the per-result snapshots taken during the just-finished command
+    /// into ONE undo entry, so a MAIN `undo` reverts the whole command in a
+    /// single step (in-command "U" already stepped result-by-result). Keeps the
+    /// snapshot at `cmd_undo_base` — the pre-command state — and drops the
+    /// intermediate ones. No-op when no command baseline is pending or the
+    /// command took ≤ 1 snapshot. Called when the next command begins and, for
+    /// the most-recent command, at the top of a MAIN `do_undo`.
+    fn finalize_cmd_undo_group(&mut self) {
+        if let Some(base) = self.cmd_undo_base {
+            let keep = (base + 1).min(self.undo_stack.len());
+            if self.undo_stack.len() > keep {
+                self.undo_stack.truncate(keep);
+            }
+        }
+        self.cmd_undo_base = None;
+        self.cmd_base_objs = None;
+    }
+
     #[track_caller]
     fn do_undo(&mut self) {
+        // A MAIN undo (no command in flight) reverts the WHOLE previous command
+        // as one step: collapse its per-result snapshots first, then pop once.
+        // In-command "U" calls do_undo with a command still active, so the guard
+        // keeps its result-by-result stepping intact.
+        if !self.any_command_active() {
+            self.finalize_cmd_undo_group();
+        }
         let from_depth = self.undo_stack.len();
         match self.undo_stack.pop() {
             Some(prev) => {
@@ -15300,6 +20810,15 @@ impl CadApp {
                 self.intersections.clear();
                 self.index_dirty = true;
                 self.gpu_dirty = true;
+                // FIX 2: the raster-underlay texture cache is keyed by a cheap
+                // signature (`sync_underlay_textures`: count + Arc-ptr + insert.x)
+                // that an undo can leave matching a DIFFERENT image set — an
+                // Arc-pointer ABA across a snapshot round-trip — so the sync would
+                // early-return with the WRONG textures. Poison the stored sig so
+                // the recomputed real sig can't match it and the cache rebuilds.
+                // (`sync_underlay_textures` needs `ctx`, unavailable here, so we
+                // can't resync inline — force it next frame instead.)
+                self.underlay_sig = u64::MAX;
                 crate::dbg_event!(self,
                     crate::dbg_recorder::DbgEvent::UndoFired {
                         from_depth,
@@ -15330,6 +20849,10 @@ impl CadApp {
                 self.intersections.clear();
                 self.index_dirty = true;
                 self.gpu_dirty = true;
+                // FIX 2 (symmetric with do_undo): invalidate the underlay
+                // texture signature so a raster set restored by redo is rebuilt
+                // rather than served stale from the ABA-colliding cache.
+                self.underlay_sig = u64::MAX;
                 crate::dbg_event!(self,
                     crate::dbg_recorder::DbgEvent::RedoFired {
                         from_depth,
@@ -15341,6 +20864,24 @@ impl CadApp {
                 ));
             }
             None => self.history.push("  ! nothing to redo".into()),
+        }
+    }
+
+    /// Error-path rollback for a modify op that snapshotted, then FAILED.
+    /// Pops the just-pushed snapshot back into `self.doc` and — unlike the old
+    /// inline `{ self.doc = prev; }` — also invalidates the derived state that
+    /// hangs off the doc: the spatial index, the GPU buffers, and the cached
+    /// intersection set. Without this the restored doc is correct but the index
+    /// / GPU / intersections stay keyed to the aborted mutation and can serve
+    /// WRONG hit-tests or draw stale geometry until the next real mutation.
+    /// (This is NOT undo — no redo entry is created; it just unwinds a failed
+    /// operation's own snapshot.)
+    fn rollback_doc(&mut self) {
+        if let Some(prev) = self.undo_stack.pop() {
+            self.doc = prev;
+            self.intersections.clear();
+            self.index_dirty = true;
+            self.gpu_dirty = true;
         }
     }
 
@@ -15436,7 +20977,7 @@ impl CadApp {
                 name));
         } else {
             self.set_prompt(format!(
-                "block '{}' ({} dobject(s)): click BASE point  [Esc=cancel]",
+                "block '{}' ({} dobject(s)): click base point",
                 name, self.selection.len()));
             self.block_def_state = BlockDefState::WaitingForBase { name };
         }
@@ -17358,7 +22899,7 @@ impl CadApp {
         let sy = if h > 1e-9 { rect.height() as f64 / h } else { f64::INFINITY };
         let mut s = sx.min(sy);
         if !s.is_finite() { s = self.scale as f64; }   // degenerate (point) bbox
-        self.scale = ((s * frac as f64) as f32).clamp(0.01, 5000.0);
+        self.scale = ((s * frac as f64) as f32).clamp(1e-6, 5000.0);
         self.world_offset = egui::vec2(-center.x as f32, -center.y as f32);
     }
 
@@ -17472,7 +23013,7 @@ impl CadApp {
             return;
         }
         self.view_push_history();
-        self.scale = ((self.scale as f64 * factor) as f32).clamp(0.01, 5000.0);
+        self.scale = ((self.scale as f64 * factor) as f32).clamp(1e-6, 5000.0);
         self.history.push(format!("  ✔ zoom: scale {}×", factor));
     }
 
@@ -17495,10 +23036,10 @@ impl CadApp {
         self.view_push_history();
         self.world_offset = egui::vec2(-c.x as f32, -c.y as f32);
         if let Some(f) = factor.filter(|f| *f > 1e-9) {
-            self.scale = ((self.scale as f64 * f) as f32).clamp(0.01, 5000.0);
+            self.scale = ((self.scale as f64 * f) as f32).clamp(1e-6, 5000.0);
         } else if let Some(h) = height.filter(|h| *h > 1e-9) {
             let rect = self.view_rect_or();
-            self.scale = ((rect.height() as f64 / h) as f32).clamp(0.01, 5000.0);
+            self.scale = ((rect.height() as f64 / h) as f32).clamp(1e-6, 5000.0);
         }
         self.history.push(format!("  ✔ zoom: center ({:.3},{:.3})", c.x, c.y));
     }
@@ -17935,28 +23476,67 @@ impl CadApp {
     /// sub-option toggle or phase transition so the visible prompt is
     /// always current.
     fn refresh_offset_prompt(&mut self) {
-        let mode_str = match self.offset_state {
+        // Header badge = the current mode only: Distance shows its value,
+        // Through shows the mode word. Erase/Layer STATE lives on their chips
+        // (Erase lights ACCENT when on), not in the badge — owner declutter.
+        let badge = match self.offset_state {
             OffsetState::Off => return,
             OffsetState::WaitingForObject(m) | OffsetState::WaitingForSide(m, _) => match m {
-                OffsetMode::Distance(d) => format!("d={}", d),
-                OffsetMode::Through => "THROUGH".to_string(),
+                OffsetMode::Distance(d) => format!("d={}", Self::fmt_r(d)),
+                OffsetMode::Through     => "through".to_string(),
             },
         };
-        let phase = match self.offset_state {
-            OffsetState::WaitingForObject(_) => "select object to offset",
-            OffsetState::WaitingForSide(OffsetMode::Through, _) => "click THROUGH-point",
-            OffsetState::WaitingForSide(_, _) => "click SIDE",
-            OffsetState::Off => return,
+        // A live distance-by-two-points pick (the `[ Dist ]` chip) overrides
+        // the phase text while it's armed — no verbose "type or pick" note. The
+        // combined FIRST step shows both options (pick a dobject OR 2 points).
+        let phase = match self.offset_dist_pick {
+            OffsetDistPick::WaitingP1 if self.offset_dist_combined
+                                         => "select dobject, or 2 points to set distance",
+            OffsetDistPick::WaitingP1    => "click first point",
+            OffsetDistPick::WaitingP2(_) => "click second point",
+            OffsetDistPick::Off => match self.offset_state {
+                OffsetState::WaitingForObject(_)                    => "select dobject",
+                OffsetState::WaitingForSide(OffsetMode::Through, _) => "click through-point",
+                OffsetState::WaitingForSide(_, _)                   => "click side",
+                OffsetState::Off => return,
+            },
         };
-        let badges = format!(
-            "{}{}{}",
-            mode_str,
-            if self.offset_erase     { ", erase" } else { "" },
-            if self.offset_layer_src { ", lyr=src" } else { "" },
-        );
+        // Clickable sub-commands. `u` (undo last in-command offset) still works
+        // when typed — it's just no longer advertised in the pill. Esc always
+        // cancels globally, so it isn't advertised either.
         self.set_prompt(format!(
-            "offset ({}): {}  [t=through, e=erase, l=layer, u=undo, Esc]",
-            badges, phase));
+            "offset <{}>: {}   [ Dist / Through / Erase / Layer ]", badge, phase));
+    }
+
+    /// True when the active phase is a SELECT-AN-OBJECT prompt — the next
+    /// click picks an existing dobject rather than placing a coordinate.
+    /// Drives the pickbox-vs-crosshair cursor rule across EVERY command
+    /// (owner: "when [a command] needs to select, the cursor changes to a
+    /// pickbox"). Point-placement steps (drawing, move/copy dest, offset
+    /// side, distance picks, zoom points, …) return false → full crosshair.
+    fn in_object_pick_phase(&self) -> bool {
+        // An explicit selection session (the `select` command / a transform
+        // that gathers a basket) or any modify step that picks an object.
+        self.select_mode != SelectMode::Off
+            || matches!(self.trim_state,
+                TrimState::PickingTargets(_) | TrimState::PickingTargetsAll)
+            || matches!(self.extend_state,
+                ExtendState::PickingTargets(_) | ExtendState::PickingTargetsAll)
+            || self.fillet_state     != FilletState::Off
+            || self.chamfer_state    != ChamferState::Off
+            || self.matchprops_state != MatchPropsState::Off
+            || self.lengthen_state   != LengthenState::Off
+            || self.picking_source
+            || self.array_pick_path       // array PATH pick = an object pick
+            || matches!(self.ptdist_state,
+                PtDistribState::DivideObject | PtDistribState::MeasureObject)
+            || self.blockdiff_pick   != BlockDiffPick::Off
+            // Offset: choosing the SOURCE is an object pick — including the
+            // combined FIRST step (a click may hit a dobject). An explicit
+            // 2-point distance pick or clicking the side places a coordinate.
+            || (matches!(self.offset_state, OffsetState::WaitingForObject(_))
+                && (self.offset_dist_pick == OffsetDistPick::Off
+                    || self.offset_dist_combined))
     }
 
     /// Apply a single offset of one source dobject by one side/through
@@ -17972,16 +23552,9 @@ impl CadApp {
             OffsetMode::Distance(d) => (d, click),
             OffsetMode::Through => {
                 let d = distance_world_to_geom(&src_clone.geom, click);
-                if !d.is_finite() {
-                    // No perpendicular distance for this entity type (Spline /
-                    // Point / Hatch / BlockRef). Honest message — NOT "on source".
+                if !d.is_finite() || d.abs() < 1e-9 {
                     self.history.push(
-                        "  ! offset (through): unsupported entity type — try Distance mode, or offset a Line/Arc/Circle/Polyline/Ellipse".into());
-                    return;
-                }
-                if d.abs() < 1e-9 {
-                    self.history.push(
-                        "  ! offset (through): point is on the source dobject — pick a point off it".into());
+                        "  ! offset (through): point is on the source dobject — skipped".into());
                     return;
                 }
                 (d, click)
@@ -17990,16 +23563,14 @@ impl CadApp {
         self.snapshot_doc();
         match src_clone.offset(dist, side_hint) {
             Ok(mut new_d) => {
-                // Layer flag: Current (default) — keep new_d's layer
-                // as whatever the kernel set (which is typically
-                // src_clone's). Source — explicitly copy src style
-                // (layer + color + linetype). When the kernel preserves
-                // source style by default we just override layer for
-                // "Current" mode.
-                if self.offset_layer_src {
-                    new_d.style.layer = src_clone.style.layer;
-                } else {
-                    new_d.style.layer = self.doc.layers.active;
+                // Layer toggle. The kernel already copied the SOURCE style onto
+                // new_d, so OFF (preserve original) needs nothing. ON (adopt
+                // current) replaces it with a fresh style on the active layer,
+                // everything ByLayer — so the result takes the current layer's
+                // colour/linetype/lineweight (owner: "adopt specs of the current
+                // layer" vs "preserve spec of the original dobject").
+                if self.offset_layer_current {
+                    new_d.style = Style::on_layer(self.doc.layers.active);
                 }
                 let new_idx = self.doc.push(new_d);
                 self.offset_applied_count += 1;
@@ -18025,7 +23596,7 @@ impl CadApp {
                 self.gpu_dirty = true;
             }
             Err(msg) => {
-                if let Some(prev) = self.undo_stack.pop() { self.doc = prev; }
+                self.rollback_doc();
                 self.history.push(format!("  ! offset: {}", msg));
             }
         }
@@ -18358,11 +23929,11 @@ impl CadApp {
             self.doc.dobjects.len(), self.selection.len()));
     }
 
-    /// Wipe + open the debug log at the start of a fresh trim/extend
-    /// session. Called from the command handlers.
+    /// Wipe the debug log at the start of a fresh trim/extend session (the
+    /// window is NOT auto-opened — it's an opt-in diagnostic). Called from the
+    /// command handlers.
     fn trim_dbg_session_start(&mut self, op: &str) {
         self.trim_debug_log.clear();
-        self.trim_debug_open = true;
         self.trim_dbg(format!("=== {} session START ===", op));
         self.trim_dbg(format!(
             "  pre_op_selection = {:?}", self.pre_op_selection));
@@ -18436,6 +24007,24 @@ impl CadApp {
                     }
                 }
             }
+            Geom::Hatch(h) => {
+                // A hatch has no curve of its own. Its CUTTING geometry is its
+                // boundary loop(s) — resolve each boundary handle to the boundary
+                // dobject's geom so a hatch cutting edge cuts along its outline
+                // (outer + any holes).
+                for hh in &h.boundary_handles {
+                    if let Some(bi) = self.doc.index_of_handle(*hh) {
+                        if let Some(bd) = self.doc.dobjects.get(bi) {
+                            self.expand_cutter_geoms(&bd.geom, out, depth + 1);
+                        }
+                    }
+                }
+                // …AND its visible pattern FILL-LINES also cut (owner request):
+                // each clipped ANSI31-style line becomes a cutting segment.
+                for (a, b) in self.hatch_pattern_segments(h) {
+                    out.push(Geom::Line(Line { a, b }));
+                }
+            }
             other => out.push(other.clone()),
         }
     }
@@ -18490,11 +24079,255 @@ impl CadApp {
         geoms.into_iter().map(DObject::new).collect()
     }
 
+    /// TRIM target-phase pill: the click/fence hint + edge-mode state. `EdgMod`
+    /// ON = cutters are extended to their implied intersection; OFF = only REAL
+    /// crossings trim. The `[ Edge ]` chip (or typing `e`) toggles it.
+    fn trim_target_prompt(&self) -> String {
+        format!("trim: click objects to trim   <edge {}>   [ Fence / Edge ]",
+            if self.env.EdgMod { "extend" } else { "real" })
+    }
+
+    /// EXTEND target-phase prompt — mirrors `trim_target_prompt`. Shown once the
+    /// boundary edges are chosen; the user clicks the END of each object to grow
+    /// (or uses Fence / a Window·Crossing drag box, exactly like trim).
+    fn extend_target_prompt(&self) -> String {
+        format!("extend: select dobjects to extend   <edge {}>   [ Fence / Edge ]",
+            if self.env.EdgMod { "extend" } else { "real" })
+    }
+
+    /// Trim-FENCE: trim every dobject the fence segment p→q crosses, at the
+    /// crossing point (the piece the fence passes through is removed). Reuses
+    /// `apply_trim_pick` per crossing and re-remaps the stored cutter list
+    /// after each cut (same patch the single-click target flow does), so
+    /// stored cutter indices stay valid across several trims.
+    fn apply_trim_fence(&mut self, p: Vec2, q: Vec2) {
+        let all_mode = matches!(self.trim_state, TrimState::PickingTargetsAll);
+        let fence = Geom::Line(cad_kernel::Line { a: p, b: q });
+        // Crossing points of the fence segment with the CURRENT geometry.
+        let mut picks: Vec<Vec2> = Vec::new();
+        for i in 0..self.doc.dobjects.len() {
+            for ip in intersect(&self.doc.dobjects[i].geom, &fence) { picks.push(ip); }
+        }
+        let tol = 8.0 / self.scale as f64;
+        let mut cuts = 0usize;
+        for pick in picks {
+            // cutters: dynamic in all-mode; the (remapped) stored list otherwise.
+            let cutters: Vec<usize> = if all_mode {
+                (0..self.doc.dobjects.len()).collect()
+            } else if let TrimState::PickingTargets(c) = &self.trim_state {
+                c.clone()
+            } else { break; };
+            // Re-resolve the target by position — indices shift as we trim.
+            let Some(tgt) = self.nearest_entity_under(pick, tol) else { continue };
+            let n_before = self.doc.dobjects.len();
+            let tgt_was_cutter = cutters.contains(&tgt);
+            // A HATCH trim only APPENDS a hidden hole boundary (no removal /
+            // reorder), so the cutter indices stay valid — skip the patch.
+            let tgt_was_hatch = matches!(
+                self.doc.dobjects.get(tgt).map(|d| &d.geom), Some(Geom::Hatch(_)));
+            let did = self.apply_trim_pick(&cutters, tgt, pick);
+            let n_after = self.doc.dobjects.len();
+            if did && !all_mode && !tgt_was_hatch {
+                let n_pieces = n_after + 1 - n_before;
+                let first_new = n_after - n_pieces;
+                if let TrimState::PickingTargets(c) = &mut self.trim_state {
+                    c.retain(|&i| i != tgt);
+                    for c_i in c.iter_mut() { if *c_i > tgt { *c_i -= 1; } }
+                    if tgt_was_cutter && n_pieces > 0 { c.extend(first_new..n_after); }
+                }
+            }
+            if did { cuts += 1; }
+        }
+        self.history.push(format!("  trim (fence): {} cut(s)", cuts));
+    }
+
+    /// TRIM by a WINDOW/CROSSING drag in the target phase: the drag box acts as
+    /// a rectangular fence — every object crossing any of its FOUR edges is
+    /// trimmed at the crossing, reusing `apply_trim_fence` per edge. Window
+    /// (L→R) vs crossing (R→L) doesn't change what's removed (owner choice: the
+    /// part the box crosses); only the rubber-band colour differs.
+    fn apply_trim_window(&mut self, p1: Vec2, p2: Vec2) {
+        let (x0, x1) = (p1.x.min(p2.x), p1.x.max(p2.x));
+        let (y0, y1) = (p1.y.min(p2.y), p1.y.max(p2.y));
+        let bl = Vec2::new(x0, y0);
+        let br = Vec2::new(x1, y0);
+        let tr = Vec2::new(x1, y1);
+        let tl = Vec2::new(x0, y1);
+        for (a, b) in [(bl, br), (br, tr), (tr, tl), (tl, bl)] {
+            self.apply_trim_fence(a, b);
+        }
+    }
+
+    /// EXTEND-FENCE: extend every dobject the fence segment p→q crosses, growing
+    /// the end nearest the crossing toward the boundary edges. Mirrors
+    /// `apply_trim_fence`, but extend mutates dobjects IN PLACE (no
+    /// removal/append), so there's no cutter-index bookkeeping — the boundary
+    /// list stays valid across every extend.
+    fn apply_extend_fence(&mut self, p: Vec2, q: Vec2) {
+        let all_mode = matches!(self.extend_state, ExtendState::PickingTargetsAll);
+        let fence = Geom::Line(cad_kernel::Line { a: p, b: q });
+        // Crossing points of the fence segment with the CURRENT geometry.
+        let mut picks: Vec<Vec2> = Vec::new();
+        for i in 0..self.doc.dobjects.len() {
+            for ip in intersect(&self.doc.dobjects[i].geom, &fence) { picks.push(ip); }
+        }
+        let tol = 8.0 / self.scale as f64;
+        let mut n = 0usize;
+        for pick in picks {
+            let bounds: Vec<usize> = if all_mode {
+                (0..self.doc.dobjects.len()).collect()
+            } else if let ExtendState::PickingTargets(b) = &self.extend_state {
+                b.clone()
+            } else { break; };
+            // Re-resolve by position (extend never shifts indices, but a target
+            // may fall out of tolerance after growing — keep it defensive).
+            let Some(tgt) = self.nearest_entity_under(pick, tol) else { continue };
+            if self.apply_extend_pick(&bounds, tgt, pick) { n += 1; }
+        }
+        self.history.push(format!("  extend (fence): {} extended", n));
+    }
+
+    /// EXTEND by a WINDOW/CROSSING drag box in the target phase: the box edges
+    /// act as a rectangular fence, extending every object the box crosses.
+    /// Mirrors `apply_trim_window`; window (L→R) vs crossing (R→L) only changes
+    /// the rubber-band colour, not what gets extended.
+    fn apply_extend_window(&mut self, p1: Vec2, p2: Vec2) {
+        let (x0, x1) = (p1.x.min(p2.x), p1.x.max(p2.x));
+        let (y0, y1) = (p1.y.min(p2.y), p1.y.max(p2.y));
+        let bl = Vec2::new(x0, y0);
+        let br = Vec2::new(x1, y0);
+        let tr = Vec2::new(x1, y1);
+        let tl = Vec2::new(x0, y1);
+        for (a, b) in [(bl, br), (br, tr), (tr, tl), (tl, bl)] {
+            self.apply_extend_fence(a, b);
+        }
+    }
+
+    /// TRIM a Hatch by removing the clicked SUB-REGION of its fill. The hatch
+    /// boundary loops + the selected cutting edges are traced with the
+    /// pick-point boundary tracer over a temp doc; the tightest loop containing
+    /// the click IS the clicked sub-region, and it's appended to the hatch as an
+    /// even-odd HOLE loop (a hidden closed polyline) so it drops out of the
+    /// fill. All cutter types work — the tracer tessellates arcs/circles/
+    /// ellipses/polylines. NEVER removes or reorders dobjects (only appends the
+    /// hole boundary at the end), so existing cutter indices stay valid. The
+    /// snapshot is already taken by `apply_trim_pick`. Returns whether it cut.
+    fn trim_hatch_pick(
+        &mut self, cutters: &[usize], hatch_idx: usize, pick: Vec2,
+        before_dobj_count: usize,
+    ) -> bool {
+        // Shoelace |area| of a closed loop.
+        let area = |pts: &[Vec2]| -> f64 {
+            let n = pts.len();
+            if n < 3 { return 0.0; }
+            let mut a = 0.0;
+            for i in 0..n {
+                let p = pts[i];
+                let q = pts[(i + 1) % n];
+                a += p.x * q.y - q.x * p.y;
+            }
+            (a * 0.5).abs()
+        };
+        let emit = |app: &mut Self, ok: bool, note: &str| {
+            crate::dbg_event!(app,
+                crate::dbg_recorder::DbgEvent::ApplyOp {
+                    name: "apply_trim_pick".into(),
+                    before_dobj_count,
+                    after_dobj_count: app.doc.dobjects.len(),
+                    success: ok,
+                    detail: format!(
+                        "hatch #{} pick=({:.3},{:.3}) — {}", hatch_idx, pick.x, pick.y, note),
+                });
+        };
+        let bhandles = match self.doc.dobjects.get(hatch_idx).map(|d| &d.geom) {
+            Some(Geom::Hatch(h)) => h.boundary_handles.clone(),
+            _ => { self.rollback_doc(); return false; }
+        };
+        // Temp doc = the hatch's boundary loops (outer first) + the selected
+        // cutters (never the hatch itself, never another hatch).
+        let mut temp = cad_kernel::Document::default();
+        let mut outer_area = 0.0_f64;
+        for (li, hh) in bhandles.iter().enumerate() {
+            if let Some(bi) = self.doc.index_of_handle(*hh) {
+                if let Some(bd) = self.doc.dobjects.get(bi) {
+                    if li == 0 {
+                        if let Geom::Polyline(p) = &bd.geom {
+                            outer_area = area(
+                                &p.vertices.iter().map(|v| v.pos).collect::<Vec<_>>());
+                        }
+                    }
+                    let mut cd = bd.clone();
+                    cd.style.visible = true;   // tracer skips hidden dobjects
+                    temp.push(cd);
+                }
+            }
+        }
+        for &ci in cutters {
+            if ci == hatch_idx { continue; }
+            if let Some(cd) = self.doc.dobjects.get(ci) {
+                if matches!(cd.geom, Geom::Hatch(_)) { continue; }
+                let mut c = cd.clone();
+                c.style.visible = true;
+                temp.push(c);
+            }
+        }
+        // Trace the tightest loop containing the click = the clicked sub-region.
+        let Some(tb) = crate::hatch_trace::trace_boundary_at(&temp, pick) else {
+            self.rollback_doc();
+            self.history.push(format!("  ! trim #{}: no region under the click", hatch_idx));
+            emit(self, false, "no region");
+            return false;
+        };
+        let mut pts = tb.outer;
+        if pts.len() >= 2 && (pts[0] - pts[pts.len() - 1]).len() < 1e-6 { pts.pop(); }
+        let region_area = area(&pts);
+        // A region that is ~the whole hatch means no cutting edge subdivides it
+        // here — there's no sub-region to remove, so don't hollow the whole thing.
+        if pts.len() < 3 || (outer_area > 0.0 && region_area >= outer_area * 0.98) {
+            self.rollback_doc();
+            self.history.push(format!(
+                "  ! trim #{}: no cutting edge crosses this region", hatch_idx));
+            emit(self, false, "no subdivision");
+            return false;
+        }
+        // Append the clicked region as a hidden even-odd HOLE loop.
+        let verts: Vec<PolyVertex> =
+            pts.iter().map(|p| PolyVertex { pos: *p, bulge: 0.0 }).collect();
+        let mut bd = DObject::new(Geom::Polyline(Polyline {
+            vertices: verts, closed: true, widths: Vec::new(),
+        }));
+        bd.style.visible = false;
+        let hole = bd.handle;
+        self.doc.push(bd);
+        if let Some(d) = self.doc.dobjects.get_mut(hatch_idx) {
+            if let Geom::Hatch(h) = &mut d.geom { h.boundary_handles.push(hole); }
+        }
+        self.hatch_cache.clear();     // fill changed → re-resolve
+        self.intersections.clear();
+        self.index_dirty = true;
+        self.gpu_dirty = true;
+        self.history.push(format!(
+            "  ✂ trim: hatch #{} — removed clicked sub-region", hatch_idx));
+        emit(self, true, "removed sub-region");
+        true
+    }
+
     fn apply_trim_pick(&mut self, cutters: &[usize], target_idx: usize, pick: Vec2) -> bool {
         let before_dobj_count = self.doc.dobjects.len();
         let _trim_pick_dbg = (cutters.to_vec(), target_idx, pick);
         // Snapshot ONCE per click so undo rolls back this single trim.
         self.snapshot_doc();
+        // HATCH target: not a curve, so `Geom::trim_at` can't clip it. "Trim"
+        // removes the clicked SUB-REGION of the fill — the region bounded by the
+        // hatch boundary and the selected cutting edges that contains the click —
+        // by appending it as an even-odd HOLE loop. Handled here before the
+        // curve path. Never removes/reorders dobjects (only appends), so the
+        // caller's cutter-index patch is skipped for hatch targets.
+        if matches!(self.doc.dobjects.get(target_idx).map(|d| &d.geom),
+                    Some(Geom::Hatch(_)))
+        {
+            return self.trim_hatch_pick(cutters, target_idx, pick, before_dobj_count);
+        }
         let edge_mode = self.env.EdgMod;
         // Build cutter geoms, EXCLUDING the target itself — a dobject
         // never cuts itself (self-intersection = 0). This is what allows
@@ -18502,12 +24335,32 @@ impl CadApp {
         // target, just doesn't intersect with itself for cut math.
         // BlockRef cutters are exploded in-memory into their real contents
         // (see `expand_cutter_geoms`) so geometry INSIDE a block can cut.
-        let mut cutter_geoms: Vec<Geom> = Vec::new();
+        // Build cutter geometry, keeping HATCH-derived edges (boundary loops +
+        // pattern fill-lines) SEPARATE from the primary selected cutters. Edge
+        // mode extends the primary cutting edges to infinity so they reach the
+        // target — but a hatch's own lines are already positioned, and extending
+        // each pattern line to infinity makes it cross a CLOSED target (circle/
+        // arc) TWICE (the tip + a spurious far-side point). So hatch edges are
+        // never edge-extended: they cut exactly where they lie.
+        let mut primary_cutters: Vec<Geom> = Vec::new();
+        let mut hatch_cutters: Vec<Geom> = Vec::new();
         for &i in cutters.iter().filter(|&&i| i != target_idx) {
             if let Some(d) = self.doc.dobjects.get(i) {
-                self.expand_cutter_geoms(&d.geom, &mut cutter_geoms, 0);
+                if matches!(d.geom, Geom::Hatch(_)) {
+                    self.expand_cutter_geoms(&d.geom, &mut hatch_cutters, 0);
+                } else {
+                    self.expand_cutter_geoms(&d.geom, &mut primary_cutters, 0);
+                }
             }
         }
+        // Apply edge-mode extension to the primary cutters HERE (then call
+        // trim_at with edge_mode=false), so the hatch edges below stay finite.
+        let mut cutter_geoms: Vec<Geom> = if edge_mode {
+            primary_cutters.iter().map(|g| g.extended_for_edgemode()).collect()
+        } else {
+            primary_cutters
+        };
+        cutter_geoms.extend(hatch_cutters);
         // A POLYLINE target with no other cutters is still valid: the clicked
         // segment meets no boundary, so it should be REMOVED (the kernel splits
         // the polyline at that segment). Only non-polyline targets need a real
@@ -18517,18 +24370,18 @@ impl CadApp {
             Some(Geom::Polyline(_)));
         if cutter_geoms.is_empty() && !target_is_polyline {
             // No OTHER dobjects to cut against → roll back, fail.
-            if let Some(prev) = self.undo_stack.pop() { self.doc = prev; }
+            self.rollback_doc();
             self.history.push(format!(
                 "  ! trim #{}: no other cutters available (target is the only candidate)",
                 target_idx));
             return false;
         }
         let Some(target) = self.doc.dobjects.get(target_idx) else {
-            if let Some(prev) = self.undo_stack.pop() { self.doc = prev; }
+            self.rollback_doc();
             return false;
         };
         let target_style = target.style;
-        match target.geom.trim_at(&cutter_geoms, pick, edge_mode) {
+        match target.geom.trim_at(&cutter_geoms, pick, false) {
             Ok(pieces) => {
                 // Verify + JOIN the break parts: a closed circle/ellipse is
                 // over-split at every cut point; re-merge the consecutive
@@ -18561,7 +24414,7 @@ impl CadApp {
                 true
             }
             Err(msg) => {
-                if let Some(prev) = self.undo_stack.pop() { self.doc = prev; }
+                self.rollback_doc();
                 // Surface the kernel error in BOTH history and the trim
                 // debug log — the user needs the actual reason to diagnose
                 // "trim silently fails" (the bug your 268-cutter log
@@ -18603,6 +24456,7 @@ impl CadApp {
 
     /// Returns true iff the extend actually mutated the document.
     fn apply_extend_pick(&mut self, bounds: &[usize], target_idx: usize, pick: Vec2) -> bool {
+        let before_dobj_count = self.doc.dobjects.len();
         self.snapshot_doc();
         let edge_mode = self.env.EdgMod;
         // Same self-exclusion rule as trim. BlockRef boundaries are
@@ -18614,17 +24468,28 @@ impl CadApp {
             }
         }
         if boundary_geoms.is_empty() {
-            if let Some(prev) = self.undo_stack.pop() { self.doc = prev; }
+            self.rollback_doc();
             self.history.push(format!(
                 "  ! extend #{}: no other boundaries available", target_idx));
             return false;
         }
-        let Some(target) = self.doc.dobjects.get(target_idx) else {
-            if let Some(prev) = self.undo_stack.pop() { self.doc = prev; }
-            return false;
+        // Clone the target geom so the immutable borrow of `self.doc` is
+        // released before the `&mut self` diagnostics call below.
+        let target_geom = match self.doc.dobjects.get(target_idx) {
+            Some(d) => d.geom.clone(),
+            None => { self.rollback_doc(); return false; }
         };
-        match target.geom.extend_to(&boundary_geoms, pick, edge_mode) {
+        // FIX 4: diagnostics parity with apply_trim_pick — log the target geom,
+        // the end the pick will grow, and the boundary set BEFORE the kernel
+        // call. Pure logging, no behavior change.
+        let kind = dobject_kind_name(&target_geom);
+        let end_hint = extend_end_hint(&target_geom, pick);
+        self.trim_dbg(format!(
+            "  extend #{} ({}) pick=({:.3},{:.3}) → grow {} end; {} boundary geom(s), EdgMod={}",
+            target_idx, kind, pick.x, pick.y, end_hint, boundary_geoms.len(), edge_mode));
+        match target_geom.extend_to(&boundary_geoms, pick, edge_mode) {
             Ok(new_geom) => {
+                let new_kind = dobject_kind_name(&new_geom);
                 if let Some(d) = self.doc.dobjects.get_mut(target_idx) {
                     d.geom = new_geom;
                 }
@@ -18634,11 +24499,31 @@ impl CadApp {
                 self.intersections.clear();
                 self.index_dirty = true;
                 self.gpu_dirty = true;
+                crate::dbg_event!(self,
+                    crate::dbg_recorder::DbgEvent::ApplyOp {
+                        name: "apply_extend_pick".into(),
+                        before_dobj_count,
+                        after_dobj_count: self.doc.dobjects.len(),
+                        success: true,
+                        detail: format!(
+                            "target #{} ({}→{}), bounds={:?}, pick=({:.3},{:.3}), end={}, EdgMod={}",
+                            target_idx, kind, new_kind, bounds, pick.x, pick.y, end_hint, edge_mode),
+                    });
                 true
             }
             Err(msg) => {
-                if let Some(prev) = self.undo_stack.pop() { self.doc = prev; }
+                self.rollback_doc();
                 self.history.push(format!("  ! extend #{}: {}", target_idx, msg));
+                self.trim_dbg(format!(
+                    "  ! extend_to Err on #{} ({}): {}", target_idx, kind, msg));
+                crate::dbg_event!(self,
+                    crate::dbg_recorder::DbgEvent::ApplyOp {
+                        name: "apply_extend_pick".into(),
+                        before_dobj_count,
+                        after_dobj_count: self.doc.dobjects.len(),
+                        success: false,
+                        detail: format!("target #{} ({}) Err: {}", target_idx, kind, msg),
+                    });
                 false
             }
         }
@@ -18679,6 +24564,10 @@ impl CadApp {
             QatAction::Open   => self.open_file_dialog(FileDialogMode::Open, ".rsm"),
             QatAction::Save   => self.do_save_current(),
             QatAction::SaveAs => self.open_file_dialog(FileDialogMode::Save, ".rsm"),
+            // Import isn't in the default toolbar set (`all()` omits it); the File
+            // menu drives it via the Import flyout. This arm keeps the match total
+            // and gives a sensible action if a user surfaces it another way.
+            QatAction::Import => self.open_file_dialog(FileDialogMode::Open, ".dxf"),
             QatAction::Undo   => self.run_command("undo"),
             QatAction::Redo   => self.run_command("redo"),
         }
@@ -18781,6 +24670,132 @@ impl CadApp {
             });
             if clicked_outside { self.qat_customize_open = false; }
         }
+    }
+
+    /// Point-style picker flyout (POINT_STYLE §5): a 4×2 grid of the 8 styles + a
+    /// Size % row. Picking a tile / changing size sets the current style/size AND
+    /// applies to any selected points. Stays open; closes on Esc or click-outside.
+    fn render_point_style_picker(&mut self, ctx: &egui::Context) {
+        if !self.point_style_picker_open { return; }
+        use crate::theme::color as tc;
+        const STYLES: [(u8, &str); 8] = [
+            (0, "Dot"), (2, "Plus"), (3, "Cross"), (32, "Circle · Dot"),
+            (35, "Circle · X"), (64, "Square · Dot"), (67, "Square · X"), (96, "Circle + Square"),
+        ];
+        let pos = self.point_style_picker_pos.unwrap_or(egui::pos2(120.0, 120.0));
+        let cur_style = self.current_point_style;
+        let cur_pct = if self.current_point_size < 0.0 { -self.current_point_size } else { 5.0 };
+        let mut picked: Option<u8> = None;
+        let mut new_size: Option<f32> = None;
+
+        let frame = egui::Frame::popup(&ctx.style())
+            .fill(tc::SURFACE_3)
+            .stroke(egui::Stroke::new(1.0, tc::BORDER))
+            .rounding(egui::Rounding::same(4.0))
+            .inner_margin(egui::Margin::same(9.0));
+
+        let win = egui::Area::new(egui::Id::new("point_style_picker"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(pos)
+            .show(ctx, |ui| {
+                frame.show(ui, |ui| {
+                    let tile = 30.0_f32;
+                    ui.set_width(tile * 4.0 + 6.0 * 3.0);
+                    ui.label(egui::RichText::new("POINT STYLE").size(11.0).color(tc::TEXT_MUTED));
+                    ui.add_space(5.0);
+                    egui::Grid::new("pt_style_grid").spacing(egui::vec2(6.0, 6.0)).show(ui, |ui| {
+                        for (idx, (pd, name)) in STYLES.iter().enumerate() {
+                            let (rect, resp) = ui.allocate_exact_size(
+                                egui::vec2(tile, tile), egui::Sense::click());
+                            let is_cur = cur_style == *pd;
+                            let bg = if resp.hovered() { tc::SURFACE_2 } else { tc::SURFACE_0 };
+                            let (bw, bc) = if is_cur { (2.0, tc::ACCENT) } else { (1.0, tc::BORDER) };
+                            ui.painter().rect(rect, egui::Rounding::same(4.0), bg, egui::Stroke::new(bw, bc));
+                            paint_point_style(ui.painter(), rect.center(), *pd, tile * 0.30,
+                                egui::Stroke::new(RAIL_ICON_STROKE, tc::TEXT_PRIMARY));
+                            if resp.on_hover_text(*name).clicked() { picked = Some(*pd); }
+                            if idx % 4 == 3 { ui.end_row(); }
+                        }
+                    });
+                    ui.add_space(7.0);
+                    let (dr, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 1.0), egui::Sense::hover());
+                    ui.painter().line_segment([dr.left_center(), dr.right_center()],
+                        egui::Stroke::new(1.0, egui::Color32::from_rgb(0x46, 0x52, 0x5E)));
+                    ui.add_space(7.0);
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new("Size").color(tc::TEXT_SECONDARY));
+                        let mut pct = cur_pct;
+                        let sl = ui.add(egui::Slider::new(&mut pct, 1.0..=20.0).show_value(false));
+                        let dv = ui.add(egui::DragValue::new(&mut pct).suffix(" %").speed(0.2).range(1.0..=20.0));
+                        if sl.changed() || dv.changed() { new_size = Some(-pct); }
+                    });
+                });
+            });
+
+        if let Some(pd) = picked {
+            self.current_point_style = pd;
+            if !self.selection.is_empty() { self.snapshot_doc(); }
+            self.apply_point_style_to_selection(Some(pd), None);
+        }
+        if let Some(sz) = new_size {
+            self.current_point_size = sz;
+            self.apply_point_style_to_selection(None, Some(sz));
+        }
+        // Keep the live Point prompt's current-style note in sync.
+        if (picked.is_some() || new_size.is_some()) && self.tool == Tool::Point {
+            let p = self.point_prompt();
+            self.set_prompt(p);
+        }
+        // Dismiss: Esc, or a click outside (skip the frame it opened).
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.point_style_picker_open = false;
+        } else if self.point_style_picker_just_opened {
+            self.point_style_picker_just_opened = false;
+        } else {
+            let rect = win.response.rect;
+            let outside = ctx.input(|i| i.pointer.any_pressed()
+                && i.pointer.interact_pos().is_some_and(|p| !rect.contains(p)));
+            if outside { self.point_style_picker_open = false; }
+        }
+    }
+
+    /// Apply a new point style and/or size to every selected Point (POINT_STYLE §5).
+    fn apply_point_style_to_selection(&mut self, style: Option<u8>, size: Option<f32>) {
+        if self.selection.is_empty() { return; }
+        let sel = self.selection.clone();
+        let mut changed = false;
+        for i in sel {
+            if let Some(d) = self.doc.dobjects.get_mut(i) {
+                if let Geom::Point(p) = &mut d.geom {
+                    if let Some(s) = style { p.style = s; }
+                    if let Some(z) = size  { p.size  = z; }
+                    changed = true;
+                }
+            }
+        }
+        if changed { self.index_dirty = true; self.gpu_dirty = true; }
+    }
+
+    /// Live command-pill prompt for the Point tool: shows the current style/size
+    /// as a note and a `[ Style ]` chip that opens the picker (routes to the
+    /// `style` keyword — see the run_command intercept).
+    fn point_prompt(&self) -> String {
+        let pct = if self.current_point_size < 0.0 { -self.current_point_size }
+                  else { self.current_point_size };
+        format!("point: click to place a point   <{}, {:.0}%>   [ Style ]",
+            point_style_name(self.current_point_style), pct)
+    }
+
+    /// Live command-pill prompt for the Wall tool (WALL): current thickness +
+    /// corner-join state as a note, with `[ Thickness / Corners ]` chips.
+    fn wall_prompt(&self) -> String {
+        if self.wall_waiting_thickness {
+            return format!("wall: type thickness, or click two points   <thk={}>", self.env.WlThk);
+        }
+        let cl = if self.env.WlCnL { "centerline on" } else { "centerline off" };
+        let verb = if self.pending.is_empty() { "click first point" } else { "click next point" };
+        format!("wall: {}   <thk={}, {}>   [ Thickness / Centerline ]",
+            verb, self.env.WlThk, cl)
     }
 
     // ---------------------------------------------------------------------
@@ -19020,25 +25035,33 @@ impl CadApp {
         }
     }
 
-    /// Re-issue the fillet prompt with the current radius, trim mode,
-    /// and multiple-mode badges. Called after any sub-option toggle.
+    /// Compact number display for a live prompt: up to 4 decimals, trailing
+    /// zeros trimmed (so `10.3669` not `10.366879810378665`, `5` not `5.0000`).
+    fn fmt_r(v: f64) -> String {
+        let s = format!("{:.4}", v);
+        let s = s.trim_end_matches('0').trim_end_matches('.');
+        if s.is_empty() || s == "-0" { "0".into() } else { s.to_string() }
+    }
+
+    /// Re-issue the fillet prompt. FILLET loops on every click (there is no
+    /// "single" vs "multiple" mode — it keeps asking to pick until the user
+    /// ends it with Enter / Space / Esc), so the pill shows no trim/multi/poly
+    /// STATUS — only the current radius, the step, + the clickable sub-commands.
+    /// Radius/Trim/Poly are chips (see the command-pill rule). Any "radius too
+    /// large / smaller" message is pushed to HISTORY (above the pill), never
+    /// into the pill itself.
     fn refresh_fillet_prompt(&mut self) {
-        let r = self.env.FltRad;
-        let tm = if self.env.TrmMd { "trim" } else { "no-trim" };
-        let mm = if self.fillet_multiple { ", multi" } else { "" };
-        let pm = if self.fillet_poly_all { ", POLY" } else { "" };
+        let r = Self::fmt_r(self.env.FltRad);
         let phase = if self.fillet_poly_all {
-            "pick a POLYLINE to round ALL corners"
+            "pick pline"
         } else {
             match self.fillet_state {
-                FilletState::WaitingForFirst(_)  => "click FIRST object (or two segments of a polyline)",
-                FilletState::WaitingForSecond(..) => "click SECOND object",
+                FilletState::WaitingForFirst(_)  => "click first dobject",
+                FilletState::WaitingForSecond(..) => "click second dobject",
                 FilletState::Off => return,
             }
         };
-        self.set_prompt(format!(
-            "fillet (r={}, {}{}{}): {}  [t=trim, m=multi, p=poly, r=radius, Esc]",
-            r, tm, mm, pm, phase));
+        self.set_prompt(format!("fillet <r={}>: {}   [ Radius / Trim / Poly ]", r, phase));
     }
 
     /// A fillet failed because the radius was too large. Stay IN the fillet
@@ -19048,41 +25071,46 @@ impl CadApp {
     fn fillet_radius_too_big(&mut self, msg: &str) -> bool {
         if !msg.contains("too large") { return false; }
         self.fillet_waiting_radius = true;
+        // The full reason was already pushed to HISTORY (above the pill) by the
+        // caller. Keep the PILL short — a long message must never fill it.
         self.set_prompt(format!(
-            "fillet: {} — type a SMALLER radius <{}> then re-pick  [Esc=cancel]",
-            msg, self.env.FltRad));
+            "fillet: type a smaller radius <{}>", Self::fmt_r(self.env.FltRad)));
         true
     }
 
     /// Mirror of `fillet_radius_too_big` for Chamfer — re-prompt for distances.
+    /// The full reason is already in HISTORY (caller); keep the PILL short.
     fn chamfer_dist_too_big(&mut self, msg: &str) -> bool {
         if !(msg.contains("too large") || msg.contains("exceeds")) { return false; }
         self.chamfer_dist_wait = ChamferDistWait::WaitingD1;
         self.set_prompt(format!(
-            "chamfer: {} — type a SMALLER first distance <{}> then re-pick  [Esc=cancel]",
-            msg, self.env.ChmDs1));
+            "chamfer: type a smaller first distance <{}>", Self::fmt_r(self.env.ChmDs1)));
         true
     }
 
-    /// Re-issue the chamfer prompt — mirror of `refresh_fillet_prompt`.
+    /// Re-issue the chamfer prompt — mirror of `refresh_fillet_prompt`. CHAMFER
+    /// loops on every click (ends on Enter / Space / Esc); the pill shows only the
+    /// current distances + step + the clickable sub-commands (no trim/multi/poly
+    /// STATUS). Distances echoed to history; long "too large" messages go to
+    /// history, not the pill.
     fn refresh_chamfer_prompt(&mut self) {
-        let d1 = self.env.ChmDs1;
-        let d2 = self.env.ChmDs2;
-        let tm = if self.env.TrmMd { "trim" } else { "no-trim" };
-        let mm = if self.chamfer_multiple { ", multi" } else { "" };
-        let pm = if self.chamfer_poly_all { ", POLY" } else { "" };
+        let d1 = Self::fmt_r(self.env.ChmDs1);
+        let d2 = Self::fmt_r(self.env.ChmDs2);
+        let d = if (self.env.ChmDs1 - self.env.ChmDs2).abs() < 1e-9 {
+            d1.clone()
+        } else {
+            format!("{},{}", d1, d2)
+        };
         let phase = if self.chamfer_poly_all {
-            "pick a POLYLINE to bevel ALL corners"
+            "pick pline"
         } else {
             match self.chamfer_state {
-                ChamferState::WaitingForFirst(..)  => "click FIRST object (or two segments of a polyline)",
-                ChamferState::WaitingForSecond(..) => "click SECOND object",
+                ChamferState::WaitingForFirst(..)  => "click first dobject",
+                ChamferState::WaitingForSecond(..) => "click second dobject",
                 ChamferState::Off => return,
             }
         };
-        self.set_prompt(format!(
-            "chamfer (d1={}, d2={}, {}{}{}): {}  [t=trim, m=multi, p=poly, d=distance, Esc]",
-            d1, d2, tm, mm, pm, phase));
+        self.set_prompt(format!("chamfer <d={}>: {}   [ Dist / Trim / Poly ]", d, phase));
     }
 
     // ---------------------------------------------------------------------
@@ -19137,7 +25165,7 @@ impl CadApp {
                 self.gpu_dirty = true;
             }
             Err(msg) => {
-                if let Some(prev) = self.undo_stack.pop() { self.doc = prev; }
+                self.rollback_doc();
                 self.history.push(format!("  ! {}", msg));
                 self.fillet_radius_too_big(&msg);
             }
@@ -19173,7 +25201,7 @@ impl CadApp {
                 self.gpu_dirty = true;
             }
             Err(msg) => {
-                if let Some(prev) = self.undo_stack.pop() { self.doc = prev; }
+                self.rollback_doc();
                 self.history.push(format!("  ! {}", msg));
                 self.fillet_radius_too_big(&msg);
             }
@@ -19198,7 +25226,7 @@ impl CadApp {
                 self.gpu_dirty = true;
             }
             Err(msg) => {
-                if let Some(prev) = self.undo_stack.pop() { self.doc = prev; }
+                self.rollback_doc();
                 self.history.push(format!("  ! {}", msg));
                 self.fillet_radius_too_big(&msg);
             }
@@ -19291,7 +25319,7 @@ impl CadApp {
                 self.gpu_dirty = true;
             }
             Err(msg) => {
-                if let Some(prev) = self.undo_stack.pop() { self.doc = prev; }
+                self.rollback_doc();
                 self.history.push(format!("  ! fillet: {}", msg));
                 self.fillet_radius_too_big(msg);
             }
@@ -19328,16 +25356,23 @@ impl CadApp {
         let g2 = db.geom.clone();
         let style1 = da.style;
         self.snapshot_doc();
-        let trim = self.env.TrmMd;
+        // A d1=d2=0 chamfer is a SHARP CORNER — it only exists by trimming the
+        // two objects to their meeting point (there's no bridge segment). Force
+        // trim for that case, else no-trim mode + no bridge = a silent no-op.
+        let trim = self.env.TrmMd || (d1_dist < cad_kernel::EPS && d2_dist < cad_kernel::EPS);
         match cad_kernel::chamfer_geoms(&g1, pick1, &g2, pick2, d1_dist, d2_dist) {
             Ok(out) => {
                 if trim {
                     if let Some(d) = self.doc.dobjects.get_mut(idx1) { d.geom = out.g1_new; }
                     if let Some(d) = self.doc.dobjects.get_mut(idx2) { d.geom = out.g2_new; }
                 }
-                let mut bridge = DObject::new(out.bridge);
-                bridge.style = style1;
-                self.doc.push(bridge);
+                // Skip a None bridge — a d1=d2=0 chamfer is a clean sharp corner
+                // (g1_new/g2_new already trimmed), so there's no segment to add.
+                if let Some(bridge_geom) = out.bridge {
+                    let mut bridge = DObject::new(bridge_geom);
+                    bridge.style = style1;
+                    self.doc.push(bridge);
+                }
                 self.history.push(format!(
                     "  ⌐ chamfer ✓ d=({}, {}) between #{} and #{} ({})",
                     d1_dist, d2_dist, idx1, idx2, if trim { "trim" } else { "no-trim" }));
@@ -19346,7 +25381,7 @@ impl CadApp {
                 self.gpu_dirty = true;
             }
             Err(msg) => {
-                if let Some(prev) = self.undo_stack.pop() { self.doc = prev; }
+                self.rollback_doc();
                 self.history.push(format!("  ! {}", msg));
                 self.chamfer_dist_too_big(&msg);
             }
@@ -19384,7 +25419,7 @@ impl CadApp {
                 self.gpu_dirty = true;
             }
             Err(msg) => {
-                if let Some(prev) = self.undo_stack.pop() { self.doc = prev; }
+                self.rollback_doc();
                 self.history.push(format!("  ! {}", msg));
                 self.chamfer_dist_too_big(&msg);
             }
@@ -19410,7 +25445,7 @@ impl CadApp {
                 self.gpu_dirty = true;
             }
             Err(msg) => {
-                if let Some(prev) = self.undo_stack.pop() { self.doc = prev; }
+                self.rollback_doc();
                 self.history.push(format!("  ! {}", msg));
                 self.chamfer_dist_too_big(&msg);
             }
@@ -19439,16 +25474,21 @@ impl CadApp {
         };
         let style1 = da.style;
         self.snapshot_doc();
-        let trim = self.env.TrmMd;
+        // See apply_chamfer_general: a d1=d2=0 sharp corner must trim to meet.
+        let trim = self.env.TrmMd || (d1_dist < cad_kernel::EPS && d2_dist < cad_kernel::EPS);
         match cad_kernel::chamfer_lines(&l1, pick1, &l2, pick2, d1_dist, d2_dist) {
             Ok(out) => {
                 if trim {
                     if let Some(d) = self.doc.dobjects.get_mut(idx1) { d.geom = out.g1_new; }
                     if let Some(d) = self.doc.dobjects.get_mut(idx2) { d.geom = out.g2_new; }
                 }
-                let mut bridge = DObject::new(out.bridge);
-                bridge.style = style1;
-                self.doc.push(bridge);
+                // Skip a None bridge — a d1=d2=0 chamfer is a clean sharp corner
+                // (g1_new/g2_new already trimmed), so there's no segment to add.
+                if let Some(bridge_geom) = out.bridge {
+                    let mut bridge = DObject::new(bridge_geom);
+                    bridge.style = style1;
+                    self.doc.push(bridge);
+                }
                 self.history.push(format!(
                     "  ⌐ chamfer ✓ d=({}, {}) between #{} and #{} ({})",
                     d1_dist, d2_dist, idx1, idx2,
@@ -19458,7 +25498,7 @@ impl CadApp {
                 self.gpu_dirty = true;
             }
             Err(msg) => {
-                if let Some(prev) = self.undo_stack.pop() { self.doc = prev; }
+                self.rollback_doc();
                 self.history.push(format!("  ! chamfer: {}", msg));
                 self.chamfer_dist_too_big(msg);
             }
@@ -19505,10 +25545,17 @@ impl CadApp {
                 self.doc.dobjects.remove(*idx);
             }
         }
-        // Append merged geoms.
+        // Append merged geoms. Layer toggle: ON → the merged piece adopts the
+        // CURRENT layer's specs (fresh ByLayer style on the active layer); OFF
+        // (default) → preserve the source specs (inherit the first-selected
+        // dobject's full style), matching offset's Layer semantics.
         for g in out.merged {
             let mut d = DObject::new(g);
-            if let Some(s) = inherit_style { d.style = s; }
+            if self.join_layer_current {
+                d.style = Style::on_layer(self.doc.layers.active);
+            } else if let Some(s) = inherit_style {
+                d.style = s;
+            }
             self.doc.push(d);
         }
         // The selection's old indices are now stale — clear it.
@@ -19561,11 +25608,15 @@ impl CadApp {
     }
 
     /// Rotate the current selection in place by `angle` around `pivot`.
+    /// A selected hatch also rotates its boundary dobjects — a hatch has no
+    /// geometry of its own, so `Geom::Hatch::rotated` is a kernel no-op and
+    /// the fill only follows if the boundary does.
     fn apply_rotate(&mut self, pivot: Vec2, angle: f64) {
         if angle.abs() < EPS { return; }
         self.snapshot_doc();
-        let n = self.selection.len();
-        for &i in &self.selection {
+        let targets = self.transform_targets_with_hatch_boundaries();
+        let n = targets.len();
+        for &i in &targets {
             if let Some(d) = self.doc.dobjects.get_mut(i) {
                 d.geom = d.geom.rotated(pivot, angle);
             }
@@ -19574,6 +25625,10 @@ impl CadApp {
             "  ⟳ rotate: {} dobject(s) by {:.2}° around ({:.2}, {:.2})",
             n, angle.to_degrees(), pivot.x, pivot.y
         ));
+        // Deselect on completion so the objects read as "fixed" (no lingering
+        // grips), matching MOVE — otherwise the user had to Esc / click to clear.
+        if !self.selection.is_empty() { self.selection_prev = self.selection.clone(); }
+        self.selection.clear();
         self.intersections.clear();
         self.index_dirty = true;
         self.gpu_dirty = true;
@@ -19598,17 +25653,23 @@ impl CadApp {
         self.history.push(format!(
             "  ⟳+ rotate-copy: {} new dobject(s) at {:.2}° around ({:.2}, {:.2})",
             n, angle.to_degrees(), pivot.x, pivot.y));
+        // Deselect on completion (the originals stay; the new copies aren't
+        // selected) so the command reads as finished.
+        if !self.selection.is_empty() { self.selection_prev = self.selection.clone(); }
+        self.selection.clear();
         self.intersections.clear();
         self.index_dirty = true;
         self.gpu_dirty = true;
     }
 
     /// Scale the current selection in place by `factor` around `pivot`.
+    /// A selected hatch also scales its boundary dobjects (see `apply_rotate`).
     fn apply_scale(&mut self, pivot: Vec2, factor: f64) {
         if (factor - 1.0).abs() < EPS || factor.abs() < EPS { return; }
         self.snapshot_doc();
-        let n = self.selection.len();
-        for &i in &self.selection {
+        let targets = self.transform_targets_with_hatch_boundaries();
+        let n = targets.len();
+        for &i in &targets {
             if let Some(d) = self.doc.dobjects.get_mut(i) {
                 d.geom = d.geom.scaled(pivot, factor);
             }
@@ -19617,6 +25678,10 @@ impl CadApp {
             "  ⊕ scale: {} dobject(s) by {:.3}× around ({:.2}, {:.2})",
             n, factor, pivot.x, pivot.y
         ));
+        // Deselect on completion so the objects read as "fixed" (no lingering
+        // grips), matching MOVE/ROTATE — otherwise the user had to Esc / click.
+        if !self.selection.is_empty() { self.selection_prev = self.selection.clone(); }
+        self.selection.clear();
         self.intersections.clear();
         self.index_dirty = true;
         self.gpu_dirty = true;
@@ -19640,6 +25705,10 @@ impl CadApp {
         self.history.push(format!(
             "  ⊕+ scale-copy: {} new dobject(s) by {:.3}× around ({:.2}, {:.2})",
             n, factor, pivot.x, pivot.y));
+        // Deselect on completion (originals stay; new copies aren't selected)
+        // so the command reads as finished — matches ROTATE-copy.
+        if !self.selection.is_empty() { self.selection_prev = self.selection.clone(); }
+        self.selection.clear();
         self.intersections.clear();
         self.index_dirty = true;
         self.gpu_dirty = true;
@@ -19648,25 +25717,52 @@ impl CadApp {
     /// Mirror the current selection in place across the axis A→B.
     /// Mirror the selection across the axis (a, b). `keep_original = true`
     /// appends mirrored COPIES (originals stay — fresh handles, like copy);
-    /// `false` flips the originals in place.
+    /// `false` flips the originals in place — and, like the other in-place
+    /// transforms, carries a selected hatch's boundary with it. The
+    /// `keep_original` COPY branch deliberately does not (a hatch copied alone
+    /// still references the original boundary).
+    /// Live-prompt for the MIRROR axis steps (command-pill rule): step label +
+    /// `<copy on/off>` note + `[ Copy ]` toggle chip. Copy defaults ON.
+    fn mirror_prompt(&self) -> String {
+        let cp = if self.mirror_copy { "on" } else { "off" };
+        match self.mirror_state {
+            MirrorState::WaitingForA => format!(
+                "mirror ({} dobject(s)): click first axis point   <copy {}>   [ Copy ]",
+                self.selection.len(), cp),
+            MirrorState::WaitingForB(_) => format!(
+                "mirror: click second axis point   <copy {}>   [ Copy ]", cp),
+            MirrorState::Off => String::new(),
+        }
+    }
+
     fn apply_mirror(&mut self, a: Vec2, b: Vec2, keep_original: bool) {
         if a.dist(b) < EPS { return; }
         self.snapshot_doc();
-        let n = self.selection.len();
+        // Counts differ per branch: copies come from the selection alone,
+        // the in-place flip touches the hatch-widened set.
+        let n;
         if keep_original {
             let sources: Vec<DObject> = self.selection.iter()
                 .filter_map(|&i| self.doc.dobjects.get(i).cloned())
                 .collect();
             let copies = duplicate_dobjects(&sources, |g| g.mirrored(a, b));
+            n = copies.len();
             for c in copies { self.doc.push(c); }
             self.selection_prev = self.selection.clone();
             self.selection.clear();
         } else {
-            for &i in &self.selection {
+            let targets = self.transform_targets_with_hatch_boundaries();
+            n = targets.len();
+            for &i in &targets {
                 if let Some(d) = self.doc.dobjects.get_mut(i) {
                     d.geom = d.geom.mirrored(a, b);
                 }
             }
+            // Deselect on completion so the flipped objects read as "fixed"
+            // (no lingering grips) — matches MOVE/ROTATE/SCALE. The keep-copy
+            // branch above already clears the selection.
+            if !self.selection.is_empty() { self.selection_prev = self.selection.clone(); }
+            self.selection.clear();
         }
         self.history.push(format!(
             "  ⇄ mirror: {} dobject(s) across ({:.2},{:.2})–({:.2},{:.2}) [{}]",
@@ -19790,7 +25886,7 @@ impl CadApp {
                         center, on_circle, leader_end: click,
                     },
                 };
-                self.add_dobject(
+                self.add_dobject_undoable(
                     Geom::Dimension(Dim {
                         kind: dim_kind,
                         style: self.current_dim_style,
@@ -19829,28 +25925,88 @@ impl CadApp {
         } else {
             cad_kernel::TextStyleTable::STANDARD
         };
-        self.add_dobject(
+        let s = self.doc.text_styles.get(style).cloned()
+            .unwrap_or_else(cad_kernel::TextStyle::standard);
+        self.add_dobject_undoable(
             Geom::Text(cad_kernel::Text {
                 position: pos,
                 height,
-                angle:   0.0,
+                angle:   self.text_dialog_angle_deg.to_radians(),
                 text:    string.into(),
                 h_align: cad_kernel::TextHAlign::Left,
                 v_align: cad_kernel::TextVAlign::Baseline,
                 style,
+                font_name:     s.font_name,
+                bold:          s.bold,
+                oblique:       s.oblique,
+                width_factor:  s.width_factor,
+                outline_only:  s.outline_only,
+                outline_width: s.outline_width,
+                underline:     s.underline,
+                list_mode:     cad_kernel::TextListKind::None,
+                line_spacing:  1.5,
             }),
             "canvas");
         self.history.push(format!(
             "  + text: \"{}\" @ ({:.3},{:.3}) h={}",
-            string, pos.x, pos.y, height));
+            string.replace('\n', " ⏎ "), pos.x, pos.y, height));
         self.clear_prompt();
     }
 
     #[track_caller]
+    /// §5 / WP6.1 (DOKKANDAR_MERGE_SPEC §4): apply the current Specs-rail defaults
+    /// (color / linetype / lineweight) + the active layer to a BRAND-NEW dobject's
+    /// style. This moved OUT of `Document::push` (which mis-stamped default-styled
+    /// COPIES) into the app layer, where "fresh interactive draw" intent is known.
+    /// Called ONLY from the fresh-draw commits: `add_dobject` + the hatch commit.
+    /// Copies / paste / array / mirror / load push straight through the now-dumb
+    /// `Document::push` and are never stamped. Only a still-fully-default style is
+    /// stamped (never clobbers an explicitly-styled object).
+    fn stamp_fresh_style(&self, style: &mut cad_kernel::Style) {
+        let fresh_default = style.layer == cad_kernel::LayerTable::LAYER_ZERO
+            && style.color == cad_kernel::Color::ByLayer
+            && style.linetype == cad_kernel::LinetypeTable::CONTINUOUS
+            && style.linetype_scale == 1.0
+            && style.lineweight == cad_kernel::Lineweight::ByLayer
+            && style.visible;
+        if fresh_default {
+            style.color      = self.doc.current_color;
+            // LT_BYLAYER (u32::MAX) → follow the active layer's linetype at draw
+            // time (linetype has no ByLayer variant); else the current linetype.
+            style.linetype   = if self.doc.current_linetype == Self::LT_BYLAYER {
+                self.doc.layers.get(self.doc.layers.active).map(|l| l.linetype)
+                    .unwrap_or(cad_kernel::LinetypeTable::CONTINUOUS)
+            } else { self.doc.current_linetype };
+            style.lineweight = self.doc.current_lineweight;
+        }
+        if style.layer == cad_kernel::LayerTable::LAYER_ZERO
+            && self.doc.layers.active != cad_kernel::LayerTable::LAYER_ZERO
+        {
+            style.layer = self.doc.layers.active;
+        }
+    }
+
+    /// WP1.9 / B11: commit a FINISHED single-object draw WITH its own undo entry —
+    /// snapshot ONCE (before mutating), then add. One Ctrl+Z reverts exactly this
+    /// object. Use for single-commit draws (circle / rect / arc / ellipse / point /
+    /// text / dim / polyline / spline commit / block-add). Do NOT use for: the LINE
+    /// and WALL per-segment commits (they snapshot at chain-START instead so the
+    /// whole run is one undo), the circle-flow / insert paths (already snapshot),
+    /// or anything hatch-related (manages its own undo).
+    fn add_dobject_undoable(&mut self, geom: Geom, origin: &str) {
+        self.snapshot_doc();
+        self.add_dobject(geom, origin);
+    }
+
     fn add_dobject(&mut self, geom: Geom, origin: &str) {
-        let d = describe(&geom);
+        // Collapse newlines (multi-line text) to a visible marker so the history
+        // + recorder stay ONE line per entry — a raw '\n' printed the paragraph's
+        // lines over the pill/other rows (the "text above the pill get mixed" bug).
+        let d = describe(&geom).replace('\n', " ⏎ ");
         let kind = dobject_kind_name(&geom).to_string();
-        let i = self.doc.push(DObject::new(geom));
+        let mut dobj = DObject::new(geom);
+        self.stamp_fresh_style(&mut dobj.style);   // §5/WP6.1 fresh-draw stamp
+        let i = self.doc.push(dobj);
         let handle = self.doc.dobjects[i].handle;
         crate::dbg_event!(self, crate::dbg_recorder::DbgEvent::DocPush {
             index:     i,
@@ -19871,6 +26027,26 @@ impl CadApp {
 
     /// Rebuild the spatial index if it's missing or stale. Returns the build
     /// duration in milliseconds.
+    /// Adaptive minimum scale for interactive zoom-OUT. Lets the wheel keep
+    /// zooming out until the WHOLE drawing bbox fits the viewport (with a ~10%
+    /// border), then stop — instead of the fixed 0.01 floor that pinned zoom-out
+    /// on a large drawing while most of it was still off-screen (recorded as
+    /// `🔎 ZOOM wheel — 0.0100→0.0100 (+0.0%)`). It takes whichever floor is LOWER
+    /// (further out), so small drawings keep the old 0.01 and can still zoom out
+    /// into empty space — only large drawings gain the extra range down to fit.
+    /// Reads the grid's cached world bounds — NO per-dobject scan.
+    fn interactive_min_scale(&self, rect: egui::Rect) -> f32 {
+        let fit = self.index.as_ref()
+            .and_then(|g| g.world_bounds())
+            .map(|(mn, mx)| {
+                let w = (mx.x - mn.x).max(1e-9);
+                let h = (mx.y - mn.y).max(1e-9);
+                ((rect.width() as f64 / w).min(rect.height() as f64 / h) * 0.9) as f32
+            })
+            .unwrap_or(0.01);
+        fit.min(0.01).max(1e-6)
+    }
+
     fn ensure_index(&mut self) -> f64 {
         if !self.index_dirty && self.index.is_some() {
             return 0.0;
@@ -19881,6 +26057,15 @@ impl CadApp {
         let (cells_total, idx_entries, cell_size) = g.stats();
         self.index = Some(g);
         self.index_dirty = false;
+        // B25: geometry changed → invalidate the GPU instance-buffer cache.
+        self.gpu_geom_epoch = self.gpu_geom_epoch.wrapping_add(1);
+        // B24: the hatch-fill cache is a function of boundary-dobject GEOMETRY,
+        // which is exactly what dirties the spatial index. Invalidate it here —
+        // in lockstep with the index rebuild — so it clears on geometry change
+        // but NOT on a pure selection/highlight/camera change (which sets
+        // `gpu_dirty` only). This runs before the per-frame hatch rebuild
+        // (ensure_index is called at ~:30218, the hatch block is ~:30236+).
+        self.hatch_cache.clear();
         let ms = t.elapsed().as_secs_f64() * 1000.0;
         let avg = if !self.doc.dobjects.is_empty() {
             idx_entries as f64 / self.doc.dobjects.len() as f64
@@ -20024,6 +26209,150 @@ impl CadApp {
             c.x + (w.x as f32 + self.world_offset.x) * self.scale,
             c.y - (w.y as f32 + self.world_offset.y) * self.scale,
         )
+    }
+
+    /// Render a string via the TTF engine into `painter` (world→screen via
+    /// `rect`). Returns false if the engine isn't ready or produced nothing, so
+    /// the caller can fall back to egui text. Shared by committed Text, the
+    /// typing ghost preview, and the style preview box — so all three look
+    /// identical (real font + bold dilation + italic + outline).
+    #[allow(clippy::too_many_arguments)]
+    fn draw_ttf_string(
+        &self, painter: &egui::Painter, rect: egui::Rect, text: &str,
+        font_name: &str, pos: Vec2, height: f64, angle: f64,
+        h_align: cad_kernel::TextHAlign, v_align: cad_kernel::TextVAlign,
+        bold: bool, slant: f64, x_scale: f64, outline_only: bool,
+        owidth: f64, underline: bool, ul_trim: (f64, f64), color: egui::Color32,
+    ) -> bool {
+        if text.is_empty() || !self.font_manager.borrow().is_ready() {
+            return false;
+        }
+        let size_px = (height * self.scale as f64) as f32;
+        let req = cad_text::TextRequest {
+            text,
+            font_name,
+            position: pos,
+            height,
+            angle,
+            h_align,
+            v_align,
+            fill_mode: if outline_only {
+                cad_text::FillMode::Outline
+            } else {
+                cad_text::FillMode::Fill
+            },
+            slant,
+            x_scale: if x_scale.abs() < 1e-9 { 1.0 } else { x_scale },
+        };
+        let glyphs = self.font_manager.borrow_mut().render(&req);
+        if glyphs.is_empty() {
+            return false;
+        }
+        if !outline_only && !glyphs.fills.is_empty() {
+            let mut mesh = egui::Mesh::default();
+            for tri in &glyphs.fills {
+                let base = mesh.vertices.len() as u32;
+                for p in tri {
+                    mesh.vertices.push(egui::epaint::Vertex {
+                        pos: self.w2s(*p, rect),
+                        uv: egui::epaint::WHITE_UV,
+                        color,
+                    });
+                }
+                mesh.indices.extend_from_slice(&[base, base + 1, base + 2]);
+            }
+            painter.add(egui::Shape::mesh(mesh));
+        }
+        // Perimeter stroke — egui feathers (anti-aliases) lines, so this both
+        // smooths the hard Mesh edge AND provides synthetic bold. Kept THIN
+        // (capped ≤3px) so miter joins don't overshoot into spikes on sharp
+        // terminals. Outline mode uses the style pen width instead.
+        let stroke_px = if outline_only {
+            ((owidth * self.scale as f64) as f32).max(1.0)
+        } else if bold {
+            (size_px * 0.028).clamp(1.4, 3.0)
+        } else {
+            1.2
+        };
+        let stroke = egui::Stroke::new(stroke_px, color);
+        for contour in &glyphs.outlines {
+            let pts: Vec<egui::Pos2> =
+                contour.iter().map(|p| self.w2s(*p, rect)).collect();
+            painter.add(egui::Shape::closed_line(pts, stroke));
+        }
+        // Underline — a straight rule just under the glyph run's bbox. v1 is
+        // axis-aligned (fine for the common unrotated case); rotated-underline
+        // is refined when text moves to the multi-line MText object.
+        if underline {
+            let (mn, mx) = glyphs.bbox;
+            let uy = mn.y - 0.06 * height;
+            // Trim the run's ends (world units) so a list marker at the reading
+            // start is NOT underlined — `ul_trim.0` from the left, `.1` from the
+            // right. Caller picks the side by text direction.
+            let x0 = mn.x + ul_trim.0;
+            let x1 = mx.x - ul_trim.1;
+            if x1 > x0 {
+                let a = self.w2s(Vec2::new(x0, uy), rect);
+                let b = self.w2s(Vec2::new(x1, uy), rect);
+                let upx = (size_px * 0.055).clamp(1.0, 4.0);
+                painter.line_segment([a, b], egui::Stroke::new(upx, color));
+            }
+        }
+        true
+    }
+
+    /// Render a sample string FIT into a screen rect (the font-style preview
+    /// swatch), in the real TTF font + italic + width. Returns false if the
+    /// engine isn't ready → caller falls back to egui text.
+    fn draw_ttf_swatch(
+        &self, painter: &egui::Painter, rect: egui::Rect, text: &str,
+        font_name: &str, slant: f64, x_scale: f64, color: egui::Color32,
+    ) -> bool {
+        if text.is_empty() || !self.font_manager.borrow().is_ready() {
+            return false;
+        }
+        let req = cad_text::TextRequest {
+            text, font_name, position: Vec2::ZERO, height: 1.0, angle: 0.0,
+            h_align: cad_kernel::TextHAlign::Left,
+            v_align: cad_kernel::TextVAlign::Baseline,
+            fill_mode: cad_text::FillMode::Fill, slant,
+            x_scale: if x_scale.abs() < 1e-9 { 1.0 } else { x_scale },
+        };
+        let g = self.font_manager.borrow_mut().render(&req);
+        if g.fills.is_empty() {
+            return false;
+        }
+        let (mn, mx) = g.bbox;
+        let w = (mx.x - mn.x).max(1e-6);
+        let h = (mx.y - mn.y).max(1e-6);
+        let pad = 12.0_f64;
+        let scale = (((rect.width() as f64) - pad) / w)
+            .min(((rect.height() as f64) - pad) / h);
+        let (bcx, bcy) = ((mn.x + mx.x) * 0.5, (mn.y + mx.y) * 0.5);
+        let (cx, cy) = (rect.center().x, rect.center().y);
+        let to_scr = |p: Vec2| egui::pos2(
+            cx + ((p.x - bcx) * scale) as f32,
+            cy - ((p.y - bcy) * scale) as f32);
+        let mut mesh = egui::Mesh::default();
+        for tri in &g.fills {
+            let base = mesh.vertices.len() as u32;
+            for pt in tri {
+                mesh.vertices.push(egui::epaint::Vertex {
+                    pos: to_scr(*pt), uv: egui::epaint::WHITE_UV, color,
+                });
+            }
+            mesh.indices.extend_from_slice(&[base, base + 1, base + 2]);
+        }
+        painter.add(egui::Shape::mesh(mesh));
+        // Anti-alias the hard triangle-fill edge with a thin feathered perimeter
+        // stroke (egui feathers lines) — same trick as `draw_ttf_string`. Without
+        // it the swatch glyphs look jagged / low-res.
+        let stroke = egui::Stroke::new(1.0, color);
+        for contour in &g.outlines {
+            let pts: Vec<egui::Pos2> = contour.iter().map(|p| to_scr(*p)).collect();
+            painter.add(egui::Shape::closed_line(pts, stroke));
+        }
+        true
     }
 
     fn s2w(&self, s: egui::Pos2, rect: egui::Rect) -> Vec2 {
@@ -20393,6 +26722,15 @@ impl CadApp {
         None
     }
 
+    /// True while the CIRCLE flow is picking a point that lies ON the circle at
+    /// an arbitrary position (3P second/third point, 2P diameter end). CARD must
+    /// be muted there — otherwise the point is H/V-locked to the previous one,
+    /// making the defining points collinear (degenerate circle).
+    fn circle_flow_free_point(&self) -> bool {
+        matches!(&self.cmd_flow, Some(f) if matches!(f.circle,
+            CircleStep::P3b(_) | CircleStep::P3c(..) | CircleStep::P2b(_)))
+    }
+
     /// Apply CARD + grid-snap constraints to a raw world position. Order:
     ///   1. CARD first if enabled AND an anchor exists — projects onto
     ///      whichever axis from the anchor is closer (ONLY horizontal or
@@ -20403,7 +26741,19 @@ impl CadApp {
     /// osnap always wins over both CARD and grid.
     fn apply_constraints(&self, raw: Vec2) -> Vec2 {
         let mut p = raw;
-        if self.env.CrdEnb {
+        // CARD (F8) locks the point to the anchor's H/V axis. MUTE it where an
+        // H/V lock breaks the geometry:
+        //  - RECTANGLE opposite corner (needs a free 2D corner; else degenerate).
+        //  - ELLIPSE / ELLIPSE-ARC axis picks (the major-axis end sets rotation
+        //    and the minor point sets b at ANY angle; locking forces axis-aligned
+        //    ellipses and breaks the definition). The centre has no anchor, so it
+        //    stays free regardless.
+        //  - CIRCLE 3P / 2P points-on-circle (arbitrary points; see helper).
+        let card_muted =
+            (self.tool == Tool::Rectangle && self.pending.len() == 1)
+            || matches!(self.tool, Tool::Ellipse | Tool::EllipseArc)
+            || self.circle_flow_free_point();
+        if self.env.CrdEnb && !card_muted {
             if let Some(a) = self.card_anchor() {
                 let dx = (p.x - a.x).abs();
                 let dy = (p.y - a.y).abs();
@@ -20491,11 +26841,10 @@ impl CadApp {
         };
         let mut best: Option<(usize, f64)> = None;
         for i in &cands {
-            // Selection must match what's rendered: an individually-hidden
-            // dobject (`style.visible == false`, e.g. a synthetic hatch-boundary
-            // polyline) is skipped by the render loop, so it must NOT be pickable
-            // either — you can't select what you can't see.
-            if !self.doc.dobjects[*i].style.visible { continue; }
+            // Selection tracks visibility: hidden + FROZEN (invisible) are not
+            // pickable. LOCKED objects ARE pickable — click to inspect their specs
+            // (no grips, not editable — see editable_grip_targets).
+            if !self.doc.is_visible(*i) { continue; }
             let d = self.doc.dobjects[*i].distance_to_point(w);
             if d < tol_world {
                 if best.map_or(true, |(_, bd)| d < bd) {
@@ -20515,7 +26864,7 @@ impl CadApp {
         let mut hatch_best: Option<(usize, f64)> = None;
         for i in 0..self.doc.dobjects.len() {
             let Geom::Hatch(h) = &self.doc.dobjects[i].geom else { continue; };
-            if !self.doc.dobjects[i].style.visible { continue; }   // hidden → not pickable
+            if !self.doc.is_visible(i) { continue; }   // hidden/frozen → not pickable (locked ok)
             let loops = self.resolve_hatch_loops(h);
             if loops.is_empty() { continue; }
             let inside = loops.iter().fold(false,
@@ -20587,6 +26936,25 @@ impl CadApp {
         (min, max)
     }
 
+    /// Resolve a HATCH's world bbox from its boundary loops. A Hatch stores only
+    /// handle REFERENCES (no geometry of its own), so the kernel `bbox()` is
+    /// degenerate — a point at the origin. Window/crossing selection needs the
+    /// resolved extent, exactly like `resolved_blockref_bbox`. Falls back to the
+    /// kernel (degenerate) box only if no boundary resolves.
+    fn resolved_hatch_bbox(&self, h: &cad_kernel::Hatch) -> (Vec2, Vec2) {
+        let loops = self.resolve_hatch_loops(h);
+        let mut min = Vec2::new(f64::INFINITY, f64::INFINITY);
+        let mut max = Vec2::new(f64::NEG_INFINITY, f64::NEG_INFINITY);
+        for lp in &loops {
+            for v in lp {
+                min.x = min.x.min(v.x); min.y = min.y.min(v.y);
+                max.x = max.x.max(v.x); max.y = max.y.max(v.y);
+            }
+        }
+        if min.x > max.x { return h.bbox(); }   // no boundary resolved
+        (min, max)
+    }
+
     /// Commit an in-progress PLINE/SPLINE as a FINISHED open dobject when the
     /// draw is ENDED or INTERRUPTED (Enter, switching tools, or starting another
     /// command). Placed vertices are real geometry and are NEVER discarded — a
@@ -20596,7 +26964,7 @@ impl CadApp {
     fn commit_active_draw(&mut self) -> bool {
         if self.tool == Tool::Polyline && self.pending.len() >= 2 {
             let (verts, widths) = self.drain_pline_pending(false);
-            self.add_dobject(Geom::Polyline(Polyline {
+            self.add_dobject_undoable(Geom::Polyline(Polyline {
                 vertices: verts, closed: false, widths,
             }), "canvas");
             true
@@ -20608,7 +26976,7 @@ impl CadApp {
             let ctrls: Vec<Vec2> = self.pending.drain(..).collect();
             self.pending_bulges.clear();
             let spline = cad_kernel::Spline::new_bspline(degree, ctrls);
-            self.add_dobject(Geom::Spline(spline), "canvas");
+            self.add_dobject_undoable(Geom::Spline(spline), "canvas");
             true
         } else {
             false
@@ -20648,7 +27016,7 @@ impl CadApp {
             self.pending_widths.clear();
             let degree = 3.min(ctrls.len() - 1);
             let spline = cad_kernel::Spline::new_bspline(degree, ctrls);
-            self.add_dobject(Geom::Spline(spline), "canvas (closed)");
+            self.add_dobject_undoable(Geom::Spline(spline), "canvas (closed)");
             self.tool = Tool::None;                  // exit like PLINE Close
             self.clear_prompt();
             self.history.push("  ✔ spline: closed".into());
@@ -20724,6 +27092,388 @@ impl CadApp {
         if parts.is_empty() { String::new() } else { format!("  <{}>", parts.join(", ")) }
     }
 
+    /// When the active command is waiting for a typed scalar (width / distance /
+    /// radius / …), return a short label for it. `Some(_)` also arms the generic
+    /// "value by two points" canvas pick: while it holds, a canvas click measures
+    /// the value instead of doing the command's normal pick. `None` = the command
+    /// is not in a scalar-value step (or the step already has its own canvas
+    /// meaning, e.g. RECTANGLE Width, which owns its 2-point pick downstream).
+    fn scalar_pick_label(&self) -> Option<&'static str> {
+        // POLYGON pen-width / edge-length entry.
+        if self.polygon_state == PolygonState::AwaitingWidth { return Some("polygon width"); }
+        if self.polygon_state == PolygonState::AwaitingLength { return Some("edge length"); }
+        // WALL thickness entry (armed by the Thickness chip).
+        if self.wall_waiting_thickness { return Some("wall thickness"); }
+        // Fillet / Chamfer TOOLS waiting for a typed distance.
+        if self.fillet_waiting_radius { return Some("radius"); }
+        match self.chamfer_dist_wait {
+            ChamferDistWait::WaitingD1    => return Some("first chamfer distance"),
+            ChamferDistWait::WaitingD2(_) => return Some("second chamfer distance"),
+            ChamferDistWait::Off => {}
+        }
+        // RECTANGLE sub-command value entry.
+        match self.rect_sub {
+            RectSub::Fillet      => Some("fillet radius"),
+            RectSub::Chamfer1    => Some("first chamfer distance"),
+            RectSub::Chamfer2(_) => Some("second chamfer distance"),
+            RectSub::DimLen      => Some("length"),
+            RectSub::DimWid(_)   => Some("width"),
+            // Width / WidthP2 keep their own dedicated 2-point pick.
+            _ => None,
+        }
+    }
+
+    /// Generic "value by two points" click. Fired (before any command-specific
+    /// click handler) whenever `scalar_pick_label` is `Some`. The first click
+    /// stores the anchor; the second measures the distance and feeds it to the
+    /// active command's ordinary number handler via `run_command`, so a typed
+    /// value and a picked value take exactly the same path.
+    fn value_pick_click(&mut self, p: Vec2) {
+        match self.value_pick_p1 {
+            None => {
+                let label = self.scalar_pick_label().unwrap_or("value");
+                self.value_pick_p1 = Some(p);
+                self.history.push(format!(
+                    "  {label}: first point set — click the second point (or type the value)"));
+            }
+            Some(p1) => {
+                let d = (p - p1).len();
+                // Cleared BEFORE run_command so the top-of-run_command reset
+                // is a no-op and the value isn't seen as a stale first point.
+                self.value_pick_p1 = None;
+                self.history.push(format!("  measured {d:.4} from two points"));
+                // Route through the normal command path — identical to typing it.
+                let s = format!("{d}");
+                self.run_command(&s);
+            }
+        }
+    }
+
+    // ===== POLYGON (AutoCAD POLYGON) ======================================
+
+    /// Enter the polygon tool: ask for the side count first (Enter keeps last).
+    fn start_polygon(&mut self) {
+        self.polygon_state = PolygonState::AwaitingSides;
+        self.pending.clear();
+        self.polygon_set_prompt();
+    }
+
+    /// Command-line prompt for the current polygon phase (COMMAND-PILL rule:
+    /// `[ Word ]` slash-words are clickable chips routed to `run_command`).
+    fn polygon_set_prompt(&mut self) {
+        let p = match self.polygon_state {
+            PolygonState::Off => return,
+            PolygonState::AwaitingSides =>
+                format!("polygon: enter number of sides <{}>", self.poly_sides),
+            PolygonState::AwaitingCenterOrEdge => {
+                let wtag = if self.poly_width != 0.0 { format!(", w={}", self.poly_width) } else { String::new() };
+                format!("polygon: click CENTER   or [ Edge / Width / Length ]   <sides={}{}>", self.poly_sides, wtag)
+            }
+            PolygonState::AwaitingWidth => if self.poly_width != 0.0 {
+                format!("polygon: type line width, or click two points   <w={}>", self.poly_width)
+            } else { "polygon: type line width, or click two points".into() },
+            PolygonState::AwaitingLength =>
+                "polygon: type edge length, or click two points".into(),
+            PolygonState::AwaitingLengthP1 =>
+                format!("polygon: click FIRST vertex   or [ Center ]   <edge length={}, sides={}>", self.poly_edge_len, self.poly_sides),
+            PolygonState::AwaitingLengthDir(_) =>
+                format!("polygon: click to aim the edge direction   <edge length={}, sides={}>", self.poly_edge_len, self.poly_sides),
+            PolygonState::AwaitingLengthCenter =>
+                format!("polygon: click CENTER   <edge length={}, sides={}>", self.poly_edge_len, self.poly_sides),
+            PolygonState::AwaitingMode(_) =>
+                format!("polygon: type radius or click a point   or [ Inscribed / Circumscribed ]   <{}, sides={}>",
+                    self.poly_fit.label(), self.poly_sides),
+            PolygonState::AwaitingRadius(_) =>
+                format!("polygon: type radius, or click a point   <{}, sides={}>",
+                    self.poly_fit.label(), self.poly_sides),
+            PolygonState::AwaitingEdge1 =>
+                format!("polygon: click FIRST edge point   <sides={}>", self.poly_sides),
+            PolygonState::AwaitingEdge2(_) =>
+                format!("polygon: click SECOND edge point   <sides={}>", self.poly_sides),
+        };
+        self.set_prompt(p);
+    }
+
+    /// N regular-polygon vertices on the circumcircle of radius `r`, first vertex
+    /// at `start` radians, CCW.
+    fn regular_polygon(center: Vec2, r: f64, start: f64, n: u32) -> Vec<Vec2> {
+        let n = n.max(3);
+        let step = std::f64::consts::TAU / n as f64;
+        (0..n).map(|k| {
+            let a = start + k as f64 * step;
+            Vec2::new(center.x + r * a.cos(), center.y + r * a.sin())
+        }).collect()
+    }
+
+    /// Vertices for a centre + a "through" point (the picked radius point). Fit
+    /// decides whether the through-point is a VERTEX (inscribed) or an edge
+    /// MIDPOINT (circumscribed).
+    fn poly_verts_through(&self, center: Vec2, through: Vec2) -> Vec<Vec2> {
+        let n = self.poly_sides.max(3);
+        let d = through - center;
+        let dist = d.len().max(1e-9);
+        let ang = d.y.atan2(d.x);
+        let half = std::f64::consts::PI / n as f64;
+        match self.poly_fit {
+            PolyFit::Inscribed => Self::regular_polygon(center, dist, ang, n),
+            PolyFit::Circumscribed => {
+                let rv = dist / half.cos();           // apothem → circumradius
+                Self::regular_polygon(center, rv, ang - half, n)
+            }
+        }
+    }
+
+    /// Vertices for the Edge method: `p1`→`p2` is one edge; the polygon is built
+    /// to the LEFT of that direction (CCW), matching AutoCAD.
+    fn poly_verts_edge(&self, p1: Vec2, p2: Vec2) -> Vec<Vec2> {
+        let n = self.poly_sides.max(3);
+        let e = p2 - p1;
+        let l = e.len().max(1e-9);
+        let half = std::f64::consts::PI / n as f64;
+        let mid = Vec2::new((p1.x + p2.x) * 0.5, (p1.y + p2.y) * 0.5);
+        let apothem = (l * 0.5) / half.tan();
+        let n_left = Vec2::new(-e.y / l, e.x / l);    // CCW-left of p1→p2 (y-up world)
+        let center = Vec2::new(mid.x + n_left.x * apothem, mid.y + n_left.y * apothem);
+        let rv = l / (2.0 * half.sin());              // circumradius for edge length l
+        let md = mid - center;
+        Self::regular_polygon(center, rv, md.y.atan2(md.x) - half, n)
+    }
+
+    /// Vertices for a centre placement whose SIZE is locked by the edge length
+    /// (Length ▸ Center). Circumradius R = L / (2·sin(π/n)); default orientation
+    /// gives a flat bottom edge.
+    fn poly_verts_center_len(&self, center: Vec2) -> Vec<Vec2> {
+        let n = self.poly_sides.max(3);
+        let half = std::f64::consts::PI / n as f64;
+        let r = self.poly_edge_len / (2.0 * half.sin());
+        let start = -std::f64::consts::FRAC_PI_2 - half;   // flat bottom edge
+        Self::regular_polygon(center, r, start, n)
+    }
+
+    /// Commit `verts` as a closed polyline (one LWPOLYLINE, like RECTANG).
+    fn polygon_commit(&mut self, verts: Vec<Vec2>) {
+        if verts.len() < 3 { return; }
+        let n = verts.len();
+        let vertices: Vec<PolyVertex> =
+            verts.into_iter().map(|pos| PolyVertex { pos, bulge: 0.0 }).collect();
+        // Constant pen width across all segments (closed → one per vertex);
+        // empty = thin outline.
+        let widths = if self.poly_width > 1e-9 {
+            vec![(self.poly_width, self.poly_width); n]
+        } else { Vec::new() };
+        self.add_dobject_undoable(
+            Geom::Polyline(Polyline { vertices, closed: true, widths }),
+            "polygon");
+        self.polygon_state = PolygonState::Off;
+        self.tool = Tool::None;
+        self.clear_prompt();
+    }
+
+    /// A canvas click during the polygon tool — routed by phase.
+    fn polygon_click(&mut self, p: Vec2) {
+        match self.polygon_state {
+            // AwaitingSides expects a typed number; AwaitingWidth / AwaitingLength
+            // are owned by the generic value-by-two-points pick (see
+            // `scalar_pick_label`). Ignore stray canvas clicks in these.
+            PolygonState::Off | PolygonState::AwaitingSides
+            | PolygonState::AwaitingWidth | PolygonState::AwaitingLength => {}
+            PolygonState::AwaitingCenterOrEdge => {
+                self.polygon_state = PolygonState::AwaitingMode(p);
+                self.polygon_set_prompt();
+            }
+            // A click at the fit prompt accepts the current fit; this point is the
+            // radius → commit.
+            PolygonState::AwaitingMode(center) | PolygonState::AwaitingRadius(center) => {
+                let verts = self.poly_verts_through(center, p);
+                self.polygon_commit(verts);
+            }
+            PolygonState::AwaitingEdge1 => {
+                self.polygon_state = PolygonState::AwaitingEdge2(p);
+                self.polygon_set_prompt();
+            }
+            PolygonState::AwaitingEdge2(p1) => {
+                let verts = self.poly_verts_edge(p1, p);
+                self.polygon_commit(verts);
+            }
+            PolygonState::AwaitingLengthP1 => {
+                self.polygon_state = PolygonState::AwaitingLengthDir(p);
+                self.polygon_set_prompt();
+            }
+            PolygonState::AwaitingLengthCenter => {
+                let verts = self.poly_verts_center_len(p);
+                self.polygon_commit(verts);
+            }
+            PolygonState::AwaitingLengthDir(p1) => {
+                // Direction from p1 → click; edge length fixed at `poly_edge_len`.
+                let d = p - p1;
+                let dl = d.len();
+                if dl < 1e-9 { return; }              // no direction yet
+                let p2 = Vec2::new(p1.x + d.x / dl * self.poly_edge_len,
+                                   p1.y + d.y / dl * self.poly_edge_len);
+                let verts = self.poly_verts_edge(p1, p2);
+                self.polygon_commit(verts);
+            }
+        }
+    }
+
+    /// Typed input while the polygon tool is active (side count, Edge, fit,
+    /// radius). Returns `true` if the input was consumed by a polygon phase.
+    fn polygon_run_input(&mut self, trimmed: &str) -> bool {
+        let low = trimmed.to_ascii_lowercase();
+        // Let a genuinely NEW top-level command supersede the polygon flow rather
+        // than be eaten here (mirrors the rectangle sub-command guard). A bare
+        // number / x,y / the phase's own single-letter keywords stay with polygon;
+        // anything else that parses as a command (line, circle, move, polygon…)
+        // resets the flow and falls through to the normal supersede + dispatch.
+        let is_poly_keyword = matches!(low.as_str(),
+            "e" | "edge" | "w" | "width" | "l" | "length"
+            | "i" | "inscribed" | "c" | "circumscribed"
+            | "center" | "cen");
+        if !trimmed.is_empty()
+            && trimmed.parse::<f64>().is_err()
+            && parse_xy(trimmed).is_none()
+            && !is_poly_keyword
+            && cad_kernel::parser::parse(&low).is_ok()
+        {
+            self.polygon_state = PolygonState::Off;
+            return false;   // fall through → supersede + dispatch the new command
+        }
+        match self.polygon_state {
+            PolygonState::Off => false,
+            PolygonState::AwaitingSides => {
+                if trimmed.is_empty() {
+                    // Enter keeps the current side count.
+                } else if let Ok(n) = trimmed.parse::<u32>() {
+                    if (3..=1024).contains(&n) {
+                        self.poly_sides = n;
+                    } else {
+                        self.history.push("  ! sides must be 3–1024".into());
+                        self.polygon_set_prompt();
+                        return true;
+                    }
+                } else {
+                    self.history.push("  ! enter a whole number of sides (3–1024)".into());
+                    self.polygon_set_prompt();
+                    return true;
+                }
+                self.polygon_state = PolygonState::AwaitingCenterOrEdge;
+                self.history.push(format!("  polygon: {} sides — click centre, or [Edge]", self.poly_sides));
+                self.polygon_set_prompt();
+                true
+            }
+            PolygonState::AwaitingCenterOrEdge => {
+                match low.as_str() {
+                    "e" | "edge" => {
+                        self.polygon_state = PolygonState::AwaitingEdge1;
+                        self.polygon_set_prompt();
+                        true
+                    }
+                    "w" | "width" => {
+                        self.polygon_state = PolygonState::AwaitingWidth;
+                        self.polygon_set_prompt();
+                        true
+                    }
+                    "l" | "length" => {
+                        self.polygon_state = PolygonState::AwaitingLength;
+                        self.polygon_set_prompt();
+                        true
+                    }
+                    // A typed x,y sets the centre without a click.
+                    _ => match parse_xy(trimmed) {
+                        Some(v) => {
+                            self.polygon_state = PolygonState::AwaitingMode(v);
+                            self.polygon_set_prompt();
+                            true
+                        }
+                        None => {
+                            self.history.push("  ! click a centre point, or type Edge / Width / Length".into());
+                            true
+                        }
+                    },
+                }
+            }
+            PolygonState::AwaitingWidth => {
+                // Typed value (or the synthesised value from a 2-point pick). 0 =
+                // thin outline. Returns to the centre/edge prompt either way.
+                match trimmed.parse::<f64>() {
+                    Ok(w) if w >= 0.0 => {
+                        self.poly_width = w;
+                        self.history.push(format!("  polygon: line width = {}", w));
+                        self.polygon_state = PolygonState::AwaitingCenterOrEdge;
+                        self.polygon_set_prompt();
+                        true
+                    }
+                    Ok(_) => { self.history.push("  ! width must be ≥ 0".into()); true }
+                    Err(_) => { self.history.push("  ! enter a line width, or click two points".into()); true }
+                }
+            }
+            PolygonState::AwaitingLength => {
+                // Typed value (or the synthesised value from a 2-point pick) locks
+                // the edge length; the user then clicks the first vertex + aims.
+                match trimmed.parse::<f64>() {
+                    Ok(l) if l > 1e-9 => {
+                        self.poly_edge_len = l;
+                        self.history.push(format!("  polygon: edge length = {} — click first vertex, then aim", l));
+                        self.polygon_state = PolygonState::AwaitingLengthP1;
+                        self.polygon_set_prompt();
+                        true
+                    }
+                    _ => { self.history.push("  ! enter an edge length (>0), or click two points".into()); true }
+                }
+            }
+            PolygonState::AwaitingMode(center) => {
+                match low.as_str() {
+                    "i" | "inscribed"    => { self.poly_fit = PolyFit::Inscribed;
+                        self.polygon_state = PolygonState::AwaitingRadius(center); self.polygon_set_prompt(); true }
+                    "c" | "circumscribed" => { self.poly_fit = PolyFit::Circumscribed;
+                        self.polygon_state = PolygonState::AwaitingRadius(center); self.polygon_set_prompt(); true }
+                    "" => { self.polygon_state = PolygonState::AwaitingRadius(center); self.polygon_set_prompt(); true }
+                    _ => match trimmed.parse::<f64>() {
+                        // A typed radius here accepts the current fit and commits.
+                        Ok(r) if r.abs() > 1e-9 => {
+                            let verts = self.poly_verts_through(center, Vec2::new(center.x + r.abs(), center.y));
+                            self.polygon_commit(verts);
+                            true
+                        }
+                        _ => { self.history.push("  ! type a radius, click a point, or pick Inscribed/Circumscribed".into()); true }
+                    },
+                }
+            }
+            PolygonState::AwaitingRadius(center) => {
+                match trimmed.parse::<f64>() {
+                    Ok(r) if r.abs() > 1e-9 => {
+                        let verts = self.poly_verts_through(center, Vec2::new(center.x + r.abs(), center.y));
+                        self.polygon_commit(verts);
+                        true
+                    }
+                    _ => { self.history.push("  ! type a radius (>0) or click a point".into()); true }
+                }
+            }
+            // Length ▸ first vertex: also offers a Center placement.
+            PolygonState::AwaitingLengthP1 => {
+                if low == "center" || low == "cen" {
+                    self.polygon_state = PolygonState::AwaitingLengthCenter;
+                    self.polygon_set_prompt();
+                    true
+                } else {
+                    match parse_xy(trimmed) {
+                        Some(v) => { self.polygon_click(v); true }
+                        None => { self.history.push("  ! click the first vertex, or type Center".into()); true }
+                    }
+                }
+            }
+            // Edge / Length endpoints (+ Length-Center) are picked by click, not
+            // typed — but swallow input so it isn't mis-parsed as a command.
+            PolygonState::AwaitingEdge1 | PolygonState::AwaitingEdge2(_)
+            | PolygonState::AwaitingLengthDir(_) | PolygonState::AwaitingLengthCenter => {
+                match parse_xy(trimmed) {
+                    Some(v) => { self.polygon_click(v); true }
+                    None => { self.history.push("  ! click a point on the canvas".into()); true }
+                }
+            }
+        }
+    }
+
     /// Set the command-pill prompt for RECTANGLE, reflecting the active
     /// sub-command value entry or the base corner step. Persisted settings show
     /// as a `<…>` tag; the value being edited shows its current default so the
@@ -20736,17 +27486,17 @@ impl CadApp {
             } else {
                 format!("rectangle: click OPPOSITE corner — or type  width height  or [Dimension]{}", tag)
             },
-            RectSub::DimLen             => "rectangle: enter length".into(),
-            RectSub::DimWid(l)          => format!("rectangle: enter width   <length={}>", l),
+            RectSub::DimLen             => "rectangle: type length, or click two points".into(),
+            RectSub::DimWid(l)          => format!("rectangle: type width, or click two points   <length={}>", l),
             RectSub::Fillet             => if self.rect_fillet != 0.0 {
-                format!("rectangle: enter fillet radius   <r={}>", self.rect_fillet)
-            } else { "rectangle: enter fillet radius".into() },
+                format!("rectangle: type fillet radius, or click two points   <r={}>", self.rect_fillet)
+            } else { "rectangle: type fillet radius, or click two points".into() },
             RectSub::Chamfer1           => if self.rect_cham.0 != 0.0 {
-                format!("rectangle: enter first chamfer distance   <d1={}>", self.rect_cham.0)
-            } else { "rectangle: enter first chamfer distance".into() },
+                format!("rectangle: type first chamfer distance, or click two points   <d1={}>", self.rect_cham.0)
+            } else { "rectangle: type first chamfer distance, or click two points".into() },
             RectSub::Chamfer2(_)        => if self.rect_cham.1 != 0.0 {
-                format!("rectangle: enter second chamfer distance   <d2={}>", self.rect_cham.1)
-            } else { "rectangle: enter second chamfer distance".into() },
+                format!("rectangle: type second chamfer distance, or click two points   <d2={}>", self.rect_cham.1)
+            } else { "rectangle: type second chamfer distance, or click two points".into() },
             RectSub::Width              => if self.rect_width != 0.0 {
                 format!("rectangle: type line width, or click two points   <w={}>", self.rect_width)
             } else { "rectangle: type line width, or click two points".into() },
@@ -20790,7 +27540,7 @@ impl CadApp {
                         "  ! rectangle: corners are collinear (zero width or height)".into());
                 } else {
                     let g = self.rect_geom(a, b);
-                    self.add_dobject(g, tag);
+                    self.add_dobject_undoable(g, tag);
                 }
             }
             (Tool::Wall, 2) => {
@@ -20826,37 +27576,47 @@ impl CadApp {
                 self.pending.clear();
                 let height = self.env.TxHt;
                 if let Some(string) = self.pending_text.take() {
+                    // Scripted quick path (`text "Hello"`) — commit at the click.
                     self.commit_text_at(pos, &string, height);
                     self.text_draft = TextDraftState::Off;
                     self.tool = Tool::None;
                 } else {
+                    // Interactive path: the dockable Text panel is already open
+                    // (opened when the command started). This click just sets the
+                    // anchor; the user types in the panel and presses Apply/Enter.
                     self.text_draft = TextDraftState::WaitingForString(pos);
-                    // Open the discoverable popup dialog at the anchor.
-                    // Cmd-line capture (set_prompt below) is kept as a
-                    // secondary path for power users who close the
-                    // dialog and type into the cmd line instead.
-                    self.text_input_dialog_open   = true;
-                    self.text_input_dialog_buf.clear();
+                    // Drop any armed-but-unentered Height/Angle so it can't eat
+                    // the next command-line input.
+                    self.text_waiting_height = false;
+                    self.text_waiting_angle = false;
                     self.text_input_dialog_anchor = Some(pos);
-                    self.text_input_dialog_focus  = true;
-                    self.text_input_dialog_height = height;
-                    // Seed style from the last selection (sticky across
-                    // texts); fall back to STANDARD if it's been deleted.
-                    if (self.text_input_dialog_style_id as usize)
-                        >= self.doc.text_styles.len()
-                    {
-                        self.text_input_dialog_style_id =
-                            cad_kernel::TextStyleTable::STANDARD;
+                    self.text_input_dialog_focus  = true;   // focus the content box
+                    if !self.text_input_dialog_open {
+                        // Robustness: if the panel was closed, re-open + seed it.
+                        if self.hatch_dialog_open { self.close_hatch_dialog(); }
+                        self.text_input_dialog_open = true;
+                        self.text_input_dialog_buf.clear();
+                        self.text_input_dialog_height = height.max(1e-3);
+                        if (self.text_input_dialog_style_id as usize)
+                            >= self.doc.text_styles.len()
+                        {
+                            self.text_input_dialog_style_id =
+                                cad_kernel::TextStyleTable::STANDARD;
+                        }
+                        let sid = self.text_input_dialog_style_id;
+                        self.seed_text_dialog_from_style(sid);
                     }
                     self.set_prompt(
-                        "text: type in popup or cmd line, Enter to commit  [Esc cancels]".to_string());
+                        "text: type in the panel, then Apply".to_string());
                 }
             }
             (Tool::Point, 1) => {
                 let loc = self.pending[0];
                 self.pending.clear();
-                self.add_dobject(Geom::Point(Point {
-                    location: loc, style: 0, size: 0.0,
+                self.add_dobject_undoable(Geom::Point(Point {
+                    location: loc,
+                    style: self.current_point_style,
+                    size: self.current_point_size,
                 }), "canvas");
             }
             // Polyline never finalises via the click-count path — it
@@ -20868,7 +27628,7 @@ impl CadApp {
                 let r = c.dist(p);
                 self.pending.clear();
                 if r > EPS {
-                    self.add_dobject(Geom::Circle(Circle { center: c, radius: r }), "canvas");
+                    self.add_dobject_undoable(Geom::Circle(Circle { center: c, radius: r }), "canvas");
                 } else {
                     self.history.push("  ! circle has zero radius".into());
                 }
@@ -20890,7 +27650,7 @@ impl CadApp {
                 let v_hat = major.normalized().perp();
                 let semi_minor = (mp - c).dot(v_hat).abs();
                 match ellipse_center_major_minor(c, me, semi_minor) {
-                    Some(el) => self.add_dobject(Geom::Ellipse(el), "canvas"),
+                    Some(el) => self.add_dobject_undoable(Geom::Ellipse(el), "canvas"),
                     None => self.history.push(
                         "  ! ellipse: degenerate inputs (zero major or minor)".into()),
                 }
@@ -20922,7 +27682,7 @@ impl CadApp {
                 let t_end   = el.nearest_param(ep);
                 let sweep_raw = (t_end - t_start).rem_euclid(std::f64::consts::TAU);
                 let sweep = if sweep_raw < 1e-6 { std::f64::consts::TAU } else { sweep_raw };
-                self.add_dobject(Geom::EllipseArc(EllipseArc {
+                self.add_dobject_undoable(Geom::EllipseArc(EllipseArc {
                     ellipse:     el,
                     start_param: t_start.rem_euclid(std::f64::consts::TAU),
                     sweep_param: sweep,
@@ -20950,7 +27710,7 @@ impl CadApp {
                 };
                 let tag = format!("canvas ({})", self.arc_method.name());
                 match arc_opt {
-                    Some(arc) => self.add_dobject(Geom::Arc(arc), &tag),
+                    Some(arc) => self.add_dobject_undoable(Geom::Arc(arc), &tag),
                     None => self.history.push(
                         "  ! could not build arc (collinear / zero radius)".into()
                     ),
@@ -21029,6 +27789,650 @@ impl CadApp {
             cells, sources.len(), new_dobjects, new_total,
         ));
         self.ensure_index();
+    }
+
+    /// POLAR array — `count` copies of every source stepped evenly around
+    /// `array_center`, spanning `array_fill_deg` total. The first copy is the
+    /// source itself (skipped). When `array_rotate_items` is on each copy is
+    /// rotated about the pole (so it faces around the ring); when off the copies
+    /// are only revolved into position without spinning (kernel `rotated` about
+    /// the pole handles both — "no spin" would need a translate, so we always
+    /// rotate here, matching AutoCAD's default "rotate items = yes").
+    fn generate_polar_array(&mut self) {
+        let sources: Vec<DObject> = self.selection.iter()
+            .filter_map(|&i| self.doc.dobjects.get(i).cloned())
+            .collect();
+        if sources.is_empty() {
+            self.history.push("  ! array: no sources selected".into());
+            return;
+        }
+        let count = self.array_count.max(1);
+        let center = self.array_center;
+        let new_dobjects = count.saturating_sub(1) * sources.len();
+        if new_dobjects == 0 {
+            self.history.push("  ! array (polar): count must be ≥ 2".into());
+            return;
+        }
+        // A full 360° fill must NOT double up item 0 and item `count` on the
+        // same spot, so the step divides the fill by `count` for a full circle
+        // and by `count-1` for a partial fan (AutoCAD convention).
+        let full = (self.array_fill_deg.abs() - 360.0).abs() < 1e-6;
+        let divisor = if full { count } else { (count - 1).max(1) };
+        let step = (self.array_fill_deg / divisor as f64).to_radians();
+
+        let per = std::mem::size_of::<DObject>().max(1);
+        if new_dobjects > ARRAY_MEM_BUDGET_BYTES / per {
+            self.history.push(format!(
+                "  ! array (polar) DROPPED — {} × {} src = {} new dobjects exceeds the {} MB memory budget.",
+                count, sources.len(), new_dobjects,
+                ARRAY_MEM_BUDGET_BYTES / (1024 * 1024)));
+            return;
+        }
+        if new_dobjects > ARRAY_APX_THRESHOLD && self.render_mode != RenderMode::Apx {
+            self.set_render_mode(RenderMode::Apx);
+            self.history.push(format!(
+                "  ⚡ large array ({} new dobjects) — render switched to APX for speed",
+                new_dobjects));
+        }
+
+        self.doc.dobjects.reserve(new_dobjects);
+        for k in 1..count {
+            let ang = step * k as f64;
+            let rotate = self.array_rotate_items;
+            let (sn, cs) = ang.sin_cos();
+            for d in duplicate_dobjects(&sources, |g| {
+                if rotate {
+                    // Spin each copy about the pole (AutoCAD "rotate items = yes").
+                    g.rotated(center, ang)
+                } else {
+                    // Revolve the copy's anchor (bbox centre) around the pole
+                    // WITHOUT spinning it — keep the original orientation.
+                    let (mn, mx) = g.bbox();
+                    let anchor = (mn + mx) * 0.5;
+                    let rel = anchor - center;
+                    let moved = center + Vec2::new(rel.x * cs - rel.y * sn,
+                                                   rel.x * sn + rel.y * cs);
+                    g.translated(moved - anchor)
+                }
+            }) {
+                self.doc.dobjects.push(d);
+            }
+        }
+        let new_total = self.doc.dobjects.len();
+        self.intersections.clear();
+        self.index_dirty = true;
+        self.gpu_dirty   = true;
+        self.history.push(format!(
+            "  + array (polar): {} items × {} source(s) over {}° = {} new → {} total",
+            count, sources.len(), self.array_fill_deg, new_dobjects, new_total,
+        ));
+        self.ensure_index();
+    }
+
+    /// The (point, tangent-angle) placements for a PATH array along `path_geom`,
+    /// honouring divide/measure spacing + the left/middle/right anchor. Empty if
+    /// the path can't be sampled. Shared by `generate_path_array` + the ghost.
+    fn path_array_placements(&self, path_geom: &Geom) -> Vec<(Vec2, f64)> {
+        let pts = sample_path_points(path_geom, 600);
+        if pts.len() < 2 { return Vec::new(); }
+        let mut cum = vec![0.0_f64; pts.len()];
+        for i in 1..pts.len() { cum[i] = cum[i - 1] + pts[i].dist(pts[i - 1]); }
+        let total = cum[pts.len() - 1];
+        if total < 1e-9 { return Vec::new(); }
+        let at = |s: f64| -> (Vec2, f64) {
+            let s = s.clamp(0.0, total);
+            let mut i = 1;
+            while i < pts.len() && cum[i] < s { i += 1; }
+            let i = i.min(pts.len() - 1);
+            let seg = cum[i] - cum[i - 1];
+            let f = if seg > 1e-12 { (s - cum[i - 1]) / seg } else { 0.0 };
+            let p = pts[i - 1] + (pts[i] - pts[i - 1]) * f;
+            let dir = pts[i] - pts[i - 1];
+            (p, dir.y.atan2(dir.x))
+        };
+        let ss: Vec<f64> = if self.array_path_measure {
+            // Measure: fixed step; as many as fit, anchored L/M/R.
+            let dist = self.array_path_dist.abs().max(1e-6);
+            let count = ((total / dist).floor() as usize + 1).max(1);
+            let span = count.saturating_sub(1) as f64 * dist;
+            let base = match self.array_path_anchor {
+                PathAnchor::Start  => 0.0,
+                PathAnchor::End    => total - span,
+                PathAnchor::Middle => (total - span) * 0.5,
+            };
+            (0..count).map(|k| base + k as f64 * dist).collect()
+        } else {
+            // Divide: `count` items filling the whole path (equal gaps).
+            let count = self.array_count.max(2);
+            (0..count).map(|k| total * k as f64 / (count - 1) as f64).collect()
+        };
+        ss.into_iter().map(at).collect()
+    }
+
+    /// PATH array — copies of every source placed at `path_array_placements`
+    /// along the picked path curve; `array_path_align` rotates each to follow the
+    /// tangent. Sources are kept unless `array_copy` is off (removed by the
+    /// caller `apply_array`).
+    fn generate_path_array(&mut self) {
+        let sources: Vec<DObject> = self.selection.iter()
+            .filter_map(|&i| self.doc.dobjects.get(i).cloned())
+            .collect();
+        if sources.is_empty() {
+            self.history.push("  ! array: no sources selected".into());
+            return;
+        }
+        let Some(pi) = self.array_path_idx else {
+            self.history.push("  ! array (path): pick a path curve first".into());
+            return;
+        };
+        let Some(path_geom) = self.doc.dobjects.get(pi).map(|d| d.geom.clone()) else {
+            self.history.push("  ! array (path): the path dobject is gone — re-pick".into());
+            return;
+        };
+        let placements = self.path_array_placements(&path_geom);
+        if placements.len() < 2 {
+            self.history.push("  ! array (path): that dobject isn't a usable path curve".into());
+            return;
+        }
+        let new_dobjects = placements.len() * sources.len();
+        let per = std::mem::size_of::<DObject>().max(1);
+        if new_dobjects > ARRAY_MEM_BUDGET_BYTES / per {
+            self.history.push(format!(
+                "  ! array (path) DROPPED — {} × {} src exceeds the {} MB budget.",
+                placements.len(), sources.len(), ARRAY_MEM_BUDGET_BYTES / (1024 * 1024)));
+            return;
+        }
+        if new_dobjects > ARRAY_APX_THRESHOLD && self.render_mode != RenderMode::Apx {
+            self.set_render_mode(RenderMode::Apx);
+        }
+        let base_ang = placements[0].1;
+        let align = self.array_path_align;
+        self.doc.dobjects.reserve(new_dobjects);
+        for (pt, ang) in &placements {
+            let (pt, ang) = (*pt, *ang);
+            let rot = if align { ang - base_ang } else { 0.0 };
+            for d in duplicate_dobjects(&sources, |g| {
+                let (mn, mx) = g.bbox();
+                let anchor = (mn + mx) * 0.5;
+                let g = g.translated(pt - anchor);
+                if align { g.rotated(pt, rot) } else { g }
+            }) {
+                self.doc.dobjects.push(d);
+            }
+        }
+        let new_total = self.doc.dobjects.len();
+        self.intersections.clear();
+        self.index_dirty = true;
+        self.gpu_dirty   = true;
+        self.history.push(format!(
+            "  + array (path): {} items × {} source(s) along #{} = {} new → {} total",
+            placements.len(), sources.len(), pi, new_dobjects, new_total,
+        ));
+        self.ensure_index();
+    }
+
+    /// Commit the array (the Apply button AND a canvas click both call this):
+    /// run the active method, optionally GROUP the result, optionally REMOVE the
+    /// sources (copy off), then close the dialog. Non-destructive when copy on.
+    fn apply_array(&mut self) {
+        if self.selection.is_empty() { return; }
+        let src_handles: Vec<u64> = self.selection.iter()
+            .filter_map(|&i| self.doc.dobjects.get(i).map(|d| d.handle)).collect();
+        let before = self.doc.dobjects.len();
+        match self.array_method {
+            ArrayMethod::Linear => self.generate_array(),
+            ArrayMethod::Polar  => self.generate_polar_array(),
+            ArrayMethod::Path   => self.generate_path_array(),
+        }
+        if self.doc.dobjects.len() <= before {
+            return;   // nothing produced (error already logged) — leave panel open
+        }
+        let new_handles: Vec<u64> =
+            self.doc.dobjects[before..].iter().map(|d| d.handle).collect();
+        // Group toggle — sources (if kept) + the new copies into one group.
+        if self.array_group {
+            let mut members: Vec<u64> =
+                if self.array_copy { src_handles.clone() } else { Vec::new() };
+            members.extend(new_handles.iter().copied());
+            if members.len() >= 2 {
+                let set: std::collections::HashSet<u64> = members.iter().copied().collect();
+                self.groups.retain(|g| !g.iter().any(|h| set.contains(h)));
+                let n = members.len();
+                self.groups.push(members);
+                self.history.push(format!("  ⊞ array: grouped {} dobjects", n));
+            }
+        }
+        // Copy off → remove the source dobjects (only the copies remain).
+        if !self.array_copy {
+            let set: std::collections::HashSet<u64> = src_handles.iter().copied().collect();
+            self.doc.dobjects.retain(|d| !set.contains(&d.handle));
+            self.groups.iter_mut().for_each(|g| g.retain(|h| !set.contains(h)));
+            self.groups.retain(|g| g.len() >= 2);
+            self.history.push(format!("  – array: removed {} source(s)", src_handles.len()));
+            self.index_dirty = true;
+            self.gpu_dirty = true;
+            self.ensure_index();
+        }
+        self.selection.clear();
+        self.selected = None;
+        self.array_open = false;   // Apply = place & done
+    }
+
+
+    /// The point LOCATIONS the DIVIDE/MEASURE flyout would place on `geom` with
+    /// the current mode + value — used for the live ghost preview.
+    fn divmeasure_positions(&self, geom: &Geom) -> Vec<Vec2> {
+        let pts = sample_path_points(geom, 600);
+        if pts.len() < 2 { return Vec::new(); }
+        let mut cum = vec![0.0_f64; pts.len()];
+        for i in 1..pts.len() { cum[i] = cum[i - 1] + pts[i].dist(pts[i - 1]); }
+        let total = cum[pts.len() - 1];
+        if total < 1e-9 { return Vec::new(); }
+        let mut out = Vec::new();
+        if self.divmeasure_is_measure {
+            let d = self.divmeasure_dist.abs().max(1e-6);
+            if d >= total { return Vec::new(); }
+            // As many marks as fit, anchored Left / Middle / Right (the remainder
+            // sits at the opposite end / is split).
+            let n = ((total - 1e-9) / d).floor() as usize;
+            let span = n as f64 * d;
+            let base = match self.divmeasure_anchor {
+                PathAnchor::Start  => 0.0,
+                PathAnchor::End    => total - span,
+                PathAnchor::Middle => (total - span) * 0.5,
+            };
+            for k in 1..=n {
+                out.push(point_at_arclen(&pts, &cum, total, base + k as f64 * d));
+                if out.len() >= 4000 { break; }
+            }
+        } else {
+            let n = self.divmeasure_count.max(2);
+            let ks: Vec<usize> = if geom_is_closed_loop(geom) { (0..n).collect() } else { (1..n).collect() };
+            for k in ks { out.push(point_at_arclen(&pts, &cum, total, total * k as f64 / n as f64)); }
+        }
+        out
+    }
+
+    /// Commit the DIVIDE / MEASURE flyout: place POINTs or BLOCKs at the marks,
+    /// optionally GROUP them, optionally BREAK the curve at the marks (and, with
+    /// `remove`, drop the marks so only the split curve remains).
+    fn apply_divmeasure(&mut self, obj_idx: usize) {
+        let Some(geom) = self.doc.dobjects.get(obj_idx).map(|d| d.geom.clone()) else {
+            self.history.push("  ! divide/measure: curve is gone".into());
+            return;
+        };
+        let positions = self.divmeasure_positions(&geom);
+        if positions.is_empty() {
+            self.history.push("  ! divide/measure: no marks to place (check the value)".into());
+            return;
+        }
+        // Block mode needs a chosen block.
+        if self.divmeasure_use_block && self.divmeasure_block_idx.is_none() {
+            self.history.push("  ! divide/measure: pick a block first".into());
+            return;
+        }
+        let (color, layer) = (self.doc.current_color, self.doc.layers.active);
+        self.snapshot_doc();
+        let before = self.doc.dobjects.len();
+        // Place the marks unless we're breaking + removing them.
+        if !(self.divmeasure_break && self.divmeasure_remove) {
+            if self.divmeasure_use_block {
+                let bid = self.divmeasure_block_idx.unwrap() as u32;
+                for p in &positions {
+                    let br = cad_kernel::BlockRef {
+                        block: bid, insert: *p, scale: 1.0, scale_y: 1.0,
+                        rotation: 0.0, mirror_x: false,
+                        param_values: [0.0; cad_kernel::MAX_BLOCK_PARAMS],
+                    };
+                    let mut d = DObject::new(Geom::BlockRef(br));
+                    d.style.color = color; d.style.layer = layer;
+                    self.doc.push(d);
+                }
+            } else {
+                let (style, size) = (self.current_point_style, self.current_point_size);
+                for p in &positions {
+                    let mut d = DObject::new(Geom::Point(Point { location: *p, style, size }));
+                    d.style.color = color; d.style.layer = layer;
+                    self.doc.push(d);
+                }
+            }
+        }
+        let mark_end = self.doc.dobjects.len();
+        // Group the marks.
+        if self.divmeasure_group && mark_end > before {
+            let members: Vec<u64> = self.doc.dobjects[before..mark_end].iter().map(|d| d.handle).collect();
+            if members.len() >= 2 {
+                let set: std::collections::HashSet<u64> = members.iter().copied().collect();
+                self.groups.retain(|g| !g.iter().any(|h| set.contains(h)));
+                self.groups.push(members);
+            }
+        }
+        // Break the curve at the marks (split into pieces, replace the source).
+        if self.divmeasure_break {
+            let src_style = self.doc.dobjects.get(obj_idx).map(|d| d.style);
+            let mut pieces: Vec<Geom> = Vec::new();
+            let mut broke = false;
+            // A full CIRCLE has no split_at (it needs two points) — build one ARC
+            // between each pair of consecutive marks around it instead.
+            if let Geom::Circle(c) = &geom {
+                use std::f64::consts::TAU;
+                if positions.len() >= 2 {
+                    let n = positions.len();
+                    for w in 0..n {
+                        let a0 = (positions[w] - c.center).angle();
+                        let a1 = (positions[(w + 1) % n] - c.center).angle();
+                        let sweep = (a1 - a0).rem_euclid(TAU);
+                        pieces.push(Geom::Arc(Arc {
+                            center: c.center, radius: c.radius,
+                            start_angle: a0, sweep_angle: sweep,
+                        }));
+                    }
+                    broke = true;
+                }
+            } else {
+                // Open curves / arcs / polylines: chain split_at, keeping the tail.
+                let mut remaining = geom.clone();
+                for p in &positions {
+                    match remaining.split_at(*p) {
+                        Ok((h, t)) => { pieces.push(h); remaining = t; broke = true; }
+                        Err(_) => {}
+                    }
+                }
+                if broke { pieces.push(remaining); }
+            }
+            if broke {
+                if obj_idx < self.doc.dobjects.len() { self.doc.dobjects.remove(obj_idx); }
+                for g in pieces {
+                    let mut d = DObject::new(g);
+                    if let Some(s) = src_style { d.style = s; }
+                    self.doc.push(d);
+                }
+            } else {
+                self.history.push("  ! break: this curve type can't be split at those points".into());
+            }
+        }
+        // Deselect — the source curve's index is stale after a break, and the op
+        // is done (owner: "after apply, deselect").
+        self.selection.clear();
+        self.selected = None;
+        self.intersections.clear();
+        self.index_dirty = true;
+        self.gpu_dirty = true;
+        self.history.push(format!(
+            "  ⋯ {}: {} mark(s) placed{}{}",
+            if self.divmeasure_is_measure { "measure" } else { "divide" },
+            positions.len(),
+            if self.divmeasure_break { ", curve broken" } else { "" },
+            if self.divmeasure_group { ", grouped" } else { "" }));
+        self.ensure_index();
+    }
+
+    // ===================================================================
+    //  P-TEST — built-in performance benchmark (Tools ▸ Run P-Test)
+    //  One trigger builds the canonical 1.5M scene and runs a scripted zoom
+    //  sweep, one step per frame, with the Session Recorder armed so every
+    //  run produces a comparable dump. Deterministic + repeatable — replaces
+    //  benchmarking by hand or via flaky desktop automation.
+    // ===================================================================
+
+    /// Reset the document to the 6-dobject demo cell (line, circle, arc,
+    /// ellipse, point, closed polyline). Used at startup AND by the P-Test
+    /// so a re-run always starts from the identical scene.
+    fn seed_demo_scene(&mut self) {
+        self.doc.dobjects.clear();
+        self.doc.push(Line { a: Vec2::new(-40.0, -20.0), b: Vec2::new(40.0, 20.0) }.into());
+        self.doc.push(Circle { center: Vec2::new(0.0, 0.0), radius: 30.0 }.into());
+        self.doc.push(Arc {
+            center: Vec2::new(0.0, 0.0), radius: 45.0,
+            start_angle: 0.0, sweep_angle: std::f64::consts::PI,
+        }.into());
+        self.doc.push(Ellipse {
+            center: Vec2::new(-60.0, -30.0), major: Vec2::new(25.0, 12.0), ratio: 0.55,
+        }.into());
+        self.doc.push(Point { location: Vec2::new(60.0, -40.0), style: 0, size: 0.0 }.into());
+        self.doc.push(Polyline {
+            vertices: vec![
+                PolyVertex { pos: Vec2::new(50.0, 40.0), bulge: 0.0 },
+                PolyVertex { pos: Vec2::new(70.0, 60.0), bulge: 0.0 },
+                PolyVertex { pos: Vec2::new(90.0, 40.0), bulge: 0.0 },
+                PolyVertex { pos: Vec2::new(80.0, 20.0), bulge: 0.0 },
+                PolyVertex { pos: Vec2::new(55.0, 25.0), bulge: 0.0 },
+            ],
+            closed: true,
+            widths: Vec::new(),
+        }.into());
+        self.recompute();
+    }
+
+    /// Build the canonical P-Test scene and start the scripted sweep:
+    /// 6-cell demo → 500×500 array (1,500,000 dobjects) → GPU → recorder ON.
+    fn start_p_test(&mut self) {
+        self.dbg.counts_only = true;                  // keep the 1.5M dump usable
+        self.dbg.start("P-Test — 1.5M array benchmark");
+        let t = std::time::Instant::now();
+        self.seed_demo_scene();
+        self.ptest_log("build", "seed_demo_scene", t.elapsed().as_secs_f64() * 1e3);
+        let base = self.doc.dobjects.len();           // the 6 source cells
+        self.selection = (0..base).collect();
+        self.array_cols = 500; self.array_rows = 500;
+        self.array_dx = 500.0; self.array_dy = 500.0;
+        let t = std::time::Instant::now();
+        self.generate_array();                        // ~1.5M; auto-flips to APX
+        self.ptest_log("build", "generate_array+ensure_index", t.elapsed().as_secs_f64() * 1e3);
+        self.selection.clear();
+        let t = std::time::Instant::now();
+        self.set_render_mode(RenderMode::Gpu);        // P-Test runs in GPU
+        self.ptest_log("build", "set_render_mode(Gpu)", t.elapsed().as_secs_f64() * 1e3);
+        // P0.1: block on GPU completion so frame_gpu_us includes draw execution.
+        if let Ok(mut r) = self.gpu_renderer.try_lock() { r.profile_finish = true; }
+        self.scale = 6.0;                             // start on the origin cell
+        self.world_offset = egui::Vec2::ZERO;
+        self.p_test_phase   = PTestPhase::ZoomOut;
+        self.p_test_step    = 0;
+        self.p_test_fps_min = f32::INFINITY;
+        self.p_test_fps_sum = 0.0;
+        self.p_test_frames  = 0;
+        self.p_test_ext_sum    = 0.0;
+        self.p_test_ext_frames = 0;
+        self.p_test_pan_sum    = 0.0;
+        self.p_test_pan_frames = 0;
+        self.p_test_build_us   = 0;
+        self.p_test_gpu_us     = 0;
+        self.p_test_drag_sum    = 0.0;
+        self.p_test_drag_frames = 0;
+        self.history.push(
+            "  ▶ P-Test: built 1,500,000 dobjects · GPU · scripted zoom sweep…".into());
+    }
+
+    /// Log one scripted zoom step to the recorder (same event the wheel emits,
+    /// tagged "p-test"), so the dump carries clean per-frame timings.
+    fn emit_ptest_zoom(&mut self, scale_before: f32) {
+        crate::dbg_event!(self, crate::dbg_recorder::DbgEvent::ZoomChange {
+            source: "p-test",
+            scale_before,
+            scale_after: self.scale,
+            viewport_dobjects: self.last_viewport_count,
+            total_dobjects: self.doc.dobjects.len(),
+        });
+    }
+
+    /// Emit a P-Test per-step timing marker to BOTH the recorder dump and the
+    /// on-screen history, so each run shows where the time went, part by part.
+    fn ptest_log(&mut self, phase: &str, part: &str, ms: f64) {
+        let msg = format!("⏱ P-Test[{}] {} = {:.1} ms", phase, part, ms);
+        crate::dbg_event!(self, crate::dbg_recorder::DbgEvent::Note { message: msg.clone() });
+        self.history.push(format!("  {}", msg));
+    }
+
+    /// Advance the P-Test one frame. No-op unless a run is active. Zooms out
+    /// for OUT_FRAMES, then back in for IN_FRAMES, then finishes. Requests a
+    /// repaint each frame so the sweep runs back-to-back (not idle-throttled).
+    fn tick_p_test(&mut self, ctx: &egui::Context) {
+        if self.p_test_phase == PTestPhase::Idle { return; }
+        const OUT_FRAMES: u32 = 36;   // visual zoom-out
+        const EXT_FRAMES: u32 = 24;   // dwell fitted to ALL 1.5M — the worst case
+        const IN_FRAMES:  u32 = 18;   // visual zoom back in
+        let f = self.fps_smooth;
+        if f > 0.0 {
+            self.p_test_fps_min = self.p_test_fps_min.min(f);
+            self.p_test_fps_sum += f;
+            self.p_test_frames += 1;
+        }
+        match self.p_test_phase {
+            PTestPhase::ZoomOut => {
+                let before = self.scale;
+                self.scale = (self.scale * 0.86).clamp(1e-6, 5000.0);
+                self.emit_ptest_zoom(before);
+                self.p_test_step += 1;
+                if self.p_test_step >= OUT_FRAMES {
+                    // Fit the ENTIRE 1.5M grid — the pathological view (every
+                    // dobject on screen) where the frame rate collapses.
+                    self.zoom_extents();
+                    self.p_test_phase = PTestPhase::Extents;
+                    self.p_test_step = 0;
+                }
+            }
+            PTestPhase::Extents => {
+                let before = self.scale;
+                self.emit_ptest_zoom(before);          // steady view = all 1.5M
+                if f > 0.0 { self.p_test_ext_sum += f; self.p_test_ext_frames += 1;
+                    self.p_test_build_us += self.frame_build_us; self.p_test_gpu_us += self.frame_gpu_us; }
+                self.p_test_step += 1;
+                if self.p_test_step >= EXT_FRAMES {
+                    self.p_test_phase = PTestPhase::ZoomIn;
+                    self.p_test_step = 0;
+                }
+            }
+            PTestPhase::ZoomIn => {
+                let before = self.scale;
+                self.scale = (self.scale * 1.14).clamp(1e-6, 5000.0);
+                self.emit_ptest_zoom(before);
+                self.p_test_step += 1;
+                if self.p_test_step >= IN_FRAMES {
+                    self.p_test_phase = PTestPhase::MovePan;
+                    self.p_test_step = 0;
+                }
+            }
+            PTestPhase::MovePan => {
+                const STATIC_FRAMES: u32 = 10;   // static frame w/ 465k selected (cacheable)
+                const DRAG_FRAMES:   u32 = 15;   // view moves each frame (un-cacheable drag)
+                if self.p_test_step == 0 {
+                    // Replay the owner's real move-at-zoom at the OWNER's own
+                    // recorded coordinates: frame the same zoom-window, then run
+                    // the REAL window selection (captures the true multi-second
+                    // select cost AND records the click coords). Move = finish.
+                    let p1 = Vec2::new(139562.05, -29659.71);
+                    let p2 = Vec2::new(-26932.55, 138266.08);
+                    let mn = Vec2::new(p1.x.min(p2.x), p1.y.min(p2.y));
+                    let mx = Vec2::new(p1.x.max(p2.x), p1.y.max(p2.y));
+                    self.zoom_fit_bbox(mn, mx, 0.9);          // open "this zoom window"
+                    crate::dbg_event!(self, crate::dbg_recorder::DbgEvent::Note {
+                        message: format!("P-Test: window-select p1=({:.1},{:.1}) p2=({:.1},{:.1})",
+                            p1.x, p1.y, p2.x, p2.y) });
+                    let t = std::time::Instant::now();
+                    self.add_window_selection(p1, p2, false, false, true);  // REAL select
+                    let sel = self.selection.len();
+                    self.ptest_log("select", &format!("add_window_selection ({} sel)", sel),
+                        t.elapsed().as_secs_f64() * 1e3);
+                    crate::dbg_event!(self, crate::dbg_recorder::DbgEvent::Note {
+                        message: "P-Test: move BASE @ (138060.0,136460.0)".into() });
+                }
+                // Dwell with the big selection highlighted — the render cost of
+                // editing a huge selection at working zoom (owner saw ~5 fps).
+                if self.p_test_step < STATIC_FRAMES {
+                    // Static hold — view + geometry fixed (a B25-cacheable frame).
+                    if f > 0.0 { self.p_test_pan_sum += f; self.p_test_pan_frames += 1;
+                        self.p_test_build_us += self.frame_build_us; self.p_test_gpu_us += self.frame_gpu_us; }
+                } else {
+                    // DRAG sim — pan the view a bounded step so the 465k selection
+                    // re-renders every frame (mimics the WaitingForDest move-preview
+                    // the owner recorded: an UN-cacheable frame, so B25's skip-build
+                    // can't help — only Phase-2 selection cull will).
+                    self.world_offset += egui::vec2(4000.0, -2500.0);
+                    let before = self.scale;
+                    self.emit_ptest_zoom(before);   // marker: dragging 465k
+                    if f > 0.0 { self.p_test_drag_sum += f; self.p_test_drag_frames += 1;
+                        self.p_test_build_us += self.frame_build_us; self.p_test_gpu_us += self.frame_gpu_us; }
+                }
+                self.p_test_step += 1;
+                if self.p_test_step >= STATIC_FRAMES + DRAG_FRAMES {
+                    self.finish_p_test();       // real move (base→dest) + undo clone
+                }
+            }
+            PTestPhase::Idle => {}
+        }
+        ctx.request_repaint();
+    }
+
+    /// Finish the P-Test: do one large-selection MOVE (so the dump captures
+    /// the ~300 MB / ~70 ms `snapshot_doc` undo-clone at 1.5M), stop the
+    /// recorder, and report min/avg fps.
+    fn finish_p_test(&mut self) {
+        // Replay the owner's move: BASE (138060,136460) → DEST (-8327,-56852)
+        // on whatever the window-select left in the basket. apply_move clones
+        // the whole Document → captures the ~300 MB / ~70 ms undo hit, and it
+        // records the base/dest points (Note events) so the run is repeatable.
+        let moved = self.selection.len();
+        let base = Vec2::new(138060.0, 136460.0);
+        let dest = Vec2::new(-8327.14, -56852.23);
+        crate::dbg_event!(self, crate::dbg_recorder::DbgEvent::Note {
+            message: format!("P-Test: move DEST @ ({:.1},{:.1}) delta=({:.1},{:.1})",
+                dest.x, dest.y, dest.x - base.x, dest.y - base.y) });
+        let t = std::time::Instant::now();
+        self.apply_move(dest - base);   // move 1 → also saves selection_prev
+        self.ptest_log("move1", &format!("apply_move ({} dobj, incl snapshot_doc)", moved),
+            t.elapsed().as_secs_f64() * 1e3);
+        // Move 2 (owner request): re-grab the PREVIOUS selection (the 465k just
+        // moved) and move it a RELATIVE @50000,0 — a second full move + undo
+        // clone at the last stage. Base point is irrelevant for a relative move.
+        self.selection = self.selection_prev.clone();
+        let m2 = self.selection.len();
+        crate::dbg_event!(self, crate::dbg_recorder::DbgEvent::Note {
+            message: format!("P-Test: move2 previous-selection ({} dobj) by @50000,0", m2) });
+        let t = std::time::Instant::now();
+        self.apply_move(Vec2::new(50000.0, 0.0));
+        self.ptest_log("move2", &format!("apply_move ({} dobj, incl snapshot_doc)", m2),
+            t.elapsed().as_secs_f64() * 1e3);
+        self.selection.clear();
+        // Keep dobjects in view — never end on an empty canvas.
+        let t = std::time::Instant::now();
+        self.zoom_extents();
+        self.ptest_log("extents", "doc_extents+zoom_fit (O(N) scan)", t.elapsed().as_secs_f64() * 1e3);
+        let avg = if self.p_test_frames > 0 {
+            self.p_test_fps_sum / self.p_test_frames as f32
+        } else { 0.0 };
+        let ext_avg = if self.p_test_ext_frames > 0 {
+            self.p_test_ext_sum / self.p_test_ext_frames as f32
+        } else { 0.0 };
+        let pan_avg = if self.p_test_pan_frames > 0 {
+            self.p_test_pan_sum / self.p_test_pan_frames as f32
+        } else { 0.0 };
+        let drag_avg = if self.p_test_drag_frames > 0 {
+            self.p_test_drag_sum / self.p_test_drag_frames as f32
+        } else { 0.0 };
+        // P0: the per-frame render split (dwell frames) — build vs GPU upload/draw.
+        let dwell = (self.p_test_ext_frames + self.p_test_pan_frames
+            + self.p_test_drag_frames).max(1) as f64;
+        let build_ms = self.p_test_build_us as f64 / dwell / 1000.0;
+        let gpu_ms   = self.p_test_gpu_us   as f64 / dwell / 1000.0;
+        let split = format!(
+            "⏱ P-Test[render] dwell avg/frame — instance-build {:.1} ms + gpu upload/draw {:.1} ms",
+            build_ms, gpu_ms);
+        crate::dbg_event!(self, crate::dbg_recorder::DbgEvent::Note { message: split.clone() });
+        self.history.push(format!("  {}", split));
+        // Turn off the GPU-finish profiling stall.
+        if let Ok(mut r) = self.gpu_renderer.try_lock() { r.profile_finish = false; }
+        // Emit the summary as a recorder Note (BEFORE stop) so it lands in the
+        // log — not just the on-screen history.
+        let summary = format!(
+            "■ P-Test done @ 1.5M GPU — extents {:.1} fps · hold-{}k {:.1} fps · DRAG-{}k {:.1} fps · min {:.1}/avg {:.1} ({}f) · 2 moves + 2 undo-clones.",
+            ext_avg, moved / 1000, pan_avg, moved / 1000, drag_avg,
+            self.p_test_fps_min, avg, self.p_test_frames);
+        crate::dbg_event!(self, crate::dbg_recorder::DbgEvent::Note { message: summary.clone() });
+        self.history.push(format!("  {}", summary));
+        self.p_test_phase = PTestPhase::Idle;
+        self.p_test_step  = 0;
+        self.dbg.stop("P-Test complete");
     }
 }
 
@@ -21560,18 +28964,21 @@ fn paint_pattern_preview(
 /// ~`REPEATS` times regardless of the pattern's native scale.
 fn hatch_swatch_ppu(name: &str, inner: egui::Rect) -> f32 {
     use cad_kernel::patterns::Pattern;
-    const REPEATS: f32 = 3.5;                        // ~2–4 repeats per cell (§3)
-    let char_len = match cad_kernel::patterns::lookup(name) {
-        Pattern::Families(fams) => fams.iter()
+    // Line families read well at ~3.5 repeats; TILE patterns (BRICK / TILE /
+    // SQGRID / CONCENTRIC …) pack fine internal detail per cell, so they look
+    // too compact at that density — give them ~2 repeats so a couple of cells
+    // fill the swatch (owner).
+    let (char_len, repeats) = match cad_kernel::patterns::lookup(name) {
+        Pattern::Families(fams) => (fams.iter()
             .map(|f| f.spacing.abs())
             .filter(|s| *s > 1e-6)
-            .fold(f64::INFINITY, f64::min),
+            .fold(f64::INFINITY, f64::min), 3.5_f32),
         Pattern::Tile { period_x, period_y, .. } =>
-            period_x.abs().min(period_y.abs()),
+            (period_x.abs().min(period_y.abs()), 1.0_f32),   // ~1 cell → 2× larger (owner)
     };
     let char_len = if char_len.is_finite() && char_len > 1e-6 { char_len as f32 } else { 1.0 };
     let cell_min = inner.width().min(inner.height()).max(1.0);
-    ((cell_min / REPEATS) / char_len).max(0.01)
+    ((cell_min / repeats) / char_len).max(0.01)
 }
 
 /// §2 Select glyph — the draw-rail cursor (DRAW_RAIL §3.1 filled polygon),
@@ -21589,55 +28996,299 @@ fn hatch_select_glyph(p: &egui::Painter, c: egui::Pos2, col: egui::Color32) {
     p.add(egui::Shape::convex_polygon(vec![q[0], q[2], q[3]], col, egui::Stroke::NONE));
 }
 
-/// §2 Pick-point glyph — a crosshair-with-dot inside a dashed region
-/// ("pick a point inside a boundary"), drawn in `col`.
-fn hatch_pick_glyph(p: &egui::Painter, c: egui::Pos2, col: egui::Color32) {
-    let st = egui::Stroke::new(1.0, col);
-    dashed_rect(p, egui::Rect::from_center_size(c, egui::vec2(16.0, 16.0)), st);
-    let a = 4.5_f32;
+/// §2 Pick-point glyph (owner) — a plain crosshair: horizontal + vertical lines
+/// extended to ±8 (where the boundary square used to be), with a centre dot. No
+/// square. `line_col` = the crosshair (grey), `dot_col` = the centre (accent when
+/// Pick point is the active method, grey otherwise).
+fn hatch_pick_glyph(p: &egui::Painter, c: egui::Pos2,
+                    line_col: egui::Color32, dot_col: egui::Color32) {
+    let st = egui::Stroke::new(1.0, line_col);
+    let a = 8.0_f32;
     p.line_segment([egui::pos2(c.x - a, c.y), egui::pos2(c.x + a, c.y)], st);
     p.line_segment([egui::pos2(c.x, c.y - a), egui::pos2(c.x, c.y + a)], st);
-    p.circle_filled(c, 1.7, col);
+    p.circle_filled(c, 2.0, dot_col);
 }
 
-/// §2 Maintain-boundary style checkbox on its own row (16×16, r4, `accent`
-/// when on). Toggles `val`.
-fn hatch_checkbox_row(ui: &mut egui::Ui, val: &mut bool, label: &str) {
-    use crate::theme::color as tc;
-    let (rect, resp) = ui.allocate_exact_size(
-        egui::vec2(ui.available_width(), 20.0), egui::Sense::click());
-    if resp.clicked() { *val = !*val; }
-    let p = ui.painter_at(rect);
-    let box_r = egui::Rect::from_min_size(
-        egui::pos2(rect.left(), rect.center().y - 8.0), egui::vec2(16.0, 16.0));
-    if *val {
-        p.rect_filled(box_r, 4.0, tc::ACCENT);
-        let cc = box_r.center();
-        let st = egui::Stroke::new(2.0, tc::SURFACE_0);
-        p.line_segment([egui::pos2(cc.x-3.5, cc.y+0.5), egui::pos2(cc.x-1.0, cc.y+3.0)], st);
-        p.line_segment([egui::pos2(cc.x-1.0, cc.y+3.0), egui::pos2(cc.x+4.0, cc.y-3.0)], st);
-    } else {
-        p.rect_stroke(box_r, 4.0, egui::Stroke::new(1.0, tc::BORDER));
+/// Point at arc length `s` along a pre-sampled polyline (`pts` + cumulative
+/// lengths `cum`, total `total`). Used by DIVIDE / MEASURE / the path array.
+fn point_at_arclen(pts: &[Vec2], cum: &[f64], total: f64, s: f64) -> Vec2 {
+    let s = s.clamp(0.0, total);
+    let mut i = 1;
+    while i < pts.len() && cum[i] < s { i += 1; }
+    let i = i.min(pts.len() - 1);
+    let seg = cum[i] - cum[i - 1];
+    let f = if seg > 1e-12 { (s - cum[i - 1]) / seg } else { 0.0 };
+    pts[i - 1] + (pts[i] - pts[i - 1]) * f
+}
+
+/// A closed loop (circle / full ellipse / closed polyline) — DIVIDE places `n`
+/// marks around it, vs `n−1` interior marks on an open curve.
+fn geom_is_closed_loop(g: &Geom) -> bool {
+    matches!(g, Geom::Circle(_) | Geom::Ellipse(_))
+        || matches!(g, Geom::Polyline(p) if p.closed)
+}
+
+/// Sample a curve dobject into a dense polyline of world points for the PATH
+/// array's arc-length distribution. Returns empty for non-curve geoms.
+fn sample_path_points(g: &Geom, n: usize) -> Vec<Vec2> {
+    use std::f64::consts::TAU;
+    let n = n.max(2);
+    match g {
+        Geom::Line(l) => (0..n).map(|i| {
+            let t = i as f64 / (n - 1) as f64;
+            l.a + (l.b - l.a) * t
+        }).collect(),
+        Geom::Circle(c) => (0..=n).map(|i| {
+            let a = i as f64 / n as f64 * TAU;
+            c.center + Vec2::new(a.cos(), a.sin()) * c.radius
+        }).collect(),
+        Geom::Arc(a) => (0..n).map(|i| {
+            let t = i as f64 / (n - 1) as f64;
+            let ang = a.start_angle + a.sweep_angle * t;
+            a.center + Vec2::new(ang.cos(), ang.sin()) * a.radius
+        }).collect(),
+        Geom::Ellipse(e) => (0..=n).map(|i| {
+            e.point_at(i as f64 / n as f64 * TAU)
+        }).collect(),
+        Geom::EllipseArc(ea) => (0..n).map(|i| {
+            let t = i as f64 / (n - 1) as f64;
+            ea.ellipse.point_at(ea.start_param + ea.sweep_param * t)
+        }).collect(),
+        Geom::Spline(s) => s.tessellate(n),
+        Geom::Polyline(p) => {
+            let mut out: Vec<Vec2> = p.vertices.iter().map(|v| v.pos).collect();
+            if p.closed { if let Some(f) = p.vertices.first() { out.push(f.pos); } }
+            out
+        }
+        _ => Vec::new(),
     }
-    p.text(egui::pos2(box_r.right() + 8.0, rect.center().y), egui::Align2::LEFT_CENTER,
-        label, crate::theme::typ::body(), tc::TEXT_PRIMARY);
 }
 
-/// A collapsed-section-style caption header (`▼ TEXT`) + 1px divider, matching
-/// the Inspector section headers (§3/§4).
-fn hatch_section_header(ui: &mut egui::Ui, text: &str) {
+/// Array PATH-arrange glyph — the M-path with CIRCLE nodes, one node filled in
+/// `accent` at the LEFT / MIDDLE / RIGHT to show where items anchor. Matches the
+/// owner's attachment (same M shape as the Path method glyph); 30% larger.
+fn array_arrange_glyph(p: &egui::Painter, gc: egui::Pos2, anchor: PathAnchor,
+                       line_col: egui::Color32, accent: egui::Color32) {
+    let k = 1.3_f32;   // 30% bigger than the base M-path
+    let pen = egui::Stroke::new(1.0, line_col);
+    let pts = [
+        gc + egui::vec2(-8.0 * k,  4.0 * k),
+        gc + egui::vec2(-4.0 * k, -3.0 * k),
+        gc + egui::vec2( 0.0,      2.0 * k),
+        gc + egui::vec2( 4.0 * k, -3.0 * k),
+        gc + egui::vec2( 8.0 * k,  4.0 * k),
+    ];
+    for w in pts.windows(2) { p.line_segment([w[0], w[1]], pen); }
+    let active = match anchor { PathAnchor::Start => 0, PathAnchor::Middle => 2, PathAnchor::End => 4 };
+    let rad = 2.2_f32;
+    for (i, q) in pts.iter().enumerate() {
+        if i == active { p.circle_filled(*q, rad, accent); }
+        else { p.circle_stroke(*q, rad, egui::Stroke::new(1.0, line_col)); }
+    }
+}
+
+// (hatch_checkbox_row + hatch_section_header removed — Maintain-boundary dropped,
+//  and the sections now use the shared collapsible `pp_section`.)
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Text-dialog reusable widgets (TEXT_DIALOG_DESIGN.md). All draw the Inspector
+// field look — surface-0 fill, UNCLIPPED 1px border (`painter_at` clips it),
+// radius SM, height PP_ROW_H — matching `hatch_num_box` / `hatch_spec_bar`.
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// A dropdown box (no swatch): label at the left + the solid ▼ arrow. Greyed
+/// (text-disabled, no click) when `enabled` is false.
+fn pp_dropdown_box(ui: &mut egui::Ui, w: f32, text: &str, enabled: bool) -> egui::Response {
     use crate::theme::color as tc;
-    let (rect, _) = ui.allocate_exact_size(
-        egui::vec2(ui.available_width(), 18.0), egui::Sense::hover());
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, PP_ROW_H),
+        if enabled { egui::Sense::click() } else { egui::Sense::hover() });
+    ui.painter().rect(rect, egui::Rounding::same(crate::theme::radius::SM),
+        tc::SURFACE_0, egui::Stroke::new(1.0, tc::BORDER));
     let p = ui.painter_at(rect);
-    let (cx, cy) = (rect.left() + 4.0, rect.center().y);
-    p.add(egui::Shape::convex_polygon(
-        vec![egui::pos2(cx-3.5, cy-2.0), egui::pos2(cx+3.5, cy-2.0), egui::pos2(cx, cy+2.5)],
-        tc::TEXT_MUTED, egui::Stroke::NONE));
-    p.text(egui::pos2(rect.left() + 16.0, cy), egui::Align2::LEFT_CENTER,
-        text, crate::theme::typ::caption(), tc::TEXT_MUTED);
-    p.line_segment([egui::pos2(rect.left(), rect.bottom()), egui::pos2(rect.right(), rect.bottom())],
-        egui::Stroke::new(1.0, tc::BORDER));
+    pp_arrow(&p, rect);
+    let col = if enabled { tc::TEXT_PRIMARY } else { tc::TEXT_DISABLED };
+    // Clip the label so a long name doesn't run under the arrow.
+    let cl = p.with_clip_rect(egui::Rect::from_min_max(
+        rect.min, egui::pos2(rect.right() - 16.0, rect.bottom())));
+    cl.text(egui::pos2(rect.left() + 8.0, rect.center().y), egui::Align2::LEFT_CENTER,
+        text, crate::theme::typ::body(), col);
+    if enabled && resp.hovered() { ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
+    resp
+}
+
+/// A static (read-only) value box — surface-0 field with left-aligned text in
+/// the Mono data font. Used for STUB fields (`Auto`); greyed when disabled.
+fn pp_value_static(ui: &mut egui::Ui, w: f32, text: &str, enabled: bool) -> egui::Response {
+    use crate::theme::color as tc;
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, PP_ROW_H), egui::Sense::hover());
+    ui.painter().rect(rect, egui::Rounding::same(crate::theme::radius::SM),
+        tc::SURFACE_0, egui::Stroke::new(1.0, tc::BORDER));
+    let col = if enabled { tc::TEXT_PRIMARY } else { tc::TEXT_DISABLED };
+    ui.painter_at(rect).text(egui::pos2(rect.left() + 8.0, rect.center().y),
+        egui::Align2::LEFT_CENTER, text, crate::theme::typ::data_value(), col);
+    resp
+}
+
+/// A pill button (New / Set current): rounded box, accent outline+text when
+/// `accent`, else neutral. Returns whether it was clicked.
+fn pp_pill(ui: &mut egui::Ui, w: f32, label: &str, accent: bool) -> bool {
+    use crate::theme::color as tc;
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, PP_ROW_H), egui::Sense::click());
+    let hov = resp.hovered();
+    let border = if accent { tc::ACCENT } else { tc::BORDER };
+    let fill = if hov { tc::SURFACE_2 } else { tc::SURFACE_0 };
+    ui.painter().rect(rect, egui::Rounding::same(crate::theme::radius::SM), fill,
+        egui::Stroke::new(1.0, border));
+    let col = if accent { tc::ACCENT } else { tc::TEXT_PRIMARY };
+    ui.painter_at(rect).text(rect.center(), egui::Align2::CENTER_CENTER, label,
+        crate::theme::typ::body(), col);
+    if hov { ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
+    resp.clicked()
+}
+
+/// A square glyph toggle/button: `sz`×`sz`, surface-3 backfill when `active`,
+/// faint surface-2 on hover. The glyph is painted by `draw(painter, rect,
+/// color)` where color = accent (active) / muted (idle) / disabled. Returns the
+/// response (the caller decides what a click does).
+fn pp_glyph_btn(ui: &mut egui::Ui, sz: f32, active: bool, enabled: bool,
+    draw: impl FnOnce(&egui::Painter, egui::Rect, egui::Color32)) -> egui::Response
+{
+    use crate::theme::color as tc;
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(sz, sz),
+        if enabled { egui::Sense::click() } else { egui::Sense::hover() });
+    let hov = resp.hovered() && enabled;
+    if active { ui.painter().rect_filled(rect, crate::theme::radius::SM, tc::SURFACE_3); }
+    else if hov { ui.painter().rect_filled(rect, crate::theme::radius::SM, tc::SURFACE_2); }
+    let col = if !enabled { tc::TEXT_DISABLED }
+              else if active { tc::ACCENT } else { tc::TEXT_MUTED };
+    draw(&ui.painter_at(rect), rect, col);
+    if hov { ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
+    resp
+}
+
+/// A disabled (stub) checkbox row: empty box + label, greyed. For Spell Check /
+/// Edit Dictionary until those features exist.
+fn pp_check_stub(ui: &mut egui::Ui, label: &str) -> egui::Response {
+    use crate::theme::color as tc;
+    let galley = ui.fonts(|f| f.layout_no_wrap(label.to_owned(),
+        crate::theme::typ::body(), tc::TEXT_DISABLED));
+    let bw = 15.0;
+    let (rect, resp) = ui.allocate_exact_size(
+        egui::vec2(bw + 8.0 + galley.size().x, 18.0), egui::Sense::hover());
+    let box_r = egui::Rect::from_min_size(
+        egui::pos2(rect.left(), rect.center().y - bw * 0.5), egui::vec2(bw, bw));
+    ui.painter().rect(box_r, egui::Rounding::same(crate::theme::radius::SM),
+        tc::SURFACE_0, egui::Stroke::new(1.0, tc::BORDER));
+    ui.painter().galley(egui::pos2(box_r.right() + 8.0,
+        rect.center().y - galley.size().y * 0.5), galley, tc::TEXT_DISABLED);
+    resp.on_hover_text("Not in the kernel yet")
+}
+
+// ── Text-dialog parameter/tool glyphs (painter primitives; `c` = colour) ─────
+
+/// Height — a large `A` with a small `A` (cap-height marker).
+fn text_height_glyph(p: &egui::Painter, r: egui::Rect, c: egui::Color32) {
+    let cy = r.center().y;
+    p.text(egui::pos2(r.left() + 5.0, cy), egui::Align2::LEFT_CENTER,
+        "A", egui::FontId::proportional(15.0), c);
+    p.text(egui::pos2(r.right() - 4.0, cy + 2.0), egui::Align2::RIGHT_CENTER,
+        "A", egui::FontId::proportional(9.0), c);
+}
+
+/// Line spacing — two stacked bars with a small vertical double-arrow.
+fn text_linespacing_glyph(p: &egui::Painter, r: egui::Rect, c: egui::Color32) {
+    let s = egui::Stroke::new(1.2, c);
+    let x0 = r.left() + 8.0; let x1 = r.right() - 3.0;
+    let cy = r.center().y;
+    p.line_segment([egui::pos2(x0, cy - 5.0), egui::pos2(x1, cy - 5.0)], s);
+    p.line_segment([egui::pos2(x0, cy + 5.0), egui::pos2(x1, cy + 5.0)], s);
+    // vertical double-arrow on the left
+    let ax = r.left() + 4.0;
+    p.line_segment([egui::pos2(ax, cy - 5.0), egui::pos2(ax, cy + 5.0)], s);
+    p.line_segment([egui::pos2(ax, cy - 5.0), egui::pos2(ax - 2.0, cy - 2.5)], s);
+    p.line_segment([egui::pos2(ax, cy - 5.0), egui::pos2(ax + 2.0, cy - 2.5)], s);
+    p.line_segment([egui::pos2(ax, cy + 5.0), egui::pos2(ax - 2.0, cy + 2.5)], s);
+    p.line_segment([egui::pos2(ax, cy + 5.0), egui::pos2(ax + 2.0, cy + 2.5)], s);
+}
+
+/// Oblique — an upright `O` and a leaning slash, with a gap so the slash never
+/// touches the O (owner note).
+fn text_oblique_glyph(p: &egui::Painter, r: egui::Rect, c: egui::Color32) {
+    let cy = r.center().y;
+    p.text(egui::pos2(r.left() + 3.0, cy), egui::Align2::LEFT_CENTER,
+        "O", egui::FontId::proportional(13.0), c);
+    let s = egui::Stroke::new(1.4, c);
+    let x = r.right() - 4.0;
+    p.line_segment([egui::pos2(x - 2.5, cy + 5.0), egui::pos2(x + 1.5, cy - 5.0)], s);
+}
+
+/// Tracking — `ab` over a horizontal double-arrow (letter spacing).
+fn text_tracking_glyph(p: &egui::Painter, r: egui::Rect, c: egui::Color32) {
+    let cx = r.center().x; let cy = r.center().y;
+    p.text(egui::pos2(cx, cy - 4.0), egui::Align2::CENTER_CENTER,
+        "ab", egui::FontId::proportional(9.0), c);
+    let s = egui::Stroke::new(1.1, c);
+    let x0 = r.left() + 4.0; let x1 = r.right() - 4.0; let y = cy + 5.0;
+    p.line_segment([egui::pos2(x0, y), egui::pos2(x1, y)], s);
+    p.line_segment([egui::pos2(x0, y), egui::pos2(x0 + 2.5, y - 2.0)], s);
+    p.line_segment([egui::pos2(x0, y), egui::pos2(x0 + 2.5, y + 2.0)], s);
+    p.line_segment([egui::pos2(x1, y), egui::pos2(x1 - 2.5, y - 2.0)], s);
+    p.line_segment([egui::pos2(x1, y), egui::pos2(x1 - 2.5, y + 2.0)], s);
+}
+
+/// List — three text lines with bullet dots (`bullet`) or numbered ticks.
+fn glyph_list(p: &egui::Painter, r: egui::Rect, c: egui::Color32, bullet: bool) {
+    let s = egui::Stroke::new(1.2, c);
+    let mx = r.left() + 6.0;
+    let x0 = r.left() + 11.0; let x1 = r.right() - 6.0;
+    for (k, dy) in [(-6.0_f32), 0.0, 6.0].iter().enumerate() {
+        let y = r.center().y + dy;
+        if bullet { p.circle_filled(egui::pos2(mx, y), 1.3, c); }
+        else {
+            // small numeral tick
+            p.line_segment([egui::pos2(mx, y - 2.0), egui::pos2(mx, y + 2.0)], s);
+        }
+        let _ = k;
+        p.line_segment([egui::pos2(x0, y), egui::pos2(x1, y)], s);
+    }
+}
+
+/// Alignment — four text lines ragged per `mode` (0=L, 1=C, 2=R, 3=justify).
+fn glyph_align(p: &egui::Painter, r: egui::Rect, c: egui::Color32, mode: u8) {
+    let s = egui::Stroke::new(1.2, c);
+    let full_l = r.left() + 5.0; let full_r = r.right() - 5.0; let full = full_r - full_l;
+    let widths = [full, full * 0.6, full * 0.85, full * 0.5];
+    for (k, dy) in [(-6.0_f32), -2.0, 2.0, 6.0].iter().enumerate() {
+        let y = r.center().y + dy;
+        // last line of justify is short/left; others full
+        let w = if mode == 3 { if k == 3 { full * 0.6 } else { full } } else { widths[k] };
+        let (x0, x1) = match mode {
+            0 => (full_l, full_l + w),               // left
+            1 => (r.center().x - w * 0.5, r.center().x + w * 0.5), // center
+            2 => (full_r - w, full_r),               // right
+            _ => (full_l, full_l + w),               // justify
+        };
+        p.line_segment([egui::pos2(x0, y), egui::pos2(x1, y)], s);
+    }
+}
+
+/// `abc` with an underline (stub toggle glyph).
+fn glyph_abc(p: &egui::Painter, r: egui::Rect, c: egui::Color32) {
+    let cx = r.center().x; let cy = r.center().y;
+    p.text(egui::pos2(cx, cy - 2.0), egui::Align2::CENTER_CENTER,
+        "abc", egui::FontId::proportional(11.0), c);
+    p.line_segment([egui::pos2(cx - 8.0, cy + 6.0), egui::pos2(cx + 8.0, cy + 6.0)],
+        egui::Stroke::new(1.2, c));
+}
+
+/// Find — a magnifier with a small `a` inside the lens.
+fn glyph_find(p: &egui::Painter, r: egui::Rect, c: egui::Color32) {
+    let lens = egui::pos2(r.center().x - 1.5, r.center().y - 1.5);
+    let rad = 6.0;
+    p.circle_stroke(lens, rad, egui::Stroke::new(1.3, c));
+    p.text(lens, egui::Align2::CENTER_CENTER, "a", egui::FontId::proportional(8.0), c);
+    p.line_segment([lens + egui::vec2(rad * 0.7, rad * 0.7),
+                    lens + egui::vec2(rad * 1.5, rad * 1.5)], egui::Stroke::new(1.6, c));
 }
 
 /// §4 A Layer / Color "bar" — surface-0 box (r4, border) with a color swatch
@@ -21646,10 +29297,13 @@ fn hatch_section_header(ui: &mut egui::Ui, text: &str) {
 fn hatch_spec_bar(ui: &mut egui::Ui, swatch: egui::Color32, label: &str) -> egui::Response {
     use crate::theme::color as tc;
     let (rect, resp) = ui.allocate_exact_size(
-        egui::vec2(ui.available_width(), 24.0), egui::Sense::click());
+        egui::vec2(ui.available_width(), PP_ROW_H), egui::Sense::click());
+    // Box (fill + border) with the UNCLIPPED ui painter — `painter_at(rect)`
+    // clips a boundary stroke to its inner half, so the 1px border showed only
+    // faintly (it looked "covered by the fill"). Matches the Inspector `pp_box`.
+    ui.painter().rect(rect, egui::Rounding::same(crate::theme::radius::SM),
+        tc::SURFACE_0, egui::Stroke::new(1.0, tc::BORDER));
     let p = ui.painter_at(rect);
-    p.rect_filled(rect, 4.0, tc::SURFACE_0);
-    p.rect_stroke(rect, 4.0, egui::Stroke::new(1.0, tc::BORDER));
     let sw = egui::Rect::from_min_size(
         egui::pos2(rect.left() + 5.0, rect.center().y - 7.0), egui::vec2(14.0, 14.0));
     p.rect_filled(sw, 2.0, swatch);
@@ -21660,46 +29314,106 @@ fn hatch_spec_bar(ui: &mut egui::Ui, swatch: egui::Color32, label: &str) -> egui
     resp
 }
 
-/// §4 Angle DIAL (col 1) — dark disc (surface-0 + border), 12 ticks (cardinals
-/// heavier), a CYAN radial handle + centre dot at `angle_deg`, and the value
-/// (`0.0°`) beneath. Click/drag sets the angle from the cursor vector.
+/// §4 Angle DIAL (col 1) — a tick ring (0° at the right, CCW positive) with an
+/// OUTER cyan sweep arc from 0° to `angle_deg` (round-capped, per
+/// `angle indicator.svg`), and the value CENTRED inside the ring as an editable
+/// field (same text specs as the Scale value — Mono 12, primary; no box). Type
+/// to edit, or drag the ring to set the angle by direction.
 fn hatch_angle_dial(ui: &mut egui::Ui, angle_deg: &mut f64, size: f32) -> egui::Response {
     use crate::theme::color as tc;
     let (rect, response) = ui.allocate_exact_size(
-        egui::vec2(size, size + 20.0), egui::Sense::click_and_drag());
+        egui::vec2(size, size), egui::Sense::click_and_drag());
     let painter = ui.painter_at(rect);
-    let dial = egui::Rect::from_min_size(rect.left_top(), egui::vec2(size, size));
-    let centre = dial.center();
-    let r = size * 0.5 - 14.0;
-    painter.circle_filled(centre, r, tc::SURFACE_0);
-    painter.circle_stroke(centre, r, egui::Stroke::new(1.0, tc::BORDER));
-    for k in 0..12 {
-        let t = (k as f32) * std::f32::consts::TAU / 12.0;
-        let card = k % 3 == 0;
-        let inner = r - if card { 8.0 } else { 4.0 };
-        let p1 = centre + egui::vec2( inner * t.cos(), -inner * t.sin());
-        let p2 = centre + egui::vec2( r     * t.cos(), -r     * t.sin());
-        painter.line_segment([p1, p2], egui::Stroke::new(
-            if card { 1.2 } else { 0.8 },
-            if card { tc::TEXT_MUTED } else { tc::TEXT_DISABLED }));
+    let c = rect.center();
+    let r = size * 0.5 - 6.0;                       // tick outer radius
+    // 24 ticks — cardinals (0/90/180/270) longest + brightest, 45s medium.
+    for i in 0..24 {
+        let a = (i as f32) * 15.0;
+        let card = i % 6 == 0; let mid = i % 3 == 0;
+        let inr = r - if card { 9.0 } else if mid { 7.0 } else { 5.0 };
+        let t = a.to_radians(); let (co, si) = (t.cos(), t.sin());
+        painter.line_segment(
+            [c + egui::vec2(inr*co, -inr*si), c + egui::vec2(r*co, -r*si)],
+            egui::Stroke::new(if card { 1.1 } else { 0.7 },
+                if card { tc::TEXT_MUTED } else { tc::TEXT_DISABLED }));
     }
-    let theta = (*angle_deg as f32).to_radians();
-    let tip = centre + egui::vec2(r * theta.cos(), -r * theta.sin());
-    painter.line_segment([centre, tip], egui::Stroke::new(2.0, tc::ACCENT));
-    painter.circle_filled(centre, 2.5, tc::ACCENT);
-    painter.circle_filled(tip, 4.0, tc::ACCENT);
-    if response.dragged() || response.clicked() {
-        if let Some(pos) = response.interact_pointer_pos() {
-            let d = pos - centre;
-            let mut deg = (-d.y).atan2(d.x).to_degrees() as f64;
-            if deg < 0.0 { deg += 360.0; }
-            *angle_deg = deg;
+    // Outer cyan sweep arc 0° → angle, SIGNED (CCW for +, CW for −), round-capped.
+    let ar = r + 3.0;
+    let end = (*angle_deg as f32).clamp(-360.0, 360.0);
+    if end.abs() > 0.5 {
+        let n = ((end.abs() / 6.0).ceil() as usize).max(2);
+        let pts: Vec<egui::Pos2> = (0..=n).map(|k| {
+            let a = (end * k as f32 / n as f32).to_radians();
+            c + egui::vec2(ar*a.cos(), -ar*a.sin())
+        }).collect();
+        painter.add(egui::Shape::line(pts, egui::Stroke::new(4.0, tc::ACCENT)));
+        let er = end.to_radians();
+        painter.circle_filled(c + egui::vec2(ar, 0.0), 2.0, tc::ACCENT);
+        painter.circle_filled(c + egui::vec2(ar*er.cos(), -ar*er.sin()), 2.0, tc::ACCENT);
+    }
+    // Centred editable value — same text specs as the Scale value (Mono 12,
+    // primary), no box; frameless DragValue.
+    let vr = egui::Rect::from_center_size(c, egui::vec2((size*0.72).min(60.0), 18.0));
+    let saved_font = ui.style().override_font_id.clone();
+    let saved_widgets = ui.visuals().widgets.clone();
+    ui.style_mut().override_font_id = Some(crate::theme::typ::data_value());
+    {
+        let vis = ui.visuals_mut();
+        for st in [&mut vis.widgets.inactive, &mut vis.widgets.hovered, &mut vis.widgets.active] {
+            st.weak_bg_fill = egui::Color32::TRANSPARENT;
+            st.bg_fill = egui::Color32::TRANSPARENT;
+            st.bg_stroke = egui::Stroke::NONE;
+            st.fg_stroke.color = tc::TEXT_PRIMARY;
         }
     }
-    painter.text(egui::pos2(dial.center().x, rect.bottom() - 9.0),
-        egui::Align2::CENTER_CENTER, format!("{:.1}°", *angle_deg),
-        crate::theme::typ::data_value(), tc::TEXT_PRIMARY);
+    let vresp = ui.put(vr, egui::DragValue::new(angle_deg)
+        .speed(0.5).max_decimals(1).suffix("°").range(-360.0..=360.0));
+    ui.style_mut().override_font_id = saved_font;
+    ui.visuals_mut().widgets = saved_widgets;
+    // Ring drag/click sets the angle by direction — SIGNED (−180..180) so it goes
+    // both ways and accepts negatives (e.g. -45°).
+    if (response.dragged() || response.clicked()) && !vresp.hovered() {
+        if let Some(pos) = response.interact_pointer_pos() {
+            let d = pos - c;
+            if d.length() > size * 0.22 {
+                *angle_deg = (-d.y).atan2(d.x).to_degrees() as f64;
+            }
+        }
+    }
     response
+}
+
+/// An Inspector-style numeric value box (§6 field: surface-0 fill, 1px border,
+/// radius 4, Mono 12) sized `w × 24`, editable (type or drag). Matches
+/// `pp_num_field` but with a caller-set speed / range / suffix (the hatch Scale
+/// wants finer speed + a clamp than the Inspector default).
+fn hatch_num_box(ui: &mut egui::Ui, w: f32, v: &mut f64,
+                 speed: f64, range: std::ops::RangeInclusive<f64>, suffix: &str)
+                 -> egui::Response {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(w, PP_ROW_H), egui::Sense::hover());
+    ui.painter().rect(rect, egui::Rounding::same(crate::theme::radius::SM),
+        PP_BG_LO, egui::Stroke::new(1.0, PP_BORDER));
+    let pad = crate::theme::space::INPUT_PAD;
+    let inner = egui::Rect::from_min_size(
+        egui::pos2(rect.left() + pad, rect.center().y - 8.0),
+        egui::vec2((rect.width() - 2.0 * pad).max(10.0), 16.0));
+    let sf = ui.style().override_font_id.clone();
+    let sw = ui.visuals().widgets.clone();
+    ui.style_mut().override_font_id = Some(crate::theme::typ::data_value());
+    {
+        let vis = ui.visuals_mut();
+        for st in [&mut vis.widgets.inactive, &mut vis.widgets.hovered, &mut vis.widgets.active] {
+            st.weak_bg_fill = egui::Color32::TRANSPARENT;
+            st.bg_fill = egui::Color32::TRANSPARENT;
+            st.bg_stroke = egui::Stroke::NONE;
+            st.fg_stroke.color = PP_TEXT;
+        }
+    }
+    let r = ui.put(inner, egui::DragValue::new(v)
+        .speed(speed).range(range).max_decimals(2).suffix(suffix));
+    ui.style_mut().override_font_id = sf;
+    ui.visuals_mut().widgets = sw;
+    r
 }
 
 fn point_in_polygon<I: IntoIterator<Item = Vec2>>(p: Vec2, verts: I) -> bool {
@@ -21923,6 +29637,34 @@ fn bulge_from_three_points(p1: Vec2, p2: Vec2, p3: Vec2) -> f64 {
 /// Short, capitalised label for a Dobject's underlying geometry. Used
 /// in dialog/window titles where the user wants to know "what kind of
 /// dobject am I editing?" without reading a full describe() line.
+/// Whether a geom can be a fillet/chamfer pick. Mirrors `cad_kernel`'s
+/// `geom_piece_ctx` (Line / Arc / Polyline) plus Wall, which the app routes
+/// through the Line path. Used to reject an invalid FIRST pick
+/// (Text/Spline/Circle/…) up front instead of silently advancing and only
+/// failing on the second click.
+fn geom_is_filletable(g: &Geom) -> bool {
+    matches!(g, Geom::Line(_) | Geom::Arc(_) | Geom::Polyline(_) | Geom::Wall(_))
+}
+
+/// Diagnostics only (extend logging): which END of a directional geom the pick
+/// is nearer — the end the kernel's `extend_to` will grow (it uses the same
+/// nearer-endpoint rule). "n/a" for geoms with no directional ends.
+fn extend_end_hint(g: &Geom, pick: Vec2) -> &'static str {
+    let ends = match g {
+        Geom::Line(l)        => Some((l.a, l.b)),
+        Geom::Arc(a)         => Some(a.endpoints()),
+        Geom::EllipseArc(ea) => Some(ea.endpoints()),
+        Geom::Wall(w)        => Some((w.start, w.end)),
+        Geom::Polyline(p) if p.vertices.len() >= 2 =>
+            Some((p.vertices[0].pos, p.vertices[p.vertices.len() - 1].pos)),
+        _ => None,
+    };
+    match ends {
+        Some((start, end)) => if pick.dist(end) <= pick.dist(start) { "END" } else { "START" },
+        None => "n/a",
+    }
+}
+
 fn dobject_kind_name(g: &Geom) -> &'static str {
     match g {
         Geom::Line(_)       => "Line",
@@ -22229,7 +29971,7 @@ fn list_full_details(g: &Geom) -> Vec<String> {
     out
 }
 
-fn describe_verbose(g: &Geom) -> String {
+pub(crate) fn describe_verbose(g: &Geom) -> String {
     match g {
         Geom::Line(l) => format!(
             "line  a=({:.3},{:.3})  b=({:.3},{:.3})  len={:.3}",
@@ -22430,19 +30172,25 @@ pub enum QatAction {
     Open,
     Save,
     SaveAs,
+    Import,
     Undo,
     Redo,
 }
 
 impl QatAction {
     /// Every action offered in the customize drop window, in display order.
-    fn all() -> [QatAction; 6] {
+    /// Import is customizable (rendered with its cyan arrow when placed on the
+    /// bar) but off by default — see `default_set`.
+    fn all() -> [QatAction; 7] {
         [QatAction::New, QatAction::Open, QatAction::Save, QatAction::SaveAs,
-         QatAction::Undo, QatAction::Redo]
+         QatAction::Import, QatAction::Undo, QatAction::Redo]
     }
-    /// The shortcuts shown by default (first run / before customization).
+    /// The shortcuts shown by default (first run / before customization). Import
+    /// is intentionally omitted — it's driven from the File menu's Import flyout;
+    /// users can add it to the bar via the customize window.
     fn default_set() -> Vec<QatAction> {
-        QatAction::all().to_vec()
+        [QatAction::New, QatAction::Open, QatAction::Save, QatAction::SaveAs,
+         QatAction::Undo, QatAction::Redo].to_vec()
     }
     /// Human label for the customize list + tooltips.
     fn label(self) -> &'static str {
@@ -22451,6 +30199,7 @@ impl QatAction {
             QatAction::Open   => "Open…",
             QatAction::Save   => "Save",
             QatAction::SaveAs => "Save As",
+            QatAction::Import => "Import",
             QatAction::Undo   => "Undo",
             QatAction::Redo   => "Redo",
         }
@@ -22528,7 +30277,8 @@ fn draw_logo_placeholder(p: &egui::Painter, rect: egui::Rect) {
 
 /// One Quick Access shortcut button — a small flat icon tile. Icon stroke
 /// uses the same colour as the menu-category text so the bar reads uniform.
-fn qat_button(ui: &mut egui::Ui, act: QatAction) -> bool {
+fn qat_button(ui: &mut egui::Ui, act: QatAction,
+              glyph: Option<(egui::TextureId, egui::Vec2)>) -> bool {
     let col = ui.visuals().widgets.inactive.fg_stroke.color;
     let size = egui::vec2(28.0, 28.0);
     let (resp, painter) = ui.allocate_painter(size, egui::Sense::click());
@@ -22537,81 +30287,126 @@ fn qat_button(ui: &mut egui::Ui, act: QatAction) -> bool {
         painter.rect(rect, 4.0, egui::Color32::from_rgb(48, 58, 72), egui::Stroke::NONE);
     }
     let icol = if resp.hovered() { egui::Color32::from_rgb(225, 235, 245) } else { col };
-    paint_qat_icon(&painter, rect.shrink(6.0), act, icol);
+    // Category bar glyph box. 23px = the base 20px + 15% (owner: the File glyphs
+    // above the category bar looked small). Still fits the 28px button tile.
+    let gbox = egui::Rect::from_center_size(rect.center(), egui::vec2(23.0, 23.0));
+    // Owner-supplied SVG glyphs (Save / Save As) are rasterised and blitted with a
+    // WHITE tint (keeps their multi-tone body+accent colours); the rest are the
+    // built-in line-art. FILE_GLYPHS_MENTOR.
+    if let Some(t) = glyph {
+        blit_layer_glyph(&painter, gbox, Some(t), egui::Color32::WHITE);
+    } else {
+        paint_qat_icon(&painter, gbox, act, icol, true);
+    }
     resp.on_hover_text(act.label()).clicked()
 }
 
-/// Simple geometric glyphs for the QAT actions (placeholder art — clean and
-/// recognizable without needing image assets).
-fn paint_qat_icon(painter: &egui::Painter, r: egui::Rect, act: QatAction, col: egui::Color32) {
-    let st = egui::Stroke::new(1.6, col);
+/// File / Quick-Access glyphs, drawn in the shared line-art family
+/// (`FILE_GLYPHS_MENTOR.md`): stroke `RAIL_ICON_STROKE` (0.75) on the ~86%
+/// optical box, monochrome `tone`. `accent = true` (category bar only) tints the
+/// glyph's single identity element in `ACCENT`; menus pass `false` (flat grey).
+/// Undo/Redo stay `tone` in both contexts (§4). Geometry is in a 24-unit box
+/// mapped onto the optical inner rect.
+fn paint_qat_icon(painter: &egui::Painter, r: egui::Rect, act: QatAction,
+                  tone: egui::Color32, accent: bool) {
+    // Fill the SAME optical envelope as the Draw/Modify glyphs: those map a
+    // 24-unit box (content out to ±12) straight onto the icon box via ibox/24 —
+    // no shrink. The spec's File coords only occupy the inset 3.5–20.5 window, so
+    // mapping 0..24 → box would render them ~⅔ the size of a Draw glyph. Recentre
+    // on the content-bbox centre and magnify (`k`) so the widest glyph reaches
+    // the envelope edge, exactly like Draw. (Owner: "match Draw/Modify size".)
+    let c = r.center();
+    let s = r.width() / 24.0;                 // 24-unit envelope → full box (= draw ibox/24)
+    let k = 1.2;                              // magnify inset content to fill the envelope
+    let (cx0, cy0) = (13.0_f32, 12.75_f32);   // global content-bbox centre (24-box units)
+    let m = |x: f32, y: f32| egui::pos2(
+        c.x + (x - cx0) * k * s,
+        c.y + (y - cy0) * k * s);
+    let st  = egui::Stroke::new(RAIL_ICON_STROKE, tone);
+    let acc = if accent { crate::theme::color::ACCENT } else { tone };
+    let sta = egui::Stroke::new(RAIL_ICON_STROKE, acc);   // identity element
+    let closed = |pts: Vec<egui::Pos2>, s: egui::Stroke|
+        painter.add(egui::Shape::closed_line(pts, s));
+    let poly = |pts: Vec<egui::Pos2>, s: egui::Stroke|
+        painter.add(egui::Shape::line(pts, s));
+
     match act {
         QatAction::New => {
-            // A page with a folded top-right corner.
-            let fold = r.width() * 0.32;
-            let tl = r.left_top();
-            let tr = egui::pos2(r.right() - fold, r.top());
-            let pts = vec![
-                tl, tr,
-                egui::pos2(r.right(), r.top() + fold),
-                r.right_bottom(), r.left_bottom(), tl,
-            ];
-            painter.add(egui::Shape::closed_line(pts, st));
-            painter.line_segment([tr, egui::pos2(r.right(), r.top() + fold)], st);
-            painter.line_segment([tr, egui::pos2(r.right() - fold, r.top() + fold)], st);
-            painter.line_segment([egui::pos2(r.right() - fold, r.top() + fold),
-                                  egui::pos2(r.right(), r.top() + fold)], st);
+            // Dog-eared page + fold; A: plus.
+            closed(vec![m(6.5,3.5), m(14.0,3.5), m(17.5,7.0), m(17.5,20.5), m(6.5,20.5)], st);
+            poly(vec![m(14.0,3.5), m(14.0,7.0), m(17.5,7.0)], st);
+            poly(vec![m(12.0,11.5), m(12.0,16.5)], sta);
+            poly(vec![m(9.5,14.0), m(14.5,14.0)], sta);
         }
         QatAction::Open => {
-            // An open folder (trapezoid lid).
-            let y0 = r.top() + r.height() * 0.30;
-            painter.add(egui::Shape::closed_line(vec![
-                egui::pos2(r.left(), y0),
-                egui::pos2(r.left() + r.width() * 0.45, y0),
-                egui::pos2(r.left() + r.width() * 0.55, r.top() + r.height() * 0.12),
-                egui::pos2(r.right(), r.top() + r.height() * 0.12),
-                egui::pos2(r.right(), r.bottom()),
-                egui::pos2(r.left(), r.bottom()),
-            ], st));
+            // A: sheet peeking above the folder mouth; folder back + open front lid.
+            closed(vec![m(9.0,4.5), m(15.0,4.5), m(15.0,9.5), m(9.0,9.5)], sta);
+            closed(vec![m(3.5,8.5), m(3.5,18.5), m(20.5,18.5), m(20.5,10.5),
+                        m(11.2,10.5), m(9.7,8.5)], st);
+            closed(vec![m(3.5,18.5), m(6.0,12.5), m(22.5,12.5), m(20.0,18.5)], st);
         }
-        QatAction::Save | QatAction::SaveAs => {
-            // A floppy disk: outer square + label notch + shutter.
-            painter.rect_stroke(r, 2.0, st);
-            let top = egui::Rect::from_min_max(
-                egui::pos2(r.left() + r.width() * 0.22, r.top()),
-                egui::pos2(r.right() - r.width() * 0.18, r.top() + r.height() * 0.34));
-            painter.rect_stroke(top, 0.0, st);
-            let body = egui::Rect::from_min_max(
-                egui::pos2(r.left() + r.width() * 0.18, r.top() + r.height() * 0.52),
-                egui::pos2(r.right() - r.width() * 0.18, r.bottom() - r.height() * 0.10));
-            painter.rect_stroke(body, 0.0, st);
-            // Save-As: a small pencil stroke over the disk to mark "as…".
-            if matches!(act, QatAction::SaveAs) {
-                painter.line_segment(
-                    [egui::pos2(r.right() - 1.0, r.top() - 1.0),
-                     egui::pos2(r.right() - r.width() * 0.45, r.top() + r.height() * 0.45)],
-                    egui::Stroke::new(1.6, col));
-            }
+        QatAction::Save => {
+            // Cut-corner body + one label; A: shutter.
+            closed(vec![m(5.0,4.5), m(16.5,4.5), m(19.5,7.5), m(19.5,19.5), m(5.0,19.5)], st);
+            closed(vec![m(8.0,13.0), m(16.5,13.0), m(16.5,19.5), m(8.0,19.5)], st);
+            closed(vec![m(12.5,4.5), m(15.5,4.5), m(15.5,8.5), m(12.5,8.5)], sta);
+        }
+        QatAction::SaveAs => {
+            // Disk (opened to make room) + label; A: pencil inside the box.
+            poly(vec![m(4.5,4.5), m(14.0,4.5), m(16.5,7.0), m(16.5,15.5)], st);
+            poly(vec![m(4.5,15.5), m(4.5,19.5), m(12.0,19.5)], st);
+            poly(vec![m(4.5,15.5), m(4.5,4.5)], st);
+            closed(vec![m(7.0,4.5), m(12.5,4.5), m(12.5,8.5), m(7.0,8.5)], st);
+            closed(vec![m(14.5,20.5), m(20.5,14.5), m(22.0,16.0), m(16.0,22.0), m(14.0,22.0)], sta);
+            poly(vec![m(19.0,16.0), m(20.5,17.5)], sta);
+        }
+        QatAction::Import => {
+            // Tray + shoulders; A: arrow dropping in.
+            poly(vec![m(6.0,12.0), m(6.0,20.0), m(18.0,20.0), m(18.0,12.0)], st);
+            poly(vec![m(6.0,12.0), m(6.0,9.0), m(10.0,9.0)], st);
+            poly(vec![m(18.0,12.0), m(18.0,9.0), m(14.0,9.0)], st);
+            poly(vec![m(12.0,3.5), m(12.0,13.0)], sta);
+            poly(vec![m(9.0,10.0), m(12.0,13.0), m(15.0,10.0)], sta);
         }
         QatAction::Undo | QatAction::Redo => {
-            // A curved arrow. Redo is the mirror of Undo.
-            let mirror = matches!(act, QatAction::Redo);
-            let cy = r.center().y;
-            let mut pts = Vec::new();
-            for k in 0..=16 {
-                let t = k as f32 / 16.0;
-                let a = std::f32::consts::PI * (0.15 + t * 0.85);
-                let x = r.center().x + a.cos() * r.width() * 0.40;
-                let y = cy + a.sin() * r.height() * 0.34;
-                pts.push(egui::pos2(if mirror { 2.0 * r.center().x - x } else { x }, y));
-            }
-            painter.add(egui::Shape::line(pts.clone(), st));
-            // Arrowhead at the start of the arc.
-            if let Some(&head) = pts.first() {
-                let dx = if mirror { -1.0 } else { 1.0 };
-                painter.line_segment([head, head + egui::vec2(4.0 * dx, -4.0)], st);
-                painter.line_segment([head, head + egui::vec2(4.0 * dx, 4.0)], st);
-            }
+            // The owner's `undo copy.svg` contour as a thin OUTLINE (§4): flatten
+            // the cubics, stroke the closed path, no fill. tone in both contexts.
+            // Redo = horizontal mirror. Normalized by uniform scale (no Y-flip).
+            let redo = matches!(act, QatAction::Redo);
+            // Absolute SVG anchors: straight run P0..P4, then five cubic segments.
+            let mut sp: Vec<(f32, f32)> = vec![
+                (255.3, 411.9),   // P0
+                (274.5, 453.0),   // P1
+                (131.3, 436.9),   // P2
+                (211.0, 316.9),   // P3
+                (230.2, 358.0),   // P4
+            ];
+            let mut cubic = |sp: &mut Vec<(f32, f32)>,
+                             p0: (f32, f32), c1: (f32, f32), c2: (f32, f32), p3: (f32, f32)| {
+                const N: usize = 12;
+                for k in 1..=N {
+                    let t = k as f32 / N as f32;
+                    let u = 1.0 - t;
+                    let x = u*u*u*p0.0 + 3.0*u*u*t*c1.0 + 3.0*u*t*t*c2.0 + t*t*t*p3.0;
+                    let y = u*u*u*p0.1 + 3.0*u*u*t*c1.1 + 3.0*u*t*t*c2.1 + t*t*t*p3.1;
+                    sp.push((x, y));
+                }
+            };
+            cubic(&mut sp, (230.2,358.0), (232.9,356.5), (235.7,355.1), (238.5,353.8));
+            cubic(&mut sp, (238.5,353.8), (299.5,325.3), (372.2,351.8), (400.6,412.8));
+            cubic(&mut sp, (400.6,412.8), (401.6,414.9), (402.5,417.0), (403.3,419.1));
+            cubic(&mut sp, (403.3,419.1), (359.8,391.9), (305.5,388.6), (259.0,410.3));
+            cubic(&mut sp, (259.0,410.3), (257.7,410.7), (256.5,411.3), (255.3,411.9));
+            // Normalize: bbox centre (267.3, 384.95). Fill ~0.95 of the box width
+            // so the arrow sits at the same visual size as the other File glyphs
+            // (the arrow is ~2:1, so it fills the width and centres vertically).
+            let sa = 0.95 * r.width() / 272.0;
+            let sign = if redo { -1.0 } else { 1.0 };
+            let pts: Vec<egui::Pos2> = sp.iter().map(|&(x, y)| egui::pos2(
+                c.x + sign * (x - 267.3) * sa,
+                c.y +        (y - 384.95) * sa,
+            )).collect();
+            closed(pts, st);
         }
     }
 }
@@ -22733,6 +30528,8 @@ const MODIFY_CMDS: &[(GlyphKind, &str, &'static str)] = &[
     (GlyphKind::Break,       "break",      "Break"),
     (GlyphKind::Lengthen,    "lengthen 1", "Lengthen"),
     (GlyphKind::Reverse,     "reverse",    "Reverse"),
+    (GlyphKind::Divide,      "divide",     "Divide  (DIV)"),
+    (GlyphKind::Measure,     "measure",    "Measure  (ME)"),
     (GlyphKind::ArrayGrid,   "array",      "Array  (AR)"),
     (GlyphKind::MatchProps,  "matchprop",  "Match properties"),
     (GlyphKind::ChangeLayer, "chlayer",    "Change layer"),
@@ -22880,7 +30677,7 @@ enum BoolField { ScreenStats, Debug, TrimDebug, HatchDebug, UiInspect, CmdDump }
 /// method-aware glyph; `Qat` reuses the toolbar New/Open/Save art; `Check(on)` is
 /// a §8 toggle (cyan check in the slot when on). `None` reserves the empty 20px slot.
 enum MenuIcon<'a> { Draw(&'static str), Cmd(GlyphKind), Method(&'a str, &'a str),
-                    Qat(QatAction), Check(bool), None }
+                    Qat(QatAction), Zoom(ZoomIcon), Check(bool), None }
 
 /// A row's trailing content (§1) — ONE enum for both `menu_hug_geometry` (measure)
 /// and `paint_menu_row` (paint). LINE part (grouped right after the name): `Code` =
@@ -23061,6 +30858,7 @@ fn icon_for(key: &str) -> MenuIcon<'static> {
         "file.open"    => MenuIcon::Qat(QatAction::Open),
         "file.save"    => MenuIcon::Qat(QatAction::Save),
         "file.saveas"  => MenuIcon::Qat(QatAction::SaveAs),
+        "file.import"  => MenuIcon::Qat(QatAction::Import),
         // Draw.
         "draw.line"       => MenuIcon::Draw("line"),
         "draw.circle"     => MenuIcon::Draw("circle"),
@@ -23076,8 +30874,8 @@ fn icon_for(key: &str) -> MenuIcon<'static> {
         "draw.block"      => MenuIcon::Cmd(GlyphKind::Block),
         "draw.insert"     => MenuIcon::Cmd(GlyphKind::Insert),
         // Edit.
-        "edit.undo"      => MenuIcon::Cmd(GlyphKind::Undo),
-        "edit.redo"      => MenuIcon::Cmd(GlyphKind::Redo),
+        "edit.undo"      => MenuIcon::Qat(QatAction::Undo),
+        "edit.redo"      => MenuIcon::Qat(QatAction::Redo),
         "edit.copy"      => MenuIcon::Cmd(GlyphKind::Copy),
         "edit.erase"     => MenuIcon::Cmd(GlyphKind::Erase),
         "edit.matchprop" => MenuIcon::Cmd(GlyphKind::MatchProps),
@@ -23098,6 +30896,11 @@ fn icon_for(key: &str) -> MenuIcon<'static> {
         "modify.lengthen" => MenuIcon::Cmd(GlyphKind::Lengthen),
         "modify.reverse"  => MenuIcon::Cmd(GlyphKind::Reverse),
         "modify.array"    => MenuIcon::Cmd(GlyphKind::ArrayGrid),
+        // Glyph-only (commands not built yet — POINT_STYLE_MENTOR §7). Mapped so
+        // a future `divide` / `measure` command/menu/rail picks the art up
+        // automatically; bare keys satisfy `icon_for("divide"/"measure")`.
+        "modify.divide"   | "divide"  => MenuIcon::Cmd(GlyphKind::Divide),
+        "modify.measure"  | "measure" => MenuIcon::Cmd(GlyphKind::Measure),
         "modify.explode"  => MenuIcon::Cmd(GlyphKind::Explode),
         "modify.matchprop"=> MenuIcon::Cmd(GlyphKind::MatchProps),
         "modify.chlayer"  => MenuIcon::Cmd(GlyphKind::ChangeLayer),
@@ -23252,9 +31055,18 @@ impl CadApp {
     /// data-only `FlyAct` resolves against live state.
     fn flyout_activate(&mut self, act: FlyAct) {
         match act {
-            FlyAct::Run(cmd) => self.run_command(&cmd),
+            // #010: a menu command must SUPERSEDE the active command first (like
+            // `execute` does for rails/palette) — else `run_command`'s own supersede
+            // runs AFTER the active tool's sub-command interceptor and the click is
+            // swallowed as that tool's sub-command.
+            FlyAct::Run(cmd) => { self.supersede_active_command();
+                self.next_cmd_source = Some(crate::dbg_recorder::CmdSource::Menu("rail/icon"));
+                self.run_command(&cmd); }
             FlyAct::Method(cmd, key) => self.dispatch_method(&cmd, &key),
-            FlyAct::Insert(n) => self.run_command(&format!("insert {}", n)),
+            FlyAct::Insert(n) => {
+                self.supersede_active_command();
+                self.run_command(&format!("insert {}", n));
+            }
             FlyAct::Import(raster) => self.open_file_dialog(
                 if raster { FileDialogMode::ImportRaster } else { FileDialogMode::ImportImage }, ""),
             FlyAct::SetDimStyle(id) => {
@@ -23586,7 +31398,7 @@ impl SpecsBox {
     }
     /// Recessed-field width on the tray (§3 — Layer is widest: swatch+name+3 toggles).
     fn width(self) -> f32 {
-        match self { SpecsBox::Layer => 208.0, SpecsBox::Linetype => 156.0,
+        match self { SpecsBox::Layer => 252.0, SpecsBox::Linetype => 156.0,
                      SpecsBox::Color => 138.0, SpecsBox::Pen => 140.0 }
     }
 }
@@ -23601,16 +31413,17 @@ struct SpecsDnd { pos: usize }
 /// Order = `default_set()`; individually closable (right-click → Close) and
 /// restored by the grip's Reset.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum ZoomIcon { Extents, Window, Previous, Selected, Reset }
+enum ZoomIcon { Extents, All, Window, Previous, Selected, Reset }
 impl ZoomIcon {
     /// Default icon set + order (also what Reset restores).
     fn default_set() -> Vec<ZoomIcon> {
-        vec![ZoomIcon::Extents, ZoomIcon::Window, ZoomIcon::Previous,
+        vec![ZoomIcon::Extents, ZoomIcon::All, ZoomIcon::Window, ZoomIcon::Previous,
              ZoomIcon::Selected, ZoomIcon::Reset]
     }
     fn label(self) -> &'static str {
         match self {
             ZoomIcon::Extents  => "Zoom Extents",
+            ZoomIcon::All      => "Zoom All",
             ZoomIcon::Window   => "Zoom Window",
             ZoomIcon::Previous => "Zoom Previous",
             ZoomIcon::Selected => "Zoom Selected",
@@ -23655,7 +31468,7 @@ impl RailIcon {
     fn key(self) -> &'static str { self.label() }
     fn paint(self, p: &egui::Painter, r: egui::Rect, tone: egui::Color32) {
         match self {
-            RailIcon::Zoom(z) => paint_zoom_icon(p, r, z, tone),
+            RailIcon::Zoom(z) => paint_zoom_icon(p, r, z, tone, true),   // rail: lens = cyan
             RailIcon::Dim(d)  => paint_dim_icon(p, r, d, tone),
         }
     }
@@ -23749,6 +31562,76 @@ fn paint_rail_grip(p: &egui::Painter, tray: egui::Rect, grip_edge: f32, ppp: f32
 
 /// Drop shadow on the BOTTOM + RIGHT edges only (CANVAS_RAIL §1 / SPEC_RAIL §2)
 /// — the canvas-facing sides, so a rail reads as raised (the top edge is flush
+// ===================================================================
+//  LAYER MANAGER glyphs — the owner's status SVGs, rasterised at runtime
+//  by resvg into crisp textures (token-coloured snippets in
+//  cad_app/src/layer_glyphs.rs, generated by svg2snip.py). resvg fills
+//  concave contours & beziers correctly, which egui's convex-fan path
+//  fill cannot. Plot stays hand-coded line-art (not an owner SVG).
+// ===================================================================
+const LYR_INK:   egui::Color32 = egui::Color32::from_rgb(0xC7, 0xD0, 0xDA);
+const LYR_MUTED: egui::Color32 = egui::Color32::from_rgb(0x93, 0xA1, 0xAC);
+const LYR_ACCENT:egui::Color32 = egui::Color32::from_rgb(0x00, 0xE5, 0xFF);
+const LYR_DANGER:egui::Color32 = egui::Color32::from_rgb(0xE5, 0x48, 0x4D);
+
+/// Rasterise a token-coloured glyph SVG snippet to a texture (~72px long side).
+fn raster_layer_glyph(ctx: &egui::Context, key: &str, svg: &str) -> Option<egui::TextureHandle> {
+    use resvg::{tiny_skia, usvg};
+    let opt = usvg::Options::default();
+    let tree = usvg::Tree::from_data(svg.as_bytes(), &opt).ok()?;
+    let size = tree.size();
+    // Device-aware: render ~2× the largest on-screen cell so the crisp resvg
+    // output isn't softened by a big downscale (egui has no glyph mipmaps).
+    let target = 56.0 * ctx.pixels_per_point().clamp(1.0, 3.0);
+    let scale = target / size.width().max(size.height());
+    let pw = (size.width() * scale).ceil().max(1.0) as u32;
+    let ph = (size.height() * scale).ceil().max(1.0) as u32;
+    let mut pm = tiny_skia::Pixmap::new(pw, ph)?;
+    resvg::render(&tree, tiny_skia::Transform::from_scale(scale, scale), &mut pm.as_mut());
+    let img = egui::ColorImage::from_rgba_premultiplied([pw as usize, ph as usize], pm.data());
+    Some(ctx.load_texture(format!("lyr_glyph_{key}"), img, egui::TextureOptions::LINEAR))
+}
+
+/// Blit a pre-rasterised glyph (id + px size) centred + aspect-fit into `r`,
+/// tinted by `tint` (WHITE keeps the multi-tone colours; a colour tints a
+/// white glyph such as the check / close ×).
+fn blit_layer_glyph(p: &egui::Painter, r: egui::Rect,
+                    t: Option<(egui::TextureId, egui::Vec2)>, tint: egui::Color32) {
+    if let Some((id, sz)) = t {
+        let a = sz.x / sz.y.max(0.001);
+        let (w, h) = if a >= 1.0 { (r.width(), r.width() / a) }
+                     else { (r.height() * a, r.height()) };
+        let fit = egui::Rect::from_center_size(r.center(), egui::vec2(w, h));
+        p.image(id, fit, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), tint);
+    }
+}
+
+/// PLOT / NO-PLOT — a printer, line-art (not an owner SVG). Plottable = INK body
+/// with a solid ink sheet feeding out the top; no-plot = MUTED, hollow, empty
+/// (no sheet) — a clear shape difference, not just a tint. Centred, no slash.
+fn lyr_glyph_plot(p: &egui::Painter, r: egui::Rect, plot: bool) {
+    let c = r.center();
+    let s = r.width().min(r.height());
+    let col = if plot { LYR_INK } else { LYR_MUTED };
+    let st = egui::Stroke::new((s * 0.055).max(1.0), col);
+    let body = egui::Rect::from_center_size(c, egui::vec2(s * 0.60, s * 0.34));
+    p.rect_stroke(body, s * 0.05, st);
+    // paper feeding out the TOP — solid sheet when plottable, absent otherwise.
+    let sheet = egui::Rect::from_min_max(
+        egui::pos2(c.x - s * 0.20, body.top() - s * 0.24),
+        egui::pos2(c.x + s * 0.20, body.top() + s * 0.02));
+    if plot { p.rect_filled(sheet, s * 0.02, col); }
+    // tray out the bottom (always outlined).
+    let tray = egui::Rect::from_min_max(
+        egui::pos2(c.x - s * 0.20, body.bottom() - s * 0.02),
+        egui::pos2(c.x + s * 0.20, body.bottom() + s * 0.18));
+    p.rect_stroke(tray, 0.0, st);
+    // status LED on the body: lit (filled) for plot, hollow ring for no-plot.
+    let led = egui::pos2(body.right() - s * 0.10, body.center().y);
+    if plot { p.circle_filled(led, s * 0.045, LYR_ACCENT); }
+    else { p.circle_stroke(led, s * 0.045, egui::Stroke::new(1.0, col)); }
+}
+
 /// against the chrome above, so no top shadow). A soft ~6px gradient of
 /// translucent bands stacked just outside the bottom and right edges, darkest
 /// (~46%) at the edge and fading out. `p` MUST be a screen-clipped / Middle-order
@@ -23850,77 +31733,183 @@ fn dashed_rect(p: &egui::Painter, r: egui::Rect, st: egui::Stroke) {
 /// Paint one Zoom-rail glyph (CANVAS_RAIL §2/§6): thin monochrome line art. Every
 /// glyph is fit to the SAME optical box `inner` (~86% of `r`) so all rail icons
 /// read the same size; round glyphs use a slightly larger radius (§2 allowance).
-fn paint_zoom_icon(p: &egui::Painter, r: egui::Rect, ic: ZoomIcon, tone: egui::Color32) {
-    let st = egui::Stroke::new(RAIL_ICON_STROKE, tone);   // §2 shared thin stroke
-    let c = r.center();
-    let inner = r.shrink(r.width() * 0.07);               // ~86% uniform optical box
-    let seg = |a: egui::Pos2, b: egui::Pos2| p.line_segment([a, b], st);
-    let head = |tip: egui::Pos2, dir: egui::Vec2, s: f32| {
-        let nrm = egui::vec2(-dir.y, dir.x);
-        p.line_segment([tip, tip - dir * s + nrm * s * 0.6], st);
-        p.line_segment([tip, tip - dir * s - nrm * s * 0.6], st);
-    };
+/// View / Zoom glyphs (`VIEW_GLYPHS_MENTOR.md`): each command's motif in the
+/// upper-left + the SHARED magnifier badge at bottom-right, drawn last. Geometry
+/// is in a 24-unit box whose CONTENT window (~3.2–21.3, motif + badge) is mapped
+/// to fill the ~86% optical box — matching the size of the other rail glyphs.
+/// `accent = true` (rail) tints the lens badge cyan; `false` (menu) keeps it tone.
+fn paint_zoom_icon(p: &egui::Painter, r: egui::Rect, ic: ZoomIcon,
+                   tone: egui::Color32, accent: bool) {
+    let st  = egui::Stroke::new(RAIL_ICON_STROKE, tone);
+    let acc = if accent { crate::theme::color::ACCENT } else { tone };
+    let sta = egui::Stroke::new(RAIL_ICON_STROKE, acc);   // §1 badge (the lens)
+    let inner = r.shrink(r.width() * 0.07);
+    // 24-box content window → inner (fills the box like the other glyphs).
+    let (lo, hi) = (3.2_f32, 21.3_f32);
+    let sc = inner.width() / (hi - lo);
+    let m = |x: f32, y: f32| egui::pos2(
+        inner.left() + (x - lo) * sc,
+        inner.top()  + (y - lo) * sc);
+    let seg  = |a: egui::Pos2, b: egui::Pos2| p.line_segment([a, b], st);
+    let rect = |x0: f32, y0: f32, x1: f32, y1: f32, s: egui::Stroke|
+        p.rect_stroke(egui::Rect::from_two_pos(m(x0, y0), m(x1, y1)), egui::Rounding::ZERO, s);
+    let drect = |x0: f32, y0: f32, x1: f32, y1: f32|
+        dashed_rect(p, egui::Rect::from_two_pos(m(x0, y0), m(x1, y1)), st);
+
     match ic {
         ZoomIcon::Extents => {
-            // Four outward corner arrows (fit-to-view) filling `inner`.
-            let g = inner.width() * 0.18;
-            let (tl, tr) = (inner.left_top(), inner.right_top());
-            let (bl, br) = (inner.left_bottom(), inner.right_bottom());
-            let d = 0.70710677_f32;   // 1/√2
-            seg(c + egui::vec2(-g, -g), tl); head(tl, egui::vec2(-d, -d), 4.0);
-            seg(c + egui::vec2( g, -g), tr); head(tr, egui::vec2( d, -d), 4.0);
-            seg(c + egui::vec2(-g,  g), bl); head(bl, egui::vec2(-d,  d), 4.0);
-            seg(c + egui::vec2( g,  g), br); head(br, egui::vec2( d,  d), 4.0);
+            // Four fit-arrows radiating from (8,8) to the compact corners; each
+            // head is two short perpendicular strokes at the corner.
+            seg(m(8.0,8.0), m(3.2,3.2));   seg(m(3.2,3.2), m(5.4,3.2));   seg(m(3.2,3.2), m(3.2,5.4));
+            seg(m(8.0,8.0), m(12.8,3.2));  seg(m(12.8,3.2), m(10.6,3.2)); seg(m(12.8,3.2), m(12.8,5.4));
+            seg(m(8.0,8.0), m(3.2,12.8));  seg(m(3.2,12.8), m(5.4,12.8)); seg(m(3.2,12.8), m(3.2,10.6));
+            seg(m(8.0,8.0), m(12.8,12.8)); seg(m(12.8,12.8), m(10.6,12.8)); seg(m(12.8,12.8), m(12.8,10.6));
+        }
+        ZoomIcon::All => {
+            // Full sheet frame + objects inside — "show everything".
+            rect(3.5, 3.5, 13.5, 13.5, st);
+            p.circle_stroke(m(6.8, 6.8), 1.6 * sc, st);
+            rect(8.8, 8.6, 12.0, 11.8, st);
         }
         ZoomIcon::Window => {
-            dashed_rect(p, inner, st);
+            drect(3.5, 3.5, 13.5, 13.5);   // dashed marquee
         }
         ZoomIcon::Previous => {
-            // Counter-clockwise back-arc + arrowhead — sized to fill `inner`.
-            let rad = r.width() * 0.42;
-            let start = -0.5_f32;
-            let end = start + std::f32::consts::PI * 1.55;
-            let steps = 22;
-            let mut prev = c + egui::vec2(start.cos() * rad, start.sin() * rad);
-            for i in 1..=steps {
-                let a = start + (end - start) * i as f32 / steps as f32;
-                let cur = c + egui::vec2(a.cos() * rad, a.sin() * rad);
-                seg(prev, cur);
-                prev = cur;
-            }
-            let a = end;
-            let tip = c + egui::vec2(a.cos() * rad, a.sin() * rad);
-            let tang = egui::vec2(-a.sin(), a.cos());
-            head(tip, tang, 4.0);
+            // Two stacked view frames: dashed "previous" behind, solid "current".
+            drect(3.5, 5.0, 11.0, 11.0);
+            rect(7.0, 8.5, 14.5, 14.5, st);
         }
         ZoomIcon::Selected => {
-            dashed_rect(p, inner, st);
-            let s = inner.width() * 0.40;
-            p.rect_filled(egui::Rect::from_center_size(c, egui::vec2(s, s)),
+            // Dashed marquee + a filled object inside (rail-only glyph).
+            drect(3.5, 3.5, 13.5, 13.5);
+            p.rect_filled(egui::Rect::from_two_pos(m(6.9, 6.9), m(10.1, 10.1)),
                 egui::Rounding::ZERO, tone);
         }
         ZoomIcon::Reset => {
-            // House / home filling `inner` (apex at top, base at bottom).
-            let bw = inner.width() * 0.34;   // body half-width
-            let ov = inner.width() * 0.16;   // roof overhang
-            let lx = c.x - bw;
-            let rx = c.x + bw;
-            let apex_y  = inner.top();
-            let eaves_y = inner.top() + inner.height() * 0.42;
-            let base_y  = inner.bottom();
-            seg(egui::pos2(lx - ov, eaves_y), egui::pos2(c.x, apex_y));
-            seg(egui::pos2(rx + ov, eaves_y), egui::pos2(c.x, apex_y));
-            seg(egui::pos2(lx, eaves_y), egui::pos2(lx, base_y));
-            seg(egui::pos2(rx, eaves_y), egui::pos2(rx, base_y));
-            seg(egui::pos2(lx, base_y),  egui::pos2(rx, base_y));
-            seg(egui::pos2(lx, eaves_y), egui::pos2(rx, eaves_y));
-            let dw = bw * 0.5;
-            let dtop = base_y - (base_y - eaves_y) * 0.55;
-            seg(egui::pos2(c.x - dw, base_y), egui::pos2(c.x - dw, dtop));
-            seg(egui::pos2(c.x + dw, base_y), egui::pos2(c.x + dw, dtop));
-            seg(egui::pos2(c.x - dw, dtop),   egui::pos2(c.x + dw, dtop));
+            // Viewport + recenter crosshair + filled centre dot (not a house).
+            rect(3.5, 3.5, 13.5, 13.5, st);
+            seg(m(8.5, 5.4), m(8.5, 11.6));
+            seg(m(5.4, 8.5), m(11.6, 8.5));
+            p.circle_filled(m(8.5, 8.5), 1.3 * sc, tone);
         }
     }
+
+    // §1 shared magnifier badge — drawn LAST (on top), accent element.
+    p.circle_stroke(m(16.9, 16.9), 3.0 * sc, sta);
+    p.line_segment([m(19.0, 19.0), m(21.3, 21.3)], sta);
+}
+
+/// Short display name for a PDMODE point style (the curated set of 8).
+fn point_style_name(pd: u8) -> &'static str {
+    match pd {
+        0 => "Dot", 2 => "Plus", 3 => "Cross", 32 => "Circle·Dot",
+        35 => "Circle·X", 64 => "Square·Dot", 67 => "Square·X", 96 => "Circle+Square",
+        _ => "custom",
+    }
+}
+
+/// POINT display marker (`POINT_STYLE_MENTOR.md`), PDMODE-dispatched, centred at
+/// `c` (screen px) with enclosing half-size `half` (px). Used by BOTH the canvas
+/// (object stroke) and the UI tiles/rail glyph (0.75 line-art) — the caller picks
+/// the stroke. PDMODE decode (§3): base `pdmode & 7` = 0 dot / 2 plus / 3 cross
+/// (1 = blank); `& 32` adds a circle; `& 64` adds a square. Base-0 draws a centre
+/// dot (marks the true location under an enclosing shape).
+fn paint_point_style(p: &egui::Painter, c: egui::Pos2, pdmode: u8, half: f32,
+                     stroke: egui::Stroke) {
+    let col    = stroke.color;
+    let base   = pdmode & 7;
+    let circle = pdmode & 32 != 0;
+    let square = pdmode & 64 != 0;
+    if square {
+        p.rect_stroke(egui::Rect::from_center_size(c, egui::vec2(half * 2.0, half * 2.0)),
+            egui::Rounding::ZERO, stroke);
+    }
+    if circle {
+        // Inscribe the circle when it shares the marker with a square.
+        p.circle_stroke(c, if square { half * 0.9 } else { half }, stroke);
+    }
+    let arm = half * 0.98;                 // arms reach the box edge (§2)
+    match base {
+        2 => {                             // plus
+            p.line_segment([c - egui::vec2(arm, 0.0), c + egui::vec2(arm, 0.0)], stroke);
+            p.line_segment([c - egui::vec2(0.0, arm), c + egui::vec2(0.0, arm)], stroke);
+        }
+        3 => {                             // cross ×
+            let d = arm * 0.72;
+            p.line_segment([c - egui::vec2(d, d), c + egui::vec2(d, d)], stroke);
+            p.line_segment([c + egui::vec2(d, -d), c - egui::vec2(d, -d)], stroke);
+        }
+        _ => {}                            // 0 = dot (below), 1 = blank
+    }
+    if base == 0 {                         // Dot / Circle·Dot / Square·Dot / Circle+Square
+        let dr = if circle || square { (half * 0.26).max(1.2) } else { (half * 0.42).max(1.6) };
+        p.circle_filled(c, dr, col);
+    }
+}
+
+/// Screen half-size (px) for a point marker from `Point.size` (PDSIZE convention,
+/// §4): size < 0 = |size|% of the viewport height (constant on-screen size);
+/// size > 0 = drawing units; size == 0 = default ~5% of view.
+fn point_half_px(size: f32, scale: f32, viewport_h_px: f32) -> f32 {
+    let h = if size < 0.0 {
+        (-size / 100.0) * viewport_h_px * 0.5
+    } else if size > 0.0 {
+        size * scale * 0.5
+    } else {
+        0.05 * viewport_h_px * 0.5
+    };
+    h.clamp(2.0, viewport_h_px * 0.5)
+}
+
+/// World half-size for a point marker (GPU line-buffer path — same PDSIZE
+/// convention as `point_half_px`, but in drawing units). `view_h` = world height
+/// of the viewport.
+fn point_half_world(size: f32, view_h: f64) -> f64 {
+    let s = size as f64;
+    if s < 0.0 { (-s / 100.0) * view_h * 0.5 }
+    else if s > 0.0 { s * 0.5 }
+    else { 0.05 * view_h * 0.5 }
+}
+
+/// PDMODE point marker as world-space segments (GPU path — no painter, so filled
+/// dots/circles are approximated: the circle is a 20-gon, the centre dot a tiny
+/// plus). Same decode as `paint_point_style`.
+fn point_style_segments(loc: Vec2, pdmode: u8, half: f64) -> Vec<(Vec2, Vec2)> {
+    let (x, y) = (loc.x, loc.y);
+    let base   = pdmode & 7;
+    let circle = pdmode & 32 != 0;
+    let square = pdmode & 64 != 0;
+    let mut segs: Vec<(Vec2, Vec2)> = Vec::new();
+    if square {
+        let h = half;
+        let c = [Vec2::new(x-h,y-h), Vec2::new(x+h,y-h), Vec2::new(x+h,y+h), Vec2::new(x-h,y+h)];
+        for k in 0..4 { segs.push((c[k], c[(k+1) % 4])); }
+    }
+    if circle {
+        let r = if square { half * 0.9 } else { half };
+        let n = 20;
+        let mut prev = Vec2::new(x + r, y);
+        for i in 1..=n {
+            let a = std::f64::consts::TAU * i as f64 / n as f64;
+            let cur = Vec2::new(x + r * a.cos(), y + r * a.sin());
+            segs.push((prev, cur)); prev = cur;
+        }
+    }
+    let arm = half * 0.98;
+    match base {
+        2 => { segs.push((Vec2::new(x-arm,y), Vec2::new(x+arm,y)));
+               segs.push((Vec2::new(x,y-arm), Vec2::new(x,y+arm))); }
+        3 => { let d = arm * 0.72;
+               segs.push((Vec2::new(x-d,y-d), Vec2::new(x+d,y+d)));
+               segs.push((Vec2::new(x-d,y+d), Vec2::new(x+d,y-d))); }
+        _ => {}
+    }
+    if base == 0 {
+        let d = if circle || square { half * 0.18 } else { half * 0.3 };
+        segs.push((Vec2::new(x-d,y), Vec2::new(x+d,y)));
+        segs.push((Vec2::new(x,y-d), Vec2::new(x,y+d)));
+    }
+    segs
 }
 
 /// Paint one Dimension-rail glyph (CANVAS_RAIL §6b): thin monochrome line art fit
@@ -24045,6 +32034,7 @@ fn tool_chip(t: Tool) -> Option<(&'static str, &'static str)> {
         Tool::Text       => ("text", "TEXT"),
         Tool::Dim        => ("dim", "DIM"),
         Tool::Rectangle  => ("rect", "RECTANGLE"),
+        Tool::Polygon    => ("polygon", "POLYGON"),
     })
 }
 
@@ -24059,7 +32049,11 @@ fn paint_menu_icon(p: &egui::Painter, gc: egui::Pos2, ibox: f32, icon: &MenuIcon
         MenuIcon::Method(cmd, key) =>
             draw_method_glyph(p, gc, cmd, key, pen, ink, ink, ibox / GLYPH_BOX_METHOD),
         MenuIcon::Qat(act) =>
-            paint_qat_icon(p, egui::Rect::from_center_size(gc, egui::vec2(ibox, ibox)), *act, ink),
+            // Dropdown menus: flat grey, no accent (accent = false).
+            paint_qat_icon(p, egui::Rect::from_center_size(gc, egui::vec2(ibox, ibox)), *act, ink, false),
+        MenuIcon::Zoom(z) =>
+            // View menu: flat grey, no lens accent (accent = false).
+            paint_zoom_icon(p, egui::Rect::from_center_size(gc, egui::vec2(ibox, ibox)), *z, ink, false),
         MenuIcon::Check(on) => {
             let bx = egui::Rect::from_center_size(gc, egui::vec2(16.0, 16.0));
             let r4 = egui::Rounding::same(crate::theme::radius::SM);
@@ -24107,6 +32101,8 @@ fn command_icon(token: &str) -> MenuIcon<'static> {
     match token {
         "dim" | "dimension" => return MenuIcon::Draw("dim"),
         "rect" | "rectangle" => return MenuIcon::Draw("rect"),
+        "polygon" => return MenuIcon::Draw("polygon"),
+        "text" => return MenuIcon::Draw("text"),
         _ => {}
     }
     for pref in ["draw.", "modify.", "edit.", "view.", "file.", ""] {
@@ -24121,9 +32117,17 @@ fn command_icon(token: &str) -> MenuIcon<'static> {
 /// brackets are CLICKABLE inline toggles (`#C5CDD5`, cyan on hover) — a click sets
 /// `*clicked` to the lowercased keyword so the caller can inject it. Returns the
 /// new `x`. Uses `p` (clipped to the pill) to paint and `ui` to sense keyword hits.
+/// A command-log line is a REJECTION / error when its first non-space glyph is
+/// the shared `!` marker (e.g. "  ! offset: edges cross — reduce the value").
+/// Used to paint such lines in DANGER red across every command's output.
+fn is_reject_line(s: &str) -> bool {
+    let t = s.trim_start();
+    t.starts_with('!') || t.starts_with("⚠")
+}
+
 fn render_prompt_inline(ui: &mut egui::Ui, p: &egui::Painter, mono: &egui::FontId,
     text: &str, mut x: f32, cy: f32, max_x: f32, clicked: &mut Option<String>,
-    active_kw: Option<&str>) -> f32 {
+    active_kw: Option<&str>, accent: &[&str]) -> f32 {
     use crate::theme::color as tc;
     let key_col = egui::Color32::from_rgb(0xC5, 0xCD, 0xD5);
     // Split into segments: kind 0 = plain (muted), 1 = bracket/slash (muted),
@@ -24179,8 +32183,15 @@ fn render_prompt_inline(ui: &mut egui::Ui, p: &egui::Painter, mono: &egui::FontI
             // still reacts to hover/press. Non-active chips keep the default.
             let is_active = active_kw
                 .is_some_and(|a| a.eq_ignore_ascii_case(label.trim()));
+            // A toggle chip encodes its own STATUS via colour: ACCENT when ON,
+            // normal when OFF — so the state reads at a glance without a separate
+            // status word (owner: greyed-when-off was too subtle; accent-when-on
+            // is notable + consistent with the lit `Poly` chip). `accent` lists
+            // the currently-ON toggle labels — e.g. Trim (fillet/chamfer), Erase
+            // and Layer (offset).
+            let toggle_on = accent.iter().any(|a| a.eq_ignore_ascii_case(label.trim()));
             let bg = if down { CHIP_PRESS } else if resp.hovered() { CHIP_HOVER } else { CHIP_IDLE };
-            let txt = if is_active { tc::ACCENT }
+            let txt = if is_active || toggle_on { tc::ACCENT }
                 else if down || resp.hovered() { tc::TEXT_PRIMARY }
                 else { key_col };
             p.rect_filled(rect, egui::Rounding::same(CHIP_ROUND), bg);
@@ -24302,13 +32313,1152 @@ fn rail_flyout_items(cmd: &str) -> Vec<(String, String, String)> {
             ("PL".into(),  "Polyline (whole)".into(),  "poly".into()),
             ("×N".into(),  "Multiple".into(),          "multi".into()),
         ],
-        // MODIFY_RAIL §2: Array gets Rectangular + Polar (Polar geometry is a
-        // separate tool-layer task; both dispatch the array command for now).
+        // MODIFY_RAIL §2: Array gets Rectangular (Linear) + Polar + Path — each
+        // opens the dialog with that method selected.
         "array" => vec![
             ("R".into(),  "Rectangular".into(), "rect".into()),
             ("P".into(),  "Polar".into(),       "polar".into()),
+            ("Pa".into(), "Path".into(),        "path".into()),
         ],
         _ => Vec::new(),
+    }
+}
+
+#[cfg(test)]
+mod draw_undo_tests {
+    use super::*;
+
+    fn circle(x: f64) -> Geom {
+        Geom::Circle(Circle { center: Vec2::new(x, 0.0), radius: 1.0 })
+    }
+
+    // WP1.9/B11: each single-object draw is its OWN undo entry — 3 circles undo
+    // one at a time (3→2→1→0).
+    #[test]
+    fn each_single_object_draw_is_one_undo() {
+        let mut app = CadApp::default();
+        let base = app.doc.dobjects.len();
+        app.add_dobject_undoable(circle(0.0), "t");
+        app.add_dobject_undoable(circle(3.0), "t");
+        app.add_dobject_undoable(circle(6.0), "t");
+        assert_eq!(app.doc.dobjects.len(), base + 3);
+        app.do_undo(); assert_eq!(app.doc.dobjects.len(), base + 2);
+        app.do_undo(); assert_eq!(app.doc.dobjects.len(), base + 1);
+        app.do_undo(); assert_eq!(app.doc.dobjects.len(), base);
+    }
+
+    // A multi-segment LINE = ONE undo: snapshot at chain START (the first-click
+    // handler), then PLAIN per-segment commits — so one Ctrl+Z removes the whole
+    // chain, not one segment.
+    #[test]
+    fn multi_segment_line_is_one_undo() {
+        let mut app = CadApp::default();
+        let base = app.doc.dobjects.len();
+        app.snapshot_doc();   // ← chain-start snapshot (what the first click does)
+        app.add_dobject(Geom::Line(Line { a: Vec2::new(0.0,0.0), b: Vec2::new(1.0,0.0) }), "seg");
+        app.add_dobject(Geom::Line(Line { a: Vec2::new(1.0,0.0), b: Vec2::new(2.0,0.0) }), "seg");
+        app.add_dobject(Geom::Line(Line { a: Vec2::new(2.0,0.0), b: Vec2::new(3.0,0.0) }), "seg");
+        assert_eq!(app.doc.dobjects.len(), base + 3);
+        app.do_undo();
+        assert_eq!(app.doc.dobjects.len(), base, "one Ctrl+Z must remove the WHOLE line");
+    }
+
+    // A polyline is one object → one undo.
+    #[test]
+    fn polyline_is_one_undo() {
+        let mut app = CadApp::default();
+        let base = app.doc.dobjects.len();
+        app.add_dobject_undoable(Geom::Polyline(Polyline {
+            vertices: vec![
+                PolyVertex { pos: Vec2::new(0.0,0.0), bulge: 0.0 },
+                PolyVertex { pos: Vec2::new(2.0,0.0), bulge: 0.0 },
+                PolyVertex { pos: Vec2::new(2.0,2.0), bulge: 0.0 },
+            ],
+            closed: false, widths: Vec::new(),
+        }), "t");
+        assert_eq!(app.doc.dobjects.len(), base + 1);
+        app.do_undo();
+        assert_eq!(app.doc.dobjects.len(), base);
+    }
+
+    // A draw after a prior operation: Ctrl+Z removes ONLY the last draw.
+    #[test]
+    fn draw_after_op_undoes_only_the_draw() {
+        let mut app = CadApp::default();
+        app.add_dobject_undoable(circle(0.0), "first");
+        let after_first = app.doc.dobjects.len();
+        app.add_dobject_undoable(circle(5.0), "second");
+        assert_eq!(app.doc.dobjects.len(), after_first + 1);
+        app.do_undo();
+        assert_eq!(app.doc.dobjects.len(), after_first, "only the last draw is undone");
+    }
+}
+
+#[cfg(test)]
+mod perf_candidate_tests {
+    use super::*;
+
+    /// A line WIDE enough to participate in corner fills: `lineweight_px` is
+    /// `mm / 0.25 * 1.6`, so 1.0 mm → 6.4 px (> the 2.0 px threshold).
+    fn wide_line(ax: f64, ay: f64, bx: f64, by: f64) -> DObject {
+        let mut d = DObject::new(Geom::Line(Line {
+            a: Vec2::new(ax, ay), b: Vec2::new(bx, by),
+        }));
+        d.style.lineweight = cad_kernel::Lineweight::Custom(1.0);
+        d
+    }
+
+    // Perf #3: the corner-fill pass iterates the VIEWPORT CANDIDATES, not the
+    // whole document. A wide line outside the candidate slice must contribute no
+    // corner bucket (it used to be picked up by scanning all N every CPU frame).
+    #[test]
+    fn line_corner_buckets_only_uses_candidates() {
+        let mut app = CadApp::default();
+        app.scale = 10.0;   // deterministic screen mapping
+        let rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(800.0, 600.0));
+        // Two wide lines meeting at the origin (in view).
+        let a = app.doc.push(wide_line(0.0, 0.0, 10.0, 0.0));
+        let b = app.doc.push(wide_line(0.0, 0.0, 0.0, 10.0));
+        // A third wide line far away with its own vertex (out of view).
+        let far = app.doc.push(wide_line(1000.0, 1000.0, 1010.0, 1000.0));
+        let far_key: (i64, i64) = (16_000, 16_000);   // q(p) = (p*16).round()
+
+        // Candidates = ONLY the in-view pair.
+        let map = app.line_corner_buckets(rect, &[a, b]);
+        assert_eq!(map.get(&(0, 0)).map(|v| v.len()), Some(2),
+            "the two in-view wide lines bucket together at the shared origin vertex");
+        assert!(!map.contains_key(&far_key),
+            "a wide line OUTSIDE the candidate slice must not be bucketed");
+
+        // Control: with it in the slice it IS bucketed — proving the candidate
+        // slice (not some other filter) is what excluded it.
+        let map_all = app.line_corner_buckets(rect, &[a, b, far]);
+        assert!(map_all.contains_key(&far_key),
+            "with the far line in candidates it IS bucketed");
+    }
+
+    // Perf #6 + render/pick PARITY: the hover preview now routes through
+    // `nearest_entity_under`, which skips invisible dobjects. The old hand-rolled
+    // loop ignored `style.visible` and could highlight something the render loop
+    // never drew (same class as KERNEL_EDITS #022).
+    #[test]
+    fn hover_pick_skips_hidden_dobject() {
+        let mut app = CadApp::default();
+        let mut hidden = wide_line(0.0, 0.0, 10.0, 0.0);
+        hidden.style.visible = false;
+        app.doc.push(hidden);
+        assert!(app.nearest_entity_under(Vec2::new(5.0, 0.0), 1.0).is_none(),
+            "a HIDDEN dobject under the cursor must never be hover-highlighted");
+    }
+
+    #[test]
+    fn hover_pick_finds_visible_dobject() {
+        let mut app = CadApp::default();
+        let i = app.doc.push(wide_line(0.0, 0.0, 10.0, 0.0));
+        assert_eq!(app.nearest_entity_under(Vec2::new(5.0, 0.0), 1.0), Some(i),
+            "positive control: a VISIBLE dobject under the cursor is picked");
+    }
+}
+
+#[cfg(test)]
+mod hatch_trim_tests {
+    use super::*;
+
+    #[test]
+    fn trim_hatch_removes_clicked_subregion_as_a_hole() {
+        let mut app = CadApp::default();
+        // Hidden rectangle boundary (0,0)-(10,0)-(10,10)-(0,10).
+        let mut bd = DObject::new(Geom::Polyline(Polyline {
+            vertices: [(0.0,0.0),(10.0,0.0),(10.0,10.0),(0.0,10.0)].iter()
+                .map(|&(x,y)| PolyVertex { pos: Vec2::new(x,y), bulge: 0.0 }).collect(),
+            closed: true, widths: Vec::new(),
+        }));
+        bd.style.visible = false;
+        let bh = bd.handle;
+        app.doc.push(bd);
+        let hatch = DObject::new(Geom::Hatch(cad_kernel::Hatch {
+            boundary_handles: vec![bh],
+            pattern: cad_kernel::HatchPattern::Solid,
+        }));
+        let hi = app.doc.push(hatch);
+        // Vertical cutting line at x=5 splits the fill into two halves.
+        let line = DObject::new(Geom::Line(Line {
+            a: Vec2::new(5.0, -1.0), b: Vec2::new(5.0, 11.0) }));
+        let ci = app.doc.push(line);
+        let before = app.doc.dobjects.len();
+        // Click the LEFT half (2,5) → that sub-region is removed.
+        let ok = app.apply_trim_pick(&[ci, hi], hi, Vec2::new(2.0, 5.0));
+        assert!(ok, "trimming a hatch across a cutter must succeed");
+        // A hidden hole boundary was appended (no removal → index count +1).
+        assert_eq!(app.doc.dobjects.len(), before + 1, "one hole boundary appended");
+        // The hatch now has outer + hole = 2 boundary loops.
+        match &app.doc.dobjects[hi].geom {
+            Geom::Hatch(h) => assert_eq!(h.boundary_handles.len(), 2,
+                "hatch gained an even-odd hole loop: {:?}", h.boundary_handles),
+            _ => panic!("hatch identity/index must be unchanged"),
+        }
+    }
+
+    #[test]
+    fn hatch_boundary_acts_as_a_trim_cutting_edge() {
+        let mut app = CadApp::default();
+        // Hidden rectangle boundary (0,0)-(10,0)-(10,10)-(0,10).
+        let mut bd = DObject::new(Geom::Polyline(Polyline {
+            vertices: [(0.0,0.0),(10.0,0.0),(10.0,10.0),(0.0,10.0)].iter()
+                .map(|&(x,y)| PolyVertex { pos: Vec2::new(x,y), bulge: 0.0 }).collect(),
+            closed: true, widths: Vec::new(),
+        }));
+        bd.style.visible = false;
+        let bh = bd.handle;
+        app.doc.push(bd);
+        let hi = app.doc.push(DObject::new(Geom::Hatch(cad_kernel::Hatch {
+            boundary_handles: vec![bh],
+            pattern: cad_kernel::HatchPattern::Solid,
+        })));
+        // Horizontal line crossing the rect boundary at (0,5) and (10,5).
+        let li = app.doc.push(DObject::new(Geom::Line(Line {
+            a: Vec2::new(-5.0, 5.0), b: Vec2::new(15.0, 5.0) })));
+        // Trim the LINE using the HATCH as the only cutting edge; click the
+        // left stub (-2,5) → removed from the line's end to the (0,5) crossing.
+        let ok = app.apply_trim_pick(&[hi, li], li, Vec2::new(-2.0, 5.0));
+        assert!(ok, "a hatch selected as a cutter must cut along its boundary");
+        // A survivor line now starts at the (0,5) crossing — the -5..0 stub gone.
+        let cut_at_boundary = app.doc.dobjects.iter().any(|d| matches!(&d.geom,
+            Geom::Line(l)
+                if (l.a - Vec2::new(0.0,5.0)).len() < 1e-3
+                || (l.b - Vec2::new(0.0,5.0)).len() < 1e-3));
+        assert!(cut_at_boundary, "line should be cut at the hatch boundary (0,5)");
+    }
+
+    #[test]
+    fn hatch_pattern_lines_act_as_cutting_edges() {
+        let mut app = CadApp::default();
+        // 20×20 rectangle boundary, ANSI31 hatch (diagonal fill lines).
+        let mut bd = DObject::new(Geom::Polyline(Polyline {
+            vertices: [(0.0,0.0),(20.0,0.0),(20.0,20.0),(0.0,20.0)].iter()
+                .map(|&(x,y)| PolyVertex { pos: Vec2::new(x,y), bulge: 0.0 }).collect(),
+            closed: true, widths: Vec::new(),
+        }));
+        bd.style.visible = false;
+        let bh = bd.handle;
+        app.doc.push(bd);
+        let hi = app.doc.push(DObject::new(Geom::Hatch(cad_kernel::Hatch {
+            boundary_handles: vec![bh],
+            pattern: cad_kernel::HatchPattern::Pattern {
+                name: "ANSI31".into(), scale: 1.0, angle_deg: 0.0 },
+        })));
+        // The ANSI31 pattern must resolve to some fill-line segments.
+        if let Geom::Hatch(h) = &app.doc.dobjects[hi].geom {
+            assert!(!app.hatch_pattern_segments(h).is_empty(),
+                "ANSI31 hatch must yield fill lines");
+        } else { panic!() }
+        // A horizontal line fully INSIDE the hatch — it never touches the
+        // rectangle sides, so only the PATTERN LINES can cut it.
+        let li = app.doc.push(DObject::new(Geom::Line(Line {
+            a: Vec2::new(3.0, 10.0), b: Vec2::new(17.0, 10.0) })));
+        let ok = app.apply_trim_pick(&[hi, li], li, Vec2::new(10.0, 10.0));
+        assert!(ok, "hatch pattern lines must cut an interior line");
+    }
+
+    #[test]
+    fn trim_hatch_with_no_crossing_cutter_is_a_noop() {
+        let mut app = CadApp::default();
+        let mut bd = DObject::new(Geom::Polyline(Polyline {
+            vertices: [(0.0,0.0),(10.0,0.0),(10.0,10.0),(0.0,10.0)].iter()
+                .map(|&(x,y)| PolyVertex { pos: Vec2::new(x,y), bulge: 0.0 }).collect(),
+            closed: true, widths: Vec::new(),
+        }));
+        bd.style.visible = false;
+        let bh = bd.handle;
+        app.doc.push(bd);
+        let hatch = DObject::new(Geom::Hatch(cad_kernel::Hatch {
+            boundary_handles: vec![bh],
+            pattern: cad_kernel::HatchPattern::Solid,
+        }));
+        let hi = app.doc.push(hatch);
+        // A line entirely OUTSIDE the boundary — no subdivision.
+        let line = DObject::new(Geom::Line(Line {
+            a: Vec2::new(20.0, -1.0), b: Vec2::new(20.0, 11.0) }));
+        let ci = app.doc.push(line);
+        let before = app.doc.dobjects.len();
+        let ok = app.apply_trim_pick(&[ci, hi], hi, Vec2::new(5.0, 5.0));
+        assert!(!ok, "no crossing cutter → nothing to trim");
+        assert_eq!(app.doc.dobjects.len(), before, "no hole added on a no-op");
+        match &app.doc.dobjects[hi].geom {
+            Geom::Hatch(h) => assert_eq!(h.boundary_handles.len(), 1, "hatch unchanged"),
+            _ => panic!(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod hatch_move_tests {
+    use super::*;
+
+    fn doc_with_hatch(app: &mut CadApp) -> (usize, usize) {
+        let rect = DObject::new(Geom::Polyline(Polyline {
+            vertices: vec![
+                PolyVertex { pos: Vec2::new(0.0, 0.0), bulge: 0.0 },
+                PolyVertex { pos: Vec2::new(4.0, 0.0), bulge: 0.0 },
+                PolyVertex { pos: Vec2::new(4.0, 3.0), bulge: 0.0 },
+                PolyVertex { pos: Vec2::new(0.0, 3.0), bulge: 0.0 },
+            ],
+            closed: true, widths: Vec::new(),
+        }));
+        let bhandle = rect.handle;
+        let bidx = app.doc.push(rect);
+        let hatch = DObject::new(Geom::Hatch(cad_kernel::Hatch {
+            boundary_handles: vec![bhandle],
+            pattern: cad_kernel::HatchPattern::Solid,
+        }));
+        let hidx = app.doc.push(hatch);
+        (bidx, hidx)
+    }
+
+    // Selecting ONLY the hatch and moving it must move its boundary too (so the
+    // fill follows) — while both remain SEPARATE dobjects (nothing merged).
+    #[test]
+    fn moving_a_hatch_also_moves_its_boundary() {
+        let mut app = CadApp::default();
+        let (bidx, hidx) = doc_with_hatch(&mut app);
+        app.selection = vec![hidx];
+        app.apply_move(Vec2::new(10.0, 5.0));
+        match &app.doc.dobjects[bidx].geom {
+            Geom::Polyline(p) => assert!(
+                (p.vertices[0].pos - Vec2::new(10.0, 5.0)).len() < 1e-9,
+                "hatch boundary must translate with the hatch"),
+            other => panic!("boundary should stay a Polyline, got {other:?}"),
+        }
+        assert!(matches!(app.doc.dobjects[hidx].geom, Geom::Hatch(_)),
+            "the hatch stays a separate Hatch dobject (not merged)");
+    }
+
+    // If BOTH the hatch and its boundary are selected, the boundary must move
+    // exactly ONCE (the de-dup guard), not twice.
+    #[test]
+    fn hatch_and_boundary_both_selected_moves_boundary_once() {
+        let mut app = CadApp::default();
+        let (bidx, hidx) = doc_with_hatch(&mut app);
+        app.selection = vec![bidx, hidx];
+        app.apply_move(Vec2::new(2.0, 0.0));
+        match &app.doc.dobjects[bidx].geom {
+            Geom::Polyline(p) => assert!(
+                (p.vertices[0].pos - Vec2::new(2.0, 0.0)).len() < 1e-9,
+                "boundary moved by exactly the move vector (once, not doubled)"),
+            _ => panic!(),
+        }
+    }
+}
+
+// A dump said WHEN a command ran, never HOW LONG it took — so it could show the
+// app hanging and give no clue which command did it. Ported from 3D_Factory
+// `5aaa09e`.
+#[cfg(test)]
+mod cmd_timing_tests {
+    use super::*;
+    use crate::dbg_recorder::{DbgEvent, CmdSource, format_event_oneline};
+
+    fn cmd_event(raw: &str) -> DbgEvent {
+        DbgEvent::CmdRun {
+            raw: raw.to_string(),
+            parsed_debug: "Test".to_string(),
+            source: CmdSource::Typed,
+            elapsed_us: None,
+        }
+    }
+
+    fn elapsed_of(app: &CadApp, raw: &str) -> Option<u64> {
+        app.dbg.events.iter().find_map(|r| match &r.event {
+            DbgEvent::CmdRun { raw: r2, elapsed_us, .. } if r2 == raw => Some(*elapsed_us),
+            _ => None,
+        }).flatten()
+    }
+
+    #[test]
+    fn a_command_records_its_execution_time() {
+        let mut app = CadApp::default();
+        app.dbg.recording = true;
+        app.dbg.session_started = Some(std::time::Instant::now());
+        app.run_command("line");
+        assert!(elapsed_of(&app, "line").is_some(),
+            "every command must record HOW LONG it took, not just when it ran");
+    }
+
+    // THE RE-ENTRANCY TRAP. `run_command` calls itself (46 sites), so patching
+    // "the last CmdRun" would let a NESTED call steal the OUTER command's slot
+    // and both would read wrong. Patching by event INDEX is what prevents it:
+    // each caller stamps the first UNSTAMPED CmdRun at/after its own start.
+    #[test]
+    fn nested_commands_each_get_their_own_time() {
+        let mut app = CadApp::default();
+        app.dbg.recording = true;
+        app.dbg.session_started = Some(std::time::Instant::now());
+        let loc = std::panic::Location::caller();
+
+        let from_outer = app.dbg.events.len();
+        app.dbg.push(cmd_event("outer"), loc);
+        let from_nested = app.dbg.events.len();
+        app.dbg.push(cmd_event("nested"), loc);
+
+        // Unwinds inner-first, exactly like the real call stack.
+        app.dbg.patch_cmd_elapsed_at(from_nested, 5);
+        app.dbg.patch_cmd_elapsed_at(from_outer, 99);
+
+        assert_eq!(elapsed_of(&app, "nested"), Some(5),
+            "the nested command keeps its OWN time");
+        assert_eq!(elapsed_of(&app, "outer"), Some(99),
+            "the outer command keeps its own time — the nested call must not \
+             steal its slot (this is what 'patch the last CmdRun' would break)");
+    }
+
+    // µs / ms / ⚠ SLOW thresholds. 16 ms = one frame at 60 Hz — past that the
+    // user SEES the stall, so it must be skimmable in a dump.
+    #[test]
+    fn slow_commands_are_flagged_in_the_dump() {
+        let render = |us: u64| {
+            format_event_oneline(&DbgEvent::CmdRun {
+                raw: "x".into(), parsed_debug: "X".into(),
+                source: CmdSource::Typed, elapsed_us: Some(us),
+            })
+        };
+        assert!(render(24).contains("24 µs"), "sub-ms shows µs: {}", render(24));
+        assert!(!render(24).contains("SLOW"), "a fast command is not flagged");
+        assert!(render(41_300).contains("41.3 ms"), "ms past 1 ms: {}", render(41_300));
+        assert!(render(41_300).contains("⚠ SLOW"), "past one frame it is flagged");
+        assert!(!render(15_999).contains("SLOW"), "just under one frame is not flagged");
+        assert!(render(16_000).contains("⚠ SLOW"), "exactly one frame IS flagged");
+
+        // An unmeasured event must render exactly as before — no stray marker.
+        let none = format_event_oneline(&DbgEvent::CmdRun {
+            raw: "x".into(), parsed_debug: "X".into(),
+            source: CmdSource::Typed, elapsed_us: None,
+        });
+        assert!(!none.contains("⏱"), "an unmeasured command shows no timing: {none}");
+    }
+}
+
+// Snapshots must be O(1) in drawing size — they used to clone the whole Document
+// (a clone nothing ever read), so an auto-snap at a million dobjects was a freeze.
+// Now they keep the first SNAP_GEOM_MAX dobjects' geometry and report the rest.
+// Ported from 3D_Factory `0bb22a6`.
+#[cfg(test)]
+mod snapshot_cap_tests {
+    use super::*;
+    use crate::dbg_recorder::SNAP_GEOM_MAX;
+
+    fn snap(app: &mut CadApp, tag: &str) {
+        app.dbg.take_snapshot(&app.doc, tag, 0, 0, describe_verbose,
+            std::panic::Location::caller());
+    }
+    fn app_with(n: usize) -> CadApp {
+        let mut app = CadApp::default();
+        app.doc.dobjects.clear();
+        for i in 0..n {
+            app.doc.push(cad_kernel::DObject::new(cad_kernel::Geom::Line(cad_kernel::Line {
+                a: Vec2::new(i as f64, 0.0),
+                b: Vec2::new(i as f64, 1.0),
+            })));
+        }
+        app.dbg.recording = true;
+        app.dbg.session_started = Some(std::time::Instant::now());
+        app
+    }
+
+    #[test]
+    fn snapshot_caps_geometry_at_twenty() {
+        let mut app = app_with(1_000);
+        snap(&mut app, "test");
+        let s = app.dbg.snapshots.last().unwrap();
+        assert_eq!(s.geom.len(), SNAP_GEOM_MAX, "capped at {SNAP_GEOM_MAX}");
+        assert_eq!(s.omitted, 980, "and it SAYS how many it dropped");
+        let dump = app.dbg.dump_text();
+        assert!(dump.contains("980 MORE OMITTED"),
+            "a capped dump must never look complete");
+        assert!(dump.contains("line  a=(0.000,0.000)"),
+            "real coordinates, for draw tests");
+    }
+
+    #[test]
+    fn small_drawings_are_captured_whole() {
+        let mut app = app_with(3);
+        snap(&mut app, "test");
+        let s = app.dbg.snapshots.last().unwrap();
+        assert_eq!(s.geom.len(), 3);
+        assert_eq!(s.omitted, 0);
+        assert!(!app.dbg.dump_text().contains("OMITTED"));
+    }
+
+    // ⭐ THE PERFORMANCE CONTRACT. Snapshotting must be O(1) in drawing size:
+    // 100k dobjects must capture no more geometry than 100 do, and the dump —
+    // which gets pasted into bug reports — must stay small.
+    #[test]
+    fn snapshotting_is_o1_in_drawing_size() {
+        let mut small = app_with(100);
+        snap(&mut small, "s");
+        let mut huge = app_with(100_000);
+        snap(&mut huge, "h");
+
+        let a = small.dbg.snapshots.last().unwrap();
+        let b = huge.dbg.snapshots.last().unwrap();
+        assert_eq!(a.geom.len(), SNAP_GEOM_MAX);
+        assert_eq!(b.geom.len(), SNAP_GEOM_MAX,
+            "a 1000× bigger drawing captures the SAME amount");
+        assert_eq!(b.omitted, 100_000 - SNAP_GEOM_MAX);
+
+        let dump = huge.dbg.dump_text();
+        assert!(dump.len() < 8_000,
+            "a 100k-dobject dump must stay readable, got {} bytes", dump.len());
+    }
+
+    #[test]
+    #[ignore = "benchmark: --ignored --nocapture"]
+    fn measure_snapshot_cost() {
+        for n in [1_000usize, 100_000, 1_000_000] {
+            let mut app = app_with(n);
+            let t = std::time::Instant::now();
+            snap(&mut app, "bench");
+            let us = t.elapsed().as_micros();
+            let bytes = app.dbg.dump_text().len();
+            println!("{n:>8} dobjects → {us} µs · dump {bytes} bytes");
+        }
+    }
+}
+
+// A heavy-selection gesture prints its basket TWICE, so a 1M-dobject dump is
+// ~11 MB and cannot be pasted. Count-only drops the index lists AT CAPTURE and
+// keeps only the number, so dump size is independent of selection size. Ported
+// from 3D_Factory `64cdbc4`.
+#[cfg(test)]
+mod counts_only_tests {
+    use crate::dbg_recorder::{DbgEvent, DbgRecorder};
+
+    fn rec() -> DbgRecorder {
+        let mut r = DbgRecorder::default();
+        r.recording = true;
+        r.session_started = Some(std::time::Instant::now());
+        r
+    }
+
+    fn sel_change(n: usize) -> DbgEvent {
+        DbgEvent::SelectChange {
+            basket_before: vec![],
+            basket_after: (0..n).collect(),
+            n_before: 0, n_after: 0,
+            cause: "window".into(),
+        }
+    }
+
+    // Count-only keeps the NUMBER and drops the list — at CAPTURE, so the
+    // recorder's own memory is bounded too, not just the dump text.
+    #[test]
+    fn counts_only_drops_the_list_but_keeps_the_number() {
+        let mut r = rec();
+        r.counts_only = true;
+        r.push(sel_change(50_000), std::panic::Location::caller());
+        match &r.events[0].event {
+            DbgEvent::SelectChange { basket_after, n_after, .. } => {
+                assert!(basket_after.is_empty(), "the list must be dropped AT CAPTURE");
+                assert_eq!(*n_after, 50_000, "…but the count survives");
+            }
+            _ => panic!("wrong event"),
+        }
+        let dump = r.dump_text();
+        let sel_line = dump.lines().find(|l| l.contains("✓ SEL")).unwrap();
+        assert!(sel_line.contains("✓ SEL 0 → 50000 dobject(s)"), "counts: {sel_line}");
+        assert!(!sel_line.contains("[0,"), "no index list on the SEL line: {sel_line}");
+    }
+
+    // Off by default → the full lists, exactly as before. A debugging aid must
+    // not silently change what a normal session records.
+    #[test]
+    fn off_by_default_keeps_the_full_list() {
+        let mut r = rec();
+        assert!(!r.counts_only, "must default OFF");
+        r.push(sel_change(3), std::panic::Location::caller());
+        match &r.events[0].event {
+            DbgEvent::SelectChange { basket_after, n_after, .. } => {
+                assert_eq!(basket_after.len(), 3, "lists preserved when off");
+                assert_eq!(*n_after, 3, "count stamped either way");
+            }
+            _ => panic!("wrong event"),
+        }
+        assert!(r.dump_text().contains("[0, 1, 2]"));
+    }
+
+    // ⭐ THE POINT. Count-only must make dump size independent of selection size.
+    #[test]
+    fn dump_size_stops_scaling_with_the_selection() {
+        let big = |counts_only: bool| {
+            let mut r = rec();
+            r.counts_only = counts_only;
+            r.push(sel_change(100_000), std::panic::Location::caller());
+            r.dump_text().len()
+        };
+        let verbose = big(false);
+        let counted = big(true);
+        assert!(counted < 400, "counts-only dump must stay tiny, got {counted} bytes");
+        assert!(verbose > 100 * counted,
+            "the verbose dump should dwarf it ({verbose} vs {counted})");
+    }
+
+    #[test]
+    #[ignore = "benchmark: --ignored --nocapture"]
+    fn measure_dump_size() {
+        for n in [916usize, 100_000, 1_000_000] {
+            let mut a = rec(); a.counts_only = false;
+            a.push(sel_change(n), std::panic::Location::caller());
+            let mut b = rec(); b.counts_only = true;
+            b.push(sel_change(n), std::panic::Location::caller());
+            println!("  {n:>9} selected → verbose {:>9} bytes · counts-only {:>4} bytes",
+                     a.dump_text().len(), b.dump_text().len());
+        }
+    }
+}
+
+// The recorder must SEE the five core modifiers. Before this, a dump of a MOVE
+// showed `⌨ CMD "move" → Move` and then silence — the one state that was live was
+// the one field `WatchedState` never carried. Owners reported "move does nothing";
+// it worked fine and was invisible. Ported from 3D_Factory `ffa8365`.
+#[cfg(test)]
+mod watched_modifier_state_tests {
+    use super::*;
+
+    fn recording_app() -> CadApp {
+        let mut app = CadApp::default();
+        app.dbg.recording = true;
+        app.dbg.session_started = Some(std::time::Instant::now());
+        app.dbg_poll_state();          // establish the baseline frame
+        app
+    }
+
+    fn dump_after_poll(app: &mut CadApp) -> String {
+        app.dbg_poll_state();
+        app.dbg.events.iter()
+            .map(|r| crate::dbg_recorder::format_event_oneline(&r.event))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    // The headline: a MOVE is reconstructable from a dump alone.
+    #[test]
+    fn move_state_transitions_are_recorded() {
+        let mut app = recording_app();
+        app.move_state = MoveState::WaitingForBase;
+        let dump = dump_after_poll(&mut app);
+        assert!(dump.contains("move_state"),
+            "a move_state transition must appear in the dump; got:\n{dump}");
+        assert!(dump.contains("WaitingForBase"),
+            "the dump must name the state it moved TO; got:\n{dump}");
+    }
+
+    // All five, not just move — copy/rotate/scale/mirror had the same blind spot.
+    #[test]
+    fn all_five_core_modifiers_are_watched() {
+        let mut app = recording_app();
+        app.copy_state   = CopyState::WaitingForBase;
+        app.rotate_state = RotateState::WaitingForPivot;
+        app.scale_state  = ScaleState::WaitingForPivot;
+        app.mirror_state = MirrorState::WaitingForA;
+        let dump = dump_after_poll(&mut app);
+        for field in ["copy_state", "rotate_state", "scale_state", "mirror_state"] {
+            assert!(dump.contains(field),
+                "{field} must be watched — it was one of the five blind spots;\n{dump}");
+        }
+    }
+
+    // A quiet frame must stay quiet: the poller emits ONLY on change, so adding
+    // five fields must not spam a dump that previously had nothing to say.
+    #[test]
+    fn unchanged_modifier_state_emits_nothing() {
+        let mut app = recording_app();
+        let before = app.dbg.events.len();
+        app.dbg_poll_state();
+        assert_eq!(app.dbg.events.len(), before,
+            "an unchanged frame must emit no state events");
+    }
+}
+
+// Ported by hand from 3D_Factory `bf50412` (dokkandar/simLUX @ 3d-factory).
+// Their commits do NOT cherry-pick — unrelated history + a 3D-laden diff context
+// — so the design was reimplemented here; this bench came with it, because it is
+// the proof.
+#[cfg(test)]
+mod sel_mask_tests {
+    // ⭐ THE FREEZE, from 3D_Factory's real 1.5M session:
+    //     🐢 SLOW FRAME    27.5 ms  (draw    25.2)  candidates=143856 drawn=141766
+    //     🐢 SLOW FRAME 21817.5 ms  (draw 21815.4)  candidates=143856 drawn=141766
+    // Identical work, 800× slower — the only difference was 52,650 selected
+    // dobjects. `selection.contains(&i)` is a LINEAR Vec scan and the draw loop
+    // ran it per drawn dobject: 141,766 × 52,650 = 7.46 BILLION comparisons.
+    //
+    // Measures the mask (what the draw loop now does) against the old scan.
+    #[test]
+    #[ignore = "benchmark: --ignored --nocapture"]
+    fn selection_lookup_mask_vs_linear_scan() {
+        let drawn = 141_766usize;
+        let n = 1_500_000usize;
+        for sel_n in [0usize, 43_840, 52_650] {
+            let selection: Vec<usize> = (0..sel_n).map(|i| i * 7 % n).collect();
+
+            // OLD: linear Vec scan per drawn dobject.
+            let t = std::time::Instant::now();
+            let mut hits = 0usize;
+            for i in 0..drawn {
+                if selection.contains(&i) { hits += 1; }
+            }
+            let scan_ms = t.elapsed().as_secs_f64() * 1000.0;
+            std::hint::black_box(hits);
+
+            // NEW: build the mask once, then O(1) per dobject.
+            let t = std::time::Instant::now();
+            let mut mask = vec![false; n];
+            for &i in &selection { mask[i] = true; }
+            let mut hits2 = 0usize;
+            for i in 0..drawn {
+                if mask[i] { hits2 += 1; }
+            }
+            let mask_ms = t.elapsed().as_secs_f64() * 1000.0;
+            std::hint::black_box(hits2);
+
+            println!(
+                "{drawn} drawn × {sel_n:>6} selected → scan {scan_ms:>9.1} ms · \
+                 mask {mask_ms:>5.2} ms ({:.0}× faster)",
+                if mask_ms > 0.0 { scan_ms / mask_ms } else { 0.0 });
+        }
+    }
+
+    // CORRECTNESS (not a bench — this one runs in CI): the mask must answer
+    // exactly what `selection.contains()` answered, including out-of-range
+    // indices, which `get().copied().unwrap_or(false)` must report as false
+    // rather than panic.
+    #[test]
+    fn mask_agrees_with_linear_scan() {
+        let n = 64usize;
+        let selection: Vec<usize> = vec![0, 7, 8, 63, 100];   // 100 is OUT OF RANGE
+        let mut mask = vec![false; n];
+        for &i in &selection {
+            if let Some(m) = mask.get_mut(i) { *m = true; }   // out-of-range ignored
+        }
+        for i in 0..n {
+            assert_eq!(
+                mask.get(i).copied().unwrap_or(false),
+                selection.contains(&i),
+                "mask and linear scan disagree at {i}");
+        }
+        assert!(!mask.get(9999).copied().unwrap_or(false),
+            "an out-of-range probe must be false, not a panic");
+    }
+}
+
+// A hatch has NO geometry of its own — `Geom::Hatch::{rotated,scaled,mirrored}`
+// are kernel no-ops, so the fill only follows if the BOUNDARY transforms. These
+// cover the in-place transforms beyond `apply_move` (see hatch_move_tests).
+#[cfg(test)]
+mod hatch_transform_tests {
+    use super::*;
+
+    // A 4×3 closed rect + a Solid hatch referencing it. Returns (boundary, hatch).
+    // Vertex 1 sits at (4,0): rotating 90° CCW about the origin sends it to
+    // (0,4), and a DOUBLE rotation to (-4,0) — the dedup test turns on that.
+    fn doc_with_hatch(app: &mut CadApp) -> (usize, usize) {
+        let rect = DObject::new(Geom::Polyline(Polyline {
+            vertices: vec![
+                PolyVertex { pos: Vec2::new(0.0, 0.0), bulge: 0.0 },
+                PolyVertex { pos: Vec2::new(4.0, 0.0), bulge: 0.0 },
+                PolyVertex { pos: Vec2::new(4.0, 3.0), bulge: 0.0 },
+                PolyVertex { pos: Vec2::new(0.0, 3.0), bulge: 0.0 },
+            ],
+            closed: true, widths: Vec::new(),
+        }));
+        let bhandle = rect.handle;
+        let bidx = app.doc.push(rect);
+        let hatch = DObject::new(Geom::Hatch(cad_kernel::Hatch {
+            boundary_handles: vec![bhandle],
+            pattern: cad_kernel::HatchPattern::Solid,
+        }));
+        let hidx = app.doc.push(hatch);
+        (bidx, hidx)
+    }
+
+    fn vertex(app: &CadApp, idx: usize, v: usize) -> Vec2 {
+        match &app.doc.dobjects[idx].geom {
+            Geom::Polyline(p) => p.vertices[v].pos,
+            other => panic!("expected the boundary Polyline, got {other:?}"),
+        }
+    }
+
+    // (a) Selecting ONLY the hatch and rotating must rotate its boundary, so the
+    // fill follows. Both stay SEPARATE dobjects — nothing is merged.
+    #[test]
+    fn rotating_a_hatch_also_rotates_its_boundary() {
+        let mut app = CadApp::default();
+        let (bidx, hidx) = doc_with_hatch(&mut app);
+        app.selection = vec![hidx];
+        app.apply_rotate(Vec2::ZERO, std::f64::consts::FRAC_PI_2);
+        assert!((vertex(&app, bidx, 1) - Vec2::new(0.0, 4.0)).len() < 1e-9,
+            "boundary must rotate with the hatch: (4,0) -90°CCW-> (0,4)");
+        assert!(matches!(app.doc.dobjects[hidx].geom, Geom::Hatch(_)),
+            "the hatch stays a separate Hatch dobject (not merged)");
+    }
+
+    // (b) THE DEDUP TEST. Hatch AND its boundary both selected: the boundary must
+    // rotate exactly ONCE. Twice would land it at (-4,0) — the `seen` guard in
+    // transform_targets_with_hatch_boundaries is what prevents that.
+    #[test]
+    fn hatch_and_boundary_both_selected_rotates_boundary_once() {
+        let mut app = CadApp::default();
+        let (bidx, hidx) = doc_with_hatch(&mut app);
+        app.selection = vec![bidx, hidx];
+        app.apply_rotate(Vec2::ZERO, std::f64::consts::FRAC_PI_2);
+        let got = vertex(&app, bidx, 1);
+        assert!((got - Vec2::new(0.0, 4.0)).len() < 1e-9,
+            "boundary rotated exactly ONCE; got {got:?} — (-4,0) would mean twice");
+    }
+
+    // Scale + mirror ride the same widened set.
+    #[test]
+    fn scaling_a_hatch_also_scales_its_boundary() {
+        let mut app = CadApp::default();
+        let (bidx, hidx) = doc_with_hatch(&mut app);
+        app.selection = vec![hidx];
+        app.apply_scale(Vec2::ZERO, 2.0);
+        assert!((vertex(&app, bidx, 1) - Vec2::new(8.0, 0.0)).len() < 1e-9,
+            "boundary must scale with the hatch: (4,0) -2x-> (8,0)");
+    }
+
+    #[test]
+    fn mirroring_a_hatch_in_place_also_mirrors_its_boundary() {
+        let mut app = CadApp::default();
+        let (bidx, hidx) = doc_with_hatch(&mut app);
+        app.selection = vec![hidx];
+        // Mirror across the Y axis: (4,0) -> (-4,0).
+        app.apply_mirror(Vec2::ZERO, Vec2::new(0.0, 1.0), false);
+        assert!((vertex(&app, bidx, 1) - Vec2::new(-4.0, 0.0)).len() < 1e-9,
+            "boundary must mirror with the hatch across the Y axis");
+    }
+
+    // (c) The COPY semantic is DELIBERATE and must not regress: a hatch copied
+    // alone still references the ORIGINAL boundary, so the boundary is NOT
+    // duplicated (duplicate_dobjects only remaps handles inside the copied set).
+    #[test]
+    fn rotate_copy_of_a_hatch_does_not_duplicate_the_boundary() {
+        let mut app = CadApp::default();
+        let (bidx, hidx) = doc_with_hatch(&mut app);
+        let bhandle = app.doc.dobjects[bidx].handle;
+        let before = app.doc.dobjects.len();
+        app.selection = vec![hidx];
+        app.rotate_copy = true;
+        app.apply_rotate_or_copy(Vec2::ZERO, std::f64::consts::FRAC_PI_2);
+        assert_eq!(app.doc.dobjects.len(), before + 1,
+            "exactly ONE new dobject (the hatch copy) — the boundary is not copied");
+        // The copy is a Hatch still pointing at the ORIGINAL boundary handle:
+        // duplicate_dobjects only remaps handles INSIDE the duplicated set, and
+        // the boundary isn't in it. This is the deliberate semantic.
+        match &app.doc.dobjects[before].geom {
+            Geom::Hatch(h) => assert_eq!(h.boundary_handles, vec![bhandle],
+                "the copied hatch still references the ORIGINAL boundary"),
+            other => panic!("the copy should be a Hatch, got {other:?}"),
+        }
+        // ...and the original boundary did not move: copy leaves originals alone.
+        assert!((vertex(&app, bidx, 1) - Vec2::new(4.0, 0.0)).len() < 1e-9,
+            "rotate-COPY must not transform the original boundary in place");
+    }
+}
+
+#[cfg(test)]
+mod hatch_cache_invalidation_tests {
+    use super::*;
+
+    // Build the spatial index once so `ensure_index` early-returns when clean
+    // (its clean-path guard is `!index_dirty && index.is_some()`).
+    fn app_with_index() -> CadApp {
+        let mut app = CadApp::default();
+        app.index_dirty = true;
+        app.ensure_index();
+        assert!(app.index.is_some());
+        app
+    }
+
+    // GP1: a pure SELECTION/highlight change (gpu_dirty, NOT index_dirty) must
+    // NOT invalidate the hatch cache — else clicking a dense-hatch drawing
+    // re-generates every hatch and stutters.
+    #[test]
+    fn selection_change_keeps_hatch_cache() {
+        let mut app = app_with_index();
+        app.hatch_cache.insert(42u64, HatchCacheEntry::default());
+        // Selection changed: render-dirty but geometry unchanged.
+        app.gpu_dirty = true;
+        app.index_dirty = false;
+        app.ensure_index();   // the invalidation point (Option B)
+        assert!(app.hatch_cache.contains_key(&42u64),
+            "selection change must NOT clear the hatch cache");
+    }
+
+    // GP9: a GEOMETRY change (index_dirty — a boundary added/moved/edited) MUST
+    // invalidate the hatch cache, else the fill goes stale.
+    #[test]
+    fn geometry_change_clears_hatch_cache() {
+        let mut app = app_with_index();
+        app.hatch_cache.insert(42u64, HatchCacheEntry::default());
+        app.index_dirty = true;   // geometry mutated
+        app.ensure_index();
+        assert!(app.hatch_cache.is_empty(),
+            "geometry change must clear the hatch cache");
+    }
+}
+
+#[cfg(test)]
+mod fillet_pick_validation_tests {
+    use super::*;
+
+    // FIX 2: the first-click validation predicate. A WaitingForFirst click only
+    // advances to WaitingForSecond when this is true, so a Text/Spline/Circle/…
+    // pick can no longer be silently accepted (and fail on the second click).
+    #[test]
+    fn geom_is_filletable_only_line_arc_polyline_wall() {
+        let line = Geom::Line(Line { a: Vec2::ZERO, b: Vec2::new(1.0, 0.0) });
+        let arc  = Geom::Arc(Arc { center: Vec2::ZERO, radius: 1.0, start_angle: 0.0, sweep_angle: 1.0 });
+        let poly = Geom::Polyline(Polyline {
+            vertices: vec![
+                PolyVertex { pos: Vec2::ZERO, bulge: 0.0 },
+                PolyVertex { pos: Vec2::new(1.0, 0.0), bulge: 0.0 },
+            ],
+            closed: false, widths: Vec::new(),
+        });
+        let circle = Geom::Circle(Circle { center: Vec2::ZERO, radius: 1.0 });
+        assert!(geom_is_filletable(&line), "Line is filletable");
+        assert!(geom_is_filletable(&arc),  "Arc is filletable");
+        assert!(geom_is_filletable(&poly), "Polyline is filletable");
+        assert!(!geom_is_filletable(&circle),
+            "a Circle is NOT filletable — a WaitingForFirst click on it must not advance");
+    }
+}
+
+#[cfg(test)]
+mod hatch_cancel_tests {
+    use super::*;
+
+    /// A stand-in in-flight worker. The channel's connected/disconnected state
+    /// is irrelevant to cancellation (cancel never receives — it just drops the
+    /// receiver), so we let the Sender drop.
+    fn dummy_worker(app: &CadApp) -> HatchWorker {
+        let (_tx, rx) = mpsc::channel::<HatchWorkerResult>();
+        HatchWorker {
+            seed: Vec2::new(0.0, 0.0),
+            pattern: cad_kernel::HatchPattern::Solid,
+            active_layer: app.doc.layers.active,
+            cancel: StdArc::new(AtomicBool::new(false)),
+            rx,
+        }
+    }
+
+    // The shared cancel helper (used by Esc/A1, supersede/A2, spawn-replace):
+    // drops the receiver AND sets op_cancel, and reports it did so.
+    #[test]
+    fn cancel_hatch_worker_drops_receiver_and_sets_flag() {
+        let mut app = CadApp::default();
+        app.op_cancel.store(false, Ordering::Relaxed);
+        app.hatch_worker = Some(dummy_worker(&app));
+        let cancelled = app.cancel_hatch_worker();
+        assert!(cancelled, "helper reports it cancelled a running worker");
+        assert!(app.hatch_worker.is_none(), "worker (receiver) dropped → no stale apply");
+        assert!(app.op_cancel.load(Ordering::Relaxed), "op_cancel set");
+    }
+
+    #[test]
+    fn cancel_hatch_worker_is_noop_when_idle() {
+        let mut app = CadApp::default();
+        app.op_cancel.store(false, Ordering::Relaxed);
+        assert!(!app.cancel_hatch_worker(), "no worker → returns false");
+        assert!(!app.op_cancel.load(Ordering::Relaxed), "op_cancel untouched when idle");
+    }
+
+    // A2: a new command (supersede) cancels an in-flight trace even though a lone
+    // hatch trace leaves `active == false` (no Tool::Hatch; hatch state isn't in
+    // the active guard) — so the cancel must run before the early return.
+    #[test]
+    fn supersede_cancels_in_flight_hatch_worker() {
+        let mut app = CadApp::default();
+        app.op_cancel.store(false, Ordering::Relaxed);
+        app.hatch_worker = Some(dummy_worker(&app));
+        app.supersede_active_command();
+        assert!(app.hatch_worker.is_none(), "supersede drops the in-flight worker");
+        assert!(app.op_cancel.load(Ordering::Relaxed), "supersede set op_cancel");
+    }
+}
+
+#[cfg(test)]
+mod undo_fix_tests {
+    use super::*;
+
+    fn circ(x: f64) -> Geom { Geom::Circle(Circle { center: Vec2::new(x, 0.0), radius: 1.0 }) }
+
+    // FIX A: adding a layer is undoable.
+    #[test]
+    fn layer_add_is_undoable() {
+        let mut app = CadApp::default();
+        let n = app.doc.layers.len();
+        app.snapshot_doc();
+        app.doc.layers.add(Layer { name: "TESTLAYER".into(), ..Layer::layer_zero() });
+        assert_eq!(app.doc.layers.len(), n + 1);
+        app.do_undo();
+        assert_eq!(app.doc.layers.len(), n, "add layer must be undoable");
+    }
+
+    // FIX A: a visibility toggle is undoable.
+    #[test]
+    fn layer_visibility_toggle_is_undoable() {
+        let mut app = CadApp::default();
+        let id = app.doc.layers.add(Layer { name: "VIS".into(), ..Layer::layer_zero() });
+        let v0 = app.doc.layers.get(id).unwrap().visible;
+        app.snapshot_doc();
+        if let Some(l) = app.doc.layers.get_mut(id) { l.visible = !v0; }
+        assert_eq!(app.doc.layers.get(id).unwrap().visible, !v0);
+        app.do_undo();
+        assert_eq!(app.doc.layers.get(id).unwrap().visible, v0, "visibility toggle must revert");
+    }
+
+    // FIX B: an in-command offset `u` must preserve redo + clear the selection.
+    // The LIVE path for a typed `u` during offset is `command_internal_undo`
+    // section 3 (`committed_active`) → `do_undo()` (the earlier 4864 offset-
+    // sub-command branch is shadowed by the `u` intercept at ~3791 and is only
+    // reachable while tool == Polyline). This pins the behavior on the real path.
+    #[test]
+    fn offset_u_pushes_redo_and_clears_selection() {
+        let mut app = CadApp::default();
+        app.offset_state = OffsetState::WaitingForObject(OffsetMode::Through);
+        app.offset_applied_count = 1;
+        app.cmd_undo_base = Some(app.undo_stack.len()); // depth captured at offset start
+        app.selection = vec![0];
+        app.selected = Some(0);
+        app.redo_stack.clear();
+        app.snapshot_doc();                             // an in-command offset result
+        app.doc.dobjects.push(DObject::new(circ(1.0))); // the "offset result" geometry
+        app.run_command("u");
+        assert!(!app.redo_stack.is_empty(), "offset `u` must push redo (was breaking it)");
+        assert!(app.selection.is_empty() && app.selected.is_none(),
+            "offset `u` must clear the selection");
+    }
+
+    // FIX C: the snapshot guard uses geom_signature — a no-op solve leaves the doc
+    // signature UNCHANGED (→ no snapshot → redo preserved); a real solve changes it.
+    #[test]
+    fn parametric_solve_guard_detects_geom_change() {
+        let mut app = CadApp::default();
+        let before = app.doc.clone();
+        assert_eq!(
+            crate::param_editor::geom_signature(&app.doc),
+            crate::param_editor::geom_signature(&before),
+            "no-op solve: equal signature → no snapshot → redo preserved");
+        app.doc.dobjects.push(DObject::new(circ(9.0)));
+        assert_ne!(
+            crate::param_editor::geom_signature(&app.doc),
+            crate::param_editor::geom_signature(&before),
+            "geometry-moving solve: different signature → snapshot taken + redo cleared");
+    }
+
+    // FIX 1: rollback_doc restores the doc AND invalidates the derived state
+    // (spatial index + cached intersections) so a modify op that snapshots then
+    // FAILS can't keep serving stale hit-tests / intersections.
+    #[test]
+    fn rollback_doc_invalidates_derived_state() {
+        let mut app = CadApp::default();
+        app.snapshot_doc();                       // what a modify op pushes before mutating
+        app.index_dirty = false;                  // pretend the index was freshly rebuilt
+        app.intersections.push(Vec2::new(1.0, 2.0)); // and intersections were cached
+        app.rollback_doc();
+        assert!(app.index_dirty, "rollback must mark the spatial index dirty");
+        assert!(app.intersections.is_empty(), "rollback must clear cached intersections");
+    }
+
+    // FIX 2: do_undo / do_redo poison the underlay-texture signature so a raster
+    // set restored from history is rebuilt, not served stale from the cache.
+    #[test]
+    fn undo_redo_invalidate_underlay_sig() {
+        let mut app = CadApp::default();
+        app.snapshot_doc();                       // give do_undo something to pop
+        app.underlay_sig = 0x1234;                // a "current" signature
+        app.do_undo();
+        assert_eq!(app.underlay_sig, u64::MAX, "do_undo must poison underlay_sig");
+        app.underlay_sig = 0x5678;                // reset before the symmetric redo
+        app.do_redo();
+        assert_eq!(app.underlay_sig, u64::MAX, "do_redo must poison underlay_sig");
+    }
+}
+
+#[cfg(test)]
+mod gpu_failsoft_tests {
+    use super::*;
+
+    // GP4/WP1.7: if the GL-thread callback records a GPU init failure, the main
+    // thread must revert render_mode Gpu → Cpu, once.
+    #[test]
+    fn gpu_init_failure_reverts_to_cpu_once() {
+        let mut app = CadApp::default();
+        app.set_render_mode(RenderMode::Gpu);
+        assert_eq!(app.render_mode, RenderMode::Gpu);
+        // Simulate the GL thread recording an init failure on the shared renderer.
+        app.gpu_renderer.lock().unwrap().set_init_error_for_test("shader boom".into());
+        app.poll_gpu_failsoft();
+        assert_eq!(app.render_mode, RenderMode::Cpu, "GPU init failure must revert to CPU");
+        assert!(app.gpu_reverted_to_cpu, "revert guard must latch (fires once)");
+    }
+}
+
+#[cfg(test)]
+mod supersede_tests {
+    use super::*;
+
+    // WP0.1 anti-drift lock. EVERY command-owning state must be both DETECTED by
+    // `supersede_active_command`'s active-guard AND CLEARED by its reset. Each
+    // sub-case sets exactly ONE state on a fresh app — so a missing GUARD entry is
+    // caught (not masked by another active state) — and asserts supersede returns
+    // to idle. If a new command state is added but not wired into supersede, this
+    // fails on `cargo test`, the way C1/C2 (block/insert) silently drifted.
+    #[test]
+    fn supersede_returns_each_command_state_to_idle() {
+        // Draw tool.
+        let mut app = CadApp::default();
+        app.tool = Tool::Line;
+        app.supersede_active_command();
+        assert!(app.tool == Tool::None, "draw tool not superseded");
+
+        // Modify op (offset).
+        let mut app = CadApp::default();
+        app.offset_state = OffsetState::WaitingForObject(OffsetMode::Through);
+        app.supersede_active_command();
+        assert!(app.offset_state == OffsetState::Off, "offset op not superseded");
+
+        // Parked BLOCK definition (C1 / WP1.1) — the hijack this batch fixes.
+        let mut app = CadApp::default();
+        app.block_def_state = BlockDefState::WaitingForBase { name: "B".into() };
+        app.supersede_active_command();
+        assert!(app.block_def_state == BlockDefState::Off,
+            "parked block-definition not superseded (C1)");
+
+        // Parked INSERT (C2 / WP1.2) — the hijack this batch fixes.
+        let mut app = CadApp::default();
+        app.insert_state = InsertState::WaitingForPoint { block: 0 };
+        app.supersede_active_command();
+        assert!(app.insert_state == InsertState::Off,
+            "parked insert not superseded (C2)");
+
+        // Active selection SESSION.
+        let mut app = CadApp::default();
+        app.select_mode = SelectMode::ForSelect;
+        app.supersede_active_command();
+        assert!(app.select_mode == SelectMode::Off, "select session not superseded");
+    }
+
+    // Boundary lock (KERNEL_EDITS #002): supersede must do LESS than Esc — a bare
+    // pickfirst selection (no active session) must SURVIVE so `select` then `move`
+    // keeps its basket. The early-return-when-idle guarantees this.
+    #[test]
+    fn supersede_preserves_bare_pickfirst_selection() {
+        let mut app = CadApp::default();
+        app.selection = vec![0];          // pickfirst basket, nothing else active
+        app.supersede_active_command();   // idle → early return, untouched
+        assert!(app.selection == vec![0], "pickfirst selection must survive supersede");
     }
 }
 
@@ -24500,6 +33650,270 @@ mod rect_tests {
     }
 
     #[test]
+    fn scalar_pick_label_reflects_active_value_step() {
+        let mut app = CadApp::default();
+        app.tool = Tool::Rectangle;
+        assert_eq!(app.scalar_pick_label(), None);      // no value step yet
+        app.run_command("fillet");
+        assert_eq!(app.scalar_pick_label(), Some("fillet radius"));
+        // RECTANGLE Width keeps its OWN 2-point pick — must NOT arm the generic one.
+        app.run_command("2");                            // resolve fillet
+        app.run_command("width");
+        assert_eq!(app.rect_sub, RectSub::Width);
+        assert_eq!(app.scalar_pick_label(), None);
+    }
+
+    #[test]
+    fn two_point_pick_sets_a_scalar_like_typing_it() {
+        // Generic path: while a command waits for a scalar, two clicks measure it
+        // and feed the distance to the same handler a typed value would hit.
+        let mut app = CadApp::default();
+        app.tool = Tool::Rectangle;
+        app.run_command("fillet");
+        assert_eq!(app.scalar_pick_label(), Some("fillet radius"));
+        app.value_pick_click(Vec2::new(0.0, 0.0));       // first point
+        assert_eq!(app.value_pick_p1, Some(Vec2::new(0.0, 0.0)));
+        app.value_pick_click(Vec2::new(3.0, 4.0));       // second point → dist 5
+        assert_eq!(app.rect_fillet, 5.0);
+        assert_eq!(app.rect_mode, RectMode::Fillet);
+        assert_eq!(app.rect_sub, RectSub::None);
+        assert_eq!(app.value_pick_p1, None);             // pick consumed
+        assert_eq!(app.scalar_pick_label(), None);       // step complete
+    }
+
+    #[test]
+    fn two_point_pick_chains_dimension_length_then_width() {
+        let mut app = CadApp::default();
+        app.tool = Tool::Rectangle;
+        app.run_command("dimension");
+        assert_eq!(app.scalar_pick_label(), Some("length"));
+        app.value_pick_click(Vec2::new(0.0, 0.0));
+        app.value_pick_click(Vec2::new(5.0, 0.0));       // length = 5
+        assert_eq!(app.scalar_pick_label(), Some("width"));   // advanced to width
+        app.value_pick_click(Vec2::new(0.0, 0.0));
+        app.value_pick_click(Vec2::new(0.0, 3.0));       // width = 3
+        assert_eq!(app.rect_dim, Some((5.0, 3.0)));
+    }
+
+    #[test]
+    fn typed_value_clears_a_half_finished_two_point_pick() {
+        // First point picked, then the user TYPES the value instead — the stale
+        // first point must not leak into the next measurement.
+        let mut app = CadApp::default();
+        app.tool = Tool::Rectangle;
+        app.run_command("fillet");
+        app.value_pick_click(Vec2::new(1.0, 1.0));       // half a pick
+        assert_eq!(app.value_pick_p1, Some(Vec2::new(1.0, 1.0)));
+        app.run_command("2");                            // type it instead
+        assert_eq!(app.rect_fillet, 2.0);
+        assert_eq!(app.value_pick_p1, None);             // stale point cleared
+    }
+
+    #[test]
+    fn polygon_parses_and_enters_tool() {
+        use cad_kernel::parser::{parse, Command, ToolKind};
+        assert!(matches!(parse("polygon"), Ok(Command::SetTool(ToolKind::Polygon))));
+        assert!(matches!(parse("pol"),     Ok(Command::SetTool(ToolKind::Polygon))));
+    }
+
+    #[test]
+    fn polygon_center_radius_builds_closed_ngon() {
+        let mut app = CadApp::default();
+        app.run_command("polygon");
+        assert_eq!(app.tool, Tool::Polygon);
+        assert_eq!(app.polygon_state, PolygonState::AwaitingSides);
+        app.run_command("6");
+        assert_eq!(app.poly_sides, 6);
+        assert_eq!(app.polygon_state, PolygonState::AwaitingCenterOrEdge);
+        app.polygon_click(Vec2::new(0.0, 0.0));          // centre
+        assert!(matches!(app.polygon_state, PolygonState::AwaitingMode(_)));
+        let before = app.doc.dobjects.len();
+        app.run_command("10");                           // radius → default fit, commit
+        assert_eq!(app.doc.dobjects.len(), before + 1);
+        match &app.doc.dobjects.last().unwrap().geom {
+            Geom::Polyline(pl) => { assert_eq!(pl.vertices.len(), 6); assert!(pl.closed); }
+            _ => panic!("polygon must commit as a closed polyline"),
+        }
+        assert_eq!(app.tool, Tool::None);                // committed → tool exits
+        assert_eq!(app.polygon_state, PolygonState::Off);
+    }
+
+    #[test]
+    fn polygon_inscribed_through_point_is_a_vertex() {
+        let mut app = CadApp::default();
+        app.poly_sides = 5; app.poly_fit = PolyFit::Inscribed;
+        let v = app.poly_verts_through(Vec2::new(0.0, 0.0), Vec2::new(7.0, 0.0));
+        assert_eq!(v.len(), 5);
+        assert!(v.iter().any(|q| (q.x - 7.0).abs() < 1e-6 && q.y.abs() < 1e-6));
+    }
+
+    #[test]
+    fn polygon_edge_method_reproduces_the_edge() {
+        let mut app = CadApp::default();
+        app.poly_sides = 4;
+        let v = app.poly_verts_edge(Vec2::new(0.0, 0.0), Vec2::new(10.0, 0.0));
+        assert_eq!(v.len(), 4);
+        let has = |p: Vec2| v.iter().any(|q| (q.x - p.x).abs() < 1e-6 && (q.y - p.y).abs() < 1e-6);
+        assert!(has(Vec2::new(0.0, 0.0)));
+        assert!(has(Vec2::new(10.0, 0.0)));
+    }
+
+    #[test]
+    fn polygon_width_subcommand_sets_constant_pen_width() {
+        let mut app = CadApp::default();
+        app.run_command("polygon");
+        app.run_command("4");
+        app.run_command("width");
+        assert_eq!(app.polygon_state, PolygonState::AwaitingWidth);
+        assert_eq!(app.scalar_pick_label(), Some("polygon width")); // 2-point pick armed
+        app.run_command("2.5");
+        assert_eq!(app.poly_width, 2.5);
+        assert_eq!(app.polygon_state, PolygonState::AwaitingCenterOrEdge);
+        app.polygon_click(Vec2::new(0.0, 0.0));      // centre
+        app.run_command("10");                        // radius → commit
+        match &app.doc.dobjects.last().unwrap().geom {
+            Geom::Polyline(pl) => {
+                assert_eq!(pl.widths.len(), pl.vertices.len());   // one per segment (closed)
+                assert!(pl.widths.iter().all(|&(s, e)| s == 2.5 && e == 2.5));
+            }
+            _ => panic!("polygon must commit as a polyline"),
+        }
+    }
+
+    #[test]
+    fn polygon_enter_accepts_default_sides_then_fit() {
+        // Empty Enter at the side-count prompt keeps the default and advances;
+        // empty Enter at the fit prompt accepts the current fit.
+        let mut app = CadApp::default();
+        app.poly_sides = 6;
+        app.run_command("polygon");
+        assert_eq!(app.polygon_state, PolygonState::AwaitingSides);
+        app.run_command("");                              // Enter = keep sides
+        assert_eq!(app.poly_sides, 6);
+        assert_eq!(app.polygon_state, PolygonState::AwaitingCenterOrEdge);
+        app.polygon_click(Vec2::new(0.0, 0.0));           // centre
+        assert!(matches!(app.polygon_state, PolygonState::AwaitingMode(_)));
+        app.run_command("");                              // Enter = accept fit
+        assert!(matches!(app.polygon_state, PolygonState::AwaitingRadius(_)));
+    }
+
+    #[test]
+    fn polygon_second_invocation_after_commit_is_clean() {
+        // Repro for "draws 1 polygon then nothing works": after a commit the
+        // state must be fully Off so the NEXT `polygon` re-enters cleanly and
+        // isn't eaten by the typed-input intercept.
+        let mut app = CadApp::default();
+        app.run_command("polygon");
+        app.run_command("8");
+        app.polygon_click(Vec2::new(0.0, 0.0));   // centre
+        app.run_command("10");                     // radius → commit
+        assert_eq!(app.polygon_state, PolygonState::Off);
+        assert_eq!(app.tool, Tool::None);
+        // Second polygon must start fresh.
+        app.run_command("polygon");
+        assert_eq!(app.tool, Tool::Polygon);
+        assert_eq!(app.polygon_state, PolygonState::AwaitingSides);
+        app.run_command("5");
+        assert_eq!(app.poly_sides, 5);
+        assert_eq!(app.polygon_state, PolygonState::AwaitingCenterOrEdge);
+        // A different command now supersedes cleanly (polygon state recognised).
+        app.run_command("line");
+        assert_eq!(app.tool, Tool::Line);
+        assert_eq!(app.polygon_state, PolygonState::Off);
+    }
+
+    #[test]
+    fn polygon_length_subcommand_builds_edge_of_that_length() {
+        let mut app = CadApp::default();
+        app.run_command("polygon");
+        app.run_command("6");
+        app.run_command("length");
+        assert_eq!(app.polygon_state, PolygonState::AwaitingLength);
+        assert_eq!(app.scalar_pick_label(), Some("edge length"));   // 2-point pick armed
+        app.run_command("5");
+        assert_eq!(app.poly_edge_len, 5.0);
+        assert_eq!(app.polygon_state, PolygonState::AwaitingLengthP1);
+        app.polygon_click(Vec2::new(0.0, 0.0));       // first vertex
+        assert!(matches!(app.polygon_state, PolygonState::AwaitingLengthDir(_)));
+        let before = app.doc.dobjects.len();
+        app.polygon_click(Vec2::new(100.0, 0.0));     // aim +x → commit; length fixed at 5
+        assert_eq!(app.doc.dobjects.len(), before + 1);
+        assert_eq!(app.tool, Tool::None);
+        match &app.doc.dobjects.last().unwrap().geom {
+            Geom::Polyline(pl) => {
+                assert_eq!(pl.vertices.len(), 6);
+                // First edge (v0→v1) must be exactly the locked length.
+                let a = pl.vertices[0].pos; let b = pl.vertices[1].pos;
+                assert!(((b - a).len() - 5.0).abs() < 1e-6);
+            }
+            _ => panic!("polygon must commit as a polyline"),
+        }
+    }
+
+    #[test]
+    fn polygon_length_center_places_by_centre_with_locked_size() {
+        let mut app = CadApp::default();
+        app.run_command("polygon");
+        app.run_command("4");
+        app.run_command("length");
+        app.run_command("10");                        // edge length = 10
+        assert_eq!(app.polygon_state, PolygonState::AwaitingLengthP1);
+        app.run_command("center");                    // choose Center placement
+        assert_eq!(app.polygon_state, PolygonState::AwaitingLengthCenter);
+        let before = app.doc.dobjects.len();
+        app.polygon_click(Vec2::new(0.0, 0.0));       // centre → commit
+        assert_eq!(app.doc.dobjects.len(), before + 1);
+        assert_eq!(app.tool, Tool::None);
+        match &app.doc.dobjects.last().unwrap().geom {
+            Geom::Polyline(pl) => {
+                assert_eq!(pl.vertices.len(), 4);
+                // Every edge of a square with edge length 10 is 10 long.
+                let a = pl.vertices[0].pos; let b = pl.vertices[1].pos;
+                assert!(((b - a).len() - 10.0).abs() < 1e-6);
+            }
+            _ => panic!("polygon must commit as a polyline"),
+        }
+    }
+
+    #[test]
+    fn polygon_edge_option_switches_to_edge_phase() {
+        let mut app = CadApp::default();
+        app.run_command("polygon");
+        app.run_command("3");
+        app.run_command("edge");
+        assert_eq!(app.polygon_state, PolygonState::AwaitingEdge1);
+        app.polygon_click(Vec2::new(0.0, 0.0));
+        assert!(matches!(app.polygon_state, PolygonState::AwaitingEdge2(_)));
+        let before = app.doc.dobjects.len();
+        app.polygon_click(Vec2::new(6.0, 0.0));          // second edge point → commit
+        assert_eq!(app.doc.dobjects.len(), before + 1);
+        assert_eq!(app.tool, Tool::None);
+    }
+
+    #[test]
+    fn f8_card_muted_for_ellipse_and_circle_free_points() {
+        let mut app = CadApp::default();
+        app.env.CrdEnb = true;      // F8 / CARD on
+        app.env.GrdSnp = false;
+
+        // ELLIPSE major-axis end must stay FREE (not H/V-locked to the centre).
+        app.tool = Tool::Ellipse;
+        app.pending = vec![Vec2::new(0.0, 0.0)];
+        assert_eq!(app.apply_constraints(Vec2::new(10.0, 3.0)), Vec2::new(10.0, 3.0));
+
+        // CONTROL: a LINE second point IS still H/V-locked (CARD active elsewhere).
+        app.tool = Tool::Line;
+        assert_eq!(app.apply_constraints(Vec2::new(10.0, 3.0)), Vec2::new(10.0, 0.0));
+
+        // CIRCLE 3P point-on-circle must stay free.
+        app.tool = Tool::None;
+        app.pending.clear();
+        app.cmd_flow = Some(CmdFlow { name: "circle", circle: CircleStep::P3b(Vec2::new(0.0, 0.0)) });
+        assert!(app.circle_flow_free_point());
+        assert_eq!(app.apply_constraints(Vec2::new(10.0, 3.0)), Vec2::new(10.0, 3.0));
+    }
+
+    #[test]
     fn width_typed_value_works_mid_two_point_pick() {
         // After the 1st point is picked (WidthP2), a typed number still sets it.
         let mut app = CadApp::default();
@@ -24624,6 +34038,16 @@ fn draw_method_glyph(p: &egui::Painter, c: egui::Pos2, cmd: &str, key: &str,
                     p.circle_filled(v(8.0 * a.cos(), 8.0 * a.sin()), 1.3 * scale.max(0.8), pen.color); }
                 d(c);   // centre node = accent
             }
+            "path" => {
+                // Dots strung along a gentle S-curve — matches the dialog's
+                // Path method glyph (`array_path_glyph`).
+                let pts = [v(-7.0, 4.0), v(-3.5, -3.0), v(0.0, 2.0), v(3.5, -3.0), v(7.0, 4.0)];
+                for w in pts.windows(2) { p.line_segment([w[0], w[1]], pen); }
+                for (i, q) in pts.iter().enumerate() {
+                    // first node = accent (matches the source-cell convention).
+                    p.circle_filled(*q, 1.3 * scale.max(0.8), if i == 0 { accent } else { pen.color });
+                }
+            }
             _ => {
                 for (i, (gx, gy)) in [(-7.0, -7.0), (1.0, -7.0), (-7.0, 1.0), (1.0, 1.0)].iter().enumerate() {
                     let st = if i == 0 { acp } else { pen };   // source (top-left) = accent
@@ -24720,6 +34144,10 @@ pub(crate) enum GlyphKind {
     Dist, List,
     Undo, Redo,
     Block, Insert, Explode,
+    // Glyph-only for now — the `divide` / `measure` commands don't exist yet
+    // (POINT_STYLE_MENTOR §7). Artwork ready for when they land; NO command,
+    // rail entry, menu row, or parser verb is wired to them.
+    Divide, Measure,
 }
 
 /// Minimal SVG path parser → subpaths as polylines (cubics tessellated). Handles
@@ -25089,6 +34517,34 @@ fn draw_cmd_glyph(
                 ahead(v(10.4*sx,10.4*sy), sx, sy, cy);
             }
         }
+        // POINT_STYLE_MENTOR §7 — DIVIDE: object bar + end caps (tone), 3 EQUAL
+        // marker dots (accent = identity). Reads symmetric / no remainder.
+        // Geometry in the 24-box; `vv` recentres 0..24 onto the ±12 envelope.
+        GlyphKind::Divide => {
+            let vv = |x: f32, y: f32| v(x - 12.0, y - 12.0);
+            seg(vv(3.0, 12.0), vv(21.0, 12.0), gp);        // object line
+            seg(vv(3.0, 8.8),  vv(3.0, 15.2), gp);         // left end bar
+            seg(vv(21.0, 8.8), vv(21.0, 15.2), gp);        // right end bar
+            for x in [7.5_f32, 12.0, 16.5] {
+                p.circle_filled(vv(x, 12.0), 1.8 * scale, cy);   // equal markers
+            }
+        }
+        // POINT_STYLE_MENTOR §7 — MEASURE: object bar + end caps (tone), 3
+        // LEFT-STEPPED marker dots (accent), + a short dimension cue (tone) under
+        // the first step. Reads left-stepped with a shorter remainder.
+        GlyphKind::Measure => {
+            let vv = |x: f32, y: f32| v(x - 12.0, y - 12.0);
+            seg(vv(3.0, 11.0), vv(21.0, 11.0), gp);        // object line
+            seg(vv(3.0, 8.0),  vv(3.0, 14.0), gp);         // left end bar
+            seg(vv(21.0, 8.0), vv(21.0, 14.0), gp);        // right end bar
+            for x in [8.0_f32, 13.0, 18.0] {
+                p.circle_filled(vv(x, 11.0), 1.8 * scale, cy);   // stepped markers
+            }
+            // dimension cue under the first step (tone)
+            seg(vv(3.0, 18.0), vv(8.0, 18.0), gp);
+            seg(vv(3.0, 16.8), vv(3.0, 19.2), gp);
+            seg(vv(8.0, 16.8), vv(8.0, 19.2), gp);
+        }
     }
 }
 
@@ -25108,6 +34564,7 @@ fn tool_command_word(t: Tool) -> Option<&'static str> {
         Tool::Text       => "text",
         Tool::Dim        => "dim",
         Tool::Rectangle  => "rec",
+        Tool::Polygon    => "polygon",
         Tool::None       => return None,
     })
 }
@@ -25295,6 +34752,16 @@ fn tool_button(ui: &mut egui::Ui, current: &mut Tool, this: Tool, label: &str) -
                 [c + egui::vec2(-10.0, 8.0), c + egui::vec2(-10.0, -3.0)], pen);
             painter.line_segment(
                 [c + egui::vec2( 10.0, 8.0), c + egui::vec2( 10.0, -3.0)], pen);
+        }
+        Tool::Polygon => {
+            // A regular hexagon — the universal "polygon" icon.
+            let mut pts = Vec::with_capacity(7);
+            for k in 0..=6 {
+                let a = std::f32::consts::TAU * (k as f32 / 6.0) - std::f32::consts::FRAC_PI_2;
+                pts.push(c + egui::vec2(12.0 * a.cos(), 12.0 * a.sin()));
+            }
+            painter.add(egui::Shape::line(pts, pen));
+            dot(c);
         }
     }
 
@@ -25637,6 +35104,8 @@ impl eframe::App for CadApp {
         // theme. Also fixes square menu corners (menu_rounding = ZERO).
         crate::theme::apply(ctx);
 
+        self.poll_gpu_failsoft();   // GP4/WP1.7 — revert to CPU if GPU init failed
+
         // Menu-layout recorder: arm geometry capture for THIS whole frame and
         // reset the shared buffer BEFORE any panel/menu renders. Every menu that
         // calls pp_capture / pp_cap_ui records into it; the dump runs at the very
@@ -25699,6 +35168,9 @@ impl eframe::App for CadApp {
             self.history.push(format!("  SNAP {}", if self.env.GrdSnp { "on" } else { "off" }));
         }
 
+        // Advance the P-Test benchmark macro one frame (no-op unless running).
+        self.tick_p_test(ctx);
+
         // Ctrl+Z — Undo. Consumed so the command-line TextEdit doesn't also undo
         // its own typed text; Ctrl+Z always undoes the DRAWING (AutoCAD-style).
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Z)) {
@@ -25706,7 +35178,12 @@ impl eframe::App for CadApp {
         }
 
         // global Esc: cancel any in-progress draw or pick / intersect / select mode
-        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape))
+            // While the font picker popup is open, Esc just closes THAT (egui
+            // built-in) — it must NOT cascade into cancelling the text draft /
+            // clearing the buffer (that wiped the text you were placing).
+            && !ctx.memory(|m| m.is_popup_open(egui::Id::new("text_font_popup")))
+        {
             // PLINE/SPLINE: Esc EXITS the command in a SINGLE press (owner rule:
             // "inside a command, Esc = exit the command"). Whatever is already
             // drawn (>=2 pline / >=3 spline vertices) is committed as an open
@@ -25755,6 +35232,11 @@ impl eframe::App for CadApp {
             // reset at op start). When async/threading lands, this
             // is the signal the worker thread reads to bail out.
             self.op_cancel.store(true, Ordering::Relaxed);
+            // A1: DROP the hatch-trace worker's receiver too, so a
+            // completed-but-undrained Success can't materialize after Esc
+            // (Background-Ops I-3). The op_cancel above only speeds the worker's
+            // exit; dropping the receiver is what makes the cancel correct.
+            self.cancel_hatch_worker();
             self.hatch_pick_point_armed = false;
             self.hatch_pick_point_session = None;
             self.hatch_select_armed = false;
@@ -25773,6 +35255,10 @@ impl eframe::App for CadApp {
             self.block_dialog_pick_base = false;
             // Drop any captured stretch crossing box (e.g. Esc mid-select).
             self.stretch_window_box = None;
+            // Disarm a half-placed fence (also cleared by cancel_selection below
+            // when a session is active; belt-and-braces for the rubber-band).
+            self.fence_armed = false;
+            self.fence_first = None;
             // Dismiss the block-diff parametric-point highlight + cancel a
             // compare pick / the Set-parameters dialog in progress.
             self.blockdiff_overlay = None;
@@ -25830,6 +35316,7 @@ impl eframe::App for CadApp {
             }
             if self.mirror_state != MirrorState::Off {
                 self.mirror_state = MirrorState::Off;
+                self.mirror_copy  = true;   // back to the default (copy on)
                 self.history.push("  mirror cancelled".into());
             }
             if self.matchprops_state != MatchPropsState::Off {
@@ -25837,11 +35324,23 @@ impl eframe::App for CadApp {
                 self.history.push("  matchprop cancelled".into());
             }
             if self.offset_state != OffsetState::Off {
-                self.offset_state = OffsetState::Off;
-                self.offset_erase = false;
-                self.offset_layer_src = false;
-                self.offset_applied_count = 0;
-                self.history.push("  offset cancelled".into());
+                if self.offset_dist_pick != OffsetDistPick::Off && !self.offset_dist_combined {
+                    // Esc during an EXPLICIT distance pick cancels ONLY the pick;
+                    // the offset command keeps running (back to selecting a
+                    // dobject). The combined FIRST step falls through to a full
+                    // cancel — there's nothing to "back out" to.
+                    self.offset_dist_pick = OffsetDistPick::Off;
+                    self.refresh_offset_prompt();
+                    self.history.push("  offset: distance pick cancelled".into());
+                } else {
+                    self.offset_state = OffsetState::Off;
+                    self.offset_erase = false;
+                    self.offset_layer_current = false;
+                    self.offset_applied_count = 0;
+                    self.offset_dist_pick = OffsetDistPick::Off;
+                    self.offset_dist_combined = false;
+                    self.history.push("  offset cancelled".into());
+                }
             }
             if self.dist_state != DistState::Off {
                 self.dist_state = DistState::Off;
@@ -25854,6 +35353,11 @@ impl eframe::App for CadApp {
             if self.break_state != BreakState::Off {
                 self.break_state = BreakState::Off;
                 self.history.push("  break cancelled".into());
+            }
+            if self.ptdist_state != PtDistribState::Off {
+                self.ptdist_state = PtDistribState::Off;
+                self.clear_prompt();
+                self.history.push("  cancelled".into());
             }
             if self.align_state != AlignState::Off {
                 self.align_state = AlignState::Off;
@@ -25886,10 +35390,15 @@ impl eframe::App for CadApp {
                 self.grip_drag = None;
                 self.history.push("  grip drag cancelled".into());
             }
+            if self.hot_grip.is_some() {
+                self.hot_grip = None;
+                self.history.push("  grip edit cancelled".into());
+            }
             if self.text_draft != TextDraftState::Off {
                 self.text_draft   = TextDraftState::Off;
                 self.pending_text = None;
                 self.text_waiting_height = false;
+                self.text_waiting_angle = false;
                 self.tool = Tool::None;
                 self.history.push("  text cancelled".into());
             }
@@ -25935,6 +35444,14 @@ impl eframe::App for CadApp {
         // works even on the frame right after a drag-select where a typed `e`
         // could be dropped by egui's end-of-frame focus grant. Guarded so it
         // never fires while editing text or running another command/flow.
+        // select_mode: allow Del in bare idle (Off) AND in a plain `select`
+        // session (ForSelect + no queued op) — the "selection pointer" case where
+        // the user selected dobjects then pressed Del. `run_command("erase")`
+        // supersedes the ForSelect session (which now CARRIES the basket) and
+        // deletes it. A queued-op select step (move/erase/…) still uses Enter.
+        let del_select_ok = self.select_mode == SelectMode::Off
+            || (self.select_mode == SelectMode::ForSelect
+                && self.queued_op == QueuedOp::None);
         if ctx.input(|i| i.key_pressed(egui::Key::Delete))
             && !self.selection.is_empty()
             && self.layer_rename.is_none()
@@ -25942,7 +35459,7 @@ impl eframe::App for CadApp {
             && self.cmd_flow.is_none()
             && self.zoom_state == ZoomState::Off
             && self.tool == Tool::None
-            && self.select_mode == SelectMode::Off
+            && del_select_ok
             && self.text_draft == TextDraftState::Off
             && !self.text_waiting_height
         {
@@ -25996,6 +35513,10 @@ impl eframe::App for CadApp {
                 if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::G)) {
                     self.group_selection();
                 }
+                // Ctrl+P — open the Plot dialog (Ctrl+Shift+P is the command palette).
+                if ctx.input(|i| i.modifiers.command && !i.modifiers.shift && i.key_pressed(egui::Key::P)) {
+                    self.run_command("plot");
+                }
                 // Shift+A / Ctrl+D — select-all / deselect-all (mirror the Edit menu).
                 if select_all { self.run_command("select"); self.run_command("all"); }
                 if deselect_all { self.selection.clear(); self.selected = None; }
@@ -26017,15 +35538,51 @@ impl eframe::App for CadApp {
         // body (or entering text height), Space is a LITERAL space —
         // never Enter. Without this gate, the empty-cmd Space trigger
         // would cancel the draft on the very first space character.
+        // The Text write box only OWNS Enter/Space while it actually holds
+        // keyboard focus — NOT merely while the (dockable) panel is open. Gating
+        // on panel-open killed Enter for canvas selection / repeat-last whenever
+        // the panel was left docked (a regression). Focus is precise: click the
+        // canvas → box loses focus → Enter finalises selection again.
+        let text_box_focused =
+            ctx.memory(|m| m.has_focus(egui::Id::new("text_dialog_content_edit")));
         let in_text_body = matches!(self.text_draft,
             TextDraftState::WaitingForString(_))
-            || self.text_waiting_height;
+            || self.text_waiting_height
+            // While the write box is focused, Space is a literal space, never the
+            // repeat/cancel trigger.
+            || text_box_focused;
         // Item 4 — Space on a truly empty cmd line acts like Enter for the
         // repeat-last + 2-stage cancel logic below. We let the TextEdit
         // also see the space (harmless: cmd stays "trim-empty"), then
         // strip any leading whitespace at the end of this block.
-        let trigger = enter_now
-            || (space_now && cmd_is_empty && !in_text_body);
+        // While the font-picker popup is open, Enter/Space are the picker's
+        // (commit / type-ahead) — they must NOT reach this global cascade, which
+        // would cancel the text draft and wipe the buffer.
+        let font_popup_open =
+            ctx.memory(|m| m.is_popup_open(egui::Id::new("text_font_popup")));
+        // While the font popup is open, drop Text events so the typed letter
+        // doesn't ALSO leak into the write box — the picker reads the letter via
+        // Event::Key (which a TextEdit never consumes), so type-ahead is reliable.
+        if font_popup_open {
+            ctx.input_mut(|i| i.events.retain(|e| !matches!(e, egui::Event::Text(_))));
+        }
+        // A modal file dialog or the Text write box owns Enter/Space too
+        // (confirming a filename / applying text must not trigger the cascade).
+        // Suppress the global Enter/Space cascade while the user is actively
+        // entering text: either the write box holds focus, OR a text draft is
+        // mid-type (`WaitingForString`). The draft check also covers the ONE
+        // frame right after the anchor click where the box's focus isn't yet
+        // registered — without it, the FIRST Enter fired the cascade and wiped
+        // the draft. (Panel merely DOCKED with no active draft → Enter still
+        // works on the canvas, which was the whole point of the focus gate.)
+        // Suppress the global Enter/Space cascade during ANY active text draft —
+        // Enter belongs to the write box (Apply) or the command line (Height/
+        // Angle value), never to repeat-last/finalise-selection.
+        let entering_text = text_box_focused
+            || !matches!(self.text_draft, TextDraftState::Off);
+        let trigger = !font_popup_open && self.file_dialog.is_none()
+            && !entering_text
+            && (enter_now || (space_now && cmd_is_empty && !in_text_body));
         // Persistent hatch pick-point — Enter ends the session.
         // Sits at the top of the cascade so it consumes Enter before
         // any of the other handlers (which might re-run the last
@@ -26034,7 +35591,7 @@ impl eframe::App for CadApp {
         // (the current boundary selection), then the panel stays open for another.
         // Consumes Enter so it never re-runs the last command. No boundary yet →
         // just a reminder prompt.
-        if trigger && cmd_is_empty && self.hatch_dialog_open
+        if trigger && cmd_is_empty && self.hatch_running
             && !self.hatch_boundary.is_empty()
             && matches!(self.select_mode, SelectMode::Off)
             && matches!(self.queued_op, QueuedOp::None)
@@ -26194,30 +35751,34 @@ impl eframe::App for CadApp {
                 self.commit_active_draw();
             } else if self.tool == Tool::Wall && !self.pending.is_empty() {
                 // Chained wall run: each segment is committed live, so Enter
-                // just ends the run. Tool stays active for a fresh run.
+                // ends the run AND exits the WALL command (like LINE) — back to
+                // idle, waiting for a fresh command. Re-run `wall` to start again.
                 self.pending.clear();
+                self.tool = Tool::None;
                 self.history.push("  wall: run ended".into());
                 self.clear_prompt();
+            } else if self.offset_dist_pick != OffsetDistPick::Off && !self.offset_dist_combined {
+                // Enter during an EXPLICIT distance pick abandons it; offset keeps
+                // running (back to selecting a dobject with the stored distance).
+                // The combined FIRST step falls through to the exit below.
+                self.offset_dist_pick = OffsetDistPick::Off;
+                self.refresh_offset_prompt();
+                self.history.push("  offset: distance pick cancelled".into());
             } else if matches!(self.offset_state, OffsetState::WaitingForObject(_)) {
                 // Offset's loop exit: Enter at "Select object" returns
                 // to Off. Matches AutoCAD's `Select object to offset
                 // or [Exit/Undo] <Exit>:` default-Enter-is-Exit.
                 self.offset_state = OffsetState::Off;
                 self.offset_erase = false;
-                self.offset_layer_src = false;
+                self.offset_layer_current = false;
                 let n = self.offset_applied_count;
                 self.offset_applied_count = 0;
+                self.offset_dist_pick = OffsetDistPick::Off;
+                self.offset_dist_combined = false;
                 self.clear_prompt();
                 self.history.push(format!(
                     "  offset: exit ({} offset{} applied)",
                     n, if n == 1 { "" } else { "s" }));
-            } else if let MirrorState::AwaitingKeep(a, b) = self.mirror_state {
-                // Enter at the mirror keep-original prompt = keep a copy
-                // (the default). n/no/ni (typed) erases; handled in
-                // run_command's mirror intercept.
-                self.mirror_state = MirrorState::Off;
-                self.apply_mirror(a, b, true);
-                self.clear_prompt();
             } else if self.fillet_waiting_radius {
                 // Fillet radius sub-prompt ("radius <r> (Enter = keep)").
                 // A bare Enter accepts the CURRENT radius and advances to
@@ -26234,24 +35795,36 @@ impl eframe::App for CadApp {
                 self.refresh_fillet_prompt();
             } else if matches!(self.fillet_state,
                 FilletState::WaitingForFirst(_) | FilletState::WaitingForSecond(..)) {
-                // Enter at the MAIN fillet prompt ("fillet (r=0.5, …): click
-                // FIRST line"): the user pressed Enter without typing a new
-                // radius — treat it as "keep the current value and carry on".
-                // Just re-issue the prompt; do NOT fall through to repeat-last
-                // (which would restart the command). Lines are picked with
-                // the mouse, not Enter.
-                self.refresh_fillet_prompt();
+                // FILLET loops on every click; the user ENDS it with Enter /
+                // Space / Esc. This branch is that terminator for Enter/Space
+                // (Esc is handled by the global command-cancel). A half-done
+                // pick (first picked, waiting for second) is simply abandoned.
+                self.fillet_state = FilletState::Off;
+                self.fillet_poly_all = false;
+                self.fillet_waiting_radius = false;
+                self.clear_prompt();
+                self.history.push("  fillet — ended".into());
             } else if self.chamfer_dist_wait != ChamferDistWait::Off {
                 // Mirror of the fillet radius-keep, for chamfer's two
                 // distance sub-prompts. Same unreachable-empty-cmd reason.
                 match self.chamfer_dist_wait {
                     ChamferDistWait::WaitingD1 => {
                         let d1 = self.env.ChmDs1;
-                        self.chamfer_dist_wait = ChamferDistWait::WaitingD2(d1);
-                        self.history.push(format!(
-                            "  chamfer: first distance kept at {}", d1));
-                        self.set_prompt(format!(
-                            "chamfer: second distance <{}> (Enter = same as first)  [Esc=cancel]", d1));
+                        if d1 < cad_kernel::EPS {
+                            // Default d1 is 0 → sharp corner; auto d2 = 0, skip prompt.
+                            self.env.ChmDs2 = 0.0;
+                            let _ = self.env.save();
+                            self.chamfer_state = ChamferState::WaitingForFirst(0.0, 0.0);
+                            self.chamfer_dist_wait = ChamferDistWait::Off;
+                            self.history.push("  chamfer: first distance 0 → sharp corner (d2 = 0)".into());
+                            self.refresh_chamfer_prompt();
+                        } else {
+                            self.chamfer_dist_wait = ChamferDistWait::WaitingD2(d1);
+                            self.history.push(format!(
+                                "  chamfer: first distance kept at {}", Self::fmt_r(d1)));
+                            self.set_prompt(format!(
+                                "chamfer: type second distance <{}>", Self::fmt_r(d1)));
+                        }
                     }
                     ChamferDistWait::WaitingD2(d1) => {
                         self.env.ChmDs1 = d1;
@@ -26267,12 +35840,19 @@ impl eframe::App for CadApp {
                 }
             } else if matches!(self.chamfer_state,
                 ChamferState::WaitingForFirst(..) | ChamferState::WaitingForSecond(..)) {
-                // Enter at the main chamfer prompt — keep current distances,
-                // stay in the command (see fillet rationale above).
-                self.refresh_chamfer_prompt();
-            } else if self.hatch_dialog_open {
-                // The Hatch panel owns the command line — empty Enter was already
-                // handled above (commit if a boundary exists). Never repeat-last.
+                // CHAMFER loops on every click; Enter / Space / Esc ENDS it
+                // (mirror of fillet). A half-done pick is abandoned.
+                self.chamfer_state = ChamferState::Off;
+                self.chamfer_poly_all = false;
+                self.chamfer_dist_wait = ChamferDistWait::Off;
+                self.clear_prompt();
+                self.history.push("  chamfer — ended".into());
+            } else if self.hatch_running {
+                // Hatch is ACTIVELY running — empty Enter was already handled
+                // above (commit if a boundary exists). Never repeat-last here.
+                // Gated on hatch_running (not hatch_dialog_open) so that once the
+                // box goes idle, Enter repeats the last command with the box open
+                // (owner: "hatch box open → Enter doesn't run last command").
             } else {
                 // Item 4 — fully idle: Enter on empty cmd repeats last cmd.
                 if let Some(last) = self.last_command.clone() {
@@ -26297,7 +35877,7 @@ impl eframe::App for CadApp {
             if trimmed == "c" || trimmed == "close" || trimmed == "closed" {
                 if self.pending.len() >= 2 {
                     let (verts, widths) = self.drain_pline_pending(true);
-                    self.add_dobject(Geom::Polyline(Polyline {
+                    self.add_dobject_undoable(Geom::Polyline(Polyline {
                         vertices: verts, closed: true, widths,
                     }), "canvas (closed)");
                     self.cmd.clear();
@@ -26312,36 +35892,9 @@ impl eframe::App for CadApp {
             }
         }
 
-        // Wall `t`/`thickness` sub-option — set the wall thickness mid
-        // command (persists to WlThk). `t` alone arms a wait for the next
-        // number; `t <val>` (or `t5`) sets it directly; when armed, a bare
-        // number sets it. Eaten before the parser so `t` isn't a bad cmd.
-        if self.tool == Tool::Wall && enter_now && !cmd_is_empty {
-            let s = self.cmd.trim().to_ascii_lowercase();
-            let mut new_thk: Option<f64> = None;
-            let mut handled = false;
-            if s == "t" || s == "thickness" {
-                self.wall_waiting_thickness = true;
-                self.set_prompt(format!(
-                    "wall: type thickness then Enter  (current {})", self.env.WlThk));
-                handled = true;
-            } else if let Some(rest) = s.strip_prefix('t') {
-                if let Ok(v) = rest.trim().parse::<f64>() { new_thk = Some(v); handled = true; }
-            } else if self.wall_waiting_thickness {
-                if let Ok(v) = s.parse::<f64>() { new_thk = Some(v); handled = true; }
-            }
-            if let Some(v) = new_thk {
-                if v > 1e-9 {
-                    self.env.WlThk = v;
-                    let _ = self.env.save();
-                    self.history.push(format!("  wall: thickness = {}", v));
-                } else {
-                    self.history.push("  ! wall: thickness must be positive".into());
-                }
-                self.wall_waiting_thickness = false;
-            }
-            if handled { self.cmd.clear(); }
-        }
+        // (Wall thickness / corners are handled by the run_command intercept —
+        // the old post-submit handler here was dead: the command input already
+        // consumed the text via mem::take before this ran.)
 
         // ---- TOP BAR: logo (spanning) + Quick Access row + menu categories
         // The AutoRASM logo sits in a tall left column that spans BOTH the
@@ -26359,9 +35912,23 @@ impl eframe::App for CadApp {
                     ui.add_space(2.0);
                     // --- line 1: customizable Quick Access shortcuts ---
                     ui.horizontal(|ui| {
+                        self.ensure_layer_glyph_textures(ctx);
+                        let tx = |k: &str| self.layer_glyph_tex.get(k).map(|t| (t.id(), t.size_vec2()));
+                        // Owner SVG rasters replace the built-in File line-art (Undo /
+                        // Redo keep the built-in arrows).
+                        let (g_new, g_open, g_save, g_saveas, g_import) =
+                            (tx("new"), tx("open"), tx("save"), tx("saveas"), tx("import"));
                         let actions = self.qat_actions.clone();
                         for act in actions {
-                            if qat_button(ui, act) { self.run_qat_action(act); }
+                            let glyph = match act {
+                                QatAction::New    => g_new,
+                                QatAction::Open   => g_open,
+                                QatAction::Save   => g_save,
+                                QatAction::SaveAs => g_saveas,
+                                QatAction::Import => g_import,
+                                _ => None,
+                            };
+                            if qat_button(ui, act, glyph) { self.run_qat_action(act); }
                         }
                         ui.add_space(2.0);
                         let chev = qat_customize_button(ui, self.qat_customize_open);
@@ -26374,12 +35941,24 @@ impl eframe::App for CadApp {
                                 self.qat_just_opened = true;
                             }
                         }
-                        // Product title, far right.
+                        // Product title, far right — with the current file name
+                        // (incl. extension) to its LEFT, in the category-row text
+                        // size (smaller than the title). Blank for an unsaved drawing.
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             ui.add_space(12.0);
                             ui.label(egui::RichText::new("AutoRASM  2026")
                                 .size(15.0)
                                 .color(egui::Color32::from_rgb(176, 192, 208)));
+                            if let Some(name) = self.current_file.as_ref()
+                                .and_then(|p| p.file_name())
+                                .map(|n| n.to_string_lossy().into_owned())
+                                .filter(|s| !s.is_empty())
+                            {
+                                ui.add_space(10.0);
+                                ui.label(egui::RichText::new(name)
+                                    .text_style(egui::TextStyle::Button)
+                                    .color(egui::Color32::from_rgb(150, 160, 172)));
+                            }
                         });
                     });
                     // §1/§6: 1px border line between the QAT row and the category row,
@@ -26416,7 +35995,9 @@ impl eframe::App for CadApp {
                         ("New", RowT::Plain), ("Open .rsm / .dxf…", RowT::Plain),
                         (save_label.as_str(), RowT::Plain),
                         ("Save As .dxf…", RowT::Plain), ("Save As .rsm…", RowT::Plain),
-                        ("Import", RowT::Arrow),
+                        ("Import", RowT::Arrow), ("Export", RowT::Plain),
+                        ("Plot…", RowT::Plain),
+                        ("Plot Style Table…", RowT::Plain),
                         ("New parametric sketch", RowT::Plain), ("Exit", RowT::Plain),
                     ]);
                     ui.set_width(w);
@@ -26432,8 +36013,25 @@ impl eframe::App for CadApp {
                         { self.open_file_dialog(FileDialogMode::Save, ".rsm"); ui.close_menu(); }
                     menu_divider(ui, w);
                     // Import ▸ — generalized flyout (raster / vector).
-                    let (_ib, ia, irect) = paint_menu_row(ui, w, arrow_x, MenuIcon::None, "Import", nc, RowT::Arrow);
+                    let (_ib, ia, irect) = paint_menu_row(ui, w, arrow_x, icon_for("file.import"), "Import", nc, RowT::Arrow);
                     if ia { self.open_flyout(FlyMenu::Import, irect); }
+                    // Export — placeholder row (functionality later, owner request);
+                    // shows the owner's export SVG glyph, blitted over the icon slot.
+                    let g_export = self.layer_glyph_tex.get("export").map(|t| (t.id(), t.size_vec2()));
+                    let (eb, _ea, erect) = paint_menu_row(ui, w, arrow_x, MenuIcon::None, "Export", nc, RowT::Plain);
+                    let egc = egui::pos2(erect.left() + MENU_PAD + MENU_ICON / 2.0, erect.center().y);
+                    blit_layer_glyph(ui.painter(),
+                        egui::Rect::from_center_size(egc, egui::vec2(MENU_ROW_H - 6.0, MENU_ROW_H - 6.0)),
+                        g_export, egui::Color32::WHITE);
+                    if eb { self.history.push("Export — coming soon".into()); ui.close_menu(); }
+                    menu_divider(ui, w);
+                    // Plot → PDF (plot/print/Ctrl+P).
+                    if paint_menu_row(ui, w, arrow_x, MenuIcon::None, "Plot…", nc, RowT::Plain).0
+                        { self.run_command("plot"); ui.close_menu(); }
+                    // Plot Style Table editor (CTB color→pen editor). Also on the
+                    // `plotstyle` / `pst` command.
+                    if paint_menu_row(ui, w, arrow_x, MenuIcon::None, "Plot Style Table…", nc, RowT::Plain).0
+                        { self.run_command("plotstyle"); ui.close_menu(); }
                     menu_divider(ui, w);
                     if paint_menu_row(ui, w, arrow_x, MenuIcon::None, "New parametric sketch", nc, RowT::Plain).0 {
                         self.run_command("clear");
@@ -26592,6 +36190,7 @@ impl eframe::App for CadApp {
                         ("Chamfer", RowT::Plain), ("Offset", RowT::Plain),
                         ("Join", RowT::Plain), ("Break", RowT::Plain),
                         ("Lengthen", RowT::Plain), ("Reverse", RowT::Plain),
+                        ("Divide…", RowT::Plain), ("Measure…", RowT::Plain),
                         ("Array…", RowT::Plain), ("Explode", RowT::Plain),
                         ("Inspector…", RowT::Plain),
                         ("Match Properties", RowT::Plain),
@@ -26632,6 +36231,11 @@ impl eframe::App for CadApp {
                             { self.execute(id); ui.close_menu(); }
                     }
                     menu_divider(ui, w);
+                    // Point-distribution group.
+                    if paint_menu_row(ui, w, arrow_x, icon_for("modify.divide"), "Divide…", nc, RowT::Plain).0
+                        { self.run_command("divide"); ui.close_menu(); }
+                    if paint_menu_row(ui, w, arrow_x, icon_for("modify.measure"), "Measure…", nc, RowT::Plain).0
+                        { self.run_command("measure"); ui.close_menu(); }
                     // Multi-instance / properties group.
                     if paint_menu_row(ui, w, arrow_x, icon_for("modify.array"), "Array…", nc, RowT::Plain).0
                         { self.array_open = true; ui.close_menu(); }
@@ -26664,18 +36268,21 @@ impl eframe::App for CadApp {
                     let nc = PP_TEXT;
                     let (arrow_x, w) = menu_hug_geometry(ui, &[
                         ("Zoom Extents", RowT::Plain),
+                        ("Zoom All", RowT::Plain),
                         ("Zoom Window", RowT::Plain),
                         ("Zoom Previous", RowT::Plain),
                         ("Reset View", RowT::Plain),
                     ]);
                     ui.set_width(w);
-                    if paint_menu_row(ui, w, arrow_x, MenuIcon::None, "Zoom Extents", nc, RowT::Plain).0
+                    if paint_menu_row(ui, w, arrow_x, MenuIcon::Zoom(ZoomIcon::Extents), "Zoom Extents", nc, RowT::Plain).0
                         { self.zoom_extents(); ui.close_menu(); }
-                    if paint_menu_row(ui, w, arrow_x, MenuIcon::None, "Zoom Window", nc, RowT::Plain).0
+                    if paint_menu_row(ui, w, arrow_x, MenuIcon::Zoom(ZoomIcon::All), "Zoom All", nc, RowT::Plain).0
+                        { self.zoom_all(); ui.close_menu(); }
+                    if paint_menu_row(ui, w, arrow_x, MenuIcon::Zoom(ZoomIcon::Window), "Zoom Window", nc, RowT::Plain).0
                         { self.zoom_start("w"); ui.close_menu(); }
-                    if paint_menu_row(ui, w, arrow_x, MenuIcon::None, "Zoom Previous", nc, RowT::Plain).0
+                    if paint_menu_row(ui, w, arrow_x, MenuIcon::Zoom(ZoomIcon::Previous), "Zoom Previous", nc, RowT::Plain).0
                         { self.zoom_previous(); ui.close_menu(); }
-                    if paint_menu_row(ui, w, arrow_x, MenuIcon::None, "Reset View", nc, RowT::Plain).0 {
+                    if paint_menu_row(ui, w, arrow_x, MenuIcon::Zoom(ZoomIcon::Reset), "Reset View", nc, RowT::Plain).0 {
                         self.view_push_history();
                         self.scale = 20.0;
                         self.world_offset = egui::vec2(0.0, 0.0);
@@ -26742,6 +36349,7 @@ impl eframe::App for CadApp {
                         ("Dimension rail", RowT::Plain),
                         ("Snap window", RowT::Plain), ("Toggle Grips", RowT::Plain),
                         ("Session Recorder", RowT::Plain),
+                        ("Run P-Test (1.5M)", RowT::Plain),
                         ("Inquiry", RowT::Plain),
                         ("Distance", RowT::Plain), ("List", RowT::Plain),
                         ("Debug tools", RowT::Arrow),
@@ -26774,7 +36382,7 @@ impl eframe::App for CadApp {
                         self.palette_query.clear(); self.palette_sel = 0;
                         ui.close_menu();
                     }
-                    panel_row!("Layers", self.layers_window_open, "Layers");
+                    panel_row!("Layers", self.layer_panel_open, "Layers");
                     panel_row!("Pens", self.pens_window_open, "Pens");
                     panel_row!("Inspector", self.info_window_open, "Inspector");
                     panel_row!("DObjects list", self.dobjects_window_open, "DObjects");
@@ -26818,6 +36426,12 @@ impl eframe::App for CadApp {
                             path: format!("Tools → Session Recorder ({})",
                                 if self.dbg_window_open { "open" } else { "close" }) });
                     }
+                    // P-Test — built-in performance benchmark (scripted 1.5M
+                    // array → GPU → zoom sweep; Session Recorder auto-armed).
+                    if paint_menu_row(ui, w, arrow_x, MenuIcon::None, "Run P-Test (1.5M)", nc, RowT::Plain).0 {
+                        if self.p_test_phase == PTestPhase::Idle { self.start_p_test(); }
+                        ui.close_menu();
+                    }
                     menu_divider(ui, w);
                     menu_heading_row(ui, w, "Inquiry");
                     if paint_menu_row(ui, w, arrow_x, icon_for("util.dist"), "Distance", nc, RowT::Plain).0
@@ -26857,6 +36471,8 @@ impl eframe::App for CadApp {
         self.menubar_rect = topbar_ir.response.rect;
         // The customize drop window (anchored just under the QAT bar).
         self.qat_customize_window(ctx);
+        // Point-style picker flyout (draw-rail ▾ on the Point glyph).
+        self.render_point_style_picker(ctx);
 
         // ---- top toolbar ------------------------------------------------
         // Top toolbar — all draw/modify icons moved to the left rails, so this
@@ -26974,122 +36590,9 @@ impl eframe::App for CadApp {
             if !keep { self.arc_picker_open = false; }
         }
 
-        // ---- array dialog --------------------------------------------------
-        // The dialog uses the STANDARD selection-basket flow for picking
-        // sources: "Select sources ↓" begins a SelectMode::ForSelect
-        // session with QueuedOp::Array. The array dialog HIDES during
-        // that session (`self.select_mode != SelectMode::Off` is the
-        // gate); user clicks dobjects (basket grows, dashed-gray
-        // rendering), presses Enter; QueuedOp::Array's finalise handler
-        // re-shows this dialog. Multi-source: every source goes into
-        // every grid cell.
-        let in_array_pick = self.array_open
-            && self.queued_op == QueuedOp::Array
-            && self.select_mode != SelectMode::Off;
-        if self.array_open && !in_array_pick {
-            {
-                let mut do_generate = false;
-                let mut close_it    = false;
-                let mut start_pick  = false;
-                let sources: Vec<(usize, String)> = self.selection.iter()
-                    .filter_map(|&i| self.doc.dobjects.get(i)
-                        .map(|d| (i, describe(&d.geom))))
-                    .collect();
-                egui::Window::new("Rectangular Array")
-                    .resizable(false)
-                    .collapsible(false)
-                    .show(ctx, |ui| {
-                        ui.set_min_width(360.0);
-                        ui.label("Duplicates the selected dobject(s) into a grid.");
-                        ui.separator();
-
-                        // Source row: "Select sources" button + count + first-source preview
-                        ui.horizontal(|ui| {
-                            if ui.button("Select sources ↓")
-                                .on_hover_text("Begin a selection session — click dobjects, Enter to finish")
-                                .clicked()
-                            {
-                                start_pick = true;
-                            }
-                            if sources.is_empty() {
-                                ui.colored_label(
-                                    egui::Color32::from_rgb(255, 140, 140),
-                                    "no sources selected");
-                            } else {
-                                ui.label(format!("{} source(s):", sources.len()));
-                            }
-                        });
-                        if !sources.is_empty() {
-                            egui::ScrollArea::vertical()
-                                .id_salt("array_sources")
-                                .max_height(80.0)
-                                .show(ui, |ui| {
-                                    for (i, d) in &sources {
-                                        ui.monospace(format!("  #{} {}", i, d));
-                                    }
-                                });
-                        }
-                        ui.separator();
-
-                        ui.horizontal(|ui| {
-                            ui.label("columns");
-                            ui.add(egui::DragValue::new(&mut self.array_cols)
-                                .range(1..=3000_usize).speed(1));
-                            ui.label("× rows");
-                            ui.add(egui::DragValue::new(&mut self.array_rows)
-                                .range(1..=3000_usize).speed(1));
-                        });
-                        ui.horizontal(|ui| {
-                            ui.label("dx");
-                            ui.add(egui::DragValue::new(&mut self.array_dx).speed(1.0));
-                            ui.label("    dy");
-                            ui.add(egui::DragValue::new(&mut self.array_dy).speed(1.0));
-                        });
-                        let cells = self.array_cols * self.array_rows;
-                        let new_dobjects = cells.saturating_sub(1) * sources.len().max(1);
-                        let total_after = self.doc.dobjects.len() + new_dobjects;
-                        ui.label(format!(
-                            "{} cell(s) × {} source(s) = {} new dobjects → {} total",
-                            cells, sources.len(), new_dobjects, total_after
-                        ));
-                        if total_after > 1500 {
-                            ui.colored_label(
-                                egui::Color32::from_rgb(255, 200, 80),
-                                "• intersection recompute will be skipped above ~1500 (O(N²))",
-                            );
-                        }
-                        if total_after > 50_000 {
-                            ui.colored_label(
-                                egui::Color32::from_rgb(255, 140, 140),
-                                "• rendering above ~50k dobjects may lag (CPU painter)",
-                            );
-                        }
-                        ui.separator();
-                        ui.horizontal(|ui| {
-                            if ui.add_enabled(!sources.is_empty(),
-                                              egui::Button::new("Generate")).clicked() {
-                                do_generate = true;
-                            }
-                            if ui.button("Close").clicked() {
-                                close_it = true;
-                            }
-                        });
-                    });
-                if start_pick {
-                    // Begin a fresh selection session for picking
-                    // sources. The basket may already hold whatever
-                    // the user selected before opening the dialog —
-                    // we DON'T clear it, so prior selections carry
-                    // over (user can shift-click to remove).
-                    self.queued_op = QueuedOp::Array;
-                    self.begin_selection(SelectMode::ForSelect);
-                    self.set_prompt(
-                        "array: pick source dobject(s), Enter to finish  [Esc=cancel]".to_string());
-                }
-                if do_generate { self.generate_array(); }
-                if close_it    { self.array_open = false; }
-            }
-        }
+        // ---- array dialog (Inspector-panel; DIALOG_STANDARD shell) ---------
+        self.render_array_dialog(ctx);
+        self.render_divmeasure_dialog(ctx);
 
         // ---- floating: Screen Stats (renderer's view of the doc) -------
         // Always called — it checks `screen_stats_open` and bails if
@@ -27100,6 +36603,18 @@ impl eframe::App for CadApp {
         // ---- left panel: Layer dock (Slice B) ---------------------------
         if self.layer_panel_open {
             self.render_layer_panel(ctx);
+        }
+        if self.plotstyle_open {
+            self.render_plot_style_editor(ctx);
+        }
+        // Rendered independently of the editor's open state so it can REPLACE the
+        // editor (the editor hides while the ladder is up; §6 menu-stack).
+        self.render_plot_ladder_dialog(ctx);
+        if self.plot_dialog_open {
+            self.render_plot_dialog(ctx);
+        }
+        if self.plot_preview_open {
+            self.render_plot_preview_window(ctx);
         }
 
         // ---- left panel (further left): Pen palette (Slice C) -----------
@@ -27116,10 +36631,8 @@ impl eframe::App for CadApp {
         // Renders only when a call site has set `aci_pick_request`.
         self.render_aci_picker_window(ctx);
 
-        // ---- floating: Hatch attributes dialog -------------------------
-        // Modal-ish (resizable=false, collapsible=false), opens when
-        // bare `hatch` is typed; closes on OK / Cancel / X.
-        self.render_hatch_dialog(ctx);
+        // (Hatch dialog moved below — rendered AFTER the left rails so a
+        //  LEFT-dock lands between the Draw/Modify rails and the canvas.)
         self.render_text_style_dialog(ctx);
         self.render_dim_style_manager(ctx);
         self.render_wall_style_manager(ctx);
@@ -27131,7 +36644,8 @@ impl eframe::App for CadApp {
         self.render_raster_editor(ctx);
         self.render_param_panel(ctx);   // parametric MODE constraint panel
         self.render_dim_style_dialog(ctx);
-        self.render_text_input_dialog(ctx);
+        // (Text dialog moved below — rendered AFTER the left rails so a
+        //  LEFT-dock lands between the Draw/Modify rails and the canvas.)
         self.render_dbg_recorder_window(ctx);
         // FRAME-END STATE POLL — capture every transition that wasn't
         // explicitly wired. Tools, state machines, window open/close,
@@ -27141,12 +36655,15 @@ impl eframe::App for CadApp {
         // handlers in the canvas update have now had their turn, so
         // we can read the resulting selection/state delta + classify.
         self.dbg_emit_pending_gesture();
-        // Cache the UI scale for the poll below (dbg_watched_now has no ctx).
-        // Ctrl +/- moves zoom_factor; the OS text-size setting canNOT (winit
-        // never reports GTK/Qt text scaling) — recording both makes that
-        // difference visible instead of guessable.
-        self.dbg_ui_zoom = ctx.zoom_factor();
-        self.dbg_ui_ppp  = ctx.pixels_per_point();
+        // Refresh the UI-scale cache from ctx so the recorder can watch it
+        // (dbg_watched_now has no ctx). native ppp is None on some backends.
+        if self.dbg.recording {
+            let native = ctx.native_pixels_per_point()
+                .map(|v| format!("{v:.3}")).unwrap_or_else(|| "?".into());
+            self.dbg_ui_scale = format!(
+                "zoom={:.3} ppp={:.3} native={}",
+                ctx.zoom_factor(), ctx.pixels_per_point(), native);
+        }
         self.dbg_poll_state();
         // Auto-cadence doc snapshot — fires AFTER the per-frame UI
         // has had its turn so any mutations are already recorded.
@@ -27452,9 +36969,20 @@ impl eframe::App for CadApp {
         self.render_draw_rail(ctx);       // NEW vertical Draw rail (leftmost)
         self.render_modify_rail(ctx);     // NEW vertical Modify rail (next)
         self.render_command_rails(ctx);   // reopen handles for collapsed rails
+        // Docked-panel COLUMNS (stacked cards, DIALOG_STANDARD §1b) — after the
+        // rails so a LEFT column lands between the rails and the canvas. Draws the
+        // DOCKED Inspector / Hatch / Text; the per-panel renders below draw only
+        // the FLOATING case.
+        self.render_dock_columns(ctx);
         if self.info_panel_open {
             self.render_info_panel(ctx);
         }
+        // Hatch dialog — rendered AFTER the rails so a LEFT-dock stacks to their
+        // RIGHT (between the Draw/Modify rails and the canvas), like the Inspector.
+        self.render_hatch_dialog(ctx);
+        // Text editor dialog — same reason: rendered after the rails so a
+        // LEFT-dock stacks between the Draw/Modify rails and the canvas.
+        self.render_text_input_dialog(ctx);
         // Command palette (Phase 7) — registry-driven; also handles Ctrl+Shift+P.
         self.render_command_palette(ctx);
         self.render_menu_flyouts(ctx);  // generalized top-level dropdown flyouts (§9)
@@ -27537,7 +37065,46 @@ impl eframe::App for CadApp {
             // not react to ANY pointer gesture (pan/zoom/select/grip/draw) —
             // all block editing happens inside that window. Every interaction
             // gate below is AND-ed with `!canvas_locked`. See `BlockEditor`.
-            let canvas_locked = self.block_editor.is_some();
+            // Lock normal canvas input (selection/tools/context menu) while the
+            // Plot dialog's "Window" area is being picked — the drag defines the
+            // plot region, it must NOT select dobjects.
+            let canvas_locked = self.block_editor.is_some() || self.plot_win_pick != 0;
+
+            // ---- Plot "Window" area pick — rubber-band, no selection ----
+            if self.plot_win_pick != 0 {
+                if resp.drag_started() {
+                    if let Some(pos) = resp.interact_pointer_pos() {
+                        if rect.contains(pos) { self.plot_win_p1 = Some(self.s2w(pos, rect)); }
+                    }
+                }
+                // Live preview: red rubber-band from the first corner to the cursor.
+                if let (Some(p1), Some(cur)) = (self.plot_win_p1, resp.hover_pos().or_else(|| resp.interact_pointer_pos())) {
+                    let a = self.w2s(p1, rect);
+                    let rb = egui::Rect::from_two_pos(a, cur);
+                    let lp = ctx.layer_painter(egui::LayerId::new(
+                        egui::Order::Foreground, egui::Id::new("plot_win_rubber")));
+                    lp.rect_filled(rb, 0.0, egui::Color32::from_rgba_unmultiplied(0xE5, 0x48, 0x4D, 26));
+                    lp.rect_stroke(rb, 0.0, egui::Stroke::new(1.2, egui::Color32::from_rgb(0xE5, 0x48, 0x4D)));
+                }
+                if resp.drag_stopped() {
+                    if let (Some(p1), Some(pos)) = (self.plot_win_p1, resp.interact_pointer_pos()) {
+                        let p2 = self.s2w(pos, rect);
+                        let mn = Vec2::new(p1.x.min(p2.x), p1.y.min(p2.y));
+                        let mx = Vec2::new(p1.x.max(p2.x), p1.y.max(p2.y));
+                        if (mx.x - mn.x) > 1e-3 && (mx.y - mn.y) > 1e-3 {
+                            self.plot_window = Some((mn, mx));
+                            self.plot_area_kind = 1;   // Window is the active area
+                            self.history.push(format!(
+                                "  plot: window ({:.2},{:.2})–({:.2},{:.2})", mn.x, mn.y, mx.x, mx.y));
+                        }
+                    }
+                    // Done (or a zero-size drag) → unpark the dialog.
+                    self.plot_win_pick = 0;
+                    self.plot_win_p1 = None;
+                    self.clear_prompt();
+                }
+            }
+
             // ---- right-click shortcut (context) menu --------------------
             // Opens on a secondary CLICK (a right-DRAG still pans). Shown only
             // when there's a selection or something on the clipboard.
@@ -27667,13 +37234,26 @@ impl eframe::App for CadApp {
             let scroll = if canvas_locked { 0.0 } else { ui.input(|i| i.raw_scroll_delta.y) };
             if scroll != 0.0 {
                 if let Some(cursor) = resp.hover_pos() {
+                    let scale_before = self.scale;
                     let before = self.s2w(cursor, rect);
                     let factor = (scroll * 0.0015).exp();
-                    self.scale = (self.scale * factor).clamp(0.01, 5000.0);
+                    let min_s = self.interactive_min_scale(rect);   // adaptive: fit-to-drawing
+                    self.scale = (self.scale * factor).clamp(min_s, 5000.0);
                     let after = self.s2w(cursor, rect);
                     let dx = (after.x - before.x) as f32;
                     let dy = (after.y - before.y) as f32;
                     self.world_offset += egui::vec2(dx, dy);
+                    // Record the zoom step so a dump shows zoom activity + the
+                    // dobject load at each level (and, via event timestamps, how
+                    // laggy each zoom-triggered frame is). Wheel ticks that hit the
+                    // clamp (scale unchanged) still log — that IS "zoom inactive".
+                    crate::dbg_event!(self, crate::dbg_recorder::DbgEvent::ZoomChange {
+                        source: "wheel",
+                        scale_before,
+                        scale_after: self.scale,
+                        viewport_dobjects: self.last_viewport_count,
+                        total_dobjects: self.doc.dobjects.len(),
+                    });
                 }
             }
 
@@ -27685,7 +37265,8 @@ impl eframe::App for CadApp {
                 let dy = resp.drag_delta().y;
                 if dy.abs() > 0.0 {
                     let factor = (-dy as f64 * 0.005).exp();
-                    self.scale = ((self.scale as f64 * factor) as f32).clamp(0.01, 5000.0);
+                    let min_s = self.interactive_min_scale(rect);   // adaptive: fit-to-drawing
+                    self.scale = ((self.scale as f64 * factor) as f32).clamp(min_s, 5000.0);
                 }
             }
 
@@ -27728,6 +37309,10 @@ impl eframe::App for CadApp {
                 // A grip drag commits a precise coordinate too — it needs
                 // running osnap so the dragged grip lands ON an END/MID/CEN/…
                 || self.grip_drag.is_some()
+                // …and so does a HOT grip's relocation click (click-click edit).
+                || self.hot_grip.is_some()
+                // …and the polar-array centre pick.
+                || self.array_pick_center
                 || self.block_def_state  != BlockDefState::Off;
             // Phantom dobject for the in-progress polyline so snap kinds
             // (END / MID / CEN / …) work against vertices the user has
@@ -27855,7 +37440,7 @@ impl eframe::App for CadApp {
                             .and_then(|d| match &d.geom {
                                 Geom::Line(l) => TrackAnchor::from_line_end(h.point, l.a, l.b),
                                 Geom::Arc(a)  => TrackAnchor::from_arc_end(h.point, a),
-                                _ => None,   // pline/ellipse ends: not yet
+                                _ => None,   // v1: line + arc endpoints
                             })
                         {
                             self.track_anchor = Some(anchor);
@@ -28084,7 +37669,10 @@ impl eframe::App for CadApp {
                 // (ObjectSel and RealTime are excluded — they want the normal
                 // selection handler / a drag, respectively.)
                 || self.zoom_state.wants_point()
-                || self.intersect_pending_click;
+                || self.intersect_pending_click
+                // Array polar CENTRE pick is a point placement → show the
+                // pickbox+crosshair drafting cursor (owner: aperture, not arrow).
+                || self.array_pick_center;
             // Pointer mode (Tool::None, no edit phase, no active select
             // session) is the always-on selection tool per
             // feedback_rust_cad_pointer_is_selector — a drag on the bare
@@ -28109,11 +37697,27 @@ impl eframe::App for CadApp {
             // Shift-drag is exempt from the time gate — when the user
             // is explicitly holding Shift to force a window-drag,
             // they don't need to also hold the button to "prove" it.
+            // Did THIS press land on a grip of a selected dobject? If so a
+            // subsequent drag is a GRIP MOVE, not a window marquee — suppress the
+            // window intent (and its preview) and let the grip-drag path arm even
+            // when `pending_release_swallow` would otherwise block it (a slow
+            // press→pause→drag). Uses the stashed press world pos so it holds for
+            // the whole gesture (press_pos clears on release).
+            let press_on_grip = self.env.GrpEnb && pointer_mode_idle
+                && press_pos_this_frame.map(|(_, pw)| {
+                    let tol = self.env.GrpHvR as f64 / self.scale as f64;
+                    let targets = self.editable_grip_targets();  // no grips on locked
+                    targets.iter().any(|&idx| self.doc.dobjects.get(idx)
+                        .map(|d| d.geom.grip_points().iter()
+                            .any(|(gp, _)| pw.dist(*gp) < tol))
+                        .unwrap_or(false))
+                }).unwrap_or(false);
             let drag_intent_is_window =
                 ((in_select && hold_threshold_passed)
                  || (pointer_mode_idle && hold_threshold_passed)
                  || (shift_held && !in_click_only_phase))
-                && press_release_dist > 1.0;     // any real motion at all
+                && press_release_dist > 1.0     // any real motion at all
+                && !press_on_grip;              // a grip drag is not a window
             let drag_was_a_click = drag_stopped && !drag_intent_is_window;
 
             // ---- Drafting-mode PRESS-fires-click override ---------------
@@ -28155,7 +37759,10 @@ impl eframe::App for CadApp {
                 // the release tail of a press-fires-click gesture (a point-pick
                 // phase captures on PRESS; without this the release frame could
                 // spuriously start a grip).
-                let try_grab = !self.pending_release_swallow && drag_started;
+                // A press that landed ON a grip is an unambiguous grip grab —
+                // arm even if `pending_release_swallow` is set (a slow drag), so
+                // dragging a grip reliably moves it instead of window-selecting.
+                let try_grab = (!self.pending_release_swallow || press_on_grip) && drag_started;
                 if try_grab && self.grip_drag.is_none() {
                     if let Some(pos) = resp.interact_pointer_pos() {
                         let cur_world = self.s2w(pos, rect);
@@ -28163,9 +37770,7 @@ impl eframe::App for CadApp {
                         // grip that looks lit-up actually grabs on click.
                         // GrpHvR is in screen pixels; convert to world.
                         let tol = self.env.GrpHvR as f64 / self.scale as f64;
-                        let mut targets: Vec<usize> = self.selection.clone();
-                        if let Some(s) = self.selected { targets.push(s); }
-                        targets.sort_unstable(); targets.dedup();
+                        let targets = self.editable_grip_targets();  // no grips on locked
                         'outer: for &idx in &targets {
                             let Some(d) = self.doc.dobjects.get(idx) else { continue; };
                             for (gp, role) in d.geom.grip_points() {
@@ -28224,8 +37829,73 @@ impl eframe::App for CadApp {
             // For ad-hoc Shift+drag (no select_mode), open a transient
             // ForSelect session, apply the window, then finalise
             // immediately so the basket persists.
+            // FENCE via drag: when fence is armed a press→release drag IS the
+            // fence line (in addition to the two-click path below). Runs before
+            // — and suppresses — the window-drag handler.
+            let mut fence_drag_consumed_click = false;
+            if drag_stopped && self.fence_armed && press_release_dist > 1.0
+                && !grip_drag_consumed_click {
+                if let (Some((_p, press_world_stashed)), Some(r)) =
+                    (press_pos_this_frame, resp.interact_pointer_pos()) {
+                    let end = self.s2w(r, rect);
+                    // In a TRIM / EXTEND target phase the armed fence trims /
+                    // extends every crossed object (not a selection). Otherwise
+                    // it's the normal selection fence.
+                    if matches!(self.trim_state,
+                        TrimState::PickingTargets(_) | TrimState::PickingTargetsAll)
+                    {
+                        self.apply_trim_fence(press_world_stashed, end);
+                        { let p = self.trim_target_prompt(); self.set_prompt(p); }
+                    } else if matches!(self.extend_state,
+                        ExtendState::PickingTargets(_) | ExtendState::PickingTargetsAll)
+                    {
+                        self.apply_extend_fence(press_world_stashed, end);
+                        { let p = self.extend_target_prompt(); self.set_prompt(p); }
+                    } else {
+                        let shift = ctx.input(|i| i.modifiers.shift);
+                        let alt   = ctx.input(|i| i.modifiers.alt);
+                        self.add_fence_selection(press_world_stashed, end, shift, alt);
+                    }
+                    self.fence_armed = false;
+                    self.fence_first = None;
+                    self.refocus_cmd = true;
+                    fence_drag_consumed_click = true;
+                }
+            }
+            // TRIM/EXTEND target phase — a drag BOX (window L→R / crossing R→L)
+            // trims every object the box crosses (box edges as a rectangular
+            // fence). select_mode is Off here, so this is separate from the
+            // normal window-select handler below.
+            let mut trim_window_consumed_click = false;
+            if drag_stopped && press_release_dist > 3.0
+                && !grip_drag_consumed_click && !fence_drag_consumed_click
+                && !self.fence_armed
+            {
+                if let (Some((_p, press_world)), Some(r)) =
+                    (press_pos_this_frame, resp.interact_pointer_pos())
+                {
+                    let end = self.s2w(r, rect);
+                    if matches!(self.trim_state,
+                        TrimState::PickingTargets(_) | TrimState::PickingTargetsAll)
+                    {
+                        self.apply_trim_window(press_world, end);
+                        { let p = self.trim_target_prompt(); self.set_prompt(p); }
+                        self.refocus_cmd = true;
+                        trim_window_consumed_click = true;
+                    } else if matches!(self.extend_state,
+                        ExtendState::PickingTargets(_) | ExtendState::PickingTargetsAll)
+                    {
+                        self.apply_extend_window(press_world, end);
+                        { let p = self.extend_target_prompt(); self.set_prompt(p); }
+                        self.refocus_cmd = true;
+                        trim_window_consumed_click = true;
+                    }
+                }
+            }
             let mut window_drag_consumed_click = false;
-            if drag_stopped && drag_intent_is_window && !grip_drag_consumed_click {
+            if drag_stopped && drag_intent_is_window && !grip_drag_consumed_click
+                && !fence_drag_consumed_click && !self.fence_armed
+                && !trim_window_consumed_click {
                 // Read press from our stashed snapshot — egui's
                 // press_origin() is cleared by the time drag_stopped()
                 // fires, which is exactly now.
@@ -28281,6 +37951,7 @@ impl eframe::App for CadApp {
             let click_fired = (click_now || drag_was_a_click)
                 && !grip_drag_consumed_click
                 && !window_drag_consumed_click
+                && !fence_drag_consumed_click
                 && !release_swallow;
             if (click_now || drag_stopped) && self.trim_debug_open {
                 // Only log when the user has the diagnostic window open, to
@@ -28372,6 +38043,27 @@ impl eframe::App for CadApp {
                             });
                     }
 
+                    // GENERIC value-by-two-points. When the active command is
+                    // waiting for a typed scalar (fillet/chamfer/dimension width,
+                    // radius, …) the user may click two points instead; their
+                    // distance becomes the value. Highest priority so it beats
+                    // every command-specific click handler (edge/object picks).
+                    if self.scalar_pick_label().is_some() {
+                        self.value_pick_click(click_world);
+                        self.refocus_cmd = true;
+                        return;
+                    }
+
+                    // POLYGON (AutoCAD): the command owns its clicks via
+                    // `polygon_state` (centre / edge endpoints / radius point) —
+                    // never `pending`. Keyed on the state (like offset/fillet), not
+                    // `self.tool`, so it's robust to the tool being superseded.
+                    if self.polygon_state != PolygonState::Off {
+                        self.polygon_click(click_world);
+                        self.refocus_cmd = true;
+                        return;
+                    }
+
                     // ZOOM point pick (center / window corners). Consumes the
                     // click before any selection/tool handler. ObjectSel is NOT
                     // a point step — it falls through to normal selection.
@@ -28398,6 +38090,13 @@ impl eframe::App for CadApp {
                             click_world, 10.0 / self.scale as f64)
                         {
                             self.hatch_toggle_boundary(i);
+                        } else {
+                            // Empty-area click → drop any normal selection so it
+                            // isn't stuck highlighted while the hatch Select method
+                            // owns the clicks (owner: "after hatch doesn't
+                            // deselect" — couldn't clear a pre-hatch selection).
+                            self.selection.clear();
+                            self.selected = None;
                         }
                         let p = self.hatch_prompt();
                         self.set_prompt(p);
@@ -28423,6 +38122,125 @@ impl eframe::App for CadApp {
                         return;
                     }
 
+                    // ARRAY polar centre pick — a click sets the pole (snapped).
+                    if self.array_pick_center {
+                        self.array_center = click_world;
+                        self.array_pick_center = false;
+                        if self.current_prompt.starts_with("array (") {
+                            self.clear_prompt();
+                        }
+                        self.history.push(format!(
+                            "  array: centre = ({:.3}, {:.3})",
+                            click_world.x, click_world.y));
+                        self.refocus_cmd = true;
+                        return;
+                    }
+                    // ARRAY path pick — a click on a dobject picks the path curve.
+                    if self.array_pick_path {
+                        let tol = 10.0 / self.scale as f64;
+                        match self.nearest_entity_under(world, tol) {
+                            Some(i) => {
+                                self.array_path_idx = Some(i);
+                                self.history.push(format!("  array: path = #{}", i));
+                            }
+                            None => self.history.push(
+                                "  ! array: click ON a curve for the path".into()),
+                        }
+                        self.array_pick_path = false;
+                        if self.current_prompt.starts_with("array (") { self.clear_prompt(); }
+                        self.refocus_cmd = true;
+                        return;
+                    }
+                    // DIVIDE / MEASURE — click picks the curve; the value + point
+                    // style are set in the flyout, then Apply commits.
+                    if matches!(self.ptdist_state,
+                        PtDistribState::DivideObject | PtDistribState::MeasureObject)
+                    {
+                        let tol = 10.0 / self.scale as f64;
+                        match self.nearest_entity_under(world, tol) {
+                            Some(i) => {
+                                if matches!(self.ptdist_state, PtDistribState::DivideObject) {
+                                    self.ptdist_state = PtDistribState::DivideValue(i);
+                                } else {
+                                    self.ptdist_state = PtDistribState::MeasureValue(i);
+                                }
+                                if self.current_prompt.starts_with("divide")
+                                    || self.current_prompt.starts_with("measure") {
+                                    self.clear_prompt();
+                                }
+                                self.history.push(format!(
+                                    "  {}: curve = #{} — set the value + Apply in the panel",
+                                    if self.divmeasure_is_measure { "measure" } else { "divide" }, i));
+                            }
+                            None => self.history.push(
+                                "  ! click ON a curve (line / arc / polyline / circle / spline)".into()),
+                        }
+                        self.refocus_cmd = true;
+                        return;
+                    }
+                    // DIVIDE / MEASURE — a curve is already picked and the flyout
+                    // is open: a canvas click COMMITS (owner: "click applies").
+                    if self.divmeasure_open {
+                        if let PtDistribState::DivideValue(i) | PtDistribState::MeasureValue(i) = self.ptdist_state {
+                            self.apply_divmeasure(i);
+                            self.close_divmeasure_dialog();
+                            self.refocus_cmd = true;
+                            return;
+                        }
+                    }
+                    // ARRAY: with the dialog configured (sources picked, not
+                    // sub-picking), a canvas click COMMITS the array — owner:
+                    // "clicking should apply, not cancel/deselect".
+                    if self.array_open
+                        && self.select_mode == SelectMode::Off
+                        && !self.selection.is_empty()
+                    {
+                        self.apply_array();
+                        self.refocus_cmd = true;
+                        return;
+                    }
+
+                    // HOT GRIP (AutoCAD click-click grip edit). Only in
+                    // pointer-mode idle with grips on. The grip goes red and a
+                    // rubber band tracks the cursor between the two clicks.
+                    if pointer_mode_idle && self.env.GrpEnb {
+                        // SECOND click: a grip is hot → relocate it to this
+                        // point (osnap/CARD/grid honoured via `click_world`).
+                        if let Some(hg) = self.hot_grip.take() {
+                            if click_world.dist(hg.grip_origin) > 1e-9 {
+                                self.snapshot_doc();
+                                if let Some(d) = self.doc.dobjects.get_mut(hg.dobject_idx) {
+                                    d.geom = d.geom.with_grip_moved(hg.role, click_world);
+                                }
+                                self.intersections.clear();
+                                self.index_dirty = true;
+                                self.gpu_dirty = true;
+                                self.history.push(format!(
+                                    "  ⊕ grip: #{} {:?} → ({:.3}, {:.3})",
+                                    hg.dobject_idx, hg.role, click_world.x, click_world.y));
+                            }
+                            self.refocus_cmd = true;
+                            return;
+                        }
+                        // FIRST click: on a grip of a selected dobject → make it
+                        // hot (raw cursor test so snapping can't shift the pick).
+                        let tol = self.env.GrpHvR as f64 / self.scale as f64;
+                        let targets = self.editable_grip_targets();  // no grips on locked
+                        for idx in targets {
+                            let Some(d) = self.doc.dobjects.get(idx) else { continue };
+                            if let Some((gp, role)) = d.geom.grip_points()
+                                .into_iter().find(|(gp, _)| world.dist(*gp) < tol)
+                            {
+                                self.hot_grip = Some(GripDrag {
+                                    dobject_idx: idx, role, grip_origin: gp });
+                                self.history.push(
+                                    "  grip HOT — click a point to relocate (Esc cancels)".into());
+                                self.refocus_cmd = true;
+                                return;
+                            }
+                        }
+                    }
+
                     if self.move_state != MoveState::Off {
                         match self.move_state {
                             MoveState::WaitingForBase => {
@@ -28430,14 +38248,19 @@ impl eframe::App for CadApp {
                                 self.history.push(format!(
                                     "    move: BASE = ({:.3}, {:.3}) — click DESTINATION",
                                     click_world.x, click_world.y));
+                                self.set_prompt(format!(
+                                    "move ({} dobject(s)): click destination point",
+                                    self.selection.len()));
                             }
                             MoveState::WaitingForDest(base) => {
                                 let v = click_world - base;
+                                let n = self.selection.len();
                                 self.apply_move(v);
                                 self.move_state = MoveState::Off;
                                 self.history.push(format!(
                                     "  move ✓ vector ({:.3}, {:.3}) applied to {} dobject(s)",
-                                    v.x, v.y, self.selection.len()));
+                                    v.x, v.y, n));
+                                self.clear_prompt();   // → idle "type a command"
                             }
                             MoveState::Off => unreachable!(),
                         }
@@ -28449,11 +38272,15 @@ impl eframe::App for CadApp {
                                 self.history.push(format!(
                                     "    copy: BASE = ({:.3}, {:.3}) — click DESTINATION",
                                     click_world.x, click_world.y));
+                                self.set_prompt(format!(
+                                    "copy ({} dobject(s)): click destination point",
+                                    self.selection.len()));
                             }
                             CopyState::WaitingForDest(base) => {
                                 let v = click_world - base;
                                 self.apply_copy(v);
                                 self.copy_state = CopyState::Off;
+                                self.clear_prompt();   // → idle "type a command"
                             }
                             CopyState::Off => unreachable!(),
                         }
@@ -28476,9 +38303,8 @@ impl eframe::App for CadApp {
                             RotateState::WaitingForPivot => {
                                 self.rotate_state = RotateState::WaitingForAngle(click_world);
                                 self.set_prompt(format!(
-                                    "rotate (pivot=({:.2},{:.2})): click to pick angle, or type number (CCW=+), R=reference, C={}",
-                                    click_world.x, click_world.y,
-                                    if self.rotate_copy { "copy ON" } else { "copy off" }));
+                                    "rotate: specify angle   <copy {}>   [ Reference / Copy ]",
+                                    if self.rotate_copy { "on" } else { "off" }));
                             }
                             RotateState::WaitingForAngle(pivot) => {
                                 // Default: angle from pivot to click point.
@@ -28524,9 +38350,8 @@ impl eframe::App for CadApp {
                             ScaleState::WaitingForPivot => {
                                 self.scale_state = ScaleState::WaitingForFactor(click_world);
                                 self.set_prompt(format!(
-                                    "scale (pivot=({:.2},{:.2})): click for factor (= distance from pivot), type number, R=reference, C={}",
-                                    click_world.x, click_world.y,
-                                    if self.scale_copy { "copy ON" } else { "copy off" }));
+                                    "scale: specify scale factor   <copy {}>   [ Reference / Copy ]",
+                                    if self.scale_copy { "on" } else { "off" }));
                             }
                             ScaleState::WaitingForFactor(pivot) => {
                                 // Default: click distance from pivot = scale factor.
@@ -28555,7 +38380,7 @@ impl eframe::App for CadApp {
                                 } else {
                                     self.scale_state = ScaleState::WaitingForNewLength(pivot, ref_d);
                                     self.set_prompt(format!(
-                                        "scale-R: click for NEW length (= distance from pivot) OR type number  [ref={:.3}]",
+                                        "scale-R: specify new length   <ref={:.3}>",
                                         ref_d));
                                 }
                             }
@@ -28573,7 +38398,7 @@ impl eframe::App for CadApp {
                             ScaleState::Off => unreachable!(),
                         }
                         self.refocus_cmd = true;
-                    } else if matches!(
+                    } else if !self.fence_armed && matches!(
                         self.trim_state,
                         TrimState::PickingTargets(_) | TrimState::PickingTargetsAll)
                     {
@@ -28613,6 +38438,12 @@ impl eframe::App for CadApp {
                             // status from a cutter parent (see memo
                             // `feedback_rust_cad_trim_pieces_inherit_cutter_status`).
                             let tgt_was_cutter = cutters.contains(&tgt);
+                            // A HATCH trim only APPENDS a hidden hole boundary
+                            // (no removal / reorder), so cutter indices stay
+                            // valid — skip the patch below for it.
+                            let tgt_was_hatch = matches!(
+                                self.doc.dobjects.get(tgt).map(|d| &d.geom),
+                                Some(Geom::Hatch(_)));
                             let did_trim = self.apply_trim_pick(&cutters, tgt, click_world);
                             let n_after = self.doc.dobjects.len();
                             let net = n_after as i64 - n_before as i64;
@@ -28643,7 +38474,7 @@ impl eframe::App for CadApp {
                             // mode and ONLY when the doc actually changed.
                             // In all-mode the next click re-derives cutters
                             // from doc, so no patch is needed.
-                            if did_trim && !all_mode {
+                            if did_trim && !all_mode && !tgt_was_hatch {
                                 // After remove(tgt) + append N pieces, the
                                 // doc has (n_before - 1 + n_pieces) entries.
                                 // n_pieces = n_after - (n_before - 1).
@@ -28682,7 +38513,7 @@ impl eframe::App for CadApp {
                                 "  trim — void click (no dobject) — session continues, click another target or press Enter".into());
                         }
                         self.refocus_cmd = true;
-                    } else if matches!(
+                    } else if !self.fence_armed && matches!(
                         self.extend_state,
                         ExtendState::PickingTargets(_) | ExtendState::PickingTargetsAll)
                     {
@@ -28709,6 +38540,62 @@ impl eframe::App for CadApp {
                             self.history.push(
                                 "  extend — void click — session continues, click another target or press Enter".into());
                         }
+                        self.refocus_cmd = true;
+                    } else if self.offset_state != OffsetState::Off
+                        && self.offset_dist_pick != OffsetDistPick::Off
+                    {
+                        // Distance-by-two-points pick: the click sets P1 then P2;
+                        // distance = |P2 − P1|. Runs before object-picking.
+                        match self.offset_dist_pick {
+                            OffsetDistPick::WaitingP1 => {
+                                // Combined FIRST step: a click that HITS a dobject
+                                // offsets it (current distance); an empty click
+                                // begins the 2-point distance measure. The explicit
+                                // [Dist] pick (combined = false) always measures.
+                                let tol_world = 10.0 / self.scale as f64;
+                                let hit = if self.offset_dist_combined {
+                                    self.nearest_entity_under(world, tol_world)
+                                } else { None };
+                                if let Some(idx) = hit {
+                                    self.offset_dist_pick     = OffsetDistPick::Off;
+                                    self.offset_dist_combined = false;
+                                    if let OffsetState::WaitingForObject(mode) = self.offset_state {
+                                        self.offset_state = OffsetState::WaitingForSide(mode, idx);
+                                        let msg = match mode {
+                                            OffsetMode::Distance(d) => format!(
+                                                "  offset: source = #{} — click SIDE to offset toward (d={})", idx, d),
+                                            OffsetMode::Through => format!(
+                                                "  offset: source = #{} — click THROUGH-point", idx),
+                                        };
+                                        self.history.push(msg);
+                                    }
+                                } else {
+                                    self.offset_dist_combined = false;
+                                    self.offset_dist_pick =
+                                        OffsetDistPick::WaitingP2(click_world);
+                                    self.history.push(format!(
+                                        "  offset: distance P1 = ({:.4}, {:.4}) — click second point",
+                                        click_world.x, click_world.y));
+                                }
+                            }
+                            OffsetDistPick::WaitingP2(p1) => {
+                                let d = (click_world - p1).len();
+                                if d.abs() < 1e-9 {
+                                    self.history.push(
+                                        "  ! offset: points coincide — distance unchanged".into());
+                                } else {
+                                    self.env.OfsDis = d;
+                                    let _ = self.env.save();
+                                    self.offset_state = OffsetState::WaitingForObject(
+                                        OffsetMode::Distance(d));
+                                    self.history.push(format!(
+                                        "  offset: distance → {:.4} (two points)", d));
+                                }
+                                self.offset_dist_pick = OffsetDistPick::Off;
+                            }
+                            OffsetDistPick::Off => {}
+                        }
+                        self.refresh_offset_prompt();
                         self.refocus_cmd = true;
                     } else if self.offset_state != OffsetState::Off {
                         let tol_world = 10.0 / self.scale as f64;
@@ -28781,6 +38668,7 @@ impl eframe::App for CadApp {
                     } else if self.break_state != BreakState::Off {
                         self.apply_break(click_world);
                         self.break_state = BreakState::Off;
+                        self.clear_prompt();
                         self.refocus_cmd = true;
                     } else if self.align_state != AlignState::Off {
                         match self.align_state {
@@ -28818,9 +38706,7 @@ impl eframe::App for CadApp {
                         match self.stretch_state {
                             StretchState::WaitingForBase(wmin, wmax) => {
                                 self.stretch_state = StretchState::WaitingForDest(wmin, wmax, click_world);
-                                self.set_prompt("stretch: click DESTINATION point  [Esc=cancel]");
-                                self.history.push(
-                                    "    stretch: BASE captured — click DESTINATION".into());
+                                self.set_prompt("stretch: click destination point");
                             }
                             StretchState::WaitingForDest(wmin, wmax, base) => {
                                 self.apply_stretch(wmin, wmax, base, click_world);
@@ -28906,31 +38792,41 @@ impl eframe::App for CadApp {
                                 if self.fillet_waiting_radius {
                                     // Radius too large — stay put; the apply
                                     // armed a "type a smaller radius" prompt.
-                                } else if self.fillet_multiple {
+                                } else {
+                                    // FILLET always loops — re-arm for the next
+                                    // pick. Enter / Space / Esc ends the command.
                                     self.fillet_state = FilletState::WaitingForFirst(r);
                                     self.refresh_fillet_prompt();
-                                } else {
-                                    self.fillet_state = FilletState::Off;
                                 }
                             }
                             (FilletState::WaitingForFirst(r), Some(i)) => {
-                                self.fillet_state = FilletState::WaitingForSecond(r, i, click_world);
-                                self.history.push(format!(
-                                    "  fillet — first = #{}. Click SECOND object (or another segment of the same polyline).", i));
+                                // FIX 2: validate the FIRST pick is filletable
+                                // before advancing — otherwise an invalid type
+                                // (Text/Spline/Circle/…) is silently accepted and
+                                // only errors on the SECOND click.
+                                if self.doc.dobjects.get(i)
+                                    .map(|d| geom_is_filletable(&d.geom)).unwrap_or(false)
+                                {
+                                    self.fillet_state = FilletState::WaitingForSecond(r, i, click_world);
+                                    self.history.push(format!(
+                                        "  fillet — first = #{}. Click second dobject (or another segment of the same polyline).", i));
+                                } else {
+                                    let kind = self.doc.dobjects.get(i)
+                                        .map(|d| dobject_kind_name(&d.geom)).unwrap_or("?");
+                                    self.history.push(format!(
+                                        "  fillet — can't fillet a {kind} (pick a line, arc, polyline, or wall)."));
+                                }
                             }
                             (FilletState::WaitingForSecond(r, i1, p1), Some(i2)) => {
                                 self.apply_fillet(r, i1, p1, i2, click_world);
-                                // Multiple-mode loop: re-enter the
-                                // first-pick state with the same radius
-                                // instead of returning to Off. Esc
-                                // exits. Single-mode (default) → Off.
+                                // FILLET always loops: re-enter the first-pick
+                                // state with the same radius instead of ending.
+                                // The user ends it with Enter / Space / Esc.
                                 if self.fillet_waiting_radius {
                                     // Radius too large — stay; re-prompt armed.
-                                } else if self.fillet_multiple {
+                                } else {
                                     self.fillet_state = FilletState::WaitingForFirst(r);
                                     self.refresh_fillet_prompt();
-                                } else {
-                                    self.fillet_state = FilletState::Off;
                                 }
                             }
                             _ => self.history.push(
@@ -28946,29 +38842,38 @@ impl eframe::App for CadApp {
                                 self.apply_chamfer_poly_all(d1, d2, i);
                                 if self.chamfer_dist_wait != ChamferDistWait::Off {
                                     // Distance too large — stay; re-prompt armed.
-                                } else if self.chamfer_multiple {
+                                } else {
+                                    // CHAMFER always loops — Enter / Space / Esc ends.
                                     self.chamfer_state = ChamferState::WaitingForFirst(d1, d2);
                                     self.refresh_chamfer_prompt();
-                                } else {
-                                    self.chamfer_state = ChamferState::Off;
                                 }
                             }
                             (ChamferState::WaitingForFirst(d1, d2), Some(i)) => {
-                                self.chamfer_state =
-                                    ChamferState::WaitingForSecond(d1, d2, i, click_world);
-                                self.history.push(format!(
-                                    "  chamfer — first = #{}. Click SECOND object (or another segment of the same polyline).", i));
+                                // FIX 2: reject an unfilletable FIRST pick up front
+                                // (mirror of the fillet path).
+                                if self.doc.dobjects.get(i)
+                                    .map(|d| geom_is_filletable(&d.geom)).unwrap_or(false)
+                                {
+                                    self.chamfer_state =
+                                        ChamferState::WaitingForSecond(d1, d2, i, click_world);
+                                    self.history.push(format!(
+                                        "  chamfer — first = #{}. Click second dobject (or another segment of the same polyline).", i));
+                                } else {
+                                    let kind = self.doc.dobjects.get(i)
+                                        .map(|d| dobject_kind_name(&d.geom)).unwrap_or("?");
+                                    self.history.push(format!(
+                                        "  chamfer — can't chamfer a {kind} (pick a line, arc, polyline, or wall)."));
+                                }
                             }
                             (ChamferState::WaitingForSecond(d1, d2, i1, p1), Some(i2)) => {
                                 self.apply_chamfer(d1, d2, i1, p1, i2, click_world);
                                 if self.chamfer_dist_wait != ChamferDistWait::Off {
                                     // Distance too large — stay; re-prompt armed.
-                                } else if self.chamfer_multiple {
+                                } else {
+                                    // CHAMFER always loops — Enter / Space / Esc ends.
                                     self.chamfer_state =
                                         ChamferState::WaitingForFirst(d1, d2);
                                     self.refresh_chamfer_prompt();
-                                } else {
-                                    self.chamfer_state = ChamferState::Off;
                                 }
                             }
                             _ => self.history.push(
@@ -28979,24 +38884,55 @@ impl eframe::App for CadApp {
                         match self.mirror_state {
                             MirrorState::WaitingForA => {
                                 self.mirror_state = MirrorState::WaitingForB(click_world);
-                                self.history.push(format!(
-                                    "    mirror: A = ({:.3}, {:.3}) — click SECOND axis point",
-                                    click_world.x, click_world.y));
+                                let p = self.mirror_prompt();
+                                self.set_prompt(p);
                             }
                             MirrorState::WaitingForB(a) => {
-                                // Axis fixed — ask whether to keep the
-                                // original before committing.
-                                self.mirror_state =
-                                    MirrorState::AwaitingKeep(a, click_world);
-                                self.set_prompt(
-                                    "mirror: keep original? [Y]/n  \
-                                     (Enter = keep a copy, n/no = erase original)");
-                            }
-                            MirrorState::AwaitingKeep(..) => {
-                                // Answer comes from the command line, not a
-                                // click — ignore stray canvas clicks here.
+                                // Second axis point COMMITS immediately with the
+                                // current copy state (copy on ⇒ keep a copy),
+                                // then reverts to the default (copy on).
+                                self.mirror_state = MirrorState::Off;
+                                self.apply_mirror(a, click_world, self.mirror_copy);
+                                self.mirror_copy = true;
+                                self.clear_prompt();
                             }
                             MirrorState::Off => unreachable!(),
+                        }
+                        self.refocus_cmd = true;
+                    } else if self.fence_armed && (self.select_mode != SelectMode::Off
+                        || matches!(self.trim_state,
+                            TrimState::PickingTargets(_) | TrimState::PickingTargetsAll)
+                        || matches!(self.extend_state,
+                            ExtendState::PickingTargets(_) | ExtendState::PickingTargetsAll))
+                    {
+                        // FENCE: two clicks define a crossing line. First click
+                        // parks in `fence_first`; the second runs it and disarms.
+                        // In a TRIM target phase it trims every crossed object;
+                        // in an EXTEND target phase it extends them; otherwise it
+                        // adds the crossed dobjects to the selection.
+                        let shift = ctx.input(|i| i.modifiers.shift);
+                        let alt   = ctx.input(|i| i.modifiers.alt);
+                        let trimming = matches!(self.trim_state,
+                            TrimState::PickingTargets(_) | TrimState::PickingTargetsAll);
+                        let extending = matches!(self.extend_state,
+                            ExtendState::PickingTargets(_) | ExtendState::PickingTargetsAll);
+                        if let Some(first) = self.fence_first.take() {
+                            if trimming {
+                                self.apply_trim_fence(first, world);
+                                { let p = self.trim_target_prompt(); self.set_prompt(p); }
+                            } else if extending {
+                                self.apply_extend_fence(first, world);
+                                { let p = self.extend_target_prompt(); self.set_prompt(p); }
+                            } else {
+                                self.add_fence_selection(first, world, shift, alt);
+                            }
+                            self.fence_armed = false;
+                        } else {
+                            self.fence_first = Some(world);
+                            self.history.push(
+                                "    fence: click SECOND point (the line's other end)".into());
+                            if trimming { self.set_prompt("trim: fence — click second point"); }
+                            else if extending { self.set_prompt("extend: fence — click second point"); }
                         }
                         self.refocus_cmd = true;
                     } else if self.select_mode != SelectMode::Off {
@@ -29038,20 +38974,21 @@ impl eframe::App for CadApp {
                         self.intersect_near(world, world_r);
                         self.intersect_pending_click = false;
                     } else if self.tool == Tool::None {
-                        // Pointer-mode click — the always-on selector. Click
-                        // on a dobject adds it to the basket; Shift removes.
-                        // Click on EMPTY space deselects everything (AutoCAD
-                        // convention — gives the user a clean slate without
-                        // typing anything). Shift-click on empty preserves
-                        // the basket so missing the dobject by a few pixels
-                        // mid-shift-multi-select doesn't wipe it.
-                        // See `feedback_rust_cad_pointer_is_selector` memo.
+                        // Pointer-mode click — the always-on selector. Each click
+                        // on a dobject ADDS it to the basket (AutoCAD grip-select:
+                        // click several dobjects in a row → all keep grips, no
+                        // Shift needed); Alt-click removes one. Click on EMPTY
+                        // space deselects everything (clean slate). Shift/Alt on
+                        // empty preserves the basket so a near-miss mid-multi-
+                        // select doesn't wipe it. See
+                        // `feedback_rust_cad_pointer_is_selector` memo.
                         let shift = ctx.input(|i| i.modifiers.shift);
                         let alt   = ctx.input(|i| i.modifiers.alt);
                         let tol_world = 10.0 / self.scale as f64;
                         if let Some(i) = self.nearest_entity_under(world, tol_world) {
-                            // Pointer-mode pick: plain = fresh selection.
-                            self.click_select(i, shift, alt, true);
+                            // Accumulate (fresh = false) so multiple dobjects can
+                            // be selected + grip-edited without holding Shift.
+                            self.click_select(i, shift, alt, false);
                             // Picking a group member selects the whole group.
                             if !alt { self.expand_selection_to_groups(); }
                         } else if !shift && !alt {
@@ -29179,7 +39116,7 @@ impl eframe::App for CadApp {
                                 };
                             if auto_closed {
                                 let (verts, widths) = self.drain_pline_pending(true);
-                                self.add_dobject(Geom::Polyline(Polyline {
+                                self.add_dobject_undoable(Geom::Polyline(Polyline {
                                     vertices: verts, closed: true, widths,
                                 }), "canvas (auto-closed on first vertex)");
                                 // Close ends the PLINE command — exit to idle
@@ -29239,7 +39176,17 @@ impl eframe::App for CadApp {
                                     // Close can return to it (pending only keeps
                                     // the current anchor).
                                     if self.tool == Tool::Line && self.pending.is_empty() {
+                                        // WP1.9/B11: one undo entry for the WHOLE line
+                                        // chain — snapshot at chain START, not on each
+                                        // per-segment add_dobject.
+                                        self.snapshot_doc();
                                         self.line_chain_start = Some(click_world);
+                                    }
+                                    // WP1.9/B11: WALL chains like LINE (a segment per
+                                    // click) — snapshot when a fresh run starts so one
+                                    // Ctrl+Z reverts the whole run.
+                                    if self.tool == Tool::Wall && self.pending.is_empty() {
+                                        self.snapshot_doc();
                                     }
                                     // Clicking to place the first corner abandons
                                     // any half-typed RECTANGLE sub-command (so the
@@ -29259,7 +39206,23 @@ impl eframe::App for CadApp {
                                     // Rectangle shows its settings tag.
                                     if self.tool == Tool::Rectangle {
                                         self.rect_set_prompt();
-                                    } else if self.tool != Tool::Polyline && self.tool != Tool::None {
+                                    } else if self.tool == Tool::Point {
+                                        // Point keeps its live style prompt (current
+                                        // style note + [ Style ] chip), not the static hint.
+                                        let p = self.point_prompt();
+                                        self.set_prompt(p);
+                                    } else if self.tool == Tool::Wall {
+                                        // Wall keeps its live thickness/corners prompt.
+                                        let p = self.wall_prompt();
+                                        self.set_prompt(p);
+                                    } else if self.tool != Tool::Polyline
+                                        && self.tool != Tool::Text
+                                        && self.tool != Tool::None
+                                    {
+                                        // Text (like Polyline) drives its OWN prompt
+                                        // through the draft flow (anchor → type → Apply);
+                                        // the generic hint here would clobber it back to
+                                        // "click anchor position" right after the click.
                                         self.set_prompt(current_hint(
                                             self.tool, self.arc_method, self.pending.len()));
                                     }
@@ -29330,6 +39293,19 @@ impl eframe::App for CadApp {
                     (0..self.doc.dobjects.len()).collect()
                 };
             let in_viewport = candidates.len();
+            self.last_viewport_count = in_viewport;   // for the zoom recorder
+
+            // ---- SELECTION MASK (3D_Factory bf50412) ---------------------
+            // Built ONCE per frame so the draw loop's "is this selected?" test
+            // is O(1) instead of a linear `Vec` scan per drawn dobject. This is
+            // the difference between a 25 ms frame and a 21,815 ms one. See the
+            // `sel_mask` field comment. Must stay AFTER the candidate query and
+            // BEFORE the draw loop — nothing in between mutates `selection`.
+            self.sel_mask.clear();
+            self.sel_mask.resize(self.doc.dobjects.len(), false); // reuses the alloc
+            for &i in &self.selection {
+                if let Some(m) = self.sel_mask.get_mut(i) { *m = true; }
+            }
 
             // ---- Hatch geometry cache (the perf fix) ---------------------
             // Hatch generation (pattern scanline-clip, solid ear-clip) is the
@@ -29341,7 +39317,10 @@ impl eframe::App for CadApp {
             // only). `hatch_building` drives the left-corner "building…" note.
             let mut hatch_building = 0usize;
             if self.render_mode != RenderMode::Apx {
-                if std::mem::take(&mut self.gpu_dirty) { self.hatch_cache.clear(); }
+                // B24: the cache is invalidated in `ensure_index` (geometry
+                // change), NOT here on `gpu_dirty` — a pure selection/highlight
+                // change must not re-generate every hatch (GP1 thrash). See the
+                // `hatch_cache` field comment.
                 let pending: Vec<usize> = candidates.iter().copied().filter(|&i| {
                     self.doc.dobjects.get(i).map_or(false, |d|
                         matches!(d.geom, Geom::Hatch(_))
@@ -29366,8 +39345,11 @@ impl eframe::App for CadApp {
                 if hatch_building > 0 { ctx.request_repaint(); }
             }
 
-            let candidate_iter: Box<dyn Iterator<Item = usize>> =
-                Box::new(candidates.into_iter());
+            // BORROW (not move) the candidate list — the CPU branch still needs
+            // it for `paint_line_corner_fills` after this iterator is consumed
+            // (Perf #3). Same set, same order; only the ownership changes.
+            let candidate_iter: Box<dyn Iterator<Item = usize> + '_> =
+                Box::new(candidates.iter().copied());
 
             // DObject supplying the active snap, if any — highlighted in cyan
             // so the user can see "this is what I'm anchoring against" even
@@ -29421,13 +39403,19 @@ impl eframe::App for CadApp {
                 || fillet_or_chamfer_picked
                 || offset_picked
                 || dist_picked
-                || text_typing;
+                || text_typing
+                // HATCH boundary hover highlight pulses while a method is armed.
+                || self.hatch_select_armed
+                || self.hatch_pick_point_armed;
             if pulse_animation_active {
-                ctx.request_repaint_after(std::time::Duration::from_millis(80));
+                // ~30 fps repaint so the pulse ramps smoothly, not in visible
+                // steps (was 80 ms ≈ 12 fps → choppy).
+                ctx.request_repaint_after(std::time::Duration::from_millis(33));
             }
             let pulse_t = ctx.input(|i| i.time);
-            // sin: -1..1  →  pulse: 0.15..0.85
-            let pulse = 0.5 + 0.35 * (pulse_t * std::f64::consts::TAU * 1.4).sin();
+            // sin: -1..1  →  pulse: 0.15..0.85. 0.5 Hz = one slow breath every
+            // ~2 s (was 1.4 Hz → too fast/flickery per owner).
+            let pulse = 0.5 + 0.35 * (pulse_t * std::f64::consts::TAU * 0.5).sin();
             let pulse_alpha = (pulse.clamp(0.15, 0.85) * 255.0) as u8;
 
             let mut drawn   = 0usize;
@@ -29472,7 +39460,7 @@ impl eframe::App for CadApp {
                     };
                     // Selection / snap highlight wins over per-dobject
                     // color so the user can still pick out selected items.
-                    let in_selection = self.selection.contains(&i);
+                    let in_selection = self.sel_mask.get(i).copied().unwrap_or(false);
                     let color = if self.selected == Some(i) || in_selection {
                         egui::Color32::from_rgb(255, 200, 80)
                     } else if snap_source == Some(i) {
@@ -29511,7 +39499,9 @@ impl eframe::App for CadApp {
                             egui_glow::CallbackFn::new(
                                 move |_info, gl_painter| {
                                     let gl = gl_painter.gl();
-                                    let mut r = renderer.lock().unwrap();
+                                    // Poison-tolerant: a panic in a prior callback
+                                    // must not abort every later frame (GP4/WP1.7).
+                                    let mut r = renderer.lock().unwrap_or_else(|e| e.into_inner());
                                     r.ensure_init(gl);
                                     r.render(gl, &[], &dots, &[], &[], &[], &view);
                                 },
@@ -29550,16 +39540,13 @@ impl eframe::App for CadApp {
                         // none of that matters.
                         if let Geom::Hatch(_) = &e.geom {
                             let color = if self.selected == Some(i)
-                                || self.selection.contains(&i)
+                                || self.sel_mask.get(i).copied().unwrap_or(false)
                             {
                                 egui::Color32::from_rgb(255, 200, 80)
                             } else if snap_source == Some(i) {
                                 egui::Color32::from_rgb(120, 240, 255)
                             } else {
-                                let (r, g, b) = resolve_color(
-                                    e.style.color, e.style.layer,
-                                    &self.doc.layers, &self.doc.truecolors);
-                                egui::Color32::from_rgb(r, g, b)
+                                self.dobj_color32(e)
                             };
                             // Cached geometry (built once per doc change). Pattern
                             // → line/circle strokes; solid → a triangle mesh
@@ -29607,8 +39594,13 @@ impl eframe::App for CadApp {
                             continue;
                         }
                         let bbox_px = (emax.x - emin.x).max(emax.y - emin.y) as f32 * self.scale;
-                        let in_selection = self.selection.contains(&i);
+                        let in_selection = self.sel_mask.get(i).copied().unwrap_or(false);
+                        // POINTs have a ZERO-size bbox but render as a visible marker,
+                        // so they must NOT be sub-pixel-culled (they never pass the
+                        // < 1px test otherwise — the "points invisible" bug).
+                        let is_point = matches!(e.geom, Geom::Point(_));
                         if bbox_px < 1.0
+                            && !is_point
                             && self.selected != Some(i)
                             && snap_source != Some(i)
                             && !in_selection
@@ -29671,15 +39663,35 @@ impl eframe::App for CadApp {
                         let is_offset_src = matches!(
                             self.offset_state,
                             OffsetState::WaitingForSide(_, oi) if oi == i);
-                        if in_selection || is_fillet_first || is_chamfer_first || is_offset_src {
+                        // WP6.5: a basket (window/crossing) HATCH must fall THROUGH to
+                        // `render_hatch_fill` below (drawn in the highlight colour) — a
+                        // hatch has no stroke outline, so the dashed overlay here draws
+                        // nothing, and without this it showed NO selection highlight even
+                        // though it WAS selected (Del still removed it). Non-hatch basket
+                        // members keep the pulsing dashed overlay.
+                        // Owner (2026-07-20): a SELECTED dobject renders as a
+                        // pulsing GREY of its own shape — no dashed overlay on
+                        // top (the old "white dotted overlay" was hard to read).
+                        // pulse_alpha drives the blink, so the object dims in/out
+                        // between grey and near-invisible while selected.
+                        if in_selection && !matches!(e.geom, Geom::Hatch(_)) {
+                            let grey = egui::Color32::from_rgba_unmultiplied(
+                                150, 150, 150, pulse_alpha);
+                            draw_dobject(&painter, rect, self, &e.geom, grey);
+                            drawn += 1;
+                            continue;
+                        }
+                        // Fillet / chamfer / offset FIRST-pick marker keeps the
+                        // pulsing dashed overlay (a different, transient cue —
+                        // "picked, waiting for the second object").
+                        if (is_fillet_first || is_chamfer_first || is_offset_src)
+                            && !matches!(e.geom, Geom::Hatch(_))
+                        {
                             let (r, g, b) = resolve_color(
                                 e.style.color, e.style.layer, &self.doc.layers,
                                 &self.doc.truecolors);
                             draw_dobject(&painter, rect, self, &e.geom,
                                 egui::Color32::from_rgb(r, g, b));
-                            // Pulsing dashed overlay — gray-cyan reads
-                            // distinctly against both light and dark
-                            // dobject colors.
                             let base = egui::Color32::from_rgb(180, 210, 230);
                             let pulse_col = egui::Color32::from_rgba_unmultiplied(
                                 base.r(), base.g(), base.b(), pulse_alpha);
@@ -29688,17 +39700,17 @@ impl eframe::App for CadApp {
                             drawn += 1;
                             continue;
                         }
-                        let color = if self.selected == Some(i) {
+                        // WP6.5: `|| in_selection` so a basket-selected hatch (which now
+                        // falls through the branch above) is drawn by `render_hatch_fill`
+                        // in the highlight colour, matching the pointer-select path.
+                        let color = if self.selected == Some(i) || in_selection {
                             egui::Color32::from_rgb(255, 200, 80)
                         } else if snap_source == Some(i) {
                             egui::Color32::from_rgb(120, 240, 255)
                         } else {
-                            // Resolve through ByLayer / ByBlock to a concrete RGB.
-                            let (r, g, b) = resolve_color(
-                                e.style.color, e.style.layer, &self.doc.layers,
-                                &self.doc.truecolors,
-                            );
-                            egui::Color32::from_rgb(r, g, b)
+                            // Resolve through ByLayer / ByBlock to a concrete RGB
+                            // (with the locked-layer fade).
+                            self.dobj_color32(e)
                         };
                         // Hatch needs Document access (to resolve its
                         // boundary-handle references) — short-circuit to
@@ -29716,7 +39728,9 @@ impl eframe::App for CadApp {
                     }
                     // Sharp corners for chains of WIDE separate Lines (bevel-fill the
                     // shared vertices, since separate lines can't miter per-segment).
-                    self.paint_line_corner_fills(&painter, rect);
+                    // Perf #3: pass the viewport candidates — it used to rescan the
+                    // whole document every CPU frame.
+                    self.paint_line_corner_fills(&painter, rect, &candidates);
                 }
                 RenderMode::Gpu => {
                     // GPU path. Pipelines: CIRCLE / ARC / ELLIPSE (analytic ring
@@ -29734,6 +39748,51 @@ impl eframe::App for CadApp {
                     // f64 add first, so f32 stays precise far from the origin.
                     // Color resolution matches the CPU branch (selection=yellow,
                     // snap source=cyan, else the dobject's resolved style color).
+                    // B25: skip the whole rebuild+upload when nothing that
+                    // affects the instances changed (geometry epoch, selection,
+                    // snap, view). The instance VBOs persist on the GPU, so a
+                    // cached frame just redraws them with a fresh view matrix.
+                    let cache_sig = {
+                        use std::hash::{Hash, Hasher};
+                        let mut h = std::collections::hash_map::DefaultHasher::new();
+                        self.gpu_geom_epoch.hash(&mut h);
+                        self.selection.len().hash(&mut h);
+                        self.selected.hash(&mut h);
+                        // NB: snap_source deliberately NOT hashed — the hover
+                        // highlight is an overlay, so it must not bust the cache.
+                        self.world_offset.x.to_bits().hash(&mut h);
+                        self.world_offset.y.to_bits().hash(&mut h);
+                        self.scale.to_bits().hash(&mut h);
+                        h.finish()
+                    };
+                    if self.gpu_cache_valid && cache_sig == self.gpu_cache_sig {
+                        // REUSE — redraw the persisted VBOs; no CPU build, no upload.
+                        self.frame_build_us = 0;
+                        let (gus, lc) = self.gpu_renderer.try_lock().ok()
+                            .map(|r| (r.last_frame_us, r.last_counts))
+                            .unwrap_or((self.frame_gpu_us, [0usize; 5]));
+                        self.frame_gpu_us = gus;
+                        gpu_circles_count = lc[1] + lc[2] + lc[3];
+                        gpu_line_count = lc[4];
+                        gpu_fill_count = lc[0] / 3;
+                        let view = view_matrix(rect.width(), rect.height(), self.scale, 0.0, 0.0);
+                        let renderer = self.gpu_renderer.clone();
+                        let cb = egui::PaintCallback {
+                            rect,
+                            callback: StdArc::new(egui_glow::CallbackFn::new(
+                                move |_info, gl_painter| {
+                                    let gl = gl_painter.gl();
+                                    let mut r = renderer.lock().unwrap_or_else(|e| e.into_inner());
+                                    r.ensure_init(gl);
+                                    r.render_cached(gl, &view);
+                                },
+                            )),
+                        };
+                        painter.add(egui::Shape::Callback(cb));
+                    } else {
+                    self.gpu_cache_sig = cache_sig;
+                    self.gpu_cache_valid = true;
+                    let _p0_build_t = std::time::Instant::now();   // P0: instance-build timer
                     let mut circles:  Vec<CircleInstance>  = Vec::new();
                     let mut arcs:     Vec<ArcInstance>     = Vec::new();
                     let mut ellipses: Vec<EllipseInstance> = Vec::new();
@@ -29745,7 +39804,7 @@ impl eframe::App for CadApp {
                     // (§3 "show lineweights") — computed inside the loop from
                     // `lineweight_px`. (0.25mm default → ~0.8 world half = the old
                     // hairline, so existing drawings are unchanged.)
-                    let snap_col = egui::Color32::from_rgb(120, 240, 255);
+                    let _snap_col = egui::Color32::from_rgb(120, 240, 255);  // snap now drawn as overlay
                     let sel_col  = egui::Color32::from_rgb(255, 200, 80);
                     for i in candidate_iter {
                         let e = &self.doc.dobjects[i];
@@ -29762,16 +39821,13 @@ impl eframe::App for CadApp {
                             skipped += 1;
                             continue;
                         }
-                        let in_selection = self.selection.contains(&i);
+                        let in_selection = self.sel_mask.get(i).copied().unwrap_or(false);
+                        // B25: hover-snap is NOT baked here — it's an overlay after
+                        // the cached render, so a mouse-move can't invalidate the buffer.
                         let color = if self.selected == Some(i) || in_selection {
                             sel_col
-                        } else if snap_source == Some(i) {
-                            snap_col
                         } else {
-                            let (r, g, b) = resolve_color(
-                                e.style.color, e.style.layer,
-                                &self.doc.layers, &self.doc.truecolors);
-                            egui::Color32::from_rgb(r, g, b)
+                            self.dobj_color32(e)
                         };
                         let packed: u32 =
                               ((color.r() as u32) << 24)
@@ -29810,15 +39866,12 @@ impl eframe::App for CadApp {
                                 gpu_push_seg(&mut lines, l.a, l.b, ox, oy, half_w, packed);
                             }
                             Geom::Point(pt) => {
-                                let s = 4.0 / sc as f64;
-                                gpu_push_seg(&mut lines,
-                                    Vec2::new(pt.location.x - s, pt.location.y),
-                                    Vec2::new(pt.location.x + s, pt.location.y),
-                                    ox, oy, half_w, packed);
-                                gpu_push_seg(&mut lines,
-                                    Vec2::new(pt.location.x, pt.location.y - s),
-                                    Vec2::new(pt.location.x, pt.location.y + s),
-                                    ox, oy, half_w, packed);
+                                // PDMODE style as world-space segments (POINT_STYLE §3).
+                                let view_h = (v_max.y - v_min.y).abs();
+                                let half = point_half_world(pt.size, view_h).max(2.0 / sc as f64);
+                                for (a, b) in point_style_segments(pt.location, pt.style, half) {
+                                    gpu_push_seg(&mut lines, a, b, ox, oy, half_w, packed);
+                                }
                             }
                             Geom::Arc(a) => {
                                 // Analytic arc SDF — no CPU tessellation.
@@ -29891,7 +39944,7 @@ impl eframe::App for CadApp {
                                 let face_col = match wstyle {
                                     Some(s) if s.face_color != 0 => {
                                         let (r, g, b) = aci_palette(s.face_color.min(255) as u8);
-                                        egui::Color32::from_rgb(r, g, b)
+                                        self.lock_fade(egui::Color32::from_rgb(r, g, b), e.style.layer)
                                     }
                                     _ => color,
                                 };
@@ -29992,6 +40045,12 @@ impl eframe::App for CadApp {
                         }
                         drawn += 1;
                     }
+                    // P0: record the instance-build time + the PREVIOUS frame's
+                    // GL-thread upload+draw µs (the callback runs after update()).
+                    self.frame_build_us = _p0_build_t.elapsed().as_micros() as u64;
+                    if let Some(us) = self.gpu_renderer.try_lock().ok().map(|r| r.last_frame_us) {
+                        self.frame_gpu_us = us;
+                    }
                     gpu_circles_count = circles.len() + arcs.len() + ellipses.len();
                     gpu_line_count = lines.len();
                     gpu_fill_count = fills.len() / 3;
@@ -30010,7 +40069,9 @@ impl eframe::App for CadApp {
                                 egui_glow::CallbackFn::new(
                                     move |_info, gl_painter| {
                                         let gl = gl_painter.gl();
-                                        let mut r = renderer.lock().unwrap();
+                                        // Poison-tolerant: a panic in a prior
+                                        // callback must not abort later frames.
+                                        let mut r = renderer.lock().unwrap_or_else(|e| e.into_inner());
                                         r.ensure_init(gl);
                                         r.render(gl, &fills, &circles, &arcs, &ellipses, &lines, &view);
                                     },
@@ -30019,6 +40080,17 @@ impl eframe::App for CadApp {
                         };
                         painter.add(egui::Shape::Callback(cb));
                     }
+                    }  // close B25 rebuild `else`
+                    // B25: hover-snap highlight as a lightweight overlay (one dobject
+                    // via the CPU painter) — kept OUT of the cached instances so a
+                    // mouse-move doesn't invalidate the 1.3M-instance buffer.
+                    if let Some(sg) = snap_source
+                        .and_then(|si| self.doc.dobjects.get(si))
+                        .map(|d| d.geom.clone())
+                    {
+                        draw_dobject(&painter, rect, self, &sg,
+                            egui::Color32::from_rgb(120, 240, 255));
+                    }
                     self.gpu_dirty = false;
                 }
                 RenderMode::Apx => {}   // handled by the APX branch above (keeps the match exhaustive)
@@ -30026,6 +40098,7 @@ impl eframe::App for CadApp {
             // HATCH_DIALOG §5 — live hatch preview on the boundary (mode-agnostic
             // overlay; drawn on top of the committed geometry).
             self.render_hatch_live_preview(&painter, rect);
+            self.render_hatch_hover_highlight(&painter, rect);
             // Parametric DOF overlay: tint under-defined geometry blue and
             // fully-defined geometry black-ish, SolidWorks style. Reads the
             // per-handle map cached by render_param_panel earlier this frame.
@@ -30224,42 +40297,45 @@ impl eframe::App for CadApp {
                 if let Some(cur) = resp.hover_pos() {
                     let world = self.s2w(cur, rect);
                     let tol_world = 10.0 / self.scale as f64;
-                    let mut best: Option<(usize, f64)> = None;
-                    for (i, e) in self.doc.dobjects.iter().enumerate() {
-                        let d = e.distance_to_point(world);
-                        if d < tol_world && best.map_or(true, |(_, bd)| d < bd) {
-                            best = Some((i, d));
+                    // Perf #6 + render/pick PARITY: use the canonical picker
+                    // instead of a hand-rolled O(N) scan of the whole document
+                    // every hover frame. `nearest_entity_under` narrows via the
+                    // spatial index, SKIPS `!style.visible` dobjects (the old
+                    // loop didn't — it could preview-highlight something the
+                    // render loop never drew, same class as KERNEL_EDITS #022),
+                    // and carries the hatch-fill / BlockRef fallbacks. It is also
+                    // EXACTLY what the picking_source CLICK uses (~:30092) with
+                    // the same tolerance, so the preview now matches what the
+                    // click will actually select.
+                    // Capture the index first so the &self borrow ends before we draw.
+                    let hit = self.nearest_entity_under(world, tol_world);
+                    if let Some(i) = hit {
+                        if let Some(e) = self.doc.dobjects.get(i) {
+                            draw_dobject(&painter, rect, self, &e.geom,
+                                        egui::Color32::from_rgb(120, 240, 255));
                         }
-                    }
-                    if let Some((i, _)) = best {
-                        draw_dobject(&painter, rect, self, &self.doc.dobjects[i].geom,
-                                    egui::Color32::from_rgb(120, 240, 255));
                     }
                 }
             }
 
-            // EXTENSION TRACKING display. Two independent layers:
-            //
-            //  1. ACQUIRED marker — drawn WHENEVER an anchor is held, even if
-            //     the cursor is nowhere near the extension path. Without this
-            //     the user acquires a point and sees NOTHING, so they can't
-            //     tell what (or whether) anything got acquired. AutoCAD keeps
-            //     a persistent "+" on an acquired point for exactly this
-            //     reason. Dim while idle, bright once tracking engages.
-            //  2. ENGAGED guide — the dashed continuation path from the
-            //     acquired endpoint to the tracked foot + a square at the foot
-            //     (where the click will land). A LINE extends along its ray
-            //     (dashed straight); an ARC extends along its own circle
-            //     (dashed arc). Skipped when a direct snap_hit is present —
-            //     that marker wins.
+            // EXTENSION TRACKING marker + guide. Two layers:
+            //  1. PERSISTENT acquired "✛" — drawn WHENEVER an anchor is held,
+            //     dim while idle and bright once tracking engages. Without it
+            //     the user acquires a point and sees NOTHING; AutoCAD keeps a
+            //     persistent "+" for exactly this reason.
+            //  2. ENGAGED guide — the dashed continuation from the acquired
+            //     endpoint to the tracked foot + a square at the foot. A LINE
+            //     extends along its ray (dashed straight); an ARC extends along
+            //     its own circle (dashed arc). A foot that IS an
+            //     extension∩geometry crossing also gets an INT-style yellow "×".
+            //     Layer 2 is skipped when a direct snap_hit is present.
             if let Some(t) = self.track_anchor {
                 let time  = ctx.input(|i| i.time) as f32;
                 let phase = time * 60.0;
                 let os    = self.w2s(t.origin(), rect);
-                // Is tracking live this frame? Use the SAME resolver as the
-                // commit (track_project) so the guide reaches an imaginary-
-                // extension∩geometry crossing when one is snapped, not just the
-                // plain projection. `ext_ix` = the crossing (for the × marker).
+                // Resolve the foot with the SAME path as the commit
+                // (track_extension_intersection → projection) so the guide
+                // reaches an imaginary-extension∩geometry crossing when snapped.
                 let tol = self.env.SpTGSZ as f64 / (self.scale as f64).max(1e-6);
                 let (engaged, ext_ix): (Option<Vec2>, Option<Vec2>) = if snap_hit.is_some() {
                     (None, None)
@@ -30424,9 +40500,7 @@ impl eframe::App for CadApp {
             // selected dobject when in pointer mode + GrpEnb is on. v1
             // semantic: dragging any grip translates the whole dobject.
             if self.env.GrpEnb && !in_click_only_phase && self.select_mode == SelectMode::Off {
-                let mut grip_targets: Vec<usize> = self.selection.clone();
-                if let Some(s) = self.selected { grip_targets.push(s); }
-                grip_targets.sort_unstable(); grip_targets.dedup();
+                let grip_targets: Vec<usize> = self.editable_grip_targets();
                 // Render preview translation if dragging.
                 let drag_delta: Option<Vec2> = self.grip_drag.and_then(|gd| {
                     let cur = resp.hover_pos()?;
@@ -30447,17 +40521,22 @@ impl eframe::App for CadApp {
                 );
                 let grip_col_u = egui::Color32::from_rgb(cu_r, cu_g, cu_b);
                 let grip_col_s = egui::Color32::from_rgb(cs_r, cs_g, cs_b);
+                // The ACTIVE grip edit — either a drag (`grip_drag`) or a hot
+                // click-click grip (`hot_grip`). Both drive the same live
+                // with_grip_moved preview at the cursor.
+                let active_grip = self.grip_drag.or(self.hot_grip);
+                let grip_col_hot = crate::theme::color::DANGER;  // red = hot grip
                 for idx in &grip_targets {
                     let Some(d) = self.doc.dobjects.get(*idx) else { continue; };
-                    // If this dobject is the active drag target, preview
-                    // the role-specific edit at the cursor position.
-                    let preview_geom = if let Some(gd) = self.grip_drag {
-                        if gd.dobject_idx == *idx {
+                    // If this dobject is the active edit target, preview the
+                    // role-specific edit at the cursor position.
+                    let preview_geom = if let Some(ag) = active_grip {
+                        if ag.dobject_idx == *idx {
                             if let Some(cur) = resp.hover_pos() {
                                 let w = self.cursor_world_constrained(
                                     Some(cur), rect, snap_hit.map(|h| h.point))
                                     .unwrap_or_else(|| self.s2w(cur, rect));
-                                Some(d.geom.with_grip_moved(gd.role, w))
+                                Some(d.geom.with_grip_moved(ag.role, w))
                             } else { None }
                         } else { None }
                     } else { None };
@@ -30478,12 +40557,12 @@ impl eframe::App for CadApp {
                     let hover_r2_px = (self.env.GrpHvR as f32).powi(2);
                     for (gp, _role) in geom_ref.grip_points() {
                         let sp = self.w2s(gp, rect);
-                        let active_drag = self.grip_drag
-                            .map(|gd| gd.dobject_idx == *idx
-                                 && gd.grip_origin.dist(gp) < 1e-6)
+                        let active_drag = active_grip
+                            .map(|ag| ag.dobject_idx == *idx
+                                 && ag.grip_origin.dist(gp) < 1e-6)
                             .unwrap_or(false);
                         let hover = !active_drag
-                            && self.grip_drag.is_none()
+                            && active_grip.is_none()
                             && cursor_screen.map(|c| {
                                 let d = sp - c;
                                 d.x*d.x + d.y*d.y <= hover_r2_px
@@ -30509,6 +40588,23 @@ impl eframe::App for CadApp {
                             egui::Color32::from_rgb(20, 20, 20)));
                     }
                 }
+                // HOT grip overlay: the clicked grip stays RED at its anchor and
+                // a rubber band tracks the cursor until the relocation click. The
+                // moved-geometry ghost is already drawn above via `preview_geom`.
+                if let Some(hg) = self.hot_grip {
+                    let anchor_s = self.w2s(hg.grip_origin, rect);
+                    if let Some(cs) = resp.hover_pos() {
+                        painter.line_segment([anchor_s, cs], egui::Stroke::new(1.3,
+                            egui::Color32::from_rgba_unmultiplied(
+                                grip_col_hot.r(), grip_col_hot.g(), grip_col_hot.b(), 190)));
+                    }
+                    let half = gsz + 2.0;
+                    let r = egui::Rect::from_center_size(
+                        anchor_s, egui::vec2(half * 2.0, half * 2.0));
+                    painter.rect_filled(r, 0.0, grip_col_hot);
+                    painter.rect_stroke(r, 0.0, egui::Stroke::new(1.0,
+                        egui::Color32::from_rgb(20, 20, 20)));
+                }
             }
 
             // Live rubber-band preview while a window-drag is in progress.
@@ -30523,7 +40619,10 @@ impl eframe::App for CadApp {
             // gets discarded as a click on release.
             let preview_pointer_mode_idle = !in_click_only_phase && !in_select;
             if resp.dragged()
+                && self.plot_win_pick == 0   // plot Window pick draws its OWN red band
                 && !rt_zoom    // a real-time-zoom drag is not a selection marquee
+                && !press_on_grip   // a grip drag is not a window marquee
+                && self.grip_drag.is_none()
                 && ((in_select && hold_threshold_passed)
                     || (preview_pointer_mode_idle && hold_threshold_passed)
                     || (shift_held && !in_click_only_phase))
@@ -30630,19 +40729,23 @@ impl eframe::App for CadApp {
             //   2. else (cmd-line path)    → self.cmd  + env.TxHt
             //                                + STANDARD font
             if let TextDraftState::WaitingForString(pos) = &self.text_draft {
-                let (body, height, font_name) = if self.text_input_dialog_open {
-                    let f = self.doc.text_styles
-                        .get(self.text_input_dialog_style_id)
-                        .map(|s| s.font_name.clone())
-                        .unwrap_or_else(|| "standard".into());
-                    (self.text_input_dialog_buf.clone(),
-                     self.text_input_dialog_height,
-                     f)
-                } else {
-                    (self.cmd.trim_end_matches('\n').to_string(),
-                     self.env.TxHt,
-                     "standard".into())
-                };
+                // Preview specs mirror what commit_text_line will snapshot from
+                // the dialog's style, so the ghost matches the final text (font,
+                // bold, italic, width, outline).
+                let (body, height, font_name, gb, go, gw, goo, gow, gu) =
+                    if self.text_input_dialog_open {
+                        let s = self.doc.text_styles
+                            .get(self.text_input_dialog_style_id).cloned()
+                            .unwrap_or_else(cad_kernel::TextStyle::standard);
+                        (self.text_input_dialog_buf.clone(),
+                         self.text_input_dialog_height,
+                         s.font_name, s.bold, s.oblique, s.width_factor,
+                         s.outline_only, s.outline_width, s.underline)
+                    } else {
+                        (self.cmd.trim_end_matches('\n').to_string(),
+                         self.env.TxHt,
+                         "standard".into(), false, 0.0, 1.0, false, 0.0, false)
+                    };
                 let size_px = (height * self.scale as f64) as f32;
                 if size_px >= 4.0 {
                     let anchor = self.w2s(*pos, rect);
@@ -30650,15 +40753,47 @@ impl eframe::App for CadApp {
                     // committed dobject.
                     let preview_col = egui::Color32::from_rgba_unmultiplied(
                         200, 230, 255, pulse_alpha);
-                    if !body.is_empty() {
+                    // Live preview mirrors EXACTLY what Apply will place: one line
+                    // per Text, stacked by 1.5×height, with the dialog's list
+                    // markers (bullet / number) and alignment. The cmd-line path
+                    // (no dialog) stays plain + left-aligned, one line.
+                    // (marker, body) per line so the preview underline also skips
+                    // the marker, matching what Apply will place.
+                    let (mlines, preview_halign): (Vec<(String, String)>, cad_kernel::TextHAlign) =
+                        if self.text_input_dialog_open {
+                            (self.para_marked_lines(&body, self.text_list_mode),
+                             self.text_dialog_halign)
+                        } else {
+                            (body.split('\n').map(|l| (String::new(), l.trim_end().to_string()))
+                                 .filter(|(_, b)| !b.trim().is_empty()).collect(),
+                             cad_kernel::TextHAlign::Left)
+                        };
+                    let dy = height * 1.5;
+                    let mut engine_ok = true;
+                    for (i, (marker, bodytext)) in mlines.iter().enumerate() {
+                        let lp = Vec2::new(pos.x, pos.y - dy * (i as f64));
+                        let line = format!("{marker}{bodytext}");
+                        let ul_trim = if gu && !marker.is_empty() {
+                            let mw = self.ttf_advance(marker, &font_name, height, go, gw);
+                            if text_starts_rtl(bodytext) { (0.0, mw) } else { (mw, 0.0) }
+                        } else { (0.0, 0.0) };
+                        if !self.draw_ttf_string(
+                            &painter, rect, &line, &font_name, lp, height,
+                            self.text_dialog_angle_deg.to_radians(),
+                            preview_halign, cad_kernel::TextVAlign::Baseline,
+                            gb, go, gw, goo, gow, gu, ul_trim, preview_col)
+                        {
+                            engine_ok = false;
+                            break;
+                        }
+                    }
+                    if !engine_ok && !mlines.is_empty() {
+                        // Engine not ready → egui fallback (joined at the anchor).
                         let font_id = font_id_for_font_name(&font_name, size_px);
-                        painter.text(
-                            anchor,
-                            egui::Align2::LEFT_BOTTOM,
-                            &body,
-                            font_id,
-                            preview_col,
-                        );
+                        let joined = mlines.iter()
+                            .map(|(m, b)| format!("{m}{b}")).collect::<Vec<_>>().join("\n");
+                        painter.text(anchor, egui::Align2::LEFT_BOTTOM,
+                            &joined, font_id, preview_col);
                     }
                     // Caret marker — always drawn so the user sees the
                     // anchor location even with an empty buffer.
@@ -30716,6 +40851,113 @@ impl eframe::App for CadApp {
                 }
             }
 
+            // ---- Divide / Measure live ghost preview ----------------------
+            // While the flyout is open with a curve picked, ghost the points it
+            // would place (using the current point style) so the value + style
+            // preview live on the dobject.
+            if self.divmeasure_open {
+                let obj = match self.ptdist_state {
+                    PtDistribState::DivideValue(i) | PtDistribState::MeasureValue(i) => Some(i),
+                    _ => None,
+                };
+                if let Some(pg) = obj.and_then(|i| self.doc.dobjects.get(i).map(|d| d.geom.clone())) {
+                    let locs = self.divmeasure_positions(&pg);
+                    let base = crate::theme::color::ACCENT;
+                    let col = egui::Color32::from_rgba_unmultiplied(base.r(), base.g(), base.b(), pulse_alpha);
+                    let pen = egui::Stroke::new(1.3, col);
+                    let half = point_half_px(self.current_point_size, self.scale, rect.height());
+                    for w in &locs {
+                        paint_point_style(&painter, self.w2s(*w, rect), self.current_point_style, half, pen);
+                    }
+                }
+            }
+
+            // ---- Array live ghost preview ---------------------------------
+            // While the Array dialog is open with sources selected, ghost the
+            // would-be copies so every parameter change previews live (mirrors
+            // the offset ghost). Capped so a huge count stays cheap.
+            if self.array_open && !self.selection.is_empty()
+                && !(self.queued_op == QueuedOp::Array && self.select_mode != SelectMode::Off)
+            {
+                let sources: Vec<Geom> = self.selection.iter()
+                    .filter_map(|&i| self.doc.dobjects.get(i).map(|d| d.geom.clone()))
+                    .collect();
+                let mut ghosts: Vec<Geom> = Vec::new();
+                const CAP: usize = 400;
+                match self.array_method {
+                    ArrayMethod::Linear => {
+                        let (cols, rows) = (self.array_cols.max(1), self.array_rows.max(1));
+                        'lin: for r in 0..rows { for c in 0..cols {
+                            if r == 0 && c == 0 { continue; }
+                            let off = Vec2::new(c as f64 * self.array_dx, r as f64 * self.array_dy);
+                            for g in &sources {
+                                ghosts.push(g.translated(off));
+                                if ghosts.len() >= CAP { break 'lin; }
+                            }
+                        }}
+                    }
+                    ArrayMethod::Polar => {
+                        let count = self.array_count.max(2);
+                        let full = (self.array_fill_deg.abs() - 360.0).abs() < 1e-6;
+                        let divisor = if full { count } else { (count - 1).max(1) };
+                        let step = (self.array_fill_deg / divisor as f64).to_radians();
+                        let center = self.array_center;
+                        'pol: for k in 1..count {
+                            let ang = step * k as f64;
+                            let (sn, cs) = ang.sin_cos();
+                            for g in &sources {
+                                let gg = if self.array_rotate_items {
+                                    g.rotated(center, ang)
+                                } else {
+                                    let (mn, mx) = g.bbox();
+                                    let anchor = (mn + mx) * 0.5;
+                                    let rel = anchor - center;
+                                    let moved = center + Vec2::new(rel.x * cs - rel.y * sn,
+                                                                   rel.x * sn + rel.y * cs);
+                                    g.translated(moved - anchor)
+                                };
+                                ghosts.push(gg);
+                                if ghosts.len() >= CAP { break 'pol; }
+                            }
+                        }
+                    }
+                    ArrayMethod::Path => {
+                        if let Some(pg) = self.array_path_idx
+                            .and_then(|pi| self.doc.dobjects.get(pi).map(|d| d.geom.clone()))
+                        {
+                            let placements = self.path_array_placements(&pg);
+                            if !placements.is_empty() {
+                                let align = self.array_path_align;
+                                let base = placements[0].1;
+                                'pa: for (pt, ang) in &placements {
+                                    let (pt, ang) = (*pt, *ang);
+                                    let rot = if align { ang - base } else { 0.0 };
+                                    for g in &sources {
+                                        let (mn, mx) = g.bbox();
+                                        let anchor = (mn + mx) * 0.5;
+                                        let gg = g.translated(pt - anchor);
+                                        let gg = if align { gg.rotated(pt, rot) } else { gg };
+                                        ghosts.push(gg);
+                                        if ghosts.len() >= CAP { break 'pa; }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                let col = egui::Color32::from_rgba_unmultiplied(120, 220, 160, pulse_alpha);
+                for g in &ghosts {
+                    draw_dobject_dashed(&painter, rect, self, g, col, 6.0, 4.0);
+                }
+                // Polar: mark the centre with a small ✛.
+                if self.array_method == ArrayMethod::Polar {
+                    let c = self.w2s(self.array_center, rect);
+                    let pen = egui::Stroke::new(1.2, egui::Color32::from_rgb(120, 220, 160));
+                    painter.line_segment([c + egui::vec2(-6.0, 0.0), c + egui::vec2(6.0, 0.0)], pen);
+                    painter.line_segment([c + egui::vec2(0.0, -6.0), c + egui::vec2(0.0, 6.0)], pen);
+                }
+            }
+
             // ---- Offset live ghost preview --------------------------------
             // While WaitingForSide, compute the would-be offset for the
             // current cursor position and ghost-render it so the user
@@ -30760,6 +41002,122 @@ impl eframe::App for CadApp {
                                     painter.line_segment(
                                         [c_s + egui::vec2(-6.0,  6.0),
                                          c_s + egui::vec2( 6.0, -6.0)], pen);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // ---- Offset distance two-point pick preview -------------------
+            // While setting the distance by two points, rubber-band P1→cursor
+            // and show the live d= readout (mirrors rectangle Width's picker).
+            if let OffsetDistPick::WaitingP2(p1) = self.offset_dist_pick {
+                if let Some(cur_s) = resp.hover_pos() {
+                    let cur_w = self.s2w(cur_s, rect);
+                    let p1_s  = self.w2s(p1, rect);
+                    let base  = egui::Color32::from_rgb(255, 200, 100);
+                    let pen   = egui::Stroke::new(1.4,
+                        egui::Color32::from_rgba_unmultiplied(
+                            base.r(), base.g(), base.b(), pulse_alpha));
+                    painter.line_segment([p1_s, cur_s], pen);
+                    painter.circle_filled(p1_s, 3.0, base);
+                    let d = (cur_w - p1).len();
+                    painter.text(cur_s + egui::vec2(10.0, -10.0),
+                        egui::Align2::LEFT_BOTTOM,
+                        format!("d={}", Self::fmt_r(d)),
+                        egui::FontId::monospace(12.0),
+                        egui::Color32::from_rgb(255, 220, 150));
+                }
+            }
+
+            // ---- Fillet live ghost preview --------------------------------
+            // In WaitingForSecond, hovering a second filletable dobject previews
+            // the fillet arc + the trimmed/extended objects (cyan ghost) so the
+            // user SEES the side and any extension BEFORE clicking. Recomputed
+            // each frame from the hover point (which is the 2nd pick). Click
+            // applies (the click handler runs the same `fillet_geoms`).
+            if let FilletState::WaitingForSecond(r, i1, p1) = self.fillet_state {
+                if r > 0.0 {
+                    if let Some(cur_s) = resp.hover_pos() {
+                        let cur_w = self.s2w(cur_s, rect);
+                        let tol = 10.0 / self.scale as f64;
+                        let base = egui::Color32::from_rgb(120, 220, 255);
+                        let col = egui::Color32::from_rgba_unmultiplied(
+                            base.r(), base.g(), base.b(), pulse_alpha);
+                        if let Some(i2) = self.nearest_entity_under(cur_w, tol) {
+                            let g1 = self.doc.dobjects.get(i1).map(|d| d.geom.clone());
+                            let g2 = self.doc.dobjects.get(i2).map(|d| d.geom.clone());
+                            if i2 != i1 {
+                                // Two SEPARATE objects.
+                                if let (Some(g1), Some(g2)) = (g1, g2) {
+                                    if let Ok(out) = cad_kernel::fillet_geoms(&g1, p1, &g2, cur_w, r) {
+                                        // Trimmed / EXTENDED objects — only when trim
+                                        // is on (else the originals stay); this is
+                                        // what visualises the extension.
+                                        if self.env.TrmMd {
+                                            draw_dobject_dashed(&painter, rect, self, &out.g1_new, col, 8.0, 5.0);
+                                            draw_dobject_dashed(&painter, rect, self, &out.g2_new, col, 8.0, 5.0);
+                                        }
+                                        // The fillet arc itself — brighter, finer dash.
+                                        if let Some(arc) = &out.arc {
+                                            draw_dobject_dashed(&painter, rect, self, arc, base, 4.0, 3.0);
+                                        }
+                                    }
+                                }
+                            } else if let Some(Geom::Polyline(pl)) = g1 {
+                                // SAME polyline (polygon/polyline corner, edge-to-edge):
+                                // preview the rounded polyline. `fillet_polyline_corner`
+                                // rebuilds the whole polyline with a bulge at the corner.
+                                let sa = cad_kernel::nearest_polyline_segment(&pl, p1);
+                                let sb = cad_kernel::nearest_polyline_segment(&pl, cur_w);
+                                if let (Some(sa), Some(sb)) = (sa, sb) {
+                                    if sa != sb {
+                                        if let Ok(np) = cad_kernel::fillet_polyline_corner(&pl, sa, sb, r) {
+                                            draw_dobject_dashed(&painter, rect, self, &Geom::Polyline(np), base, 4.0, 3.0);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // ---- Chamfer live ghost preview (mirror of the fillet preview) --
+            // In WaitingForSecond, hovering a second dobject previews the chamfer
+            // BRIDGE line + the trimmed/extended objects; the click applies the
+            // same `chamfer_geoms`. Also covers the same-polyline corner case.
+            if let ChamferState::WaitingForSecond(d1, d2, i1, p1) = self.chamfer_state {
+                if let Some(cur_s) = resp.hover_pos() {
+                    let cur_w = self.s2w(cur_s, rect);
+                    let tol = 10.0 / self.scale as f64;
+                    let base = egui::Color32::from_rgb(120, 220, 255);
+                    let col = egui::Color32::from_rgba_unmultiplied(
+                        base.r(), base.g(), base.b(), pulse_alpha);
+                    if let Some(i2) = self.nearest_entity_under(cur_w, tol) {
+                        let g1 = self.doc.dobjects.get(i1).map(|d| d.geom.clone());
+                        let g2 = self.doc.dobjects.get(i2).map(|d| d.geom.clone());
+                        if i2 != i1 {
+                            if let (Some(g1), Some(g2)) = (g1, g2) {
+                                if let Ok(out) = cad_kernel::chamfer_geoms(&g1, p1, &g2, cur_w, d1, d2) {
+                                    if self.env.TrmMd {
+                                        draw_dobject_dashed(&painter, rect, self, &out.g1_new, col, 8.0, 5.0);
+                                        draw_dobject_dashed(&painter, rect, self, &out.g2_new, col, 8.0, 5.0);
+                                    }
+                                    if let Some(bridge) = &out.bridge {
+                                        draw_dobject_dashed(&painter, rect, self, bridge, base, 4.0, 3.0);
+                                    }
+                                }
+                            }
+                        } else if let Some(Geom::Polyline(pl)) = g1 {
+                            let sa = cad_kernel::nearest_polyline_segment(&pl, p1);
+                            let sb = cad_kernel::nearest_polyline_segment(&pl, cur_w);
+                            if let (Some(sa), Some(sb)) = (sa, sb) {
+                                if sa != sb {
+                                    if let Ok(np) = cad_kernel::chamfer_polyline_corner(&pl, sa, sb, d1, d2) {
+                                        draw_dobject_dashed(&painter, rect, self, &Geom::Polyline(np), base, 4.0, 3.0);
+                                    }
                                 }
                             }
                         }
@@ -30958,6 +41316,31 @@ impl eframe::App for CadApp {
                     }
                 }
             }
+            // ---- GENERIC value-by-2-points live ghost ---------------------
+            // Rendered OUTSIDE the tool gate: the scalar prompts that arm it run
+            // with tool == None (FILLET / CHAMFER / DIM tools) as well as
+            // tool == Rectangle (rectangle sub-commands). After the first point
+            // is picked, rubber-band to the cursor with the live measured value.
+            // (RECTANGLE Width keeps its own preview inside the tool block.)
+            if let (Some(p1), Some(label)) =
+                (self.value_pick_p1, self.scalar_pick_label())
+            {
+                if let Some(raw_cursor) = resp.hover_pos() {
+                    let cw = self.cursor_world_constrained(
+                        Some(raw_cursor), rect, snap_hit.map(|h| h.point))
+                        .unwrap_or_else(|| self.s2w(raw_cursor, rect));
+                    let cursor = self.w2s(cw, rect);
+                    let p1s = self.w2s(p1, rect);
+                    let dash = egui::Stroke::new(1.0, preview_col);
+                    painter.circle_filled(p1s, 4.0, preview_col);
+                    painter.line_segment([p1s, cursor], dash);
+                    painter.text(cursor + egui::vec2(12.0, -12.0),
+                        egui::Align2::LEFT_BOTTOM,
+                        format!("{}={:.3}", label, (cw - p1).len()),
+                        crate::theme::typ::data_value(), preview_col);
+                }
+            }
+
             if self.tool != Tool::None {
                 // Off-canvas (cursor over a rail / outside the canvas): the
                 // hover-gated preview below won't run, so keep the in-progress
@@ -31001,11 +41384,85 @@ impl eframe::App for CadApp {
                             crate::theme::typ::data_value(), preview_col);
                     }
 
+                    // POLYGON live ghost: the N-gon the next click / Enter commits.
+                    // Stroke at the pen width (like the rectangle ghost) so the
+                    // committed weight is previewed; width 0 = a thin dash.
+                    let pstroke = if self.poly_width > 1e-9 {
+                        egui::Stroke::new(
+                            ((self.poly_width * self.scale as f64) as f32).max(1.0), preview_col)
+                    } else { dash };
+                    match self.polygon_state {
+                        PolygonState::AwaitingMode(center)
+                        | PolygonState::AwaitingRadius(center) => {
+                            let cs = self.w2s(center, rect);
+                            painter.circle_filled(cs, 3.0, preview_col);
+                            painter.line_segment([cs, cursor], hint);
+                            let pts: Vec<egui::Pos2> = self.poly_verts_through(center, cw)
+                                .iter().map(|v| self.w2s(*v, rect)).collect();
+                            painter.add(egui::Shape::closed_line(pts, pstroke));
+                            painter.text(cursor + egui::vec2(12.0, -12.0),
+                                egui::Align2::LEFT_BOTTOM,
+                                format!("r={:.3}  n={}", (cw - center).len(), self.poly_sides),
+                                crate::theme::typ::data_value(), preview_col);
+                        }
+                        PolygonState::AwaitingEdge2(p1) => {
+                            let p1s = self.w2s(p1, rect);
+                            painter.circle_filled(p1s, 3.0, preview_col);
+                            painter.line_segment([p1s, cursor], dash);
+                            let pts: Vec<egui::Pos2> = self.poly_verts_edge(p1, cw)
+                                .iter().map(|v| self.w2s(*v, rect)).collect();
+                            painter.add(egui::Shape::closed_line(pts, pstroke));
+                        }
+                        PolygonState::AwaitingLengthCenter => {
+                            // Size locked by the edge length; cursor is the centre.
+                            let pts: Vec<egui::Pos2> = self.poly_verts_center_len(cw)
+                                .iter().map(|v| self.w2s(*v, rect)).collect();
+                            painter.add(egui::Shape::closed_line(pts, pstroke));
+                            painter.text(cursor + egui::vec2(12.0, -12.0),
+                                egui::Align2::LEFT_BOTTOM,
+                                format!("len={}  n={}", self.poly_edge_len, self.poly_sides),
+                                crate::theme::typ::data_value(), preview_col);
+                        }
+                        PolygonState::AwaitingLengthDir(p1) => {
+                            // Fixed edge length, cursor only sets the direction.
+                            let d = cw - p1;
+                            let dl = d.len();
+                            if dl > 1e-9 {
+                                let p2 = Vec2::new(p1.x + d.x / dl * self.poly_edge_len,
+                                                   p1.y + d.y / dl * self.poly_edge_len);
+                                let p1s = self.w2s(p1, rect);
+                                painter.circle_filled(p1s, 3.0, preview_col);
+                                painter.line_segment([p1s, self.w2s(p2, rect)], hint);
+                                let pts: Vec<egui::Pos2> = self.poly_verts_edge(p1, p2)
+                                    .iter().map(|v| self.w2s(*v, rect)).collect();
+                                painter.add(egui::Shape::closed_line(pts, pstroke));
+                                painter.text(cursor + egui::vec2(12.0, -12.0),
+                                    egui::Align2::LEFT_BOTTOM,
+                                    format!("len={}  n={}", self.poly_edge_len, self.poly_sides),
+                                    crate::theme::typ::data_value(), preview_col);
+                            }
+                        }
+                        _ => {}
+                    }
+
                     // Tool::Line + Tool::Circle + Tool::Ellipse — independent
                     // of arc_method.
                     match (self.tool, self.pending.as_slice()) {
                         (Tool::Line, [a]) => {
                             painter.line_segment([self.w2s(*a, rect), cursor], dash);
+                            // Live length ∠ angle readout by the cursor — see the
+                            // direction, then just type the length (direct-distance
+                            // entry) or `@len<ang`. Angle is CCW from +X (east=0°).
+                            let d = cw - *a;
+                            let len = d.len();
+                            if len > EPS {
+                                let mut ang = d.y.atan2(d.x).to_degrees();
+                                if ang < 0.0 { ang += 360.0; }
+                                painter.text(cursor + egui::vec2(12.0, -12.0),
+                                    egui::Align2::LEFT_BOTTOM,
+                                    format!("{:.2}  \u{2220}{:.1}\u{00B0}", len, ang),
+                                    crate::theme::typ::data_value(), preview_col);
+                            }
                         }
                         (Tool::Rectangle, [a]) => {
                             // Rubber-band the shape the click will commit — the
@@ -31022,8 +41479,17 @@ impl eframe::App for CadApp {
                                 None => cw,
                             };
                             let pts = self.rect_preview_pts(*a, b, rect);
+                            // Reflect the pen WIDTH in the ghost (thicker stroke =
+                            // width in px), so the preview matches what commit
+                            // produces; thin dashed hairline when width is 0.
+                            let rstroke = if self.rect_width > 1e-9 {
+                                let w_px = (self.rect_width * self.scale as f64) as f32;
+                                egui::Stroke::new(w_px.max(1.0), preview_col)
+                            } else {
+                                dash
+                            };
                             for seg in pts.windows(2) {
-                                painter.line_segment([seg[0], seg[1]], dash);
+                                painter.line_segment([seg[0], seg[1]], rstroke);
                             }
                         }
                         (Tool::Wall, [a]) => {
@@ -31381,10 +41847,21 @@ impl eframe::App for CadApp {
                     egui::Color32::from_rgb(200, 220, 240),
                 );
             }
+            // Text drives its own prompt through the draft flow, so mirror the
+            // live command prompt here instead of the static hint — otherwise the
+            // overlay would keep saying "click anchor position" after the anchor
+            // is already set.
+            let overlay_hint: &str = if self.tool == Tool::Text
+                && !self.current_prompt.is_empty()
+            {
+                &self.current_prompt
+            } else {
+                current_hint(self.tool, self.arc_method, self.pending.len())
+            };
             painter.text(
                 rect.left_top() + egui::vec2(10.0, 28.0),
                 egui::Align2::LEFT_TOP,
-                current_hint(self.tool, self.arc_method, self.pending.len()),
+                overlay_hint,
                 crate::theme::typ::data_code(),
                 egui::Color32::from_rgb(255, 220, 120),
             );
@@ -31516,18 +41993,17 @@ impl eframe::App for CadApp {
 
             // ---- mirror axis overlay (preview line + ghost result) -----
             // While picking the second axis point (WaitingForB) the axis is
-            // a→cursor; once fixed (AwaitingKeep) it's a→b. Either way we
-            // draw the dashed axis (extended past both ends so it reads as
-            // a mirror line) plus a translucent ghost of the mirrored
-            // selection, so the result is visible before committing.
-            let mirror_axis: Option<(Vec2, Option<Vec2>)> = match self.mirror_state {
-                MirrorState::WaitingForB(a)     => Some((a, None)),
-                MirrorState::AwaitingKeep(a, b) => Some((a, Some(b))),
+            // a→cursor while picking the second point; the dashed axis
+            // (extended past both ends so it reads as a mirror line) plus a
+            // translucent ghost of the mirrored selection show the result
+            // before the click commits it.
+            let mirror_axis: Option<Vec2> = match self.mirror_state {
+                MirrorState::WaitingForB(a) => Some(a),
                 _ => None,
             };
-            if let Some((a, b_fixed)) = mirror_axis {
-                let b = b_fixed.or_else(|| self.cursor_world_constrained(
-                    resp.hover_pos(), rect, snap_hit.map(|h| h.point)));
+            if let Some(a) = mirror_axis {
+                let b = self.cursor_world_constrained(
+                    resp.hover_pos(), rect, snap_hit.map(|h| h.point));
                 if let Some(b) = b {
                     let dir = b - a;
                     let len = dir.len();
@@ -31553,13 +42029,8 @@ impl eframe::App for CadApp {
                         }
                     }
                 }
-                let hint = match self.mirror_state {
-                    MirrorState::WaitingForB(_) =>
-                        "MIRROR: click SECOND axis point (axis + ghost shown)",
-                    _ => "MIRROR: keep original? [Y]/n  (Enter = keep a copy)",
-                };
                 painter.text(rect.left_top() + egui::vec2(10.0, 48.0),
-                    egui::Align2::LEFT_TOP, hint,
+                    egui::Align2::LEFT_TOP, "mirror: click second axis point",
                     crate::theme::typ::data_code(),
                     egui::Color32::from_rgb(200, 160, 255));
             }
@@ -31577,6 +42048,32 @@ impl eframe::App for CadApp {
                         self.w2s(wmin, rect), self.w2s(wmax, rect));
                     painter.rect_stroke(r, 0.0, egui::Stroke::new(1.0,
                         egui::Color32::from_rgba_unmultiplied(140, 220, 100, 160)));
+                    // Grips on the SELECTED vertices — every def point inside the
+                    // window (exactly the set `stretch_one` moves). They ride the
+                    // move vector: still at the original spot while picking the
+                    // base, tracking the ghost once dragging to the destination.
+                    let inside = |p: Vec2| p.x >= wmin.x && p.x <= wmax.x
+                                        && p.y >= wmin.y && p.y <= wmax.y;
+                    let gv = if let StretchState::WaitingForDest(_, _, base) = self.stretch_state {
+                        self.cursor_world_constrained(resp.hover_pos(), rect,
+                                snap_hit.map(|h| h.point))
+                            .map(|cw| cw - base).unwrap_or(Vec2::ZERO)
+                    } else { Vec2::ZERO };
+                    let grip_col = egui::Color32::from_rgb(80, 170, 255);
+                    let grip_out = egui::Stroke::new(1.0, egui::Color32::WHITE);
+                    for &i in &self.selection {
+                        if let Some(d) = self.doc.dobjects.get(i) {
+                            for p in geom_def_points(&d.geom) {
+                                if inside(p) {
+                                    let sp = self.w2s(p + gv, rect);
+                                    let gr = egui::Rect::from_min_max(
+                                        egui::pos2(sp.x - 4.0, sp.y - 4.0),
+                                        egui::pos2(sp.x + 4.0, sp.y + 4.0));
+                                    painter.rect(gr, 1.0, grip_col, grip_out);
+                                }
+                            }
+                        }
+                    }
                     if let StretchState::WaitingForDest(_, _, base) = self.stretch_state {
                         let cur = self.cursor_world_constrained(
                             resp.hover_pos(), rect, snap_hit.map(|h| h.point));
@@ -31611,10 +42108,10 @@ impl eframe::App for CadApp {
             // blue); right-to-left = "crossing" window (dashed green).
             if self.select_mode != SelectMode::Off {
                 let label = match self.select_mode {
-                    SelectMode::ForList         => "LIST: select dobjects, Enter when done (Esc cancels)",
-                    SelectMode::ForSelect       => "SELECT: pick dobjects, Enter when done (Esc cancels)",
-                    SelectMode::ForCuttingEdges => "TRIM: pick CUTTING edges, Enter when done (Esc cancels)",
-                    SelectMode::ForBoundaryEdges=> "EXTEND: pick BOUNDARY edges, Enter when done (Esc cancels)",
+                    SelectMode::ForList         => "LIST: select dobjects, Enter when done",
+                    SelectMode::ForSelect       => "SELECT: select dobjects, Enter when done",
+                    SelectMode::ForCuttingEdges => "TRIM: select dobjects, Enter when done",
+                    SelectMode::ForBoundaryEdges=> "EXTEND: select dobjects, Enter when done",
                     SelectMode::Off             => unreachable!(),
                 };
                 painter.text(
@@ -31661,6 +42158,57 @@ impl eframe::App for CadApp {
                         painter.rect_stroke(r, 0.0, egui::Stroke::new(1.2, edge));
                     }
                 }
+
+            }
+
+            // FENCE rubber-band: from the first clicked point to the cursor
+            // (amber dashed line). Drawn whenever a fence is armed with its first
+            // point placed — in BOTH the select-session phase AND the trim/extend
+            // TARGET-picking phase (where `select_mode` is Off, so it must live
+            // OUTSIDE the select-mode overlay block above).
+            if self.fence_armed {
+                if let (Some(first), Some(cur)) = (self.fence_first, resp.hover_pos()) {
+                    let p1 = self.w2s(first, rect);
+                    let time = ctx.input(|i| i.time) as f32;
+                    draw_dashed_line(&painter, p1, cur, 7.0, 4.0, time * 40.0,
+                        egui::Stroke::new(1.4, egui::Color32::from_rgb(255, 200, 90)));
+                }
+            }
+
+            // TRIM/EXTEND target-phase drag-box preview: a press-drag draws a
+            // window (L→R, solid blue) or crossing (R→L, dashed green) box that
+            // trims every object it crosses on release. Screen-space (press
+            // origin + cursor are already screen coords).
+            if !self.fence_armed && (matches!(self.trim_state,
+                TrimState::PickingTargets(_) | TrimState::PickingTargetsAll)
+                || matches!(self.extend_state,
+                    ExtendState::PickingTargets(_) | ExtendState::PickingTargetsAll))
+            {
+                if let (Some(origin), Some(cur)) =
+                    (ctx.input(|i| i.pointer.press_origin()), resp.hover_pos())
+                {
+                    if ctx.input(|i| i.pointer.primary_down()) && (cur - origin).length() > 3.0 {
+                        let crossing = cur.x < origin.x;
+                        let (fill, edge) = if crossing {
+                            (egui::Color32::from_rgba_unmultiplied(120, 230, 120, 50),
+                             egui::Color32::from_rgb(120, 230, 120))
+                        } else {
+                            (egui::Color32::from_rgba_unmultiplied(120, 170, 255, 50),
+                             egui::Color32::from_rgb(120, 170, 255))
+                        };
+                        let r = egui::Rect::from_two_pos(origin, cur);
+                        painter.rect_filled(r, 0.0, fill);
+                        if crossing {
+                            let ph = ctx.input(|i| i.time) as f32 * 40.0;
+                            draw_dashed_line(&painter, r.left_top(),  r.right_top(),    6.0, 4.0, ph, egui::Stroke::new(1.2, edge));
+                            draw_dashed_line(&painter, r.right_top(), r.right_bottom(), 6.0, 4.0, ph, egui::Stroke::new(1.2, edge));
+                            draw_dashed_line(&painter, r.right_bottom(), r.left_bottom(), 6.0, 4.0, ph, egui::Stroke::new(1.2, edge));
+                            draw_dashed_line(&painter, r.left_bottom(), r.left_top(),   6.0, 4.0, ph, egui::Stroke::new(1.2, edge));
+                        } else {
+                            painter.rect_stroke(r, 0.0, egui::Stroke::new(1.2, edge));
+                        }
+                    }
+                }
             }
 
             // ---- Drafting cursor overlay --------------------------------
@@ -31676,21 +42224,35 @@ impl eframe::App for CadApp {
             // ortho / grid-snap) so the user sees exactly where the
             // click will land, not where their raw cursor is. Drawn
             // last so it sits on top of dobjects and previews.
-            if in_click_only_phase {
+            // Rule for ALL commands: a SELECT-object phase shows the PICKBOX
+            // ALONE (just the square, following the raw cursor); a POINT-placement
+            // phase shows the pickbox + full crosshair at the CONSTRAINED (snapped)
+            // position. `in_object_pick_phase` also covers `select` sessions, which
+            // aren't in `in_click_only_phase`, so it's OR'd into the trigger.
+            let is_pick_phase = self.in_object_pick_phase();
+            if in_click_only_phase || is_pick_phase {
                 if let Some(raw_p) = resp.hover_pos() {
-                    let constrained_world = snap_hit.map(|h| h.point)
-                        .unwrap_or_else(|| self.apply_constraints(self.s2w(raw_p, rect)));
-                    let p = self.w2s(constrained_world, rect);
                     let half  = 7.0_f32;     // pickbox half-edge in px
                     let arm   = 14.0_f32;    // crosshair arm half-length
                     let col   = egui::Color32::from_rgb(235, 235, 245);
                     let stroke= egui::Stroke::new(1.0, col);
+                    // Selection follows the raw cursor; a point-pick snaps.
+                    let p = if is_pick_phase {
+                        raw_p
+                    } else {
+                        let constrained_world = snap_hit.map(|h| h.point)
+                            .unwrap_or_else(|| self.apply_constraints(self.s2w(raw_p, rect)));
+                        self.w2s(constrained_world, rect)
+                    };
                     let sq = egui::Rect::from_center_size(p, egui::vec2(half*2.0, half*2.0));
                     painter.rect_stroke(sq, 0.0, stroke);
-                    painter.line_segment(
-                        [egui::pos2(p.x - arm, p.y), egui::pos2(p.x + arm, p.y)], stroke);
-                    painter.line_segment(
-                        [egui::pos2(p.x, p.y - arm), egui::pos2(p.x, p.y + arm)], stroke);
+                    // Crosshair arms only when PLACING a point — selection = box only.
+                    if !is_pick_phase {
+                        painter.line_segment(
+                            [egui::pos2(p.x - arm, p.y), egui::pos2(p.x + arm, p.y)], stroke);
+                        painter.line_segment(
+                            [egui::pos2(p.x, p.y - arm), egui::pos2(p.x, p.y + arm)], stroke);
+                    }
                 }
             }
 
@@ -31937,18 +42499,25 @@ impl eframe::App for CadApp {
             || self.mirror_state     != MirrorState::Off
             || self.align_state      != AlignState::Off
             || self.break_state      != BreakState::Off
+            || self.ptdist_state     != PtDistribState::Off
             || self.lengthen_state   != LengthenState::Off
             || self.offset_state     != OffsetState::Off
             || self.stretch_state    != StretchState::Off
             || self.matchprops_state != MatchPropsState::Off
             || self.fillet_state     != FilletState::Off
             || self.chamfer_state    != ChamferState::Off
+            || self.polygon_state    != PolygonState::Off
             || self.picking_source
             || self.intersect_pending_click
             // Prompt-driven flows run with tool == None, so include them here or
             // their live prompt gets wiped every frame (CIRCLE "blinked" blank).
             || self.cmd_flow.is_some()
             || self.zoom_state != ZoomState::Off
+            // HATCH is a live-prompt dialog: while it runs it RE-SETS its prompt
+            // each frame (render_hatch_dialog). Without it here, this keeper
+            // wiped that prompt every frame → set/clear flicker that also stomped
+            // on other commands' prompts when the box was left open.
+            || self.hatch_running
             || self.var_set_pending.is_some();
         if !any_edit_active && !self.current_prompt.is_empty() {
             self.clear_prompt();
@@ -32225,6 +42794,30 @@ fn font_id_for_font_name(name: &str, size_px: f32) -> egui::FontId {
     }
 }
 
+/// True when the string's first STRONG character is right-to-left (Arabic /
+/// Hebrew and their presentation forms). Used to decide which side a list marker
+/// lands on, so the underline trims the correct end. Neutral leading characters
+/// (digits, punctuation, spaces) are skipped.
+fn text_starts_rtl(s: &str) -> bool {
+    for c in s.chars() {
+        let u = c as u32;
+        let rtl = (0x0590..=0x05FF).contains(&u)   // Hebrew
+            || (0x0600..=0x06FF).contains(&u)       // Arabic
+            || (0x0700..=0x074F).contains(&u)       // Syriac
+            || (0x0750..=0x077F).contains(&u)       // Arabic Supplement
+            || (0x0780..=0x07BF).contains(&u)       // Thaana
+            || (0x08A0..=0x08FF).contains(&u)       // Arabic Extended-A
+            || (0xFB1D..=0xFDFF).contains(&u)       // Hebrew/Arabic presentation
+            || (0xFE70..=0xFEFF).contains(&u);      // Arabic presentation-B
+        let ltr = (u >= 0x41 && u <= 0x5A) || (u >= 0x61 && u <= 0x7A)  // Latin
+            || (0x00C0..=0x024F).contains(&u);      // Latin-1 supp / extended
+        if rtl { return true; }
+        if ltr { return false; }
+        // else neutral → keep scanning
+    }
+    false
+}
+
 /// Ellipse rubber-band: major guide line + perpendicular guide from major to
 /// cursor + a live full-ellipse polyline using the cursor's distance from the
 /// major-axis as the semi-minor.
@@ -32425,45 +43018,15 @@ fn distance_world_to_geom(g: &Geom, p: Vec2) -> f64 {
         }
         Geom::Circle(c)  => ((p - c.center).len() - c.radius).abs(),
         Geom::Arc(a)     => ((p - a.center).len() - a.radius).abs(),
-        // Polyline / Ellipse / EllipseArc / Wall / … — the kernel's own
-        // nearest-point distance (perpendicular to the closest segment for a
-        // polyline), which is exactly what `Geom::offset` needs for THROUGH
-        // mode. The old `NaN` here made through-offset silently skip EVERY
-        // non-Line/Circle/Arc entity — e.g. every imported polyline — with a
-        // misleading "point is on the source" message, even though
-        // `Geom::offset` fully supports those types (offset_polyline, …).
-        other => other.distance_to_point(p),
-    }
-}
-
-#[cfg(test)]
-mod offset_through_dist_tests {
-    use super::*;
-
-    #[test]
-    fn polyline_through_distance_is_finite() {
-        // The regression: a POLYLINE used to return NaN here, so THROUGH-offset
-        // silently skipped every imported polyline. Now it's the perpendicular
-        // distance to the nearest segment.
-        let poly = Geom::Polyline(Polyline {
-            vertices: vec![
-                PolyVertex { pos: Vec2::new(0.0, 0.0),  bulge: 0.0 },
-                PolyVertex { pos: Vec2::new(10.0, 0.0), bulge: 0.0 }],
-            closed: false, widths: Vec::new(),
-        });
-        let d = distance_world_to_geom(&poly, Vec2::new(5.0, 3.0));
-        assert!(d.is_finite(), "polyline through-distance must be finite (was NaN)");
-        assert!((d - 3.0).abs() < 1e-9, "perpendicular distance should be 3.0, got {d}");
-    }
-
-    #[test]
-    fn line_through_distance_uses_the_infinite_line() {
-        // A point BEYOND the segment end: the through-distance is the
-        // perpendicular to the INFINITE line (4.0), not the distance to the
-        // endpoint — because offset shifts the whole line.
-        let line = Geom::Line(Line { a: Vec2::new(0.0, 0.0), b: Vec2::new(10.0, 0.0) });
-        let d = distance_world_to_geom(&line, Vec2::new(20.0, 4.0));
-        assert!((d - 4.0).abs() < 1e-9, "infinite-line distance should be 4.0, got {d}");
+        // Offsettable curves that Line/Circle/Arc don't cover: use the kernel's
+        // real perpendicular-to-curve distance. Without this THROUGH-offset saw
+        // NaN and silently no-op'd on a POLYLINE (the commonest imported DWG/DXF
+        // entity), even though Geom::offset fully supports it.
+        Geom::Polyline(_) | Geom::Ellipse(_) | Geom::EllipseArc(_) | Geom::Wall(_) =>
+            g.distance_to_point(p),
+        // Genuinely un-offsettable in v1 → NaN so the caller reports honestly.
+        Geom::Spline(_) | Geom::Point(_) | Geom::Hatch(_) | Geom::BlockRef(_)
+        | Geom::Text(_) | Geom::Dimension(_) => f64::NAN,
     }
 }
 
@@ -32731,6 +43294,34 @@ fn paint_pattern_polyline(
 /// graphical picker). The pattern is normalised so ~2.2 cycles span the
 /// width, so every linetype shows its character regardless of its world
 /// magnitudes. Continuous draws a plain line.
+/// Compact a linetype name for the specs box: the base name is capped at 6
+/// letters, and any parenthetical part is reduced to its first letter, uppercased
+/// — "Continuous" → "Contin", "Dot (small)" → "Dot(S)" (owner).
+fn compact_lt_name(name: &str) -> String {
+    let (head, paren) = match name.find('(') {
+        Some(op) => (name[..op].trim_end(),
+                     name[op + 1..].chars().find(|c| c.is_alphanumeric())),
+        None => (name.trim(), None),
+    };
+    let head6: String = head.chars().take(6).collect();
+    match paren {
+        Some(c) => format!("{}({})", head6, c.to_ascii_uppercase()),
+        None => head6,
+    }
+}
+
+/// Draw a linetype preview across the FULL `x0..x1` span (no inset) so it matches
+/// the pen-weight preview length exactly (owner #1). Solid when the pattern is
+/// empty, else the real dash pattern scaled to fit.
+fn paint_lt_preview(p: &egui::Painter, x0: f32, x1: f32, cy: f32, pattern: &[f32], color: egui::Color32) {
+    let stroke = egui::Stroke::new(1.5, color);
+    let pts = [egui::pos2(x0, cy), egui::pos2(x1, cy)];
+    if pattern.is_empty() { p.line_segment(pts, stroke); return; }
+    let total: f32 = pattern.iter().map(|v| v.abs()).sum();
+    let scale = if total > 1e-6 { ((x1 - x0) / total) / 2.2 } else { 1.0 };
+    paint_pattern_polyline(p, &pts, pattern, scale, stroke);
+}
+
 fn paint_linetype_sample(
     painter: &egui::Painter,
     rect: egui::Rect,
@@ -33013,15 +43604,11 @@ fn draw_dobject_thick(
             painter.add(egui::Shape::line(pts, stroke));
         }
         Geom::Point(pt) => {
-            // POINT renders as a small cross-hair glyph at the location.
-            // PDMODE / PDSIZE will dispatch glyph variants when wired;
-            // today every point draws the same '+'.
+            // POINT renders per its PDMODE style + PDSIZE at the location
+            // (POINT_STYLE §3). Canvas uses the object's own draw stroke.
             let sp = app.w2s(pt.location, rect);
-            let s = 4.0_f32;
-            painter.line_segment(
-                [egui::pos2(sp.x - s, sp.y), egui::pos2(sp.x + s, sp.y)], stroke);
-            painter.line_segment(
-                [egui::pos2(sp.x, sp.y - s), egui::pos2(sp.x, sp.y + s)], stroke);
+            let half = point_half_px(pt.size, app.scale as f32, rect.height());
+            paint_point_style(painter, sp, pt.style, half, stroke);
         }
         Geom::Polyline(p) => {
             // Tapered-width polyline → filled strips per segment. Otherwise the
@@ -33140,6 +43727,53 @@ fn draw_dobject_thick(
             // Below ~4 px the text is illegible anyway; skip the layout.
             let size_px = (t.height * app.scale as f64) as f32;
             if size_px < 4.0 { return; }
+
+            // ── GPU/TTF path (cad_text) ───────────────────────────────────
+            // Real font outlines: glyph FILLS as a triangle `Mesh`, honouring
+            // true rotation + bidi (Arabic) + the style's italic (oblique),
+            // width (width_factor), bold, and outline/fill mode. Works in both
+            // CPU and GPU render modes (GPU reaches here via the non-instanced
+            // overlay). Falls through to the egui `painter.text` path below when
+            // the engine has no fonts installed or produced nothing.
+            // Per-entity render specs (snapshotted at placement → each text is
+            // independent). Font inherits from the style only when the entity
+            // leaves it blank (back-compat for pre-snapshot text).
+            let ttf_font = if !t.font_name.is_empty() {
+                t.font_name.clone()
+            } else {
+                app.doc.text_styles.get(t.style).map(|s| s.font_name.clone())
+                    .unwrap_or_else(|| "standard".to_string())
+            };
+            // Paragraph: each raw line splits into (marker, body). The marker is
+            // a render-time PROPERTY (never stored in `t.text`, so numbered lists
+            // auto-renumber). We draw the whole "marker+body" line for correct
+            // bidi layout, but TRIM the underline past the marker so only the
+            // letters are underlined — the marker sits at the reading start
+            // (LEFT for LTR, RIGHT for RTL), so we trim that side by its advance.
+            let plines = app.para_marked_lines(&t.text, t.list_mode);
+            let dy = t.height * if t.line_spacing > 1e-6 { t.line_spacing } else { 1.5 };
+            let mut engine_ok = !plines.is_empty();
+            for (i, (marker, bodytext)) in plines.iter().enumerate() {
+                let lp = Vec2::new(t.position.x, t.position.y - dy * (i as f64));
+                let line = format!("{marker}{bodytext}");
+                let ul_trim = if t.underline && !marker.is_empty() {
+                    let mw = app.ttf_advance(marker, &ttf_font, t.height,
+                        t.oblique, t.width_factor);
+                    if text_starts_rtl(bodytext) { (0.0, mw) } else { (mw, 0.0) }
+                } else { (0.0, 0.0) };
+                if !app.draw_ttf_string(
+                    painter, rect, &line, &ttf_font, lp, t.height, t.angle,
+                    t.h_align, t.v_align, t.bold, t.oblique, t.width_factor,
+                    t.outline_only, t.outline_width, t.underline, ul_trim, color,
+                ) {
+                    engine_ok = false;
+                    break;
+                }
+            }
+            if engine_ok {
+                return;
+            }
+
             let anchor = app.w2s(t.position, rect);
             let align = match (t.h_align, t.v_align) {
                 (cad_kernel::TextHAlign::Left,   cad_kernel::TextVAlign::Top)      => egui::Align2::LEFT_TOP,
@@ -33845,14 +44479,11 @@ fn draw_dobject_dashed(
             push_dashed(pts);
         }
         Geom::Point(pt) => {
-            // Point glyph stays solid even when "selected" — dashing a
-            // 4-pixel cross is meaningless.
+            // Point marker stays solid even when "selected" — dashing a small
+            // marker is meaningless. Same PDMODE dispatch as the solid render.
             let sp = app.w2s(pt.location, rect);
-            let s = 4.0_f32;
-            painter.line_segment(
-                [egui::pos2(sp.x - s, sp.y), egui::pos2(sp.x + s, sp.y)], stroke);
-            painter.line_segment(
-                [egui::pos2(sp.x, sp.y - s), egui::pos2(sp.x, sp.y + s)], stroke);
+            let half = point_half_px(pt.size, app.scale as f32, rect.height());
+            paint_point_style(painter, sp, pt.style, half, stroke);
         }
         Geom::Polyline(p) => {
             // Same bulge-aware tessellation as the solid render — when
@@ -34147,6 +44778,25 @@ impl CadApp {
         self.render_mode = m;
         self.gpu_dirty = true;
         self.history.push(format!("  render mode → {:?}", m));
+    }
+
+    /// GP4/WP1.7 — GPU fail-soft. The GL-thread `PaintCallback` can't mutate self,
+    /// so it records any init failure (bad shader / GLES / GL<3.3) on the
+    /// renderer's `init_error`; the main thread polls it each frame and reverts to
+    /// CPU ONCE with a notice. `try_lock` so we never block the GL thread; a
+    /// poisoned lock still yields the flag. CPU renders everything → full recovery.
+    fn poll_gpu_failsoft(&mut self) {
+        if self.render_mode != RenderMode::Gpu || self.gpu_reverted_to_cpu { return; }
+        let gpu_failed = match self.gpu_renderer.try_lock() {
+            Ok(r) => r.init_failed(),
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner().init_failed(),
+            Err(std::sync::TryLockError::WouldBlock) => false,   // busy — retry next frame
+        };
+        if gpu_failed {
+            self.gpu_reverted_to_cpu = true;
+            self.set_render_mode(RenderMode::Cpu);
+            self.history.push("  ⚠ GPU renderer unavailable — switched to CPU".into());
+        }
     }
 
     /// If the dobject is a STROKED geom with a non-continuous linetype
@@ -34487,8 +45137,10 @@ impl CadApp {
 // ================= DWG open (from dokkandar/Auto_RASM, cross-platform) =================
 
 /// Locate a DWG→DXF converter. Order: `RUSTCAD_DWGCONV` env override, the repo
-/// `tools/dwgconv` wrapper (`.cmd` on Windows, `.sh` elsewhere), `~/.local/bin`,
-/// then PATH. Returns None if none found (DWG open then reports a clear error).
+/// `tools/dwgconv` wrapper (`.cmd` on Windows, `.sh` elsewhere — dev `cargo run`),
+/// `~/.local/bin`, a PACKAGED self-contained `dwgconv(.exe)` beside the app binary
+/// (or a `dwgconv/` subfolder next to it — the deploy/wall-panel path, no .NET
+/// runtime needed), then PATH. None if nothing found (DWG open reports a clear error).
 fn dwg_converter() -> Option<String> {
     if let Ok(c) = std::env::var("RUSTCAD_DWGCONV") {
         let c = c.trim().to_string();
@@ -34504,6 +45156,16 @@ fn dwg_converter() -> Option<String> {
     if let Some(home) = std::env::var_os("HOME") {
         let w = std::path::Path::new(&home).join(".local/bin/dwgconv");
         if w.is_file() { return Some(w.to_string_lossy().to_string()); }
+    }
+    // Deploy: a self-contained `dwgconv(.exe)` shipped NEXT TO the app binary, or
+    // in a `dwgconv/` subfolder beside it (Phase B's `dotnet publish` output).
+    let packaged = if cfg!(windows) { "dwgconv.exe" } else { "dwgconv" };
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            for cand in [dir.join(packaged), dir.join("dwgconv").join(packaged)] {
+                if cand.is_file() { return Some(cand.to_string_lossy().to_string()); }
+            }
+        }
     }
     for name in ["dwgconv", wrapper] {
         if std::process::Command::new(name).output().is_ok() {
@@ -35541,7 +46203,10 @@ impl CadApp {
             // keep a clean copy so a conflicting constraint can be rolled back
             // WITHOUT leaving the geometry half-solved ("half is gone").
             let before = self.doc.clone();
-            self.snapshot_doc();
+            // FIX C: do NOT snapshot unconditionally — a no-op / rejected solve
+            // would permanently clear the redo branch. Snapshot only on a
+            // geometry-CHANGING success (below); the conflict path restores
+            // `before` and takes no snapshot at all.
             let out = crate::param_editor::solve_doc(&mut self.doc, &self.parametric);
             let full_trace = out.trace.lines.join("\n");
             let converged = out.converged;
@@ -35551,16 +46216,24 @@ impl CadApp {
             if let (Some(lbl), false) = (just_added_label.as_ref(), converged) {
                 if just_added > 0 {
                     // The just-added constraint(s) conflict / over-define the
-                    // sketch. Restore geometry, drop them, and undo the snapshot
-                    // (SolidWorks: "would over-define the sketch").
+                    // sketch. Restore geometry + drop them. No snapshot was taken,
+                    // so redo is untouched (SolidWorks: "would over-define").
                     self.doc = before;
-                    self.undo_stack.pop();
                     let keep = self.parametric.constraints.len().saturating_sub(just_added);
                     self.parametric.constraints.truncate(keep);
                 }
                 self.parametric.status =
                     format!("⚠ '{lbl}' conflicts / over-defines — NOT applied (use ✖ to free up constraints first)");
             } else {
+                // Success: snapshot the PRE-solve state ONLY if the solve actually
+                // moved geometry — a no-op solve must NOT clear redo.
+                if crate::param_editor::geom_signature(&self.doc)
+                    != crate::param_editor::geom_signature(&before)
+                {
+                    if self.undo_stack.len() >= UNDO_STACK_CAP { self.undo_stack.remove(0); }
+                    self.undo_stack.push(before);
+                    self.redo_stack.clear();
+                }
                 self.history.push(format!("  parametric: {}", msg));
                 self.parametric.status = msg;
             }
