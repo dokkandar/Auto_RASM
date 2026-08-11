@@ -20178,6 +20178,18 @@ impl CadApp {
                 let n = doc.dobjects.len();
                 let l = doc.layers.len();
                 self.doc = doc;
+                // DROP THE UNDO HISTORY. Every entry in it is a full snapshot of a
+                // DIFFERENT drawing — including the empty document the app starts
+                // with. Left in place, one Ctrl+Z after an open walks backwards out
+                // of the file you just opened and into the previous document, while
+                // `current_file` still points at the real project. The next save
+                // then writes that emptiness over it.
+                //
+                // Reported upstream as having destroyed a user's project: a 213 KB
+                // drawing and a 304 MB model replaced by a document with zero
+                // entities. Fix taken from HSI-Lighting/3D-factory@273d0ad.
+                self.undo_stack.clear();
+                self.redo_stack.clear();
                 self.selection.clear();
                 self.selection_prev.clear();
                 self.selected = None;
@@ -46702,4 +46714,55 @@ impl CadApp {
         }).collect()
     }
 
+}
+
+#[cfg(test)]
+mod open_undo_dataloss_tests {
+    use super::*;
+
+    /// DATA-LOSS REGRESSION. Opening a file must drop the undo history.
+    ///
+    /// Every entry on the stack snapshots a DIFFERENT document — including the
+    /// empty one the app starts with. Left in place, one Ctrl+Z after an open
+    /// walks out of the opened file and into the previous document, while
+    /// `current_file` still points at the real project; the next save then
+    /// writes that emptiness over it. Reported upstream as having destroyed a
+    /// user's project (a 213 KB drawing + a 304 MB model → zero entities).
+    #[test]
+    fn opening_a_file_drops_the_undo_history() {
+        let mut app = CadApp::default();
+        // Build some history against the STARTING document.
+        for _ in 0..3 {
+            app.snapshot_doc();
+            app.doc.push(DObject::new(Geom::Line(Line {
+                a: Vec2::new(0.0, 0.0), b: Vec2::new(1.0, 0.0),
+            })));
+        }
+        assert!(!app.undo_stack.is_empty(), "precondition: history exists");
+
+        // Open a real file: round-trip a distinct document through the RSM writer.
+        let mut opened = Document::default();
+        for i in 0..5 {
+            opened.push(DObject::new(Geom::Circle(Circle {
+                center: Vec2::new(i as f64, 0.0), radius: 1.0,
+            })));
+        }
+        let path = std::env::temp_dir().join("rustcad_open_undo_test.rsm");
+        std::fs::write(&path, cad_io::rsm::write_rsm(&opened)).expect("write fixture");
+        app.do_open(&path.to_string_lossy());
+        assert_eq!(app.doc.dobjects.len(), 5, "precondition: the file opened");
+
+        // THE FIX: no history may survive the open.
+        assert!(app.undo_stack.is_empty(), "undo history must be dropped on open");
+        assert!(app.redo_stack.is_empty(), "redo history must be dropped on open");
+
+        // And the consequence that mattered: undo cannot replace the opened
+        // drawing with the previous document.
+        app.do_undo();
+        assert_eq!(
+            app.doc.dobjects.len(), 5,
+            "undo after an open must NOT restore the previous document over it");
+
+        let _ = std::fs::remove_file(&path);
+    }
 }
