@@ -1,0 +1,168 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Auto_RASM GPU Rendering Optimizations</title>
+    <style>
+        body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; max-width: 960px; margin: 2em auto; padding: 0 1em; background: #0f172a; color: #e2e8f0; line-height: 1.6; }
+        h1 { color: #93c5fd; border-bottom: 2px solid #1e293b; padding-bottom: 0.3em; }
+        h2 { color: #a5b4fc; margin-top: 1.5em; }
+        h3 { color: #c4b5fd; }
+        code { background: #1e293b; padding: 0.1em 0.3em; border-radius: 4px; font-size: 0.9em; }
+        pre { background: #1e293b; padding: 1em; border-radius: 8px; overflow-x: auto; }
+        .section { background: #1e293b; border-radius: 8px; padding: 1em; margin: 1em 0; }
+        .priority-high { display: inline-block; background: #e11d48; color: white; border-radius: 4px; padding: 0.2em 0.6em; font-size: 0.8em; font-weight: bold; }
+        .priority-med { display: inline-block; background: #f59e0b; color: black; border-radius: 4px; padding: 0.2em 0.6em; font-size: 0.8em; font-weight: bold; }
+        .priority-low { display: inline-block; background: #6366f1; color: white; border-radius: 4px; padding: 0.2em 0.6em; font-size: 0.8em; font-weight: bold; }
+        .roadmap { background: #1e293b; border-radius: 8px; padding: 1em; margin: 1em 0; }
+        .roadmap ol { padding-left: 1.5em; }
+        .roadmap li { margin: 0.5em 0; }
+        .tag { display: inline-block; background: #334155; color: #93c5fd; border-radius: 4px; padding: 0.15em 0.5em; font-size: 0.75em; }
+    </style>
+</head>
+<body>
+
+<h1>🚀 Auto_RASM GPU Rendering Optimizations</h1>
+<p>Based on deep analysis of <code>wgpu_state.rs</code>, <code>dobject/src/lib.rs</code>, and plugin architecture at <code>/home/HSI/workspace/RUST_CAD</code>.</p>
+
+<div class="section">
+    <h2>📐 Current Architecture</h2>
+    <ul>
+        <li><span class="tag">Rendering</span> Fullscreen triangle instancing per shape type</li>
+        <li><span class="tag">Buffers</span> Per-plugin instance buffers with lazy chunk allocation</li>
+        <li><span class="tag">Spatial</span> R-tree spatial index for hit-testing</li>
+        <li><span class="tag">Updates</span> Three update paths: full rebuild, dirty partial, cached replay</li>
+        <li><span class="tag">Layers</span> Per-layer interleaved fill/stroke passes</li>
+        <li><span class="tag">Overlays</span> Separate overlay system with fullscreen passes</li>
+        <li><span class="tag">API</span> wgpu 29 with Vulkan/Metal/DX12 backends</li>
+    </ul>
+</div>
+
+<h2>🎯 Optimization Opportunities</h2>
+
+<div class="section">
+    <h3>1. GPU-Driven Culling + Indirect Drawing <span class="priority-high">HIGH</span></h3>
+    <p><strong>Problem:</strong> CPU culls per-shape bounding boxes in a linear scan inside <code>update_instances()</code>. The R-tree is rebuilt only on <code>shapes_changed</code>, so every pan/zoom re-evaluates all shapes.</p>
+    <p><strong>Solution:</strong> Move culling to a compute shader. Store bounding boxes in a GPU storage buffer. Use <code>multi_draw_indirect</code> to draw only visible instances. CPU work during camera movement drops to near zero.</p>
+    <pre><code>// GPU culling compute shader (WGSL)
+@compute @workgroup_size(64)
+fn cull_main(@builtin(global_invocation_id) id: u32) {
+    let bb = bounding_boxes[id];
+    let visible = frustum_intersects(camera.view_proj, bb);
+    if visible { atomicOr(draw_counters, 1u << id); }
+}</code></pre>
+    <p><strong>Files to edit:</strong> <code>src/wgpu_state.rs</code> (add compute pipeline, replace instance loop with indirect draw), plugins each need shader modification to accept indirect parameters.</p>
+</div>
+
+<div class="section">
+    <h3>2. Persistent Staging Buffers <span class="priority-high">HIGH</span></h3>
+    <p><strong>Problem:</strong> Each call to <code>write_chunked()</code> / <code>write_chunked_partial()</code> calls <code>queue.write_buffer()</code>. Many small writes = many DMA submissions and GPU stalls.</p>
+    <p><strong>Solution:</strong> Create a ring buffer of 2-3 mapped staging buffers. Collect all dirty instance data into a single CPU-side <code>Vec&lt;u8&gt;</code>, then copy to the GPU buffer in one shot using <code>write_buffer_with</code> or a dedicated staging buffer + <code>copy_buffer_to_buffer</code>.</p>
+    <p><strong>Files to edit:</strong> <code>src/wgpu_state.rs</code> — replace <code>write_chunked</code> and <code>write_chunked_partial</code> with a staging-pool-based writer.</p>
+</div>
+
+<div class="section">
+    <h3>3. Merge Draw Calls via Multi-Draw Indirect <span class="priority-high">HIGH</span></h3>
+    <p><strong>Problem:</strong> One draw call per (plugin, chunk, layer). With 20+ plugins and 10 layers, that's 200+ draw calls per frame.</p>
+    <p><strong>Solution:</strong> Use <code>multi_draw_indirect</code> to batch all chunks into a single draw call. Provide instance offsets and plugin ID via a buffer of <code>DrawIndirectCommand</code> structs. The vertex shader uses an offset to read from the correct section of a unified instance buffer.</p>
+    <pre><code>// CPU-side
+let commands: Vec<DrawIndirectCommand> = chunks.iter().map(|c| DrawIndirectCommand {
+    vertex_count: pipeline.vertex_count,
+    instance_count: c.count,
+    first_vertex: 0,
+    first_instance: c.offset / stride,
+}).collect();</code></pre>
+    <p><strong>Files to edit:</strong> <code>src/wgpu_state.rs</code> — replace per-chunk draw calls with a single <code>rp.multi_draw_indirect()</code> call. Plugin <code>batch_draw</code> closure needs to accept indirect parameters.</p>
+</div>
+
+<div class="section">
+    <h3>4. Compute-Shader Selection Highlighting <span class="priority-med">MEDIUM</span></h3>
+    <p><strong>Problem:</strong> <code>render_highlights()</code> creates a separate instance buffer per plugin for each selected shape, plus a bind group and a draw call. For large selections, this adds significant overhead.</p>
+    <p><strong>Solution:</strong> Mark selected instance IDs in a GPU flag buffer (<code>storage buffer&lt;atomic&lt;u32&gt;&gt;</code>). During the main shape pass, the fragment shader reads the flag and blends a selection highlight color on top. Eliminates the separate highlight pass entirely.</p>
+    <p><strong>Files to edit:</strong> <code>src/wgpu_state.rs</code> (remove <code>render_highlights</code> replace with flag-buffer write), each plugin's WGSL shader (add flag check in fragment shader).</p>
+</div>
+
+<div class="section">
+    <h3>5. Dynamic Incremental Spatial Index <span class="priority-med">MEDIUM</span></h3>
+    <p><strong>Problem:</strong> R-tree is rebuilt from scratch on any create/delete/reorder (<code>rebuild_rtree</code> at every <code>shapes_changed</code>). For 100K+ shapes, this is O(N log N) and blocks the UI.</p>
+    <p><strong>Solution:</strong> Switch to a dynamic spatial index that supports O(log N) insertion/removal. Two options:
+    <ul>
+        <li><strong>RP-tree</strong> (Relaxed R-tree) — supports incremental insert/remove without full rebuild.</li>
+        <li><strong>Hybrid:</strong> keep a full R-tree for query and a <code>HashMap&lt;id, AABB&gt;</code> for dirty items. Rebuild tree only when dirty count exceeds threshold.</li>
+    </ul>
+    </p>
+    <p><strong>Files to edit:</strong> <code>src/wgpu_state.rs</code> — replace <code>rebuild_rtree</code> with incremental insert/remove methods.</p>
+</div>
+
+<div class="section">
+    <h3>6. Cached Command Buffers for Static Scenes <span class="priority-med">MEDIUM</span></h3>
+    <p><strong>Problem:</strong> Every frame creates a new command encoder, records draw calls, and submits. If the scene is static, this encoder is identical every frame.</p>
+    <p><strong>Solution:</strong> Cache the last command buffer. Reuse it when <code>shapes_changed == false && selection_changed == false && camera_changed == false</code>. Only rebuild on mutation.</p>
+    <pre><code>// Pseudocode
+if use_cached && cached_cb.is_some() {
+    queue.submit([cached_cb]);
+} else {
+    // build new command buffer
+    cached_cb = Some(encoder.finish());
+}</code></pre>
+    <p><strong>Files to edit:</strong> <code>src/wgpu_state.rs</code> — add <code>cached_command_buffer: Option&lt;wgpu::CommandBuffer&gt;</code> field and reuse logic.</p>
+</div>
+
+<div class="section">
+    <h3>7. Push Constants for Camera Uniform <span class="priority-low">LOW</span></h3>
+    <p><strong>Problem:</strong> Camera data is passed via a uniform buffer, requiring a bind group set per draw call. The same data is set redundantly.</p>
+    <p><strong>Solution:</strong> Use push constants (where the backend supports them — Vulkan, Metal ≥ 2.3) to pass the 6 floats directly in the shader without a binding slot. Reduces state changes.</p>
+    <pre><code>// WGSL shader with push constants
+struct Uniforms { screen_width: f32, screen_height: f32, zoom: f32, offset_x: f32, offset_y: f32, draw_mode: f32 }
+var<push_constant> u: Uniforms;</code></pre>
+    <p><strong>Files to edit:</strong> All plugin WGSL shaders (replace <code>@group(0) @binding(0)</code> camera with push constants), <code>src/wgpu_state.rs</code> (change bind group layouts, remove camera buffer binding from pipeline creation).</p>
+</div>
+
+<div class="section">
+    <h3>8. Asynchronous Uploads <span class="priority-low">LOW</span></h3>
+    <p><strong>Problem:</strong> <code>queue.write_buffer()</code> may stall waiting for staging ring availability, especially under heavy memory pressure.</p>
+    <p><strong>Solution:</strong> Use <code>wgpu::Queue::write_buffer_with()</code> (returns a mutable slice, then commits on drop) or a manually managed staging pool with fence-based sync. Overlaps CPU preparation with GPU execution.</p>
+    <p><strong>Files to edit:</strong> <code>src/wgpu_state.rs</code> — replace direct <code>write_buffer</code> calls with staging-pool path.</p>
+</div>
+
+<div class="section">
+    <h3>9. Depth Buffer for Overlap Control <span class="priority-low">LOW</span></h3>
+    <p><strong>Problem:</strong> No depth testing. All shapes drawn with painter's algorithm via per-layer ordering. Overlapping shapes within the same layer cause overdraw.</p>
+    <p><strong>Solution:</strong> Add a depth attachment (e.g., <code>TextureFormat::Depth24Plus</code>). Assign each layer a depth range and write depth in the fragment shader. Overlay rendering can use a separate depth range.</p>
+    <p><strong>Files to edit:</strong> <code>src/wgpu_state.rs</code> — create depth texture, add to render pass descriptor, modify shaders to write depth.</p>
+</div>
+
+<div class="roadmap">
+    <h2>📋 Implementation Roadmap</h2>
+    <ol>
+        <li><strong>Phase 1 (1-2 weeks):</strong> Multi-draw indirect + GPU culling + persistent staging buffers. <em>Target: 2x-5x reduction in CPU time, 5x-10x fewer draw calls.</em></li>
+        <li><strong>Phase 2 (1 week):</strong> Compute-shader selection highlighting + dynamic spatial index. <em>Target: eliminate separate highlight pass, faster edits.</em></li>
+        <li><strong>Phase 3 (few days):</strong> Cached command buffers + push constants. <em>Target: eliminate CPU overhead for static frames.</em></li>
+        <li><strong>Phase 4 (optional):</strong> Depth buffer + async uploads for further polish.</li>
+    </ol>
+    <p>With these changes, <strong>Auto_RASM should handle millions of shapes</strong> at interactive frame rates (30+ fps) instead of the current tens-of-thousands limit.</p>
+</div>
+
+<div class="section">
+    <h2>🔬 Profiling First</h2>
+    <p><strong>Before implementing any optimization, profile!</strong> Use one of:</p>
+    <ul>
+        <li><strong>RenderDoc</strong> — capture GPU frame, measure draw calls, vertex/fragment processing time, fill rate.</li>
+        <li><strong>Xcode GPU Frame Capture</strong> — same for macOS/iOS.</li>
+        <li><strong>wgpu profiling</strong> — enable <code>wgpu::Instance::new(wgpu::Backends::all())</code> with <code>RUST_LOG=wgpu=info</code> to see buffer uploads and pipeline compilations.</li>
+    </ul>
+    <p>Typical hotspots to identify:</p>
+    <ul>
+        <li><span class="tag">Draw calls</span> → fix with MDI + GPU culling</li>
+        <li><span class="tag">CPU time</span> in <code>update_instances()</code> → fix with persistent staging + GPU culling</li>
+        <li><span class="tag">Fragment</span> overdraw → fix with depth buffer</li>
+        <li><span class="tag">Buffer uploads</span> → fix with staging ring + async copies</li>
+    </ul>
+</div>
+
+<hr>
+<p style="text-align:center; color:#64748b;">Generated from source analysis of Auto_RASM wgpu renderer. Last updated June 2026.</p>
+
+</body>
+</html>
