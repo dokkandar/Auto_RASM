@@ -1761,4 +1761,83 @@ impl crate::plugin::Plugin for Factory3dPlugin {
         app.render_factory_panel(ctx);
         app.render_draw3d_dialog(ctx);
     }
+
+    /// The plugin's own top-level menu. The 2D menu bar knows nothing about it —
+    /// it just calls `menu()` on whatever is registered.
+    fn menu(&mut self, app: &mut CadApp, ui: &mut egui::Ui) {
+        super::custom_menu(ui, "3D Factory", |ui| {
+            ui.set_min_width(248.0);
+            ui.add_space(4.0);
+            if ui
+                .checkbox(&mut app.factory.open, "  ◧  3D Factory view")
+                .on_hover_text("Parametric CSG solids (csgrs) — docked right")
+                .changed()
+                && app.factory.open
+                && app.factory.dirty
+            {
+                app.factory.recompute();
+            }
+            ui.separator();
+            app.factory_planes_menu(ui);
+        });
+    }
+}
+
+impl CadApp {
+    /// The PLANES section of the 3D Factory menu — where named planes become
+    /// visible and pickable.
+    ///
+    /// This is the human half of the plane model: the geometry (`Frame`) does all
+    /// the maths, while this list is how a plane is *chosen*. Entering one opens
+    /// that plane's single sketch, so the drawing you left is the drawing you
+    /// come back to.
+    fn factory_planes_menu(&mut self, ui: &mut egui::Ui) {
+        ui.label(egui::RichText::new("PLANES").small().weak());
+        // Seed the three world planes on first use so there is always something
+        // to draw on (named, so they read as places rather than equations).
+        if self.factory.model.planes.is_empty() {
+            for (name, normal) in [
+                ("Ground",     glam::Vec3::Z),
+                ("Front wall", glam::Vec3::Y),
+                ("Side wall",  glam::Vec3::X),
+            ] {
+                let f = cad_solid::Frame::from_point_normal(glam::Vec3::ZERO, normal);
+                self.factory.model.add_plane(name, f.canonical());
+            }
+        }
+        let active_plane = self.factory.session.as_ref()
+            .map(|s| self.factory.model.sketches[s.idx].plane);
+        let mut enter: Option<cad_solid::PlaneId> = None;
+        let planes: Vec<(cad_solid::PlaneId, String, usize)> = self.factory.model.planes.iter()
+            .map(|p| {
+                let n = self.factory.model.sketch_of(p.id)
+                    .map_or(0, |s| s.doc.dobjects.len());
+                (p.id, p.name.clone(), n)
+            })
+            .collect();
+        for (id, name, count) in planes {
+            let is_active = active_plane == Some(id);
+            // "· 4" = objects already drawn on that plane, so an occupied plane
+            // is obvious before you enter it.
+            let label = if count > 0 { format!("  {name}   · {count}") } else { format!("  {name}") };
+            if ui.selectable_label(is_active, label)
+                .on_hover_text("Draw on this plane with the FULL 2D toolset")
+                .clicked()
+            {
+                enter = Some(id);
+            }
+        }
+        if let Some(id) = enter {
+            let frame = self.factory.model.frame_of(id);
+            self.factory_enter_sketch(frame);
+            ui.close_menu();
+        }
+        if self.factory.session.is_some() {
+            ui.separator();
+            if ui.button("  ✓  Finish sketch").clicked() {
+                self.factory_exit_sketch();
+                ui.close_menu();
+            }
+        }
+    }
 }

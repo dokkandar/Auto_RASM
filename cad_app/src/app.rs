@@ -36719,6 +36719,9 @@ impl eframe::App for CadApp {
                     if ga { self.open_flyout(FlyMenu::Debug, grect); }
                     pp_cap_ui(ui, "menu: Tools");
                 });
+                // PLUGIN HOOK — extensions contribute their own top-level menus
+                // here (between Tools and Help). No-op in the stable 2D build.
+                self.with_plugins(|p, app| p.menu(app, ui));
                 // Help — custom rows (MENU_DROPDOWN). Neither command has a glyph
                 // yet → both reserve the empty 20px slot (§1).
                 custom_menu(ui, "Help", |ui| {
