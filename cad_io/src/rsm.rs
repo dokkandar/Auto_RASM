@@ -73,7 +73,19 @@ const MAGIC: [u8; 4] = *b"RSM\x01";
 //     HSI windows-ui branch shipped this as "v4"; renumbered to v7 here because
 //     our v4/v5/v6 were already taken by raster / mirror_x / scale_y. The width
 //     reader is therefore gated on ver >= 7 so v4..v6 files (no widths) load.
-const VERSION: u16  = 13;  // v8: TextStyle bold/outline; v9: per-entity Text specs; v10: underline; v11: paragraph list_mode/line_spacing; v12: plot style table; v13: layouts + viewports
+const VERSION: u16  = 14;  // v8: TextStyle bold/outline; v9: per-entity Text specs; v10: underline; v11: paragraph list_mode/line_spacing; v12: plot style table; v13: layouts + viewports; v14: drawing units
+
+/// The version to STAMP for `doc`.
+///
+/// v14 exists only to carry a declared drawing unit, so a document that never
+/// declared one is still written as **v13 — byte-identical to before** and still
+/// opens in a build that predates units. Only an explicitly-united drawing
+/// becomes v14. (Upstream does the same thing at v7/v8; our format is further
+/// along, so the pair is v13/v14 — the version numbers are deliberately OURS,
+/// not theirs, because both trees bumped independently.)
+fn version_for(doc: &Document) -> u16 {
+    if doc.units.source == cad_kernel::UnitSource::Assumed { 13 } else { VERSION }
+}
 
 // =============================================================================
 //   WRITER
@@ -82,7 +94,8 @@ const VERSION: u16  = 13;  // v8: TextStyle bold/outline; v9: per-entity Text sp
 pub fn write_rsm(doc: &Document) -> Vec<u8> {
     let mut w = Vec::with_capacity(1024 + doc.dobjects.len() * 64);
     w.extend_from_slice(&MAGIC);
-    write_u16(&mut w, VERSION);
+    let ver = version_for(doc);
+    write_u16(&mut w, ver);
     write_u16(&mut w, 0);
 
     write_linetype_table(&mut w, &doc.linetypes);
@@ -98,6 +111,17 @@ pub fn write_rsm(doc: &Document) -> Vec<u8> {
     write_raster_images(&mut w, &doc.raster_images);          // v4
     write_plot_styles(&mut w, &doc.plot_styles);              // v12
     write_layouts(&mut w, &doc.layouts);                      // v13
+    // v14 — drawing units, LAST so a v13 reader simply stops before it (the
+    // same trailing-section trick the plot-style table uses). Written only when
+    // the version says so, so a v13 file stays byte-identical to before.
+    if ver >= 14 {
+        write_f64(&mut w, doc.units.metres_per_unit);
+        w.push(match doc.units.source {
+            cad_kernel::UnitSource::Assumed  => 0,
+            cad_kernel::UnitSource::Declared => 1,
+            cad_kernel::UnitSource::User     => 2,
+        });
+    }
 
     w
 }
@@ -756,6 +780,19 @@ pub fn read_rsm(bytes: &[u8]) -> Result<Document, String> {
     } else {
         Vec::new()
     };
+    // v14 — drawing units. Older files have no section, and default to
+    // 1 unit = 1 metre / Assumed, which is exactly how they always behaved.
+    let units = if ver >= 14 {
+        let mpu = r.f64()?;
+        let src = match r.u8()? {
+            1 => cad_kernel::UnitSource::Declared,
+            2 => cad_kernel::UnitSource::User,
+            _ => cad_kernel::UnitSource::Assumed,
+        };
+        cad_kernel::DocUnits::new(mpu, src)
+    } else {
+        cad_kernel::DocUnits::default()
+    };
     // RSM PRESERVES handles, but `HANDLE_COUNTER` restarts at 1 every session —
     // so without this, the next dobject drawn after opening a file is handed a
     // handle a loaded dobject already owns. `Hatch.boundary_handles` resolves BY
@@ -767,6 +804,7 @@ pub fn read_rsm(bytes: &[u8]) -> Result<Document, String> {
     Ok(Document {
         dobjects, layers, linetypes, pens, truecolors,
         text_styles, dim_styles, wall_styles, blocks, raster_images, plot_styles, layouts,
+        units,
         active_layout: None,
         ..Document::default()
     })
@@ -1624,5 +1662,49 @@ mod tests {
         let bytes = write_rsm(&doc);
         // < 100 KB headroom — typical is ~70 KB for 1000 lines + table overhead.
         assert!(bytes.len() < 100_000, "1000 lines → {} bytes (expected < 100k)", bytes.len());
+    }
+}
+
+#[cfg(test)]
+mod rsm_units_tests {
+    use super::*;
+    use cad_kernel::{DocUnits, UnitSource};
+
+    /// A declared unit survives a save/load round trip.
+    #[test]
+    fn declared_units_round_trip() {
+        let mut doc = Document::default();
+        doc.units = DocUnits::new(DocUnits::MM, UnitSource::User);
+        let back = read_rsm(&write_rsm(&doc)).expect("loads");
+        assert_eq!(back.units.metres_per_unit, DocUnits::MM);
+        assert_eq!(back.units.source, UnitSource::User);
+    }
+
+    /// THE back-compat rule (upstream §5.1, at our version numbers): a drawing
+    /// that never declared a unit is still written as **v13**, so it keeps
+    /// opening in a build that predates units. Only a united drawing becomes v14.
+    #[test]
+    fn an_undeclared_drawing_is_still_written_as_v13() {
+        let plain = write_rsm(&Document::default());
+        assert_eq!(u16::from_le_bytes([plain[4], plain[5]]), 13,
+            "no declared unit -> v13, byte-compatible with older builds");
+
+        let mut united = Document::default();
+        united.units = DocUnits::new(DocUnits::MM, UnitSource::User);
+        let bytes = write_rsm(&united);
+        assert_eq!(u16::from_le_bytes([bytes[4], bytes[5]]), 14,
+            "a declared unit is what bumps the version");
+    }
+
+    /// A v13 file (no units section) loads into the zero-delta default rather
+    /// than erroring — the trailing-section trick working as intended.
+    #[test]
+    fn a_v13_file_loads_with_default_units() {
+        let mut doc = Document::default();
+        doc.push(cad_kernel::DObject::new(cad_kernel::Geom::Line(cad_kernel::Line {
+            a: cad_kernel::Vec2::new(0.0, 0.0), b: cad_kernel::Vec2::new(10.0, 0.0) })));
+        let back = read_rsm(&write_rsm(&doc)).expect("loads");
+        assert_eq!(back.units, DocUnits::default());
+        assert_eq!(back.dobjects.len(), 1, "and the geometry is intact");
     }
 }

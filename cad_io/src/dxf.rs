@@ -35,6 +35,10 @@ pub fn read_dxf(text: &str) -> Result<Document, String> {
             let (c2, name) = &pairs[i + 1];
             if *c2 == 2 {
                 match name.as_str() {
+                    // HEADER was skipped entirely until units existed. It carries
+                    // $INSUNITS, which is how an imported plan states its own scale —
+                    // the difference between a 3 m wall and a 3000 m one.
+                    "HEADER"   => i = read_header(&pairs, i + 2, &mut doc),
                     "TABLES"   => i = read_tables(&pairs, i + 2, &mut doc),
                     // BLOCKS precedes ENTITIES in the file, so block defs land
                     // in the table before any INSERT in ENTITIES resolves them.
@@ -66,6 +70,59 @@ fn parse_pairs(text: &str) -> Result<Vec<(i32, String)>, String> {
         out.push((code, value_line.trim().to_string()));
     }
     Ok(out)
+}
+
+/// DXF `$INSUNITS` code → metres per drawing unit.
+///
+/// Only the codes a real architectural file uses are mapped; anything else
+/// (miles, microinches, astronomical units…) is treated as "not stated", which
+/// is the honest answer — better an assumed 1.0 than a silently wrong scale.
+/// Code 0 is *unitless*, which is precisely "nobody said".
+pub fn insunits_to_metres(code: i32) -> Option<f64> {
+    match code {
+        1 => Some(cad_kernel::DocUnits::INCH),
+        2 => Some(cad_kernel::DocUnits::FOOT),
+        4 => Some(cad_kernel::DocUnits::MM),
+        5 => Some(cad_kernel::DocUnits::CM),
+        6 => Some(cad_kernel::DocUnits::M),
+        _ => None,   // 0 = unitless, and every exotic unit
+    }
+}
+
+/// Metres per unit → DXF `$INSUNITS` code. `0` (unitless) for anything with no
+/// exact DXF spelling, so we never assert a unit the file cannot express.
+pub fn metres_to_insunits(mpu: f64) -> i32 {
+    const EPS: f64 = 1e-9;
+    if (mpu - cad_kernel::DocUnits::MM).abs()   < EPS { 4 }
+    else if (mpu - cad_kernel::DocUnits::CM).abs()   < EPS { 5 }
+    else if (mpu - cad_kernel::DocUnits::M).abs()    < EPS { 6 }
+    else if (mpu - cad_kernel::DocUnits::INCH).abs() < EPS { 1 }
+    else if (mpu - cad_kernel::DocUnits::FOOT).abs() < EPS { 2 }
+    else { 0 }
+}
+
+/// Read the HEADER section, taking only what we understand — today `$INSUNITS`.
+///
+/// A DXF header variable is `9 $NAME` followed by the value pair; for
+/// `$INSUNITS` that value is code 70 (int). When the file states a unit we
+/// record it as **Declared**, so the app knows the scale was asserted by the
+/// file rather than assumed by us. Geometry is NEVER rescaled here — the
+/// numbers stay exactly as authored; only their MEANING is now known.
+fn read_header(pairs: &[(i32, String)], start: usize, doc: &mut Document) -> usize {
+    let mut i = start;
+    while i < pairs.len() {
+        let (c, v) = &pairs[i];
+        if *c == 0 && v == "ENDSEC" { return i + 1; }
+        if *c == 9 && v == "$INSUNITS" {
+            if let Some((70, val)) = pairs.get(i + 1).map(|(c, v)| (*c, v)) {
+                if let Some(mpu) = val.trim().parse::<i32>().ok().and_then(insunits_to_metres) {
+                    doc.units = cad_kernel::DocUnits::new(mpu, cad_kernel::UnitSource::Declared);
+                }
+            }
+        }
+        i += 1;
+    }
+    pairs.len()
 }
 
 fn skip_to_endsec(pairs: &[(i32, String)], start: usize) -> usize {
@@ -649,7 +706,7 @@ pub fn write_dxf(doc: &Document) -> String {
     write_objects(&mut body, &obj);               // after ENTITIES (standard order)
 
     let mut s = String::with_capacity(body.len() + 512);
-    write_header(&mut s, &h);
+    write_header(&mut s, &h, doc);
     s.push_str(&body);
     s.push_str("0\nEOF\n");
     s
@@ -759,12 +816,21 @@ fn write_objects(s: &mut String, o: &ObjectHandles) {
     pair(s, 0, "ENDSEC");
 }
 
-fn write_header(s: &mut String, h: &HandleGen) {
+fn write_header(s: &mut String, h: &HandleGen, doc: &Document) {
     pair(s, 0, "SECTION");
     pair(s, 2, "HEADER");
     pair(s, 9, "$ACADVER");     pair(s, 1, "AC1015");   // AutoCAD 2000 ASCII level
     pair(s, 9, "$HANDSEED");    pair(s, 5, &h.seed());  // > every handle in the file
-    pair(s, 9, "$INSUNITS");    pair_i(s, 70, 0);       // unitless
+    // $INSUNITS — the drawing's own scale, so an exported plan carries its unit
+    // instead of the importer guessing. An ASSUMED unit is written as 0
+    // (unitless), which is exactly what omitting the variable always meant: we
+    // never assert a unit nobody chose.
+    let insunits = if doc.units.source == cad_kernel::UnitSource::Assumed {
+        0
+    } else {
+        metres_to_insunits(doc.units.metres_per_unit)
+    };
+    pair(s, 9, "$INSUNITS");    pair_i(s, 70, insunits);
     pair(s, 9, "$DWGCODEPAGE"); pair(s, 3, "ANSI_1252");
     pair(s, 9, "$PSTYLEMODE");  pair_i(s, 290, 1);      // color-dependent plot styles
     pair(s, 0, "ENDSEC");
@@ -2001,5 +2067,73 @@ mod tests {
         assert!(matches!(back.layers.get(id).unwrap().color, Color::Aci(1)));
         // Dobject's style.layer must point at WALLS post-import
         assert_eq!(back.dobjects[0].style.layer, id);
+    }
+}
+
+#[cfg(test)]
+mod insunits_tests {
+    use super::*;
+    use cad_kernel::{DocUnits, UnitSource};
+
+    /// THE case units exist for: an imported millimetre plan must arrive
+    /// carrying its own scale, so a 3000-unit wall is understood as 3 metres
+    /// instead of 3000. Geometry itself is never rescaled by the import — only
+    /// its MEANING is now known.
+    #[test]
+    fn importing_a_millimetre_plan_declares_its_scale() {
+        let dxf = "\
+0\nSECTION\n2\nHEADER\n9\n$ACADVER\n1\nAC1015\n9\n$INSUNITS\n70\n4\n0\nENDSEC\n\
+0\nSECTION\n2\nENTITIES\n0\nENDSEC\n0\nEOF\n";
+        let doc = read_dxf(dxf).expect("parses");
+        assert_eq!(doc.units.metres_per_unit, DocUnits::MM);
+        assert_eq!(doc.units.source, UnitSource::Declared, "the FILE said so, not us");
+        assert!((doc.units.to_metres(3000.0) - 3.0).abs() < 1e-9, "3000 mm is 3 m");
+    }
+
+    /// A file that says nothing must land on the zero-delta default, so every
+    /// drawing that predates units behaves exactly as before.
+    #[test]
+    fn a_file_without_insunits_stays_assumed() {
+        let dxf = "0\nSECTION\n2\nHEADER\n9\n$ACADVER\n1\nAC1015\n0\nENDSEC\n0\nEOF\n";
+        let doc = read_dxf(dxf).expect("parses");
+        assert_eq!(doc.units, DocUnits::default());
+        assert_eq!(doc.units.source, UnitSource::Assumed);
+    }
+
+    /// Unitless (0) is "nobody said" — it must NOT be read as a real unit.
+    #[test]
+    fn unitless_is_not_a_unit() {
+        let dxf = "0\nSECTION\n2\nHEADER\n9\n$INSUNITS\n70\n0\n0\nENDSEC\n0\nEOF\n";
+        let doc = read_dxf(dxf).expect("parses");
+        assert_eq!(doc.units.source, UnitSource::Assumed);
+        assert_eq!(insunits_to_metres(0), None);
+        assert_eq!(insunits_to_metres(3), None, "miles: understood as not-stated");
+    }
+
+    /// Export carries the unit back out, and an ASSUMED unit is written as 0 —
+    /// we never assert a unit nobody chose.
+    #[test]
+    fn export_round_trips_the_unit_and_never_asserts_an_assumption() {
+        let mut doc = Document::default();
+        doc.units = DocUnits::new(DocUnits::MM, UnitSource::User);
+        let out = write_dxf(&doc);
+        assert!(out.contains("$INSUNITS"));
+        let back = read_dxf(&out).expect("re-reads");
+        assert_eq!(back.units.metres_per_unit, DocUnits::MM, "unit survives a round trip");
+
+        // Assumed -> 0 (unitless), i.e. exactly what omitting it always meant.
+        let plain = write_dxf(&Document::default());
+        let back2 = read_dxf(&plain).expect("re-reads");
+        assert_eq!(back2.units.source, UnitSource::Assumed);
+    }
+
+    #[test]
+    fn code_mapping_round_trips_every_supported_unit() {
+        for (code, mpu) in [(4, DocUnits::MM), (5, DocUnits::CM), (6, DocUnits::M),
+                            (1, DocUnits::INCH), (2, DocUnits::FOOT)] {
+            assert_eq!(insunits_to_metres(code), Some(mpu));
+            assert_eq!(metres_to_insunits(mpu), code);
+        }
+        assert_eq!(metres_to_insunits(0.123), 0, "no DXF spelling -> unitless");
     }
 }
