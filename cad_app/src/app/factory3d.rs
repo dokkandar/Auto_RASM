@@ -273,7 +273,12 @@ impl CadApp {
             .factory
             .session
             .as_ref()
-            .map(|s| self.factory.model.sketches[s.idx].frame);
+            // Frame comes from the PLANE TABLE (the geometric authority), keyed
+            // by the sketch's plane id — never stored on the sketch itself.
+            .map(|s| {
+                let pid = self.factory.model.sketches[s.idx].plane;
+                self.factory.model.frame_of(pid)
+            });
         let plane = match sketch_frame {
             Some(f) => match crate::factory::plane_from_frame(&f) {
                 Some(p) => p,
@@ -434,8 +439,16 @@ impl CadApp {
         if self.factory.session.is_some() {
             self.factory_exit_sketch();
         }
-        self.factory.model.sketches.push(cad_solid::Sketch::new(frame));
-        let idx = self.factory.model.sketches.len() - 1;
+        // Resolve the picked frame to a NAMED PLANE (reusing the coincident one
+        // if this is the same physical plane picked again), then open THAT
+        // plane's single sketch.
+        //
+        // This previously did `sketches.push(Sketch::new(frame))` unconditionally,
+        // so re-entering a plane created a second, empty sketch and silently
+        // orphaned everything drawn on the first visit. `plane_for_frame` +
+        // `sketch_for` make "one sketch per plane" an invariant instead.
+        let plane = self.factory.model.plane_for_frame(frame);
+        let idx = self.factory.model.sketch_for(plane);
 
         let sketch_doc = std::mem::take(&mut self.factory.model.sketches[idx].doc);
         let saved_doc = std::mem::replace(&mut self.doc, sketch_doc);

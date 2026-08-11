@@ -919,7 +919,13 @@ impl Sandbox {
                 Ok(out) => {
                     doc.dobjects[i1].geom = out.g1_new;
                     doc.dobjects[i2].geom = out.g2_new;
-                    doc.push(DObject::new(out.bridge));
+                    // `bridge` became Option<Geom> upstream (a zero-length chamfer
+                    // produces no connecting segment) — pre-existing drift from the
+                    // 7-week kernel gap, surfaced here because the example only
+                    // builds now.
+                    if let Some(bridge) = out.bridge {
+                        doc.push(DObject::new(bridge));
+                    }
                     self.note("flat chamfer ✓".into());
                 }
                 Err(e) => self.status = format!("chamfer: {e}"),
@@ -1259,7 +1265,7 @@ impl Sandbox {
     /// Cursor → point on the ACTIVE SKETCH frame's plane.
     fn cursor_on_sketch(&self, cursor: egui::Pos2, rect: egui::Rect, mvp: &[f32; 16]) -> Option<Vec3> {
         let sm = self.sketch.as_ref()?;
-        let fr = self.model.sketches.get(sm.idx)?.frame;
+        let fr = self.model.frame_of(self.model.sketches.get(sm.idx)?.plane);
         let (near, dir) = self.ray(cursor, rect, mvp);
         let n = fr.normal();
         let denom = dir.dot(n);
@@ -1979,7 +1985,9 @@ impl Sandbox {
                             }
                         } else if self.is_drawing() {
                             if let Some(w) = self.cursor_on_sketch(pos, rect, &mvp) {
-                                if let Some(uv) = self.sketch.as_ref().map(|s| self.model.sketches[s.idx].frame.to_uv(w)) {
+                                if let Some(uv) = self.sketch.as_ref()
+                                    .map(|s| self.model.frame_of(self.model.sketches[s.idx].plane).to_uv(w))
+                                {
                                     self.draw_click(uv);
                                 }
                                 let ng = self.sketch.as_ref().map_or(0, |s| self.model.sketches[s.idx].doc.dobjects.len());
@@ -2101,19 +2109,20 @@ impl Sandbox {
                 }
                 // all sketches, then the active sketch's frame grid + in-progress preview
                 for sk in &self.model.sketches {
-                    sketch_lines(&mut lines, sk);
+                    sketch_lines(&mut lines, sk, self.model.frame_of(sk.plane));
                 }
                 if let Some(sm) = &self.sketch {
                     let sk = &self.model.sketches[sm.idx];
-                    frame_grid(&mut lines, &sk.frame);
+                    let sk_frame = self.model.frame_of(sk.plane);
+                    frame_grid(&mut lines, &sk_frame);
                     // LIVE SHAPE PREVIEW in 3D too — same provisional geometry as the
                     // flat panel, mapped through the sketch frame onto the plane.
                     if sm.draw.active() {
                         if let Some(h) = resp.hover_pos().and_then(|p| self.cursor_on_sketch(p, rect, &mvp)) {
-                            let cuv = sk.frame.to_uv(h);
+                            let cuv = sk_frame.to_uv(h);
                             for g in sm.draw.preview(cuv) {
                                 for path in cad_solid::geom_outlines(&g) {
-                                    let w: Vec<Vec3> = path.iter().map(|uv| sk.frame.from_uv(*uv)).collect();
+                                    let w: Vec<Vec3> = path.iter().map(|uv| sk_frame.from_uv(*uv)).collect();
                                     for s in w.windows(2) {
                                         seg(&mut lines, s[0], s[1], [0.95, 0.71, 0.24]);
                                     }
@@ -2226,20 +2235,25 @@ impl Sandbox {
         // REUSE the sketch already on this plane — a sketch is a GROUP of 2D geometry
         // LINKED to its plane, so re-entering the same plane must show the same
         // drawing (not spawn a fresh empty sketch each time). Match by canonical frame.
-        if let Some(idx) = self.model.sketches.iter().position(|s| same_plane(&s.frame, &frame)) {
-            let n = self.model.sketches[idx].doc.dobjects.len();
-            self.sketch = Some(SketchMode { idx, draw: Draw::new() });
+        // Resolve the pick to a NAMED PLANE (reusing the coincident one) and open
+        // that plane's single sketch. `Model` owns this rule now — the local
+        // `same_plane` scan used to live here, and the app-side port lacked it
+        // entirely, which is exactly how re-entry orphaned drawings.
+        let plane = self.model.plane_for_frame(frame);
+        let existed = self.model.sketch_of(plane).is_some();
+        let idx = self.model.sketch_for(plane);
+        let n = self.model.sketches[idx].doc.dobjects.len();
+        if !existed {
+            self.model.sketches[idx].reference = reference;
+        }
+        self.sketch = Some(SketchMode { idx, draw: Draw::new() });
+        if existed {
             self.note(format!("re-entered sketch #{idx} on this plane ({n} object(s))"));
             self.status = format!("sketch #{idx} — {n} object(s); pick a draw tool (Esc = finish)");
-            return;
+        } else {
+            self.note(format!("new sketch #{idx} on this plane"));
+            self.status = "sketch active — pick a draw tool (Esc = finish)".to_string();
         }
-        let idx = self.model.sketches.len();
-        let mut sk = Sketch::new(frame);
-        sk.reference = reference;
-        self.model.sketches.push(sk);
-        self.sketch = Some(SketchMode { idx, draw: Draw::new() });
-        self.note(format!("new sketch #{idx} on this plane"));
-        self.status = "sketch active — pick a draw tool (Esc = finish)".to_string();
     }
 
     /// Boundary edges of a face (its triangle set), projected into the sketch
@@ -2874,11 +2888,11 @@ fn plane_grid(plane: &Plane) -> Vec<V3> {
 }
 
 /// A sketch's dobjects, flattened (kernel tessellation) and projected frame→world.
-fn sketch_lines(out: &mut Vec<V3>, sk: &Sketch) {
+fn sketch_lines(out: &mut Vec<V3>, sk: &Sketch, frame: cad_solid::Frame) {
     let col = [0.45, 0.85, 0.55];
     for d in &sk.doc.dobjects {
         for path in cad_solid::geom_outlines(&d.geom) {
-            let w: Vec<Vec3> = path.iter().map(|uv| sk.frame.from_uv(*uv)).collect();
+            let w: Vec<Vec3> = path.iter().map(|uv| frame.from_uv(*uv)).collect();
             for i in 0..w.len().saturating_sub(1) {
                 seg(out, w[i], w[i + 1], col);
             }

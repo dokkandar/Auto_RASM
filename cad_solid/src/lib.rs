@@ -475,7 +475,7 @@ pub fn coplanar_face(positions: &[[f32; 3]], start: usize) -> Vec<usize> {
 /// A free (arbitrary) construction plane: an orthonormal `(u, v)` frame at an
 /// `origin` in world space. Unlike [`Plane`] (locked to XY/XZ/YZ), a `Frame` sits
 /// on any picked surface — the basis for **sketch-on-face**.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub struct Frame {
     pub origin: Vec3,
     pub u: Vec3,
@@ -502,6 +502,60 @@ impl Frame {
     pub fn from_uv(&self, uv: Vec2) -> Vec3 {
         self.origin + self.u * uv.x + self.v * uv.y
     }
+
+    /// Signed distance from the WORLD ORIGIN to this plane, along its normal.
+    /// Together with the normal this is the plane's geometric identity — it does
+    /// not depend on where inside the plane `origin` happens to sit.
+    pub fn plane_offset(&self) -> f32 {
+        self.origin.dot(self.normal())
+    }
+
+    /// The same geometric plane, re-expressed CLICK-INDEPENDENTLY: the origin is
+    /// moved to the foot of the perpendicular from the world origin, and the
+    /// axes are re-derived deterministically from the normal.
+    ///
+    /// Two picks anywhere on the same physical plane canonicalise to the *same*
+    /// frame, which is what makes coplanar dedup reliable at create time.
+    pub fn canonical(&self) -> Frame {
+        let n = self.normal();
+        Frame::from_point_normal(n * self.origin.dot(n), n)
+    }
+
+    /// Do these two frames describe the SAME physical plane? Normal direction is
+    /// ignored (a plane has no preferred side), so a face picked from either
+    /// side matches. Tolerances are geometric, not exact-float.
+    pub fn same_plane(&self, other: &Frame) -> bool {
+        const N_EPS: f32 = 1e-4;   // 1 - |n1·n2|  (parallel)
+        const D_EPS: f32 = 1e-4;   // world units  (coincident)
+        let (a, b) = (self.normal(), other.normal());
+        let dot = a.dot(b);
+        if (1.0 - dot.abs()) > N_EPS { return false; }          // not parallel
+        // Compare offsets along a COMMON normal; flip b's if it points the other way.
+        let db = if dot >= 0.0 { other.plane_offset() } else { -other.plane_offset() };
+        (self.plane_offset() - db).abs() <= D_EPS
+    }
+}
+
+/// Stable identity for a construction plane. Monotonic and NEVER reused (same
+/// discipline as kernel dobject handles), so a sketch can hold one safely across
+/// edits, saves and deletions.
+pub type PlaneId = u32;
+
+/// A construction plane as the user works with it — carrying BOTH identities,
+/// because they serve different consumers and neither can be derived from the
+/// other:
+///
+/// * `frame` — **for the machine.** Floating-point geometry; the sole authority
+///   for every calculation (uv↔world, CSG, extrusion, snapping, rendering).
+/// * `name`  — **for the human.** How the plane is picked, listed and referred
+///   to ("Floor", "North Wall"). Never used for math.
+/// * `id`    — the stable link between them, so lookup never depends on a
+///   float comparison and renaming can never orphan geometry.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct NamedPlane {
+    pub id: PlaneId,
+    pub name: String,
+    pub frame: Frame,
 }
 
 /// A 2D sketch on a [`Frame`] (typically a picked solid face). It holds a real
@@ -509,7 +563,13 @@ impl Frame {
 /// draw / modifier / osnap code operates on it unchanged (flat sketch mode).
 #[derive(Clone)]
 pub struct Sketch {
-    pub frame: Frame,
+    /// WHICH plane this geometry belongs to — the structural tag.
+    ///
+    /// Geometry is separated by CONTAINMENT (each plane owns its own
+    /// `Document`), and this id says which plane that is. Because the whole
+    /// document is per-plane, cross-plane mixing is not even expressible: there
+    /// is no way to address a dobject except through its plane's sketch.
+    pub plane: PlaneId,
     pub doc: cad_kernel::Document,
     /// Reference geometry (the selected face's outline, in u,v) — shown faintly so
     /// the user sees WHERE they're drawing, and offered as osnap targets. Not part
@@ -518,8 +578,8 @@ pub struct Sketch {
 }
 
 impl Sketch {
-    pub fn new(frame: Frame) -> Self {
-        Self { frame, doc: cad_kernel::Document::default(), reference: Vec::new() }
+    pub fn new(plane: PlaneId) -> Self {
+        Self { plane, doc: cad_kernel::Document::default(), reference: Vec::new() }
     }
 }
 
@@ -611,8 +671,87 @@ fn polyline_path(p: &cad_kernel::Polyline) -> Vec<Vec2> {
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct Model {
     pub features: Vec<Feature>,
+    /// The named construction planes. Serialized (they are cheap and are the
+    /// identity anchor for sketches).
+    #[serde(default)]
+    pub planes: Vec<NamedPlane>,
+    /// Monotonic `PlaneId` source. Never decremented, so an id is never reused
+    /// even after a plane is deleted — a stale reference stays *dangling*, which
+    /// is detectable, rather than silently resolving to a different plane.
+    #[serde(default)]
+    pub next_plane_id: PlaneId,
+    /// Per-plane 2D geometry. INVARIANT: at most ONE sketch per `PlaneId` —
+    /// always go through [`Model::sketch_for`], never `push` directly.
+    /// (`skip`: `cad_kernel::Document` is not `Serialize`; sketches persist via
+    /// the RSM writer in the app's sidecar instead.)
     #[serde(skip)]
     pub sketches: Vec<Sketch>,
+}
+
+impl Model {
+    /// Register a new named plane and return its stable id.
+    pub fn add_plane(&mut self, name: impl Into<String>, frame: Frame) -> PlaneId {
+        // Start ids at 1 so 0 always reads as "unset" in older/partial data.
+        if self.next_plane_id == 0 { self.next_plane_id = 1; }
+        let id = self.next_plane_id;
+        self.next_plane_id += 1;
+        self.planes.push(NamedPlane { id, name: name.into(), frame });
+        id
+    }
+
+    pub fn plane(&self, id: PlaneId) -> Option<&NamedPlane> {
+        self.planes.iter().find(|p| p.id == id)
+    }
+    pub fn plane_mut(&mut self, id: PlaneId) -> Option<&mut NamedPlane> {
+        self.planes.iter_mut().find(|p| p.id == id)
+    }
+    pub fn plane_by_name(&self, name: &str) -> Option<PlaneId> {
+        self.planes.iter()
+            .find(|p| p.name.eq_ignore_ascii_case(name))
+            .map(|p| p.id)
+    }
+
+    /// The frame to compute with. Falls back to the ground plane if the id is
+    /// dangling, so a stale reference degrades to "draw on the floor" instead of
+    /// panicking mid-frame.
+    pub fn frame_of(&self, id: PlaneId) -> Frame {
+        self.plane(id).map(|p| p.frame)
+            .unwrap_or_else(|| Frame::from_point_normal(Vec3::ZERO, Vec3::Z))
+    }
+
+    /// An existing plane coincident with `frame`, if any. Geometric matching is
+    /// used ONLY here — at create time — never for lookup.
+    pub fn find_coplanar(&self, frame: &Frame) -> Option<PlaneId> {
+        self.planes.iter().find(|p| p.frame.same_plane(frame)).map(|p| p.id)
+    }
+
+    /// Resolve a picked frame to a plane: reuse the coincident one if it exists,
+    /// otherwise register a new auto-named plane (canonicalised, so the stored
+    /// frame does not depend on where the user happened to click).
+    pub fn plane_for_frame(&mut self, frame: Frame) -> PlaneId {
+        if let Some(id) = self.find_coplanar(&frame) { return id; }
+        let n = self.planes.len() + 1;
+        self.add_plane(format!("Plane {n}"), frame.canonical())
+    }
+
+    /// **The one-sketch-per-plane invariant.** Returns the index of this plane's
+    /// sketch, creating it on first use.
+    ///
+    /// This is what makes re-entering a plane resume the SAME drawing. The
+    /// previous code `push`ed a fresh empty `Sketch` on every entry, so a second
+    /// visit silently orphaned everything drawn on the first.
+    pub fn sketch_for(&mut self, plane: PlaneId) -> usize {
+        if let Some(i) = self.sketches.iter().position(|s| s.plane == plane) {
+            return i;
+        }
+        self.sketches.push(Sketch::new(plane));
+        self.sketches.len() - 1
+    }
+
+    /// This plane's sketch, if it has been drawn on yet.
+    pub fn sketch_of(&self, plane: PlaneId) -> Option<&Sketch> {
+        self.sketches.iter().find(|s| s.plane == plane)
+    }
 }
 
 impl Model {
@@ -766,5 +905,100 @@ mod tests {
         // first ≈ last (closed) and every point is ~radius from centre.
         assert!((p[0] - p[p.len() - 1]).length() < 1e-3);
         assert!(p.iter().all(|q| (q.length() - 2.0).abs() < 1e-3));
+    }
+}
+
+#[cfg(test)]
+mod named_plane_tests {
+    use super::*;
+
+    fn ground() -> Frame { Frame::from_point_normal(Vec3::ZERO, Vec3::Z) }
+
+    /// THE regression test. Entering the same plane twice must resume the SAME
+    /// sketch — the old code pushed a fresh empty Sketch on every entry, so a
+    /// second visit silently orphaned the first visit's drawing.
+    #[test]
+    fn re_entering_a_plane_resumes_the_same_sketch() {
+        let mut m = Model::default();
+        let p = m.plane_for_frame(ground());
+        let first = m.sketch_for(p);
+        // draw something
+        m.sketches[first].doc.push(cad_kernel::DObject::new(cad_kernel::Geom::Line(
+            cad_kernel::Line { a: cad_kernel::Vec2::new(0.0, 0.0), b: cad_kernel::Vec2::new(5.0, 0.0) })));
+        // leave and come back to the SAME plane
+        let again = m.sketch_for(p);
+        assert_eq!(first, again, "same plane must map to the same sketch");
+        assert_eq!(m.sketches.len(), 1, "no duplicate sketch may be created");
+        assert_eq!(m.sketches[again].doc.dobjects.len(), 1, "the drawing must still be there");
+    }
+
+    /// Picking the same physical plane at a DIFFERENT point (different click)
+    /// must resolve to the same plane id — identity is geometric, not click-based.
+    #[test]
+    fn a_second_pick_on_the_same_plane_reuses_it() {
+        let mut m = Model::default();
+        let a = m.plane_for_frame(Frame::from_point_normal(Vec3::new(3.0, 7.0, 0.0), Vec3::Z));
+        let b = m.plane_for_frame(Frame::from_point_normal(Vec3::new(-9.0, 2.0, 0.0), Vec3::Z));
+        assert_eq!(a, b, "same physical plane, different pick point → one plane");
+        assert_eq!(m.planes.len(), 1);
+    }
+
+    /// A plane picked from the other side (flipped normal) is still the SAME
+    /// plane — a plane has no preferred side.
+    #[test]
+    fn opposite_normal_is_the_same_plane() {
+        let mut m = Model::default();
+        let a = m.plane_for_frame(Frame::from_point_normal(Vec3::ZERO, Vec3::Z));
+        let b = m.plane_for_frame(Frame::from_point_normal(Vec3::ZERO, -Vec3::Z));
+        assert_eq!(a, b);
+    }
+
+    /// Parallel-but-offset planes are DIFFERENT, and each keeps its own geometry.
+    #[test]
+    fn parallel_offset_planes_stay_separate() {
+        let mut m = Model::default();
+        let floor   = m.plane_for_frame(Frame::from_point_normal(Vec3::ZERO, Vec3::Z));
+        let ceiling = m.plane_for_frame(Frame::from_point_normal(Vec3::new(0.0, 0.0, 3.0), Vec3::Z));
+        assert_ne!(floor, ceiling, "3 m apart is not the same plane");
+        let fi = m.sketch_for(floor);
+        let ci = m.sketch_for(ceiling);
+        assert_ne!(fi, ci, "each plane owns its own sketch");
+        assert_eq!(m.sketches.len(), 2);
+    }
+
+    /// Ids are never reused, so a stale reference dangles (detectable) instead of
+    /// silently resolving to a different plane.
+    #[test]
+    fn plane_ids_are_never_reused() {
+        let mut m = Model::default();
+        let a = m.add_plane("Floor", ground());
+        m.planes.retain(|p| p.id != a);            // "delete" it
+        let b = m.add_plane("Ceiling", Frame::from_point_normal(Vec3::new(0.0,0.0,3.0), Vec3::Z));
+        assert_ne!(a, b, "a deleted id must never come back");
+        assert!(m.plane(a).is_none(), "the stale id dangles");
+        // and a dangling id degrades to the ground plane rather than panicking
+        let _ = m.frame_of(a);
+    }
+
+    /// Canonicalisation is click-independent: any pick on a plane yields the
+    /// same stored frame.
+    #[test]
+    fn canonical_frame_is_click_independent() {
+        let a = Frame::from_point_normal(Vec3::new(4.0, -2.0, 5.0), Vec3::Z).canonical();
+        let b = Frame::from_point_normal(Vec3::new(-1.0, 8.0, 5.0), Vec3::Z).canonical();
+        assert!((a.origin - b.origin).length() < 1e-5, "same plane → same canonical origin");
+        assert!((a.plane_offset() - 5.0).abs() < 1e-5, "offset preserved");
+    }
+
+    /// Names are the HUMAN handle and must not affect identity/math.
+    #[test]
+    fn name_lookup_is_case_insensitive_and_separate_from_geometry() {
+        let mut m = Model::default();
+        let id = m.add_plane("Floor", ground());
+        assert_eq!(m.plane_by_name("floor"), Some(id));
+        assert_eq!(m.plane_by_name("FLOOR"), Some(id));
+        m.plane_mut(id).unwrap().name = "Ground".into();   // rename
+        assert_eq!(m.plane_by_name("Ground"), Some(id), "rename keeps the id");
+        assert!(m.plane(id).unwrap().frame.same_plane(&ground()), "rename never touches geometry");
     }
 }

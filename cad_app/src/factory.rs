@@ -1131,13 +1131,16 @@ impl FactoryState {
             // the sketch being edited right now is drawn hot, the others cool
             let active = self.session.as_ref().is_some_and(|s| s.idx == i);
             let c = if active { [1.0, 0.62, 0.12] } else { [0.55, 0.62, 0.72] };
+            // uv -> world uses the PLANE's frame (the geometric authority),
+            // looked up by the sketch's stable plane id.
+            let frame = self.model.frame_of(sk.plane);
             for d in &sk.doc.dobjects {
                 for poly in cad_solid::geom_outlines(&d.geom) {
                     for w in poly.windows(2) {
                         seg(
                             &mut out,
-                            sk.frame.from_uv(Vec2::new(w[0].x, w[0].y)),
-                            sk.frame.from_uv(Vec2::new(w[1].x, w[1].y)),
+                            frame.from_uv(Vec2::new(w[0].x, w[0].y)),
+                            frame.from_uv(Vec2::new(w[1].x, w[1].y)),
                             c,
                         );
                     }
@@ -1145,9 +1148,9 @@ impl FactoryState {
             }
             // frame axes, so an empty sketch plane is still visible
             if active {
-                let o = sk.frame.origin;
-                seg(&mut out, o, o + sk.frame.u * 1.5, [1.0, 0.3, 0.3]);
-                seg(&mut out, o, o + sk.frame.v * 1.5, [0.3, 1.0, 0.3]);
+                let o = frame.origin;
+                seg(&mut out, o, o + frame.u * 1.5, [1.0, 0.3, 0.3]);
+                seg(&mut out, o, o + frame.v * 1.5, [0.3, 1.0, 0.3]);
             }
         }
         out
