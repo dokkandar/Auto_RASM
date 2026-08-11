@@ -20240,6 +20240,9 @@ impl CadApp {
                 self.history.push(format!(
                     "  opened '{}'  ({} dobject(s), {} layer(s))", path, n, l
                 ));
+                // PLUGIN HOOK — extensions reload their sidecar state.
+                let p = std::path::PathBuf::from(path);
+                self.with_plugins(|pl, app| pl.on_open(app, &p));
             }
             Err(e) => self.history.push(format!("  ! open '{}': {}", path, e)),
         }
@@ -20262,6 +20265,11 @@ impl CadApp {
                 self.current_file = Some(std::path::PathBuf::from(path));
                 self.history.push(format!(
                     "  saved '{}'  ({} bytes)", path, bytes.len()));
+                // PLUGIN HOOK — extensions persist their state in a SIDECAR, so
+                // the drawing file itself stays pure 2D and readable by the
+                // stable build. No-op without plugins.
+                let p = std::path::PathBuf::from(path);
+                self.with_plugins(|pl, app| pl.on_save(app, &p));
             }
             Err(e) => self.history.push(format!("  ! save '{}': {}", path, e)),
         }
@@ -35721,6 +35729,14 @@ impl eframe::App for CadApp {
             self.selected = None;
             self.window_first = None;
             self.refocus_cmd = true;
+        }
+        // PLUGIN HOOK — Esc, offered AFTER the 2D cascade so a plugin can only
+        // claim a press the 2D side didn't want (one Esc = one transition).
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            let mut consumed = false;
+            self.with_plugins(|p, app| {
+                if !consumed && p.key(app, crate::plugin::PluginKey::Escape) { consumed = true; }
+            });
         }
 
         // Delete key — erase the current pickfirst selection directly, without

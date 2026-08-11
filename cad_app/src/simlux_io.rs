@@ -46,6 +46,40 @@ pub struct SimluxConfig {
     /// style/linetype ids are positional. Kept out of cad_kernel's `WallStyle` (D5).
     #[serde(default)]
     pub wall_centerline: BTreeMap<String, String>,
+
+    // ---- 3D FACTORY: named planes + their per-plane 2D sketches ------------
+    /// The named construction planes (id + name + frame). Plain serde.
+    #[serde(default)]
+    pub planes: Vec<cad_solid::NamedPlane>,
+    /// Next free `PlaneId`. Persisted so ids stay monotonic across sessions and
+    /// a reloaded plane can never collide with a newly created one.
+    #[serde(default)]
+    pub next_plane_id: u32,
+    /// Per-plane sketch geometry, as **hex-encoded RSM bytes** keyed by PlaneId.
+    ///
+    /// Why not serde: `cad_kernel::Document` is deliberately NOT `Serialize`, so
+    /// sketches go through the same `cad_io::rsm` writer the app already trusts
+    /// for real drawings — one serializer, one set of bugs. Hex (rather than a
+    /// JSON int array) keeps the sidecar ~2x the binary size instead of ~4x, with
+    /// no extra dependency.
+    #[serde(default)]
+    pub sketches: BTreeMap<u32, String>,
+}
+
+/// Bytes → lowercase hex.
+pub fn to_hex(bytes: &[u8]) -> String {
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for b in bytes { s.push_str(&format!("{b:02x}")); }
+    s
+}
+
+/// Hex → bytes. `None` on any malformed input (odd length / non-hex digit), so a
+/// corrupt sidecar drops that sketch instead of taking the drawing down with it.
+pub fn from_hex(s: &str) -> Option<Vec<u8>> {
+    if s.len() % 2 != 0 { return None; }
+    (0..s.len()).step_by(2)
+        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).ok())
+        .collect()
 }
 
 /// The sidecar path for a drawing: `foo.rsm` → `foo.simlux.json`.
@@ -70,4 +104,31 @@ pub fn save(drawing: &Path, cfg: &SimluxConfig) -> Result<PathBuf, String> {
     let text = serde_json::to_string_pretty(cfg).map_err(|e| e.to_string())?;
     std::fs::write(&p, text).map_err(|e| e.to_string())?;
     Ok(p)
+}
+
+#[cfg(test)]
+mod hex_tests {
+    use super::*;
+
+    #[test]
+    fn hex_round_trips_arbitrary_bytes() {
+        let bytes: Vec<u8> = (0..=255u8).chain([0, 0, 255, 1]).collect();
+        let hex = to_hex(&bytes);
+        assert_eq!(hex.len(), bytes.len() * 2, "hex is exactly 2 chars per byte");
+        assert_eq!(from_hex(&hex).as_deref(), Some(&bytes[..]));
+    }
+
+    #[test]
+    fn empty_round_trips() {
+        assert_eq!(to_hex(&[]), "");
+        assert_eq!(from_hex(""), Some(Vec::new()));
+    }
+
+    /// A corrupt sidecar must lose ONE sketch, not take the drawing down.
+    #[test]
+    fn malformed_hex_is_rejected_not_panicked() {
+        assert_eq!(from_hex("abc"), None, "odd length");
+        assert_eq!(from_hex("zz"), None, "non-hex digit");
+        assert_eq!(from_hex("00ff0g"), None, "non-hex digit late in the string");
+    }
 }

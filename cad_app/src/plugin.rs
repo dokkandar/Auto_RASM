@@ -57,6 +57,14 @@ pub trait Plugin {
 
     /// Offer Esc / Enter. Return `true` if consumed.
     fn key(&mut self, app: &mut CadApp, key: PluginKey) -> bool { false }
+
+    /// The drawing was just saved to `path`. Persist plugin-owned state in a
+    /// SIDECAR beside it — never inside the drawing, so a file written by the
+    /// 3D build stays readable by the plain 2D build.
+    fn on_save(&mut self, app: &mut CadApp, path: &std::path::Path) {}
+
+    /// The drawing at `path` was just opened. Load the sidecar back.
+    fn on_open(&mut self, app: &mut CadApp, path: &std::path::Path) {}
 }
 
 impl CadApp {

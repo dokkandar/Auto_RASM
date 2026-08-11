@@ -366,6 +366,9 @@ impl LightState {
             // App-layer wall centerline linetypes are filled in by the caller
             // (write_simlux_sidecar) — `light` doesn't own that map.
             wall_centerline: BTreeMap::new(),
+            // 3D Factory planes/sketches are owned by `factory3d`'s on_save,
+            // which merges them into the loaded sidecar — not by `light`.
+            ..Default::default()
         }
     }
 

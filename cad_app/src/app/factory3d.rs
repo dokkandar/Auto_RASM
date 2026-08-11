@@ -1822,13 +1822,87 @@ impl crate::plugin::Plugin for Factory3dPlugin {
         false
     }
 
+    /// Persist planes + sketches into the `.simlux.json` sidecar.
+    ///
+    /// Sidecar, never the drawing: a file saved by the 3D build must stay
+    /// perfectly readable by the stable 2D build, which knows nothing about
+    /// planes. That is the same rule the rest of SIMLUX state follows.
+    fn on_save(&mut self, app: &mut CadApp, path: &std::path::Path) {
+        // Fold the live sketch back into the model first, or the drawing you are
+        // *currently* on would be the one that fails to save.
+        let reopen = app.factory.session.as_ref()
+            .map(|s| app.factory.model.sketches[s.idx].plane);
+        if reopen.is_some() { app.factory_exit_sketch(); }
+
+        let mut cfg = crate::simlux_io::load(path).ok().flatten().unwrap_or_default();
+        cfg.planes = app.factory.model.planes.clone();
+        cfg.next_plane_id = app.factory.model.next_plane_id;
+        cfg.sketches.clear();
+        for sk in &app.factory.model.sketches {
+            if sk.doc.dobjects.is_empty() { continue; }   // don't persist empties
+            let bytes = cad_io::rsm::write_rsm(&sk.doc);
+            cfg.sketches.insert(sk.plane, crate::simlux_io::to_hex(&bytes));
+        }
+        let n = cfg.sketches.len();
+        match crate::simlux_io::save(path, &cfg) {
+            Ok(p) => if n > 0 || !cfg.planes.is_empty() {
+                app.history.push(format!(
+                    "  ⬓ 3D: {} plane(s), {} sketch(es) → {}",
+                    cfg.planes.len(), n, p.display()));
+            },
+            Err(e) => app.history.push(format!("  ! 3D sidecar save failed: {e}")),
+        }
+        if let Some(pid) = reopen {
+            let f = app.factory.model.frame_of(pid);
+            app.factory_enter_sketch(f);
+        }
+    }
+
+    /// Reload planes + sketches from the sidecar.
+    fn on_open(&mut self, app: &mut CadApp, path: &std::path::Path) {
+        app.factory.model.planes.clear();
+        app.factory.model.sketches.clear();
+        let Ok(Some(cfg)) = crate::simlux_io::load(path) else { return; };
+        app.factory.model.planes = cfg.planes;
+        // Never let the counter fall behind what was loaded, or a new plane
+        // could be handed an id a loaded plane already owns.
+        let max_id = app.factory.model.planes.iter().map(|p| p.id).max().unwrap_or(0);
+        app.factory.model.next_plane_id = cfg.next_plane_id.max(max_id + 1);
+        let mut loaded = 0usize;
+        for (pid, hex) in &cfg.sketches {
+            let Some(bytes) = crate::simlux_io::from_hex(hex) else {
+                app.history.push(format!("  ! 3D: sketch for plane {pid} is corrupt — skipped"));
+                continue;
+            };
+            match cad_io::rsm::read_rsm(&bytes) {
+                Ok(doc) => {
+                    let i = app.factory.model.sketch_for(*pid);
+                    app.factory.model.sketches[i].doc = doc;
+                    loaded += 1;
+                }
+                Err(e) => app.history.push(format!("  ! 3D: sketch for plane {pid}: {e}")),
+            }
+        }
+        if !app.factory.model.planes.is_empty() {
+            app.history.push(format!(
+                "  ⬓ 3D: restored {} plane(s), {loaded} sketch(es)",
+                app.factory.model.planes.len()));
+            app.factory.dirty = true;
+        }
+    }
+
     /// Esc / Enter, offered before the app's own cascade.
     fn key(&mut self, app: &mut CadApp, key: crate::plugin::PluginKey) -> bool {
         match key {
-            // Esc closes an open sketch — the 2D tools' own Esc still cancels
-            // whatever they are mid-way through first, because the app only
-            // reaches this hook when nothing else consumed the press.
-            crate::plugin::PluginKey::Escape if app.factory.session.is_some() => {
+            // Esc closes an open sketch — but ONLY once the 2D side is idle, so
+            // the first Esc still cancels whatever tool/command is mid-flight on
+            // the plane and a second one leaves the sketch. One Esc, one
+            // transition (`feedback_rust_cad_user_terminates_sessions`).
+            crate::plugin::PluginKey::Escape
+                if app.factory.session.is_some()
+                    && app.tool == Tool::None
+                    && !app.any_command_active() =>
+            {
                 app.factory_exit_sketch();
                 true
             }
