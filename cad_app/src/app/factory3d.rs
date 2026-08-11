@@ -3313,13 +3313,33 @@ impl CadApp {
 /// (`factory`, `light`, `light3d_renderer`, `active_view`), because the 3D layer
 /// needs the app's document and its full 2D toolset.
 #[derive(Default)]
-pub struct Factory3dPlugin;
+pub struct Factory3dPlugin {
+    /// The startup unit question. Owner's rule: the app ASKS at the beginning —
+    /// "1 unit = 1mm / 1cm / 1m". Metres needs nothing; anything else offers the
+    /// conversion. Living on the PLUGIN rather than on `CadApp` means this
+    /// feature costs `app.rs` exactly zero lines.
+    unit_prompt: UnitPrompt,
+}
+
+/// The two-step startup unit flow.
+#[derive(Clone, Copy, PartialEq, Debug, Default)]
+pub enum UnitPrompt {
+    /// Step 1 — "what is one drawing unit?" Shown once, at the beginning.
+    #[default]
+    Ask,
+    /// Step 2 — the unit is NOT metres, so `factor` metres-per-unit is offered:
+    /// rescale the drawing about the origin, or keep the authored numbers.
+    Offer { factor: f64 },
+    /// Answered; never asked again this session.
+    Done,
+}
 
 impl crate::plugin::Plugin for Factory3dPlugin {
     fn id(&self) -> &'static str { "hsi.factory3d" }
 
     /// The panels/dialogs. These are dead code until this hook runs.
     fn panels(&mut self, app: &mut CadApp, ctx: &egui::Context) {
+        self.render_unit_prompt(app, ctx);
         app.render_light_panel(ctx);
         app.render_light_3d_panel(ctx);
         app.render_factory_panel(ctx);
@@ -3738,5 +3758,211 @@ pub fn draw_viewport_active_frame(painter: &egui::Painter, rect: egui::Rect, act
     if active {
         // a soft ring so the live one reads at a glance in peripheral vision
         painter.circle_stroke(c, 6.5, egui::Stroke::new(1.0, col.gamma_multiply(0.5)));
+    }
+}
+
+impl Factory3dPlugin {
+    /// **The startup unit question** (owner's rule, 2026-08-11):
+    ///
+    /// > *"at the beginning app ask user: 1 unit = 1mm or 1cm, or 1m. If a unit is
+    /// > 1 metre it's OK; if not, we calculate the scale conversion and ask that
+    /// > you scale — or we scale all based on 0,0."*
+    ///
+    /// Two steps, and **nothing is ever rescaled without an explicit answer**:
+    ///
+    /// 1. *What is one unit?* — mm / cm / m.
+    /// 2. If it is not metres, the factor is computed and offered. **Scale** rewrites
+    ///    every coordinate about the world origin, leaving a true-metre drawing.
+    ///    **Keep** leaves the numbers exactly as authored and records the unit, so the
+    ///    2D→3D boundary converts instead. Both give a correct 3D model; they differ
+    ///    only in which numbers the user sees on the 2D canvas.
+    fn render_unit_prompt(&mut self, app: &mut CadApp, ctx: &egui::Context) {
+        if self.unit_prompt == UnitPrompt::Done { return; }
+        let mut open = true;
+        egui::Window::new("Drawing units")
+            .id(egui::Id::new("factory3d_unit_prompt"))
+            .collapsible(false).resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .open(&mut open)
+            .show(ctx, |ui| {
+                match self.unit_prompt {
+                    UnitPrompt::Ask => {
+                        ui.label("What does ONE drawing unit represent?");
+                        ui.add_space(2.0);
+                        ui.label(egui::RichText::new(
+                            "3D is metric. Telling it the unit is what keeps a 3000-unit \
+                             wall from becoming 3 km.").small().weak());
+                        ui.add_space(8.0);
+                        ui.horizontal(|ui| {
+                            for (label, mpu) in [
+                                ("1 unit = 1 mm", cad_kernel::DocUnits::MM),
+                                ("1 unit = 1 cm", cad_kernel::DocUnits::CM),
+                                ("1 unit = 1 m",  cad_kernel::DocUnits::M),
+                            ] {
+                                if ui.button(label).clicked() {
+                                    if (mpu - cad_kernel::DocUnits::M).abs() < 1e-12 {
+                                        // Already metres — nothing to convert.
+                                        app.doc.units = cad_kernel::DocUnits::new(
+                                            mpu, cad_kernel::UnitSource::User);
+                                        app.history.push("  ⬓ units: 1 unit = 1 m".into());
+                                        self.unit_prompt = UnitPrompt::Done;
+                                    } else {
+                                        self.unit_prompt = UnitPrompt::Offer { factor: mpu };
+                                    }
+                                }
+                            }
+                        });
+                    }
+                    UnitPrompt::Offer { factor } => {
+                        let label = cad_kernel::DocUnits::new(
+                            factor, cad_kernel::UnitSource::User).label();
+                        ui.label(format!("1 unit = 1 {label} — that is {factor} m per unit."));
+                        ui.add_space(2.0);
+                        ui.label(egui::RichText::new(format!(
+                            "A wall drawn 3000 units long is {:.3} m.",
+                            3000.0 * factor)).small().weak());
+                        ui.separator();
+                        ui.label("Convert the drawing, or keep the numbers as drawn?");
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            if ui.button(format!("Scale ×{factor} about 0,0"))
+                                .on_hover_text("Rewrites every coordinate. \
+                                    The drawing becomes true metres; 3000 becomes 3.")
+                                .clicked()
+                            {
+                                let n = app.units_rescale_about_origin(factor);
+                                app.history.push(format!(
+                                    "  ⬓ units: scaled {n} object(s) ×{factor} about (0,0) — \
+                                     the drawing is now metres"));
+                                self.unit_prompt = UnitPrompt::Done;
+                            }
+                            if ui.button("Keep the numbers")
+                                .on_hover_text("Leaves the drawing exactly as authored. \
+                                    3D converts at the boundary instead.")
+                                .clicked()
+                            {
+                                app.doc.units = cad_kernel::DocUnits::new(
+                                    factor, cad_kernel::UnitSource::User);
+                                app.history.push(format!(
+                                    "  ⬓ units: 1 unit = 1 {label} (numbers kept; \
+                                     3D converts at the boundary)"));
+                                self.unit_prompt = UnitPrompt::Done;
+                            }
+                        });
+                        ui.add_space(4.0);
+                        if ui.small_button("← back").clicked() {
+                            self.unit_prompt = UnitPrompt::Ask;
+                        }
+                    }
+                    UnitPrompt::Done => {}
+                }
+            });
+        // Dismissing the window is a valid answer: assume metres and stop asking.
+        if !open { self.unit_prompt = UnitPrompt::Done; }
+    }
+}
+
+impl CadApp {
+    /// Rescale the WHOLE drawing about the world origin by `factor`, leaving a
+    /// true-metre document.
+    ///
+    /// The origin is the fixed point on purpose (owner: *"we scale all based on
+    /// 0,0"*) — it is the one reference every drawing shares, so the conversion
+    /// is reproducible and a second pass with the inverse factor restores the
+    /// original coordinates exactly.
+    ///
+    /// Afterwards `units` is **1 m / User**: the geometry IS metres now, so any
+    /// further boundary conversion must be a no-op. Undoable.
+    /// Returns how many dobjects were scaled.
+    pub(crate) fn units_rescale_about_origin(&mut self, factor: f64) -> usize {
+        if (factor - 1.0).abs() < 1e-12 || factor.abs() < 1e-12 { return 0; }
+        self.snapshot_doc();
+        let origin = Vec2::new(0.0, 0.0);
+        let n = self.doc.dobjects.len();
+        for d in self.doc.dobjects.iter_mut() {
+            d.geom = d.geom.scaled(origin, factor);
+        }
+        self.doc.units = cad_kernel::DocUnits::new(
+            cad_kernel::DocUnits::M, cad_kernel::UnitSource::User);
+        self.intersections.clear();
+        self.index_dirty = true;
+        self.gpu_dirty = true;
+        n
+    }
+}
+
+#[cfg(test)]
+mod units_rescale_tests {
+    use super::*;
+
+    fn app_with_wall(len: f64) -> CadApp {
+        let mut a = CadApp::default();
+        a.doc.dobjects.clear();   // default() seeds demo geometry
+        a.doc.push(DObject::new(Geom::Line(Line {
+            a: Vec2::new(0.0, 0.0), b: Vec2::new(len, 0.0) })));
+        a
+    }
+
+    /// THE case: a 3000-unit wall in a millimetre drawing, scaled about the
+    /// origin, becomes a 3-metre wall — and the document is then genuinely
+    /// metres, so no further conversion may be applied.
+    #[test]
+    fn scaling_a_millimetre_drawing_yields_true_metres() {
+        let mut app = app_with_wall(3000.0);
+        let n = app.units_rescale_about_origin(cad_kernel::DocUnits::MM);
+        assert_eq!(n, 1);
+        let Geom::Line(l) = app.doc.dobjects[0].geom else { panic!("line") };
+        assert!((l.b.x - 3.0).abs() < 1e-9, "3000 mm -> 3.0 m, got {}", l.b.x);
+        assert_eq!(app.doc.units.metres_per_unit, cad_kernel::DocUnits::M,
+            "after scaling the drawing IS metres — boundary conversion must be a no-op");
+        assert!((app.doc.units.to_metres(3.0) - 3.0).abs() < 1e-12);
+    }
+
+    /// The origin is the fixed point, so the conversion is reproducible and
+    /// exactly invertible — geometry ON the origin does not move.
+    #[test]
+    fn the_origin_is_the_fixed_point_and_the_scale_is_invertible() {
+        let mut app = app_with_wall(3000.0);
+        app.units_rescale_about_origin(0.001);
+        let Geom::Line(l) = app.doc.dobjects[0].geom else { panic!("line") };
+        assert_eq!(l.a, Vec2::new(0.0, 0.0), "a point at the origin must not move");
+        app.units_rescale_about_origin(1000.0);          // the inverse
+        let Geom::Line(l2) = app.doc.dobjects[0].geom else { panic!("line") };
+        assert!((l2.b.x - 3000.0).abs() < 1e-6, "inverse restores the original, got {}", l2.b.x);
+    }
+
+    /// "Keep the numbers" is the other valid answer: the drawing is untouched and
+    /// the unit is recorded, so 3D converts at the boundary instead. Both answers
+    /// must yield the SAME real-world size — that is the whole point.
+    #[test]
+    fn keeping_the_numbers_gives_the_same_real_world_size() {
+        let scaled = {
+            let mut a = app_with_wall(3000.0);
+            a.units_rescale_about_origin(cad_kernel::DocUnits::MM);
+            let Geom::Line(l) = a.doc.dobjects[0].geom else { panic!("line") };
+            a.doc.units.to_metres(l.b.x)
+        };
+        let kept = {
+            let mut a = app_with_wall(3000.0);
+            a.doc.units = cad_kernel::DocUnits::new(
+                cad_kernel::DocUnits::MM, cad_kernel::UnitSource::User);
+            let Geom::Line(l) = a.doc.dobjects[0].geom else { panic!("line") };
+            assert_eq!(l.b.x, 3000.0, "the authored number is untouched");
+            a.doc.units.to_metres(l.b.x)
+        };
+        assert!((scaled - kept).abs() < 1e-9,
+            "scale and keep must agree on the real size: {scaled} vs {kept}");
+        assert!((scaled - 3.0).abs() < 1e-9);
+    }
+
+    /// A metre drawing needs no conversion, and a degenerate factor is refused
+    /// rather than destroying the drawing.
+    #[test]
+    fn metres_and_degenerate_factors_are_no_ops() {
+        let mut app = app_with_wall(3.0);
+        assert_eq!(app.units_rescale_about_origin(1.0), 0, "already metres");
+        assert_eq!(app.units_rescale_about_origin(0.0), 0, "a zero factor is refused");
+        let Geom::Line(l) = app.doc.dobjects[0].geom else { panic!("line") };
+        assert_eq!(l.b.x, 3.0, "the drawing is untouched");
     }
 }
