@@ -6,6 +6,7 @@
 
 use csgrs::csg::CSG;
 use csgrs::mesh::Mesh;
+use csgrs::sketch::Sketch;
 use nalgebra::{Matrix4, Vector3};
 
 use crate::{BoolOp, Feature, Model, Primitive, SolidMesh};
@@ -21,8 +22,22 @@ fn to_na(m: glam::Mat4) -> Matrix4<f64> {
 
 /// Build a primitive as a csgrs mesh in canonical LOCAL coords: footprint centred
 /// on the local origin, resting on the plane (local z = 0) and rising +Z.
-fn local_mesh(p: &Primitive) -> CsgMesh {
+fn local_mesh(p: &Primitive, model: &Model) -> CsgMesh {
     match *p {
+        // The ONE primitive that needs the Model: its outline lives in the profile table
+        // (see `Primitive::Extrusion` for why it is referenced rather than inlined).
+        // csgrs's own sketch module does the work — `earcut` is already enabled in
+        // Cargo.toml, so there is no new dependency here.
+        Primitive::Extrusion { profile, h, .. } => match model.profile(profile) {
+            Some(pr) => {
+                let pts: Vec<[f64; 2]> =
+                    pr.pts.iter().map(|q| [q[0] as f64, q[1] as f64]).collect();
+                Sketch::polygon(&pts, ()).extrude(h.max(1e-4) as f64)
+            }
+            // A stale id must not take the app down — an empty mesh is a visible
+            // "nothing there", which is recoverable; a panic is not.
+            None => CsgMesh::new(),
+        },
         Primitive::Box { w, d, h } => {
             // csgrs cuboid is corner-anchored at the origin → recentre in u,v so it
             // sits centred on the placement point (base still on the plane).
@@ -126,32 +141,76 @@ fn torus_to_z_up(minor_r: f64) -> Matrix4<f64> {
 }
 
 /// A feature's primitive, placed into world coords on its plane.
-fn world_mesh(f: &Feature) -> CsgMesh {
-    let local = local_mesh(&f.primitive);
+fn world_mesh(f: &Feature, model: &Model) -> CsgMesh {
+    let local = local_mesh(&f.primitive, model);
     local.transform(&to_na(f.plane.world_matrix(&f.placement)))
 }
 
-/// Fold the feature history left→right through csgrs. The first feature is the
-/// base; each subsequent one combines via its [`BoolOp`].
+/// Evaluate the feature list into a render mesh with **GROUP** semantics:
+///
+/// - a **Union** feature starts a NEW independent body,
+/// - a **Difference** / **Intersection** feature modifies the CURRENT body,
+/// - bodies are **concatenated**, never booleaned with each other.
+///
+/// This is what keeps distinct objects distinct. A ceiling (its own Union body) can never
+/// weld into the building or fill a room carved into it — it just sits alongside as its
+/// own body. A room (Difference) cuts only the building it was added onto. It also matches
+/// how the tools read to a user: "building" is one thing, "ceiling" is another.
+///
+/// A leading Difference with no body to cut is simply dropped (there is nothing to
+/// subtract from) — which is why `add_room` requires a building first.
 pub fn eval(model: &Model) -> SolidMesh {
-    let mut acc: Option<CsgMesh> = None;
+    let mut out = SolidMesh::default();
+    // The leading feature id of the body currently accumulating — every triangle it
+    // produces is tagged with it, so the app can colour a body by its feature.
+    let mut current: Option<(CsgMesh, u32)> = None;
     for f in &model.features {
-        let m = world_mesh(f);
-        acc = Some(match acc {
-            None => m,
-            Some(a) => match f.op {
-                BoolOp::Union => a.union(&m),
-                BoolOp::Difference => a.difference(&m),
-                BoolOp::Intersection => a.intersection(&m),
-            },
-        });
+        let m = world_mesh(f, model);
+        match f.op {
+            BoolOp::Union => {
+                if let Some((c, id)) = current.take() {
+                    append_solid(&c, id, &mut out); // flush the finished body
+                }
+                current = Some((m, f.id));
+            }
+            BoolOp::Difference => {
+                if let Some((c, id)) = current.take() {
+                    current = Some((c.difference(&m), id));
+                }
+            }
+            BoolOp::Intersection => {
+                if let Some((c, id)) = current.take() {
+                    current = Some((c.intersection(&m), id));
+                }
+            }
+        }
     }
-    acc.as_ref().map(to_solid).unwrap_or_default()
+    if let Some((c, id)) = current {
+        append_solid(&c, id, &mut out);
+    }
+    out
 }
 
-/// csgrs mesh → flat triangle soup (fan-triangulating each polygon).
-fn to_solid(m: &CsgMesh) -> SolidMesh {
-    let mut out = SolidMesh::default();
+/// World-space triangle positions (3 per triangle) of ONE feature's raw primitive mesh,
+/// before any boolean. Ray-pick uses this: testing real triangles lets a small body that
+/// sits on top win over the big body that merely encloses it in its bounding box.
+pub fn feature_world_positions(model: &Model, f: &Feature) -> Vec<[f32; 3]> {
+    let m = world_mesh(f, model);
+    let mut out = Vec::new();
+    for poly in &m.polygons {
+        for tri in poly.triangulate() {
+            for v in tri {
+                let p = v.position.coords;
+                out.push([p.x as f32, p.y as f32, p.z as f32]);
+            }
+        }
+    }
+    out
+}
+
+/// Append a csgrs mesh's triangles (fan-triangulated) to a [`SolidMesh`], tagging each
+/// triangle with the body's leading `feature_id`.
+fn append_solid(m: &CsgMesh, feature_id: u32, out: &mut SolidMesh) {
     for poly in &m.polygons {
         for tri in poly.triangulate() {
             for v in tri {
@@ -160,9 +219,9 @@ fn to_solid(m: &CsgMesh) -> SolidMesh {
                 out.positions.push([p.x as f32, p.y as f32, p.z as f32]);
                 out.normals.push([n.x as f32, n.y as f32, n.z as f32]);
             }
+            out.face_ids.push(feature_id);
         }
     }
-    out
 }
 
 #[cfg(test)]
@@ -183,6 +242,36 @@ mod tests {
         assert_eq!(mesh.tri_count(), 12, "a plain box should tessellate to 12 tris");
     }
 
+    /// GROUP semantics: two Union features are two INDEPENDENT bodies, concatenated —
+    /// never booleaned together. Two separate boxes = 24 triangles, not a merged solid.
+    /// This is what stops a ceiling from welding into a building.
+    #[test]
+    fn two_union_features_are_independent_bodies() {
+        let mut m = Model::default();
+        m.push(BoolOp::Union, Plane::default(), Placement::default(), boxf(2.0, 2.0, 1.0));
+        m.push(BoolOp::Union, Plane::default(),
+            Placement { u: 10.0, v: 0.0, lift: 0.0, spin_deg: 0.0, pitch_deg: 0.0, roll_deg: 0.0 }, boxf(2.0, 2.0, 1.0));
+        assert_eq!(m.eval().tri_count(), 24, "two Union bodies concatenate, not merge");
+    }
+
+    /// A Difference cuts only the CURRENT body — the building it was added onto — and a
+    /// later Union body is untouched by it.
+    #[test]
+    fn a_later_union_is_not_cut_by_an_earlier_difference() {
+        let mut m = Model::default();
+        // Body 1: a box with a smaller box subtracted (a "room").
+        m.push(BoolOp::Union, Plane::default(), Placement::default(), boxf(4.0, 4.0, 3.0));
+        m.push(BoolOp::Difference, Plane::default(),
+            Placement { u: 0.0, v: 0.0, lift: 0.5, spin_deg: 0.0, pitch_deg: 0.0, roll_deg: 0.0 }, boxf(2.0, 2.0, 3.0));
+        let carved = m.eval().tri_count();
+        // Body 2: an independent "ceiling" added afterward.
+        m.push(BoolOp::Union, Plane::default(),
+            Placement { u: 0.0, v: 0.0, lift: 3.0, spin_deg: 0.0, pitch_deg: 0.0, roll_deg: 0.0 }, boxf(4.0, 4.0, 0.2));
+        let with_ceiling = m.eval().tri_count();
+        // The ceiling ADDS its own triangles; it does not re-fill (reduce) the carved body.
+        assert!(with_ceiling > carved, "the ceiling is added, not merged into the carve");
+    }
+
     #[test]
     fn difference_adds_geometry_and_stays_bounded() {
         // 2×2×2 box minus a 1×1 cylinder punched through the top.
@@ -191,7 +280,7 @@ mod tests {
         m.push(
             BoolOp::Difference,
             Plane::default(),
-            Placement { u: 0.0, v: 0.0, lift: 0.5, spin_deg: 0.0 },
+            Placement { u: 0.0, v: 0.0, lift: 0.5, spin_deg: 0.0, pitch_deg: 0.0, roll_deg: 0.0 },
             Primitive::Cylinder { r: 0.5, h: 2.0, sides: 24 },
         );
         let cut = m.eval();
@@ -211,7 +300,7 @@ mod tests {
     #[test]
     fn eval_is_deterministic() {
         let mut m = Model::default();
-        m.push(BoolOp::Union, Plane { kind: PlaneKind::XZ, offset: 0.3 }, Placement::default(), boxf(1.0, 1.0, 1.0));
+        m.push(BoolOp::Union, Plane { kind: PlaneKind::XZ, offset: 0.3, custom: None }, Placement::default(), boxf(1.0, 1.0, 1.0));
         let a = m.eval();
         let b = m.eval();
         assert_eq!(a.positions, b.positions, "same model must yield the same mesh");

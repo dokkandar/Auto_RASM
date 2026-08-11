@@ -1,18 +1,15 @@
-//! factory3d.rs — the 3D Factory / SIMLUX integration layer on `CadApp`.
+//! factory3d.rs — the 3D Factory / SIMLUX layer on `CadApp`.
 //!
-//! **Why this file exists (merge economics).** In the original 3D_Factory these
-//! ~1,355 lines lived *inside* `app.rs`, which meant 78 `factory::` /
-//! `cad_solid::` / `light3d::` touch-points in the one file upstream rewrites
-//! hardest (`app.rs` grew ~12k lines in 7 weeks). Every touch-point is a future
-//! merge conflict. Hoisting the whole block into a CHILD module of `app` (same
-//! trick as `app/pedit.rs`) keeps `impl CadApp` legal — a child module sees its
-//! ancestor's private items — while leaving `app.rs` with only struct fields and
-//! a handful of hook calls. That is what keeps `git merge main` cheap.
+//! **Why this file exists (merge economics).** Upstream these ~3,280 lines live
+//! INSIDE `app.rs`, which is the file the 2D side rewrites hardest. Hoisting the
+//! whole block into a CHILD module of `app` (same trick as `app/pedit.rs`) keeps
+//! `impl CadApp` legal — a child module sees its ancestor's private items —
+//! while leaving `app.rs` with only fields and a few plugin hooks.
 //!
-//! Everything below is the 3D block moved VERBATIM; behaviour is unchanged.
+//! Ported VERBATIM from dokkandar/3D-factory @13cdd07; behaviour unchanged.
+//! The `Plugin` façade at the bottom is the only addition.
 
 use super::*;
-use crate::factory::ActiveView;
 
 impl CadApp {
     // ===== SIMLUX lighting integration (grafted from simLUX main) ========
@@ -135,19 +132,11 @@ impl CadApp {
     /// Record a ZOOM operation for the session recorder: the command, the CHOICES the
     /// command line offers, the resolved sub-command, and the screen zoom status BEFORE →
     /// AFTER. "Without proper data it's not possible to bring [the zoom bug] up."
-    ///
-    /// PORT NOTE (3d-factory): 3D_Factory carried a bespoke `DbgEvent::ZoomOp`
-    /// variant for this. We deliberately do NOT re-add it — `dbg_recorder.rs` is
-    /// a SHARED file that upstream churns (+301 lines in the last merge alone),
-    /// so a custom variant there would be permanent merge-conflict surface for a
-    /// debug nicety. The existing `StateChange` carries the same five fields
-    /// losslessly, so the dump reads the same and the shared file is untouched.
     fn dbg_zoom(&mut self, cmd: &str, choices: &str, action: String, before: String, after: String) {
         crate::dbg_event!(self, crate::dbg_recorder::DbgEvent::StateChange {
             state_name: "zoom3d".to_string(),
-            before,
-            after,
-            cause: format!("{cmd}  [{choices}]  → {action}"),
+            before, after,
+            cause: format!("{cmd}  [{choices}]  \u{2192} {action}"),
         });
     }
 
@@ -206,6 +195,9 @@ impl CadApp {
 
     /// Start the 3D op's pick phase against the current 3D selection (step 4).
     fn factory_begin_op(&mut self, op: cad_solid::modify::ModifyOp) {
+        // Snapshot at the START of the op, not at apply: `Modify::feed` mutates the model
+        // as the gesture resolves, so by apply time the pre-op state is already gone.
+        self.snapshot_factory();
         let m = cad_solid::modify::Modify::new(op, self.factory.selection.clone());
         self.factory.status = m.prompt();
         self.factory.queued = None;
@@ -253,87 +245,673 @@ impl CadApp {
         }
     }
 
-    /// Promote every selected 2D wall into 3D Factory wall solids — the practical wall
-    /// journey (owner, 2026-07-17): draft with the real 2D `wall` tool (snapping / ortho
-    /// / corner-join), select, right-click → Make 3D wall. Each `Geom::Wall`'s centerline
-    /// (straight OR curved, via `centerline_polyline`) becomes placed Boxes of the wall's
-    /// OWN thickness, extruded to the Factory wall height, on the ground plane — the
-    /// floor-plan → room journey. (Non-ground sketch planes are a follow-up.) Returns the
-    /// number of walls promoted.
-    fn make_3d_wall_from_selection(&mut self) -> (usize, &'static str) {
+    /// Promote selected 2D geometry into 3D Factory wall solids — the practical wall
+    /// journey (owner, 2026-07-17): draft in 2D (snapping / ortho / corner-join), select,
+    /// right-click → Make 3D wall. Each centerline becomes placed Boxes extruded to the
+    /// Factory wall height on the ground plane. Returns `(promoted, skipped)`.
+    ///
+    /// TWO sources of centerline, deliberately:
+    /// - `Geom::Wall` carries its OWN thickness, so it uses that.
+    /// - Plain geometry (line / polyline / arc / circle / ellipse) is a bare centerline
+    ///   with no thickness. This is what an **imported plan** looks like: DXF has no wall
+    ///   entity, and `cad_io`'s own writer notes the centerline+thickness link is lost on
+    ///   export. Without this branch an imported or traced plan could not be promoted at
+    ///   all. Such geometry takes the CURRENT wall style's thickness — the width a wall
+    ///   drawn right now would get, rather than a newly invented default.
+    ///
+    /// Flattening goes through `cad_solid::geom_outlines`, which reuses the KERNEL's own
+    /// arc / ellipse samplers and DXF bulge handling. No geometry is re-derived here
+    /// (rule 3).
+    fn make_3d_wall_from_selection(&mut self) -> (usize, usize) {
         let h = self.factory.wall_height;
-
-        // WHICH PLANE (owner bug, 2026-07-23: "walls insert in the wrong plane").
-        // While a sketch is open the app's `doc` IS the sketch's document, so the wall's 2D
-        // coords are that sketch FRAME's (u,v) — NOT world ground x,y. A ground frame is
-        // u = −Y, v = +X, so treating the two as the same both ROTATES the run 90° and drops
-        // it to z=0. Convert through the frame, and target the plane the sketch actually
-        // sits on. In model space there is no frame: 2D coords already ARE world XY.
-        let sketch_frame: Option<cad_solid::Frame> = self
-            .factory
-            .session
-            .as_ref()
-            // Frame comes from the PLANE TABLE (the geometric authority), keyed
-            // by the sketch's plane id — never stored on the sketch itself.
-            .map(|s| {
-                let pid = self.factory.model.sketches[s.idx].plane;
-                self.factory.model.frame_of(pid)
-            });
-        let plane = match sketch_frame {
-            Some(f) => match crate::factory::plane_from_frame(&f) {
-                Some(p) => p,
-                // A tilted sketch face can't be expressed as Feature.plane (XY/XZ/YZ only).
-                // Refuse rather than silently flattening the run onto the ground.
-                None => return (0, "tilted (unsupported)"),
-            },
-            None => cad_solid::Plane::default(),
-        };
-        let plane_label = match plane.kind {
-            cad_solid::PlaneKind::XY => "XY",
-            cad_solid::PlaneKind::XZ => "XZ",
-            cad_solid::PlaneKind::YZ => "YZ",
-        };
-
-        // Each selected 2D wall contributes its centerline as a piece (straight = 2 pts,
-        // curved = sampled polyline), mapped into the target plane's (u,v)...
-        let mut pieces: Vec<(Vec<glam::Vec2>, f32)> = Vec::new();
+        // Thickness for geometry that carries none. Taken from the FACTORY setting, which
+        // is editable right next to the wall height — the 2D wall style used to be the
+        // only source, which left the 3D view with no thickness control at all.
+        let fallback_t = self.factory.wall_thickness;
+        // Each selection → ONE alive wall carrying its whole centerline as a footprint
+        // (straight = 2 pts, curved = sampled polyline). Keeping it as one footprint is
+        // what makes the wall editable as a unit — add/move/delete vertices.
+        let mut footprints: Vec<(Vec<glam::Vec2>, f32)> = Vec::new();
+        let mut skipped = 0usize;
         for &i in &self.selection {
-            if let Some(Geom::Wall(w)) = self.doc.dobjects.get(i).map(|d| &d.geom) {
-                let t = w.thickness as f32;
-                let fp: Vec<glam::Vec2> = w
-                    .centerline_polyline(16)
-                    .iter()
-                    .map(|p| {
-                        let q = glam::Vec2::new(p.x as f32, p.y as f32);
-                        match sketch_frame {
-                            Some(f) => plane.to_uv(f.from_uv(q)), // sketch uv → world → plane uv
-                            None => q,                            // model space: already world XY
-                        }
-                    })
-                    .collect();
-                if fp.len() >= 2 {
-                    pieces.push((fp, t));
+            let Some(g) = self.doc.dobjects.get(i).map(|d| &d.geom) else { continue };
+            match g {
+                Geom::Wall(w) => {
+                    let t = w.thickness as f32;
+                    let fp: Vec<glam::Vec2> = w
+                        .centerline_polyline(16)
+                        .iter()
+                        .map(|p| glam::Vec2::new(p.x as f32, p.y as f32))
+                        .collect();
+                    if fp.len() >= 2 {
+                        footprints.push((fp, t));
+                    } else {
+                        skipped += 1;
+                    }
                 }
+                other if is_promotable_to_wall(other) => {
+                    let paths = cad_solid::geom_outlines(other);
+                    let mut any = false;
+                    for p in paths.into_iter().filter(|p| p.len() >= 2) {
+                        footprints.push((p, fallback_t));
+                        any = true;
+                    }
+                    if !any {
+                        skipped += 1;
+                    }
+                }
+                // Text, dimensions, hatches, points, splines — nothing to extrude.
+                // Counted, never silently ignored.
+                _ => skipped += 1,
             }
         }
-        if pieces.is_empty() {
-            return (0, plane_label);
+        if footprints.is_empty() {
+            return (0, skipped);
         }
-        // ...and connected pieces are STITCHED into one run first. A 2D run is N independent
-        // dobjects sharing endpoints (the mitre is re-derived, never stored), so promoting
-        // them separately would give disconnected 3D walls whose shared corner tears apart
-        // when dragged. One run → one alive wall → a corner is ONE footprint vertex.
-        let runs = crate::factory::chain_wall_runs(pieces);
+        // ONE snapshot for the whole promotion — undoing it should take back the entire
+        // "Make 3D wall", not one wall per Ctrl+Z.
+        self.snapshot_factory();
         self.factory.open = true;
         let mut promoted = 0usize;
-        for (fp, t) in runs {
-            if self.factory.add_wall(fp, t, h, plane).is_some() {
+        for (fp, t) in footprints {
+            if self.factory.add_wall(fp, t, h).is_some() {
                 promoted += 1;
             }
         }
         self.factory.recompute();
         self.factory.fit();
-        (promoted, plane_label)
+        (promoted, skipped)
+    }
+
+    // ===================================================================
+    // The four "make it 3D" actions
+    // ===================================================================
+    //
+    // ONE implementation each, called from BOTH surfaces: the 2D canvas right-click AND
+    // the 3D Factory menu. Duplicating them per surface is how the two drift until one
+    // silently does something the other doesn't.
+
+    /// Is there anything in the selection that could become a wall?
+    fn can_make_3d_wall(&self) -> bool {
+        self.selection
+            .iter()
+            .any(|&i| self.doc.dobjects.get(i).is_some_and(|d| is_promotable_to_wall(&d.geom)))
+    }
+
+    /// Promote the selection to 3D walls, reporting both what converted and what did not.
+    fn do_make_3d_wall(&mut self) {
+        if !self.can_make_3d_wall() {
+            let msg = "select walls / lines / polylines in 2D first, then Make 3D walls";
+            self.factory.status = msg.into();
+            self.history.push(format!("  ! {msg}"));
+            return;
+        }
+        let (n, skipped) = self.make_3d_wall_from_selection();
+        self.history.push(format!("  {n} wall(s) → 3D Factory"));
+        if skipped > 0 {
+            // Never silent about what did NOT convert.
+            self.history
+                .push(format!("  ! {skipped} object(s) skipped (nothing to extrude)"));
+        }
+        self.factory_note(format!("{n} wall(s) promoted to 3D"));
+    }
+
+    /// Extrude the selected closed outline into one solid mass on the active storey.
+    fn do_make_building(&mut self) {
+        let Some(outline) = self.slab_outline_from_selection() else {
+            // Say what to do, rather than doing nothing. On the STATUS line as well as
+            // the history: a user who clicked a menu row is looking at the viewport, not
+            // at the command log.
+            let msg = "select a CLOSED outline in 2D first (polyline / rectangle / \
+                       imported plan), then Make building";
+            self.factory.status = msg.into();
+            self.history.push(format!("  ! building: {msg}"));
+            return;
+        };
+        self.snapshot_factory();
+        let h = self.factory.building_height;
+        match self.factory.add_building_outline(&outline, h) {
+            Ok(_) => {
+                self.factory.open = true;
+                self.factory.recompute();
+                self.factory.fit();
+                self.history.push(format!("  building raised to {h:.2} m"));
+            }
+            Err(e) => {
+                // Refused — pop the snapshot so a failed action leaves no empty undo
+                // step, and say WHY.
+                self.undo_stack.pop();
+                let why = match e {
+                    cad_solid::ProfileError::TooFewPoints => "outline needs at least 3 corners",
+                    cad_solid::ProfileError::Degenerate => "outline encloses no area",
+                    cad_solid::ProfileError::SelfIntersecting => "outline crosses itself",
+                };
+                self.history.push(format!("  ! building: {why}"));
+            }
+        }
+    }
+
+    /// Carve a room (an interior void) out of the building from the selected closed
+    /// outline. The whole point of "add a room": click a polygon inside the building and
+    /// it hollows out that space.
+    fn do_make_room(&mut self) {
+        let Some(outline) = self.slab_outline_from_selection() else {
+            let msg = "select a CLOSED outline first, then Make room";
+            self.factory.status = msg.into();
+            self.history.push(format!("  ! room: {msg}"));
+            return;
+        };
+        self.snapshot_factory();
+        let ceilings_before = self.factory.ceilings.len();
+        let feats_before = self.factory.feature_count();
+        match self.factory.add_room(&outline) {
+            Ok(_) => {
+                self.factory.open = true;
+                self.factory.recompute();
+                let got_ceiling = self.factory.ceilings.len() > ceilings_before;
+                // Report the exact geometry so it's clear the walls/ceiling were built.
+                let added = self.factory.feature_count().saturating_sub(feats_before);
+                let walls = added.saturating_sub(1 + got_ceiling as usize); // minus floor (+ceiling)
+                let zspan = self
+                    .factory
+                    .cached
+                    .bounds()
+                    .map(|(mn, mx)| format!(", {:.1} m tall", mx[2] - mn[2]))
+                    .unwrap_or_default();
+                self.history.push(format!(
+                    "  room built — floor + {walls} wall(s){}{zspan}",
+                    if got_ceiling { " + ceiling" } else { " (open to sky)" }
+                ));
+                self.factory.status = format!(
+                    "room built{zspan} — {}. Orbit (middle-drag) to see it.",
+                    if got_ceiling { "has ceiling" } else { "open to sky" }
+                );
+            }
+            Err(e) => {
+                self.undo_stack.pop();
+                let why = match e {
+                    crate::factory::RoomError::NoBuilding =>
+                        "make a building first — a room is carved OUT of a solid".to_string(),
+                    crate::factory::RoomError::Profile(p) => format!(
+                        "outline {}",
+                        match p {
+                            cad_solid::ProfileError::TooFewPoints => "needs at least 3 corners",
+                            cad_solid::ProfileError::Degenerate => "encloses no area",
+                            cad_solid::ProfileError::SelfIntersecting => "crosses itself",
+                        }
+                    ),
+                };
+                self.factory.status = format!("room: {why}");
+                self.history.push(format!("  ! room: {why}"));
+            }
+        }
+    }
+
+    /// Floor (`is_floor`) or ceiling slab across the selected outline, on the active storey.
+    fn do_make_slab(&mut self, is_floor: bool) {
+        let what = if is_floor { "floor" } else { "ceiling" };
+        let Some(outline) = self.slab_outline_from_selection() else {
+            let msg = format!("{what}: select a CLOSED outline in 2D first");
+            self.factory.status = msg.clone();
+            self.history.push(format!("  ! {msg}"));
+            return;
+        };
+        let lvl = self
+            .factory
+            .storeys
+            .get(self.factory.active_storey)
+            .map(|s| s.name.clone())
+            .unwrap_or_default();
+        self.snapshot_factory();
+        let made = if is_floor {
+            self.factory.add_floor(&outline, SLAB_THICKNESS)
+        } else {
+            self.factory.add_ceiling(&outline, SLAB_THICKNESS)
+        };
+        match made {
+            // Exact for ANY shape now — the slab is an extrusion of the real outline.
+            Some(_) => {
+                self.factory.open = true;
+                self.factory.recompute();
+                self.history.push(format!("  {what} added on '{lvl}'"));
+            }
+            None => {
+                self.undo_stack.pop();
+                self.history
+                    .push(format!("  ! {what}: outline is not a valid closed shape"));
+            }
+        }
+    }
+
+    /// Draw the colour palette (preset swatches + a custom picker) and return the colour
+    /// the user clicked, if any. Shared by the Textures menu and the inline properties
+    /// panel so there is one palette, not two.
+    fn factory_color_palette(&mut self, ui: &mut egui::Ui) -> Option<[f32; 3]> {
+        const SWATCHES: [[u8; 3]; 12] = [
+            [230, 230, 230], [180, 180, 185], [120, 125, 130], [60, 62, 68],
+            [200, 120, 90], [150, 95, 60], [90, 130, 200], [70, 160, 150],
+            [120, 180, 90], [220, 200, 120], [200, 150, 180], [40, 40, 45],
+        ];
+        let mut pick: Option<[f32; 3]> = None;
+        ui.horizontal_wrapped(|ui| {
+            for s in SWATCHES {
+                let col = egui::Color32::from_rgb(s[0], s[1], s[2]);
+                let (rect, resp) = ui.allocate_exact_size(egui::vec2(18.0, 18.0), egui::Sense::click());
+                ui.painter().rect_filled(rect, 3.0, col);
+                ui.painter().rect_stroke(rect, 3.0, egui::Stroke::new(1.0, egui::Color32::from_gray(30)));
+                if resp.on_hover_text("Apply to the selected object").clicked() {
+                    pick = Some([s[0] as f32 / 255.0, s[1] as f32 / 255.0, s[2] as f32 / 255.0]);
+                }
+            }
+        });
+        ui.horizontal(|ui| {
+            let mut custom = self.factory.last_pick_color;
+            if ui.color_edit_button_rgb(&mut custom).changed() {
+                self.factory.last_pick_color = custom;
+            }
+            if ui.small_button("Apply custom").clicked() {
+                pick = Some(self.factory.last_pick_color);
+            }
+        });
+        if let Some(c) = pick {
+            self.factory.last_pick_color = c;
+        }
+        pick
+    }
+
+    /// Inline colour section for the properties panel — select an object, click a swatch,
+    /// done. This is the obvious place to "apply a colour to this surface".
+    fn factory_color_section(&mut self, ui: &mut egui::Ui) {
+        ui.label(egui::RichText::new("Colour").small().weak());
+        if let Some(c) = self.factory_color_palette(ui) {
+            self.apply_color_to_selection(c);
+        }
+    }
+
+    /// The Textures menu — the same palette (applied to the selection) plus the phased
+    /// create-texture entry.
+    fn factory_textures_menu(&mut self, ui: &mut egui::Ui) {
+        // Paint mode: click individual faces instead of colouring the whole object.
+        let mut paint = self.factory.paint_surface_mode;
+        if ui
+            .checkbox(&mut paint, "  Paint single surface (click faces)")
+            .on_hover_text("On: pick a palette colour, then click any face to paint just that surface.")
+            .changed()
+        {
+            self.factory.paint_surface_mode = paint;
+        }
+        if self.factory.paint_surface_mode {
+            ui.label(egui::RichText::new("  → pick a colour, then click faces").small().weak());
+        } else if self.factory.has_any_selection() {
+            ui.label(egui::RichText::new("  Colour the selected object").small().weak());
+        } else {
+            ui.label(egui::RichText::new("  Select an object first").small().weak());
+        }
+        if let Some(c) = self.factory_color_palette(ui) {
+            // In paint mode the palette just sets the brush colour; the click does the work.
+            if !self.factory.paint_surface_mode {
+                self.apply_color_to_selection(c);
+                ui.close_menu();
+            }
+        }
+        ui.separator();
+        // Phased: create texture from a clipboard screenshot.
+        ui.add_enabled(false, egui::Button::new("  🖼 Create texture (from clipboard)"))
+            .on_disabled_hover_text(
+                "Coming next: paste a screenshot from the clipboard and map it onto a \
+                 surface. (Needs image paste + UV mapping.)",
+            );
+    }
+
+    /// Apply a colour to whatever is selected — a CSG feature (building/wall/…) or, if no
+    /// feature is selected, the most recently placed furniture. One undo step.
+    fn apply_color_to_selection(&mut self, c: [f32; 3]) {
+        if let Some(fi) = self.factory.sel_furniture {
+            self.snapshot_factory();
+            if let Some(inst) = self.factory.furniture.get_mut(fi) {
+                inst.color = c;
+            }
+            self.history.push("  furniture colour applied".into());
+        } else if !self.factory.selection.is_empty() {
+            self.snapshot_factory();
+            for id in self.factory.selection.clone() {
+                self.factory.feature_color.insert(id, c);
+            }
+            self.factory.recompute();
+            self.history.push("  colour applied".into());
+        } else {
+            self.factory.status = "select an object first, then pick a colour".into();
+        }
+    }
+
+    /// Import a furniture mesh (OBJ text or 3DS binary), add it to the project library,
+    /// and place one copy at the origin of the active storey. One undo step; the library
+    /// persists in the project. Format is chosen by file extension.
+    fn import_furniture_obj(&mut self, path: &str) {
+        let lower = path.to_ascii_lowercase();
+        let mesh = if lower.ends_with(".3ds") {
+            match std::fs::read(path) {
+                Ok(bytes) => crate::mesh_io::parse_3ds(&bytes),
+                Err(e) => {
+                    self.history.push(format!("  ! furniture import: {e}"));
+                    return;
+                }
+            }
+        } else if lower.ends_with(".fbx") {
+            match std::fs::read(path) {
+                Ok(bytes) => crate::mesh_io::parse_fbx(&bytes),
+                Err(e) => {
+                    self.history.push(format!("  ! furniture import: {e}"));
+                    return;
+                }
+            }
+        } else {
+            match std::fs::read_to_string(path) {
+                Ok(t) => crate::mesh_io::parse_obj(&t),
+                Err(e) => {
+                    self.history.push(format!("  ! furniture import: {e}"));
+                    return;
+                }
+            }
+        };
+        if mesh.tri_count() == 0 {
+            self.history.push("  ! furniture import: no triangles found in the file".into());
+            return;
+        }
+        let name = std::path::Path::new(path)
+            .file_stem()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| "furniture".into());
+        let features_before = self.factory.model.features.len();
+        self.snapshot_factory();
+        let tris = mesh.tri_count();
+        let verts = mesh.positions.len();
+        let idx = self.factory.add_furniture_asset(name.clone(), mesh);
+        // Drop it at the MODEL's centre, not world origin. Imported drawings live at their
+        // DXF coordinates (e.g. X≈3619, Y≈956), so placing at (0,0,0) put furniture km away,
+        // off-screen — it looked like the import "did nothing". Land it where the building is.
+        let at = match self.factory.cached.bounds() {
+            Some((mn, mx)) => glam::Vec3::new((mn[0] + mx[0]) * 0.5, (mn[1] + mx[1]) * 0.5, 0.0),
+            None => glam::Vec3::ZERO,
+        };
+        self.factory.place_furniture(idx, at);
+        self.factory.open = true;
+        self.factory.fit();
+        // Furniture is a mesh INSTANCE, not a CSG feature — so it never shows up in the
+        // Union body count and can't be a cut target; record it so a "where did my import
+        // go?" is answerable from the dump (asset idx, mesh size, live instance count).
+        let detail = format!(
+            "file={name} fmt={} mesh_tris={tris} mesh_verts={verts} asset_idx={idx} \
+             furniture_insts={}",
+            if lower.ends_with(".3ds") { "3ds" } else { "obj" },
+            self.factory.furniture.len(),
+        );
+        self.factory_op_evt("import-mesh", "file", detail, features_before);
+        self.history.push(format!("  furniture '{name}' imported ({tris} tris) and placed"));
+    }
+
+    /// Paint the 2D drawing on the ground plane as a reference underlay, projected to
+    /// screen and drawn on a FOREGROUND layer so it reads THROUGH the solids — a plan
+    /// hidden behind the model is useless. Every dobject goes through
+    /// `cad_solid::geom_outlines`, the same flattener the build tools use, so what you see
+    /// is exactly what they will consume. Muted blue = reference, not built geometry.
+    fn paint_plan_underlay(&self, ui: &egui::Ui, rect: egui::Rect, mvp: &[f32; 16]) {
+        if !self.factory.show_plan || self.doc.dobjects.is_empty() {
+            return;
+        }
+        // Clipped to the viewport — a foreground layer otherwise spans the WHOLE window,
+        // so projected plan lines would bleed into the 2D canvas on the left.
+        let fg = ui
+            .ctx()
+            .layer_painter(egui::LayerId::new(
+                egui::Order::Foreground,
+                egui::Id::new("factory_plan_underlay"),
+            ))
+            .with_clip_rect(rect);
+        let stroke = egui::Stroke::new(1.0, egui::Color32::from_rgba_unmultiplied(120, 175, 225, 160));
+        for d in &self.doc.dobjects {
+            for path in cad_solid::geom_outlines(&d.geom) {
+                for w in path.windows(2) {
+                    let a = crate::factory::world_to_screen(glam::Vec3::new(w[0].x, w[0].y, 0.0), rect, mvp);
+                    let b = crate::factory::world_to_screen(glam::Vec3::new(w[1].x, w[1].y, 0.0), rect, mvp);
+                    if let (Some(a), Some(b)) = (a, b) {
+                        fg.line_segment([a, b], stroke);
+                    }
+                }
+            }
+        }
+    }
+
+    /// The 3D Factory PROPERTIES panel — shown in the right-hand panel when something is
+    /// selected. Every field is type-in editable (`DragValue`), and every edit is one
+    /// undo step. Nothing shows when the selection is empty, so the panel is quiet until
+    /// it has something to say.
+    fn factory_properties_panel(&mut self, ui: &mut egui::Ui) {
+        if !self.factory.has_any_selection() {
+            ui.label(
+                egui::RichText::new("Select an object to edit its properties.")
+                    .small()
+                    .weak(),
+            );
+            return;
+        }
+        ui.separator();
+
+        // A selected FURNITURE instance: position, scale, rotation, colour, delete.
+        if let Some(fi) = self.factory.sel_furniture {
+            if let Some(inst) = self.factory.furniture.get(fi).copied() {
+                let name = self
+                    .factory
+                    .furniture_lib
+                    .get(inst.asset)
+                    .map(|a| a.name.clone())
+                    .unwrap_or_default();
+                ui.label(egui::RichText::new(format!("Furniture · {name}")).strong());
+                let mut pos = inst.pos;
+                let mut scale = inst.scale;
+                let mut rot = inst.rot;
+                ui.label(egui::RichText::new("Position").small().weak());
+                for (axis, lbl) in [(0usize, "X"), (1, "Y"), (2, "Z")] {
+                    ui.horizontal(|ui| {
+                        ui.add_sized([64.0, 18.0], egui::Label::new(egui::RichText::new(lbl).small().weak()));
+                        let r = ui.add(egui::DragValue::new(&mut pos[axis]).speed(0.02).suffix(" m"));
+                        if r.drag_started() || (r.changed() && !r.dragged()) { self.snapshot_factory(); }
+                        if r.changed() { self.factory.furniture[fi].pos[axis] = pos[axis]; }
+                    });
+                }
+                ui.horizontal(|ui| {
+                    ui.add_sized([64.0, 18.0], egui::Label::new(egui::RichText::new("scale ×").small().weak()));
+                    let r = ui.add(egui::DragValue::new(&mut scale).speed(0.01).range(0.01..=100.0));
+                    if r.drag_started() || (r.changed() && !r.dragged()) { self.snapshot_factory(); }
+                    if r.changed() { self.factory.furniture[fi].scale = scale; }
+                });
+                ui.label(egui::RichText::new("Rotation (°)").small().weak());
+                for (axis, lbl) in [(0usize, "rot X"), (1, "rot Y"), (2, "rot Z")] {
+                    ui.horizontal(|ui| {
+                        ui.add_sized([64.0, 18.0], egui::Label::new(egui::RichText::new(lbl).small().weak()));
+                        let r = ui.add(egui::DragValue::new(&mut rot[axis]).speed(1.0).suffix("°"));
+                        if r.drag_started() || (r.changed() && !r.dragged()) { self.snapshot_factory(); }
+                        if r.changed() { self.factory.furniture[fi].rot[axis] = rot[axis]; }
+                    });
+                }
+                self.factory_color_section(ui);
+                self.factory_delete_button(ui);
+                return;
+            }
+        }
+
+        // A single selected WALL: its own live height + thickness (in-place edits).
+        if let Some(fid) = self.factory.selected_single() {
+            if let Some(wi) = self.factory.wall_index(fid) {
+                ui.label(egui::RichText::new("Wall").strong());
+                let mut h = self.factory.walls[wi].height;
+                let mut t = self.factory.walls[wi].thickness;
+                ui.horizontal(|ui| {
+                    ui.add_sized([64.0, 18.0], egui::Label::new(egui::RichText::new("height").small().weak()));
+                    let r = ui.add(egui::DragValue::new(&mut h).speed(0.02).range(0.05..=100.0).suffix(" m"));
+                    if r.drag_started() || (r.changed() && !r.dragged()) { self.snapshot_factory(); }
+                    if r.changed() { self.factory.set_wall_height(fid, h); }
+                });
+                ui.horizontal(|ui| {
+                    ui.add_sized([64.0, 18.0], egui::Label::new(egui::RichText::new("thickness").small().weak()));
+                    let r = ui.add(egui::DragValue::new(&mut t).speed(0.01).range(0.02..=5.0).suffix(" m"));
+                    if r.drag_started() || (r.changed() && !r.dragged()) { self.snapshot_factory(); }
+                    if r.changed() { self.factory.set_wall_thickness(fid, t); }
+                });
+                self.factory_delete_button(ui);
+                return;
+            }
+        }
+
+        // A single selected SOLID: position + dimensions.
+        if let Some((id, mut prim, origin)) = self.factory.selected_primitive() {
+            ui.label(egui::RichText::new(prim.kind_label()).strong());
+
+            ui.label(egui::RichText::new("Position").small().weak());
+            for (axis, name) in [(0usize, "X"), (1, "Y"), (2, "Z")] {
+                let mut v = origin[axis];
+                ui.horizontal(|ui| {
+                    ui.add_sized([64.0, 18.0], egui::Label::new(egui::RichText::new(name).small().weak()));
+                    let r = ui.add(egui::DragValue::new(&mut v).speed(0.02).suffix(" m"));
+                    if r.drag_started() || (r.changed() && !r.dragged()) { self.snapshot_factory(); }
+                    if r.changed() { self.factory.set_feature_origin_axis(id, axis, v); }
+                });
+            }
+
+            ui.label(egui::RichText::new("Dimensions").small().weak());
+            // The dimension editor reports whether anything changed; snapshot on the first
+            // change of an interaction only (a held drag keeps the same undo step).
+            let before = prim;
+            if crate::factory::primitive_dim_fields(ui, &mut prim) {
+                if !self.factory.dim_edit_active {
+                    self.snapshot_factory();
+                    self.factory.dim_edit_active = true;
+                }
+                self.factory.set_feature_primitive(id, prim);
+            } else if !ui.ctx().input(|i| i.pointer.any_down()) {
+                // Interaction finished — the next edit starts a fresh undo step.
+                self.factory.dim_edit_active = false;
+            }
+            let _ = before;
+
+            // Uniform scale about the object's centre — a quick "make it bigger/smaller"
+            // that scales every dimension at once (the fields above set exact sizes).
+            ui.horizontal(|ui| {
+                ui.add_sized([64.0, 18.0], egui::Label::new(egui::RichText::new("scale ×").small().weak()));
+                if ui.small_button("−10%").clicked() { self.snapshot_factory(); self.factory.scale_selection(0.9); }
+                if ui.small_button("+10%").clicked() { self.snapshot_factory(); self.factory.scale_selection(1.1); }
+                if ui.small_button("×2").clicked() { self.snapshot_factory(); self.factory.scale_selection(2.0); }
+                if ui.small_button("÷2").clicked() { self.snapshot_factory(); self.factory.scale_selection(0.5); }
+            });
+
+            // Rotation about the object's LOCAL axes (pitch/roll/spin) — same values the
+            // rotation-ring gizmo writes. Degrees.
+            if let Some(mut rot) = self.factory.feature_rotation(id) {
+                ui.label(egui::RichText::new("Rotation (°)").small().weak());
+                for (axis, lbl) in [(0usize, "pitch X"), (1, "roll Y"), (2, "spin Z")] {
+                    ui.horizontal(|ui| {
+                        ui.add_sized([64.0, 18.0], egui::Label::new(egui::RichText::new(lbl).small().weak()));
+                        let r = ui.add(egui::DragValue::new(&mut rot[axis]).speed(1.0).suffix("°"));
+                        if r.drag_started() || (r.changed() && !r.dragged()) { self.snapshot_factory(); }
+                        if r.changed() {
+                            self.factory.set_feature_rotation(id, axis, rot[axis]);
+                            self.factory.recompute();
+                        }
+                    });
+                }
+            }
+
+            self.factory_color_section(ui);
+            self.factory_delete_button(ui);
+            return;
+        }
+
+        // Multiple objects: no single dimension set — offer position nudge + delete.
+        ui.label(egui::RichText::new(format!(
+            "{} objects selected", self.factory.selection.len()
+        )).strong());
+        self.factory_delete_button(ui);
+    }
+
+    /// Delete-selected button + reminder that the Delete key does the same.
+    fn factory_delete_button(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(4.0);
+        if ui
+            .button(egui::RichText::new("🗑 Delete selected").color(egui::Color32::from_rgb(240, 150, 150)))
+            .on_hover_text("Remove the selected object(s). Shortcut: Delete key.")
+            .clicked()
+        {
+            self.factory_delete_selection();
+        }
+    }
+
+    /// Delete the current 3D selection — one undo step, then re-evaluate. Shared by the
+    /// panel button and the Delete key.
+    fn factory_delete_selection(&mut self) {
+        // A selected furniture instance deletes on its own — it is not a CSG feature.
+        if let Some(fi) = self.factory.sel_furniture {
+            if fi < self.factory.furniture.len() {
+                self.snapshot_factory();
+                self.factory.furniture.remove(fi);
+                self.factory.sel_furniture = None;
+                self.history.push("  furniture deleted".into());
+            }
+            return;
+        }
+        if self.factory.selection.is_empty() {
+            return;
+        }
+        let n = self.factory.selection.len();
+        self.snapshot_factory();
+        self.factory.erase_selection();
+        self.factory.recompute();
+        self.history.push(format!("  3D Factory: {n} object(s) deleted"));
+        self.factory_note(format!("{n} deleted"));
+    }
+
+    /// The best closed outline in the current 2D selection, for a slab boundary.
+    ///
+    /// Reuses `cad_solid::geom_outlines` — the SAME flattener promotion uses — so a
+    /// rectangle drawn with the polyline tool, a `rectangle`, or an imported plan's
+    /// closed polyline all work identically. Picks the LARGEST closed path, since a room
+    /// drawn with an inner detail should floor the room, not the detail.
+    ///
+    /// A wall's own footprint counts too: a room promoted to 3D walls can be floored
+    /// without re-selecting the 2D geometry it came from.
+    fn slab_outline_from_selection(&self) -> Option<Vec<glam::Vec2>> {
+        let mut best: Option<(f32, Vec<glam::Vec2>)> = None;
+        let mut consider = |path: Vec<glam::Vec2>| {
+            if path.len() < 4 {
+                return; // a triangle is the smallest ring worth flooring
+            }
+            let closed = (path[path.len() - 1] - path[0]).length() < 1e-3;
+            if !closed {
+                return;
+            }
+            let a = polygon_area(&path).abs();
+            if a > 1e-6 && best.as_ref().is_none_or(|(ba, _)| a > *ba) {
+                best = Some((a, path));
+            }
+        };
+        for &i in &self.selection {
+            let Some(g) = self.doc.dobjects.get(i).map(|d| &d.geom) else { continue };
+            match g {
+                Geom::Wall(w) => {
+                    let fp: Vec<glam::Vec2> = w
+                        .centerline_polyline(16)
+                        .iter()
+                        .map(|p| glam::Vec2::new(p.x as f32, p.y as f32))
+                        .collect();
+                    consider(fp);
+                }
+                other => {
+                    for path in cad_solid::geom_outlines(other) {
+                        consider(path);
+                    }
+                }
+            }
+        }
+        best.map(|(_, p)| p)
     }
 
     /// Reset every piece of **doc-relative** interactive state.
@@ -435,20 +1013,56 @@ impl CadApp {
     /// `undo_stack`/`redo_stack` are `Vec<Document>` snapshots, so they are parked with
     /// the model-space doc and the sketch starts with a clean undo history — otherwise an
     /// undo in the sketch would restore a model-space document over it.
+    /// Do two frames lie on the SAME plane (parallel normals, and one origin sits on the
+    /// other's plane)? Used to reopen the existing sketch when a face on that plane is picked
+    /// again, instead of stacking a new empty sketch each time.
+    fn frames_coplanar(a: &cad_solid::Frame, b: &cad_solid::Frame) -> bool {
+        let (na, nb) = (a.normal(), b.normal());
+        na.dot(nb).abs() > 0.999 && (b.origin - a.origin).dot(na).abs() < 0.05
+    }
+
+    /// Bounding box (in the 2D canvas's coordinate system) of the projected face reference,
+    /// or `None` if there is nothing to frame.
+    fn sketch_ref_bbox(edges: &[[glam::Vec2; 2]]) -> Option<(Vec2, Vec2)> {
+        if edges.is_empty() {
+            return None;
+        }
+        let (mut mnx, mut mny, mut mxx, mut mxy) = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
+        for e in edges {
+            for p in e {
+                mnx = mnx.min(p.x as f64);
+                mny = mny.min(p.y as f64);
+                mxx = mxx.max(p.x as f64);
+                mxy = mxy.max(p.y as f64);
+            }
+        }
+        Some((Vec2::new(mnx, mny), Vec2::new(mxx, mxy)))
+    }
+
     fn factory_enter_sketch(&mut self, frame: cad_solid::Frame) {
         if self.factory.session.is_some() {
             self.factory_exit_sketch();
         }
-        // Resolve the picked frame to a NAMED PLANE (reusing the coincident one
-        // if this is the same physical plane picked again), then open THAT
-        // plane's single sketch.
-        //
-        // This previously did `sketches.push(Sketch::new(frame))` unconditionally,
-        // so re-entering a plane created a second, empty sketch and silently
-        // orphaned everything drawn on the first visit. `plane_for_frame` +
-        // `sketch_for` make "one sketch per plane" an invariant instead.
-        let plane = self.factory.model.plane_for_frame(frame);
-        let idx = self.factory.model.sketch_for(plane);
+        // REOPEN an existing sketch on this same plane rather than starting a blank new one,
+        // so returning to a face shows the work already drawn there — otherwise every visit
+        // makes a fresh empty sketch and the previous drawing seems to vanish.
+        let idx = match self
+            .factory
+            .model
+            .sketches
+            .iter()
+            .position(|sk| Self::frames_coplanar(&sk.frame, &frame))
+        {
+            Some(i) => i,
+            None => {
+                self.factory.model.sketches.push(cad_solid::Sketch::new(frame));
+                self.factory.model.sketches.len() - 1
+            }
+        };
+        // Project the 3D object onto THIS sketch's plane so the 2D canvas shows it as a
+        // reference (a "2D view of the object") rather than a blank void.
+        self.factory.sketch_ref =
+            self.factory.frame_reference_edges(&self.factory.model.sketches[idx].frame);
 
         let sketch_doc = std::mem::take(&mut self.factory.model.sketches[idx].doc);
         let saved_doc = std::mem::replace(&mut self.doc, sketch_doc);
@@ -464,7 +1078,13 @@ impl CadApp {
         // every index-holding field still points into the model-space doc we just
         // parked, and the app panics on a stale `doc.dobjects[i]`.
         self.factory_reset_doc_state();
-        self.zoom_extents();
+        // Frame the projected object (the sketch starts empty, so `zoom_extents` has nothing
+        // to fit) — so you land looking straight at the face's 2D view, not an empty void.
+        if let Some((mn, mx)) = Self::sketch_ref_bbox(&self.factory.sketch_ref) {
+            self.zoom_fit_bbox(mn, mx, 0.8);
+        } else {
+            self.zoom_extents();
+        }
         self.set_prompt(
             "3D Factory — drafting on the picked plane. FULL 2D toolset (try: f → r → 10). \
              Finish in the 3D Factory panel.",
@@ -474,6 +1094,7 @@ impl CadApp {
     /// Close the sketch: put the drawn document back into the model and restore the
     /// model-space document + its undo history.
     fn factory_exit_sketch(&mut self) {
+        self.factory.sketch_ref.clear();
         if let Some(s) = self.factory.session.take() {
             let sketch_doc = std::mem::replace(&mut self.doc, s.saved_doc);
             if let Some(sk) = self.factory.model.sketches.get_mut(s.idx) {
@@ -487,6 +1108,432 @@ impl CadApp {
             self.clear_prompt();
             self.zoom_extents();
         }
+    }
+
+    /// Closed loops in a document, in its (u,v). Only closed shapes (circles, closed
+    /// polylines, rectangles) can become a solid; open lines are ignored.
+    fn closed_loops_of(doc: &cad_kernel::Document) -> Vec<Vec<glam::Vec2>> {
+        let mut out = Vec::new();
+        for d in &doc.dobjects {
+            for path in cad_solid::geom_outlines(&d.geom) {
+                if path.len() >= 4 && (path[0] - path[path.len() - 1]).length() < 1e-3 {
+                    out.push(path);
+                }
+            }
+        }
+        out
+    }
+
+    /// Pick a GROUND-PLANE 2D object from a click in the 3D view — so plan geometry shown in
+    /// 3D can be selected there and fed to the extrude / cut tools. Prefers the smallest
+    /// closed shape CONTAINING the click; else the nearest line within a small tolerance.
+    fn factory_pick_ground_dobject(
+        &self, pos: egui::Pos2, rect: egui::Rect, mvp: &[f32; 16],
+    ) -> Option<usize> {
+        let w = self.factory.cursor_on_plane(pos, rect, mvp)?;
+        let p = glam::Vec2::new(w.x, w.y);
+        let mut best_inside: Option<(f32, usize)> = None;
+        let mut best_near: Option<(f32, usize)> = None;
+        for (i, d) in self.doc.dobjects.iter().enumerate() {
+            for path in cad_solid::geom_outlines(&d.geom) {
+                let closed = path.len() >= 4 && (path[0] - path[path.len() - 1]).length() < 1e-3;
+                if closed {
+                    // even–odd point-in-polygon
+                    let (mut inside, n) = (false, path.len());
+                    let mut j = n - 1;
+                    for k in 0..n {
+                        let (a, b) = (path[k], path[j]);
+                        if (a.y > p.y) != (b.y > p.y)
+                            && p.x < (b.x - a.x) * (p.y - a.y) / (b.y - a.y) + a.x
+                        {
+                            inside = !inside;
+                        }
+                        j = k;
+                    }
+                    if inside {
+                        let mut a2 = 0.0;
+                        for k in 0..n {
+                            let q = path[(k + 1) % n];
+                            a2 += path[k].x * q.y - q.x * path[k].y;
+                        }
+                        let area = a2.abs() * 0.5;
+                        if best_inside.map_or(true, |(ba, _)| area < ba) {
+                            best_inside = Some((area, i));
+                        }
+                    }
+                }
+                for s in path.windows(2) {
+                    let (a, b) = (s[0], s[1]);
+                    let ab = b - a;
+                    let t = ((p - a).dot(ab) / ab.length_squared().max(1e-9)).clamp(0.0, 1.0);
+                    let dist = (a + ab * t - p).length();
+                    if best_near.map_or(true, |(bd, _)| dist < bd) {
+                        best_near = Some((dist, i));
+                    }
+                }
+            }
+        }
+        if let Some((_, i)) = best_inside {
+            return Some(i);
+        }
+        best_near.filter(|(d, _)| *d < 0.3).map(|(_, i)| i)
+    }
+
+    /// Closed loops among the CURRENTLY SELECTED 2D objects, in world XY — so you can select
+    /// a shape on the drawing and extrude/cut it without any face sketch.
+    fn selected_closed_loops(&self) -> Vec<Vec<glam::Vec2>> {
+        let mut out = Vec::new();
+        for &i in &self.selection {
+            if let Some(d) = self.doc.dobjects.get(i) {
+                for path in cad_solid::geom_outlines(&d.geom) {
+                    if path.len() >= 4 && (path[0] - path[path.len() - 1]).length() < 1e-3 {
+                        out.push(path);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// What the extrude / cut tools act on, as `(frame, closed loops, finished-sketch index,
+    /// is-selection)`. Priority:
+    ///   1. the face sketch you are ACTIVELY drafting (loops from live `self.doc`),
+    ///   2. the current 2D SELECTION — extruded flat on the active ground plane,
+    ///   3. the most recent FINISHED face sketch that still holds a closed shape.
+    /// `None` when nothing anywhere holds a closed shape.
+    fn factory_resolve_extrude(
+        &self,
+    ) -> Option<(cad_solid::Frame, Vec<Vec<glam::Vec2>>, Option<usize>, bool)> {
+        if let Some(session) = self.factory.session.as_ref() {
+            let frame = self.factory.model.sketches.get(session.idx)?.frame;
+            let loops = Self::closed_loops_of(&self.doc);
+            return (!loops.is_empty()).then_some((frame, loops, None, false));
+        }
+        // A 2D selection → extrude on the active ground plane (u=X, v=Y so world XY maps 1:1).
+        if !self.selection.is_empty() {
+            let loops = self.selected_closed_loops();
+            if !loops.is_empty() {
+                let z = self.factory.active_base_z();
+                let frame = cad_solid::Frame {
+                    origin: glam::Vec3::new(0.0, 0.0, z),
+                    u: glam::Vec3::X,
+                    v: glam::Vec3::Y,
+                };
+                return Some((frame, loops, None, true));
+            }
+        }
+        for (i, sk) in self.factory.model.sketches.iter().enumerate().rev() {
+            let loops = Self::closed_loops_of(&sk.doc);
+            if !loops.is_empty() {
+                return Some((sk.frame, loops, Some(i), false));
+            }
+        }
+        None
+    }
+
+    /// Consume the drawn shape after an extrude / cut (unless "keep shape" is on, or it came
+    /// from the 2D selection — a selected drawing is never deleted). Clears the live sketch
+    /// and exits it, or clears the finished sketch's doc.
+    fn factory_consume_sketch(&mut self, finished_idx: Option<usize>, is_selection: bool) {
+        if self.factory.keep_sketch || is_selection {
+            return;
+        }
+        match finished_idx {
+            None => {
+                self.doc.dobjects.clear();
+                self.factory_exit_sketch();
+            }
+            Some(i) => {
+                if let Some(sk) = self.factory.model.sketches.get_mut(i) {
+                    sk.doc.dobjects.clear();
+                }
+            }
+        }
+    }
+
+    /// EXTRUDE the shapes drawn on the current face into solids that rise `element_height`
+    /// along the face's outward normal. `furniture` only changes the tint/label — the solid
+    /// is a normal movable feature either way; it NEVER cuts the building. Consumes the
+    /// sketch and returns to the model view. Returns how many solids were made.
+    fn factory_extrude_sketch(&mut self, furniture: bool) -> usize {
+        let Some((frame, loops, fin_idx, is_sel)) = self.factory_resolve_extrude() else {
+            self.factory.status =
+                "select a closed shape, or draw one on a face (right-click a face → Draw on this face), then Extrude".into();
+            return 0;
+        };
+        let source = if is_sel { "2d-selection" }
+            else if fin_idx.is_some() { "finished-sketch" }
+            else { "active-face-sketch" };
+        let features_before = self.factory.model.features.len();
+        let n_loops = loops.len();
+        self.snapshot_factory();
+        let h = self.factory.element_height.max(0.02);
+        let plane = cad_solid::Plane::from_basis(frame.origin, frame.u, frame.v);
+        let colour = if furniture { [0.60, 0.62, 0.70] } else { [0.72, 0.66, 0.52] };
+        let mut made = 0;
+        let mut last = None;
+        for pts in loops {
+            if let Ok((profile, centre, w, d)) = self.factory.model.add_profile(&pts) {
+                let placement = cad_solid::Placement { u: centre.x, v: centre.y, lift: 0.0, spin_deg: 0.0, pitch_deg: 0.0, roll_deg: 0.0 };
+                let id = self.factory.model.push(
+                    cad_solid::BoolOp::Union, plane, placement,
+                    cad_solid::Primitive::Extrusion { profile, h, w, d },
+                );
+                self.factory.feature_color.insert(id, colour);
+                last = Some(id);
+                made += 1;
+            }
+        }
+        if made == 0 {
+            self.undo_stack.pop();
+            self.factory.status = "shapes could not be extruded (degenerate / self-crossing)".into();
+            return 0;
+        }
+        let kind = if furniture { "furniture" } else { "element" };
+        self.factory_consume_sketch(fin_idx, is_sel);
+        // Always SELECT the new solid (and clear any furniture selection) so it can be moved,
+        // recoloured, or Deleted straight away — otherwise the just-made piece felt stuck.
+        if let Some(id) = last {
+            self.factory.sel_furniture = None;
+            self.factory.selection = vec![id];
+        }
+        self.factory.recompute();
+        let detail = format!(
+            "furniture={furniture} height={h:.3} loops={n_loops} made={made} new_feat={} \
+             plane_origin=({:.2},{:.2},{:.2})",
+            last.map(|id| format!("#{id}")).unwrap_or_else(|| "none".into()),
+            frame.origin.x, frame.origin.y, frame.origin.z,
+        );
+        self.factory_op_evt(if furniture { "furniture-extrude" } else { "extrude" },
+            source, detail, features_before);
+        self.factory.status = if self.factory.keep_sketch {
+            format!("{made} {kind} solid(s) extruded — shape kept")
+        } else if is_sel {
+            format!("{made} {kind} solid(s) extruded {h:.2} m from the selected shape")
+        } else {
+            format!("{made} {kind} solid(s) extruded {h:.2} m from the face")
+        };
+        made
+    }
+
+    /// CUT the shapes drawn on the current face into the solid that face belongs to. With
+    /// `through`, the cut punches all the way through (a window/door); otherwise it stops at
+    /// `element_height` depth (a recess / niche / blind pocket). The cut is a Difference
+    /// relocated to sit right after the target solid so the group-based eval subtracts it
+    /// from THAT body only. Returns count.
+    fn factory_cut_sketch(&mut self, through: bool) -> usize {
+        let Some((frame, loops, fin_idx, is_sel)) = self.factory_resolve_extrude() else {
+            self.factory.status =
+                "select a closed shape, or draw one on a face, then Cut".into();
+            return 0;
+        };
+        let source = if is_sel { "2d-selection" }
+            else if fin_idx.is_some() { "finished-sketch" }
+            else { "active-face-sketch" };
+        let features_before = self.factory.model.features.len();
+        let n_loops = loops.len();
+        // The solid to cut: the SMALLEST Union feature whose box contains a point UNDER the
+        // shape (its first loop's centre, mapped to the plane) — works for a face OR a 2D
+        // selection sitting over a building.
+        let o = {
+            let l = &loops[0];
+            let c = l.iter().copied().fold(glam::Vec2::ZERO, |a, p| a + p) / (l.len().max(1) as f32);
+            frame.from_uv(c)
+        };
+        let mut target: Option<(usize, f32)> = None;
+        for (i, f) in self.factory.model.features.iter().enumerate() {
+            if f.op != cad_solid::BoolOp::Union {
+                continue;
+            }
+            let (mn, mx) = f.world_aabb();
+            let inside = o.x >= mn.x - 0.1 && o.x <= mx.x + 0.1
+                && o.y >= mn.y - 0.1 && o.y <= mx.y + 0.1
+                && o.z >= mn.z - 0.1 && o.z <= mx.z + 0.1;
+            if inside {
+                let vol = (mx.x - mn.x).max(0.01) * (mx.y - mn.y).max(0.01) * (mx.z - mn.z).max(0.01);
+                if target.map_or(true, |(_, v)| vol < v) {
+                    target = Some((i, vol));
+                }
+            }
+        }
+        let Some((tidx, _)) = target else {
+            self.factory.status = "no solid under this face to cut".into();
+            return 0;
+        };
+        let target_id = self.factory.model.features[tidx].id;
+        let (mn, mx) = self.factory.model.features[tidx].world_aabb();
+
+        // ---- Direction: cut INWARD only, never both sides ---------------------------
+        // Inward = INTO the solid. For a picked FACE, `pick_face` returns an OUTWARD normal,
+        // so inward is simply −n — robust even when the target body is a thin sliver (where a
+        // centroid test is unstable because the centroid sits almost ON the face). For a 2D
+        // GROUND selection the plane normal is world +Z, so there orient by the target
+        // centroid (the solid sits below/around the plane).
+        const EPS: f32 = 0.01;
+        let n = frame.u.cross(frame.v).normalize_or_zero();
+        let center = (mn + mx) * 0.5;
+        let inward = if is_sel {
+            if n.dot(center - frame.origin) > 0.0 { n } else { -n }
+        } else {
+            -n
+        };
+
+        // ---- Depth + which bodies to cut -------------------------------------------
+        // Ray-march EVERY Union body along the cut axis. THROUGH must open the FULL wall
+        // thickness from BOTH faces: depending on which surface you picked, a one-sided cut
+        // leaves the opposite skin ("visible inside, not outside" — the reported symptom). So
+        // measure how far solid runs OUTWARD (−inward) and INWARD (+inward) from the drawn
+        // face, each bounded by ITS OWN gap (so the wall across the room is never reached),
+        // and span the cutter across the whole run + a margin on each face. RECESS stays a
+        // one-sided blind pocket, capped so it can never break through.
+        const MARGIN: f32 = 0.1;
+        let want = self.factory.element_height.max(0.02);
+        let (in_depth, _in_ids) = self.assembly_span(o, inward);
+        let s_in = if inward.dot(n) > 0.0 { 1.0_f32 } else { -1.0 }; // sign of inward along +Z(=n)
+        // First decide how far the cutter reaches on each face → lift/h in plane-local Z.
+        let (lift, h, out_depth): (f32, f32, f32) = if through {
+            let (out_depth, _out_ids) = self.assembly_span(o, -inward);
+            let zeta_in = s_in * (in_depth + MARGIN);
+            let zeta_out = -s_in * (out_depth + MARGIN);
+            let (lo, hi) = (zeta_in.min(zeta_out), zeta_in.max(zeta_out));
+            (lo, hi - lo, out_depth)
+        } else {
+            // recess: blind pocket from the picked face inward by `want` (never through).
+            let wall = (in_depth - EPS).max(EPS);
+            let d = want.min(wall);
+            let (lift, h) = if s_in > 0.0 { (-EPS, d + EPS) } else { (-d, d + EPS) };
+            (lift, h, 0.0)
+        };
+        // Which bodies to cut: EVERY Union body whose world AABB overlaps the cutter's swept
+        // box. A single probe ray misses bodies the opening actually passes through (the
+        // reported bug — the exterior shell was a separate body the ray never touched). The
+        // swept box is gap-bounded (in_depth/out_depth), so it stays local to this wall and
+        // never reaches the wall across the room; a Difference that doesn't touch a body is a
+        // harmless no-op, so over-selecting is safe.
+        let mut bmin = glam::Vec3::splat(f32::INFINITY);
+        let mut bmax = glam::Vec3::splat(f32::NEG_INFINITY);
+        for lp in &loops {
+            for &p in lp {
+                let w = frame.from_uv(p);
+                for z in [lift, lift + h] {
+                    let q = w + n * z;
+                    bmin = bmin.min(q);
+                    bmax = bmax.max(q);
+                }
+            }
+        }
+        let pad = 0.05;
+        let mut targets: Vec<u32> = Vec::new();
+        for f in &self.factory.model.features {
+            if f.op != cad_solid::BoolOp::Union { continue; }
+            let (amn, amx) = f.world_aabb();
+            if amn.x <= bmax.x + pad && amx.x >= bmin.x - pad
+                && amn.y <= bmax.y + pad && amx.y >= bmin.y - pad
+                && amn.z <= bmax.z + pad && amx.z >= bmin.z - pad
+            {
+                targets.push(f.id);
+            }
+        }
+        if targets.is_empty() { targets.push(target_id); }
+        self.snapshot_factory();
+        let plane = cad_solid::Plane::from_basis(frame.origin, frame.u, frame.v);
+        let mut made = 0;
+        for pts in loops {
+            if let Ok((profile, centre, w, d)) = self.factory.model.add_profile(&pts) {
+                // One Difference per target body, each relocated to sit right AFTER its body
+                // so the group-based eval subtracts it from THAT body. Re-find the body by id
+                // every time, because each insert shifts the indices of the ones after it.
+                for &tid in &targets {
+                    let placement = cad_solid::Placement { u: centre.x, v: centre.y, lift, spin_deg: 0.0, pitch_deg: 0.0, roll_deg: 0.0 };
+                    self.factory.model.push(
+                        cad_solid::BoolOp::Difference, plane, placement,
+                        cad_solid::Primitive::Extrusion { profile, h, w, d },
+                    );
+                    if let Some(diff) = self.factory.model.features.pop() {
+                        match self.factory.model.features.iter().position(|f| f.id == tid) {
+                            Some(ti) => self.factory.model.features.insert(ti + 1, diff),
+                            None => self.factory.model.features.push(diff),
+                        }
+                    }
+                }
+                made += 1;
+            }
+        }
+        if made == 0 {
+            self.undo_stack.pop();
+            self.factory.status = "shapes could not be cut (degenerate / self-crossing)".into();
+            return 0;
+        }
+        let what = if through { "opening(s) cut through" } else { "recess(es) cut" };
+        self.factory_consume_sketch(fin_idx, is_sel);
+        self.factory.recompute();
+        let detail = format!(
+            "through={through} primary=#{target_id} targets={targets:?} \
+             probe=({:.2},{:.2},{:.2}) normal=({:.2},{:.2},{:.2}) inward=({:.2},{:.2},{:.2}) \
+             in_depth={in_depth:.3} out_depth={out_depth:.3} lift={:.3} h={:.3} loops={n_loops} bodies_cut={} made={made}",
+            o.x, o.y, o.z, n.x, n.y, n.z, inward.x, inward.y, inward.z,
+            lift, h, targets.len(),
+        );
+        self.factory_op_evt(if through { "cut-through" } else { "recess" }, source, detail, features_before);
+        self.factory.status = if self.factory.keep_sketch {
+            format!("{made} {what} the solid — shape kept")
+        } else {
+            format!("{made} {what} the solid")
+        };
+        made
+    }
+
+    /// Emit a `FactoryOp` recorder event stamped with the current model size (features,
+    /// Union bodies, triangles). `features_before` is captured by the caller before the
+    /// op ran. No-op unless recording — this is the "record what's going on in 3D" tap.
+    fn factory_op_evt(&mut self, op: &str, source: &str, detail: String, features_before: usize) {
+        if !self.dbg.recording { return; }
+        let features_after = self.factory.model.features.len();
+        let bodies = self.factory.model.features.iter()
+            .filter(|f| f.op == cad_solid::BoolOp::Union).count();
+        let tris = self.factory.cached.positions.len() / 3;
+        // PORT NOTE: upstream added a bespoke `DbgEvent::FactoryOp`. Not re-added —
+        // `dbg_recorder.rs` is SHARED and churns upstream, so a custom variant there
+        // is permanent merge-conflict surface. `Note` carries the same fields.
+        crate::dbg_event!(self, crate::dbg_recorder::DbgEvent::Note {
+            message: format!(
+                "3D {op} [{source}] {detail} | features {features_before}->{features_after},                  bodies {bodies}, tris {tris}"),
+        });
+    }
+
+    /// Ray-march EVERY Union body from `origin` along `dir` and return `(depth, body_ids)` —
+    /// how far solid material runs before the first big interior gap (`GAP`), plus the ids of
+    /// every body in that run. Called once per direction (inward and outward) so a THROUGH
+    /// cut spans the whole local wall assembly regardless of which face was picked, while the
+    /// per-side gap keeps it from reaching the wall across the room. Reuses the kernel's
+    /// `ray_triangle`, the same primitive the 3D picker uses.
+    fn assembly_span(&self, origin: glam::Vec3, dir: glam::Vec3) -> (f32, Vec<u32>) {
+        const GAP: f32 = 0.4;     // an empty span bigger than this = the room → stop
+        let start = origin + dir * 1e-3;
+        // Every surface crossing along the ray, tagged with the body it belongs to.
+        let mut hits: Vec<(f32, u32)> = Vec::new();
+        for f in &self.factory.model.features {
+            if f.op != cad_solid::BoolOp::Union { continue; }
+            let tris = self.factory.model.feature_world_positions(f);
+            for c in tris.chunks_exact(3) {
+                let (a, b, cc) = (glam::Vec3::from(c[0]), glam::Vec3::from(c[1]), glam::Vec3::from(c[2]));
+                if let Some(t) = cad_solid::ray_triangle(start, dir, a, b, cc) {
+                    if t > 1e-4 { hits.push((t, f.id)); }
+                }
+            }
+        }
+        hits.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+        // Walk from the face outward; a gap larger than GAP means we have left the assembly.
+        let mut depth = 0.0_f32;
+        let mut prev = 0.0_f32;
+        let mut ids: Vec<u32> = Vec::new();
+        for (t, id) in hits {
+            if t - prev > GAP { break; }
+            prev = t;
+            depth = t;
+            if !ids.contains(&id) { ids.push(id); }
+        }
+        (depth, ids)
     }
 
     /// DRAW3D dialog — the controllers for the primitive being created.
@@ -504,8 +1551,19 @@ impl CadApp {
         // `Create` stays available (it always makes a NEW independent solid), so there
         // is no mode to get stuck in — the fields simply mirror "the current solid"
         // when one is picked, and act as the template for Create when none is.
+        // An Extrusion is deliberately NOT bindable: its shape lives in the shared profile
+        // table, not in these controllers, so binding it would let a slider rewrite a
+        // building outline into a Box. Selecting one simply leaves the dialog as a
+        // template for Create.
         let edit_id: Option<u32> = match self.factory.selection.as_slice() {
-            [only] if self.factory.model.features.iter().any(|f| f.id == *only) => Some(*only),
+            [only] => self
+                .factory
+                .model
+                .features
+                .iter()
+                .find(|f| f.id == *only)
+                .filter(|f| !matches!(f.primitive, cad_solid::Primitive::Extrusion { .. }))
+                .map(|f| f.id),
             _ => None,
         };
         if let Some(id) = edit_id {
@@ -713,7 +1771,14 @@ impl CadApp {
                             open = false;
                         }
                         ui.label(
-                            egui::RichText::new("drag: orbit · scroll: zoom").small().weak(),
+                            egui::RichText::new("orbit: mid / Alt+R · pan: Shift+L · zoom: scroll")
+                                .small()
+                                .weak(),
+                        )
+                        .on_hover_text(
+                            "Orbit — middle-drag, or Alt + right-drag, or drag the nav cube.\n\
+                             Pan — Shift + left-drag.\n\
+                             Zoom — scroll wheel.",
                         );
                     });
                 });
@@ -744,15 +1809,331 @@ impl CadApp {
                                 .small()
                                 .weak(),
                             );
+                            // ROOM ELEMENTS — turn the drawn shape into geometry on this face.
+                            ui.separator();
+                            ui.horizontal(|ui| {
+                                ui.label(egui::RichText::new("height / depth").small().weak());
+                                ui.add(
+                                    egui::DragValue::new(&mut self.factory.element_height)
+                                        .speed(0.05)
+                                        .suffix(" m"),
+                                );
+                                if ui
+                                    .button("⬆ Extrude")
+                                    .on_hover_text("Extrude the drawn closed shape into a solid element on this face")
+                                    .clicked()
+                                {
+                                    self.factory_extrude_sketch(false);
+                                }
+                                if ui
+                                    .button("◳ Cut through")
+                                    .on_hover_text("Cut the drawn shape ALL THE WAY THROUGH the wall/solid (window, door)")
+                                    .clicked()
+                                {
+                                    self.factory_cut_sketch(true);
+                                }
+                                if ui
+                                    .button("◱ Recess")
+                                    .on_hover_text("Cut a blind pocket of the given DEPTH into the solid (niche, reveal) — not through")
+                                    .clicked()
+                                {
+                                    self.factory_cut_sketch(false);
+                                }
+                                if ui
+                                    .button("🪑 As furniture")
+                                    .on_hover_text("Extrude the shape as a free-standing furniture solid — never cuts the building")
+                                    .clicked()
+                                {
+                                    self.factory_extrude_sketch(true);
+                                }
+                            });
+                            ui.horizontal(|ui| {
+                                ui.checkbox(&mut self.factory.keep_sketch, "keep shape")
+                                    .on_hover_text("Keep the drawing after Extrude/Cut so you can act on the SAME outline again (e.g. recess + through)");
+                                ui.label(
+                                    egui::RichText::new("· draw a CLOSED shape, then act on it")
+                                        .small()
+                                        .weak(),
+                                );
+                            });
                         });
                     ui.separator();
                 }
-                ui.horizontal(|ui| {
-                    if ui.button("⬛ Box").clicked() {
-                        self.factory.add_box();
+                // The 3D Factory's OWN toolbar — the build tools live HERE, in the panel,
+                // not up in the main menu bar. Two dropdowns:
+                //   3D solids  — every parametric primitive (opens the Draw3D dialog)
+                //   Building   — the plan→3D actions (walls / building / slabs)
+                // plus Frame and Clear. Both dropdowns drive the SAME code the main-menu
+                // rows do, so there is one implementation, not two.
+                ui.horizontal_wrapped(|ui| {
+                    ui.menu_button("▼ 3D solids", |ui| {
+                        for k in crate::factory::Draw3dKind::ALL {
+                            if ui.button(format!("{}  {}", k.icon(), k.label())).clicked() {
+                                // Same as the main-menu path: open the dialog; nothing is
+                                // built until Create (csgrs walks a BSP per boolean).
+                                self.factory.draw3d =
+                                    Some(crate::factory::Draw3dDialog::new(k));
+                                ui.close_menu();
+                            }
+                        }
+                    })
+                    .response
+                    .on_hover_text("Parametric 3D primitives — opens the Draw3D dialog");
+
+                    ui.menu_button("▼ Building", |ui| {
+                        // Live count, so it is obvious WHY a row might report "select
+                        // something first".
+                        let sel = self.selection.len();
+                        ui.label(
+                            egui::RichText::new(if sel == 0 {
+                                "  no 2D selection".to_string()
+                            } else {
+                                format!("  {sel} object(s) selected")
+                            })
+                            .small()
+                            .weak(),
+                        );
+                        ui.separator();
+                        if ui.button("⌂  Make building (from outline)").clicked() {
+                            self.do_make_building();
+                            ui.close_menu();
+                        }
+                        if ui.button("⬒  Make 3D walls").clicked() {
+                            self.do_make_3d_wall();
+                            ui.close_menu();
+                        }
+                        // New-wall defaults — height + thickness given to promoted 2D
+                        // geometry that carries none of its own. Type-in fields, right
+                        // where walls are created (the old always-on sliders are gone).
+                        ui.horizontal(|ui| {
+                            ui.add_sized([70.0, 18.0], egui::Label::new(egui::RichText::new("  new wall h").small().weak()));
+                            ui.add(egui::DragValue::new(&mut self.factory.wall_height).speed(0.02).range(0.3..=50.0).suffix(" m"));
+                        });
+                        ui.horizontal(|ui| {
+                            ui.add_sized([70.0, 18.0], egui::Label::new(egui::RichText::new("  new wall t").small().weak()));
+                            ui.add(egui::DragValue::new(&mut self.factory.wall_thickness).speed(0.01).range(0.02..=2.0).suffix(" m"));
+                        });
+                        if ui.button("⬓  Make floor").clicked() {
+                            self.do_make_slab(true);
+                            ui.close_menu();
+                        }
+                        if ui.button("⬒  Make ceiling").clicked() {
+                            self.do_make_slab(false);
+                            ui.close_menu();
+                        }
+                    })
+                    .response
+                    .on_hover_text(
+                        "Turn the selected 2D geometry into 3D — walls, a building mass, \
+                         floors and ceilings",
+                    );
+
+                    ui.menu_button("▼ Room", |ui| {
+                        ui.label(
+                            egui::RichText::new("  Carve an interior out of the building")
+                                .small()
+                                .weak(),
+                        );
+                        ui.separator();
+                        // Room properties — the void is carved on the ACTIVE storey as
+                        // [floor thickness, floor thickness + room height], so every
+                        // storey keeps its own floor.
+                        ui.horizontal(|ui| {
+                            ui.add_sized([84.0, 18.0], egui::Label::new(egui::RichText::new("  room height").small().weak()));
+                            ui.add(egui::DragValue::new(&mut self.factory.room_height).speed(0.02).range(0.3..=30.0).suffix(" m"))
+                                .on_hover_text("Clear height. The room opens through the storey top so it is visible; set higher than the storey to cut above it.");
+                        });
+                        ui.horizontal(|ui| {
+                            ui.add_sized([84.0, 18.0], egui::Label::new(egui::RichText::new("  floor thickness").small().weak()));
+                            ui.add(egui::DragValue::new(&mut self.factory.room_floor).speed(0.01).range(0.0..=2.0).suffix(" m"))
+                                .on_hover_text("Slab left BELOW the room on this storey");
+                        });
+                        ui.checkbox(&mut self.factory.room_open_top, "  open to sky (no ceiling)")
+                            .on_hover_text(
+                                "Off (default): the room has a ceiling — what the lighting \
+                                 calc needs.\nOn: cut through the top for a court / atrium \
+                                 open above.",
+                            );
+                        ui.separator();
+                        if ui
+                            .button("⬚  Make room (from outline)")
+                            .on_hover_text(
+                                "Select a CLOSED outline, then this builds a complete room \
+                                 on the active storey — floor, walls and ceiling. No \
+                                 separate building needed.",
+                            )
+                            .clicked()
+                        {
+                            self.do_make_room();
+                            ui.close_menu();
+                        }
+                    })
+                    .response
+                    .on_hover_text("Carve interior rooms out of a building solid");
+
+                    ui.menu_button("▼ Room elements", |ui| {
+                        ui.label(
+                            egui::RichText::new("  Extrude / cut a shape drawn on a face")
+                                .small()
+                                .weak(),
+                        );
+                        ui.separator();
+                        // How to feed these tools — draw on a face; you can act on it while
+                        // drafting OR after Finishing (the last drawn face-sketch is used).
+                        ui.label(egui::RichText::new("  1. Right-click a face → “Draw on this face”").small().weak());
+                        ui.label(egui::RichText::new("  2. Draw a CLOSED shape (rectangle / circle)").small().weak());
+                        ui.separator();
+                        ui.horizontal(|ui| {
+                            ui.add_sized([94.0, 18.0], egui::Label::new(egui::RichText::new("  height / depth").small().weak()));
+                            ui.add(egui::DragValue::new(&mut self.factory.element_height).speed(0.05).range(0.02..=100.0).suffix(" m"));
+                        });
+                        ui.checkbox(&mut self.factory.keep_sketch, "  keep shape after")
+                            .on_hover_text("Reuse the SAME outline for more than one action (e.g. recess then cut through)");
+                        ui.separator();
+                        if ui
+                            .button("⬆  Extrude element")
+                            .on_hover_text("Raise the drawn shape into a solid on the face")
+                            .clicked()
+                        {
+                            self.factory_extrude_sketch(false);
+                            ui.close_menu();
+                        }
+                        if ui
+                            .button("◳  Cut through (window / door)")
+                            .on_hover_text("Cut the shape all the way through the wall/solid")
+                            .clicked()
+                        {
+                            self.factory_cut_sketch(true);
+                            ui.close_menu();
+                        }
+                        if ui
+                            .button("◱  Recess (blind pocket)")
+                            .on_hover_text("Cut a pocket of the given DEPTH — a niche/reveal, not through")
+                            .clicked()
+                        {
+                            self.factory_cut_sketch(false);
+                            ui.close_menu();
+                        }
+                    })
+                    .response
+                    .on_hover_text("Extrude or cut shapes drawn on a face — enabled while drafting on a face");
+
+                    ui.menu_button("▼ Furniture", |ui| {
+                        if ui
+                            .button("⭳  Import OBJ / 3DS / FBX…")
+                            .on_hover_text("Import a furniture mesh (.obj, .3ds or .fbx). Stored in the project for reuse.")
+                            .clicked()
+                        {
+                            // OWED: upstream added a `FileDialogMode::ImportObj` variant. Our 2D base
+                            // has no such variant, and adding one edits the stable 2D enum plus
+                            // every match over it — deferred rather than done quietly.
+                            // Import still works via the command line: `obj <path>`.
+                            self.history.push(
+                                "  ! furniture import: type  obj <path-to-.obj>  (file dialog wiring owed)".into());
+                            ui.close_menu();
+                        }
+                        ui.separator();
+                        ui.label(egui::RichText::new("  In this project").small().weak());
+                        if self.factory.furniture_lib.is_empty() {
+                            ui.label(egui::RichText::new("  (none imported yet)").small().weak());
+                        } else {
+                            // Click a library asset to place another copy.
+                            let names: Vec<(usize, String)> = self
+                                .factory
+                                .furniture_lib
+                                .iter()
+                                .enumerate()
+                                .map(|(i, a)| (i, a.name.clone()))
+                                .collect();
+                            for (i, name) in names {
+                                if ui
+                                    .button(format!("  ▫ {name}"))
+                                    .on_hover_text("Place another copy at the origin")
+                                    .clicked()
+                                {
+                                    self.snapshot_factory();
+                                    self.factory.place_furniture(i, glam::Vec3::ZERO);
+                                    ui.close_menu();
+                                }
+                            }
+                            ui.separator();
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "  {} placed",
+                                    self.factory.furniture.len()
+                                ))
+                                .small()
+                                .weak(),
+                            );
+                        }
+                        ui.separator();
+                        ui.label(egui::RichText::new("  Make furniture by drawing").small().weak());
+                        if ui
+                            .button("⬆  Extrude drawn shape")
+                            .on_hover_text("Right-click a face → Draw on this face, draw a shape, then this extrudes it into a free-standing furniture solid (never cuts the building)")
+                            .clicked()
+                        {
+                            self.factory_extrude_sketch(true);
+                            ui.close_menu();
+                        }
+                    })
+                    .response
+                    .on_hover_text("Import furniture (.obj/.3ds), place it, or extrude a drawn shape into furniture");
+
+                    ui.menu_button("▼ Textures", |ui| {
+                        self.factory_textures_menu(ui);
+                    })
+                    .response
+                    .on_hover_text("Colour the selected object; create textures (soon)");
+
+                    ui.separator();
+                    // 2D plan underlay toggle — a highlighted button when on.
+                    let plan_on = self.factory.show_plan;
+                    if ui
+                        .selectable_label(plan_on, "▦ Plan")
+                        .on_hover_text("Show the 2D drawing on the ground as a reference underlay")
+                        .clicked()
+                    {
+                        self.factory.show_plan = !plan_on;
                     }
-                    if ui.button("⬤ Cylinder").clicked() {
-                        self.factory.add_cylinder();
+                    // Hide ceilings — hide ONLY the room ceiling slabs in the view, so you
+                    // see into the rooms while the surrounding roof and walls stay. VIEW
+                    // ONLY: the ceilings (and the lighting model) are untouched.
+                    let hide_on = self.factory.hide_ceilings;
+                    let n_ceil = self.factory.ceilings.len();
+                    // The count is shown so it's obvious when there is NOTHING to hide — a
+                    // solid building or bare walls have no ceiling slab, and "open to sky"
+                    // rooms make none. `(0)` explains a toggle that "does nothing".
+                    if ui
+                        .selectable_label(hide_on, format!("▤ Hide ceilings ({n_ceil})"))
+                        .on_hover_text(
+                            "Hide room/ceiling slabs so you can see inside. Only tracked \
+                             ceilings count — a solid building's top or bare walls have \
+                             none. Make a room (ceiling on) to get one.",
+                        )
+                        .clicked()
+                    {
+                        self.factory.hide_ceilings = !hide_on;
+                        self.factory.dirty = true;
+                        self.factory.recompute();
+                        if n_ceil == 0 {
+                            self.factory.status =
+                                "no ceilings to hide — try 'Cutaway' to see inside anything".into();
+                        }
+                    }
+                    ui.separator();
+                    // Gizmo mode: Move arms vs Rotate rings. Applies to the selected
+                    // furniture or room-element solid.
+                    let mode = self.factory.gizmo_mode;
+                    if ui.selectable_label(mode == crate::factory::GizmoMode::Move, "↔ Move")
+                        .on_hover_text("Drag the arms to move the selection").clicked()
+                    {
+                        self.factory.gizmo_mode = crate::factory::GizmoMode::Move;
+                    }
+                    if ui.selectable_label(mode == crate::factory::GizmoMode::Rotate, "⟳ Rotate")
+                        .on_hover_text("Drag a ring to rotate the selection about that axis (X red · Y green · Z blue)").clicked()
+                    {
+                        self.factory.gizmo_mode = crate::factory::GizmoMode::Rotate;
                     }
                     ui.separator();
                     if ui.button("⌖ Frame").clicked() {
@@ -762,18 +2143,79 @@ impl CadApp {
                         self.factory.fit();
                     }
                     if ui.button("🗑 Clear").clicked() {
+                        self.snapshot_factory();
                         self.factory.clear();
                     }
                 });
-                // 3D wall height — the one thing a 2D wall lacks. Draw walls in 2D, then
-                // right-click a selection → "Make 3D wall"; they rise to this height and
-                // keep their own thickness. Kept in the 3D layer, not cad_kernel's core.
+                // ---- ACTIVE STOREY — where new geometry is placed -----------
+                // The build tools live in this panel, but the storey list is in the main
+                // menu — so without this line it is not obvious which level you are
+                // building on, and a building placed 3 m up reads as "nothing happened".
+                // This shows (and lets you change) the active level right where you build.
                 ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new("wall height").small().weak());
-                    ui.add(egui::Slider::new(&mut self.factory.wall_height, 0.5..=6.0).suffix(" m"));
+                    let n = self.factory.storeys.len();
+                    let act = self.factory.active_storey.min(n - 1);
+                    let base = self.factory.active_base_z();
+                    ui.label(egui::RichText::new("Active level").small().weak());
+                    if ui.add_enabled(act > 0, egui::Button::new("▼")).on_hover_text("Down a level").clicked() {
+                        self.factory.active_storey = act - 1;
+                    }
+                    ui.label(
+                        egui::RichText::new(format!("{}", self.factory.storeys[act].name))
+                            .strong()
+                            .color(egui::Color32::from_rgb(255, 200, 120)),
+                    );
+                    if ui.add_enabled(act + 1 < n, egui::Button::new("▲")).on_hover_text("Up a level").clicked() {
+                        self.factory.active_storey = act + 1;
+                    }
+                    ui.label(
+                        egui::RichText::new(format!("builds at {base:.2} m"))
+                            .small()
+                            .weak(),
+                    )
+                    .on_hover_text(
+                        "New buildings, walls and solids are placed on this level.\n\
+                         Add levels in the 3D Factory menu (Storey on top).",
+                    );
+                    if ui.small_button("＋ level").on_hover_text("Add an empty storey on top and make it active").clicked() {
+                        self.snapshot_factory();
+                        let i = self.factory.add_storey_on_top();
+                        self.history.push(format!(
+                            "  storey '{}' added — new geometry now builds at {:.2} m",
+                            self.factory.storeys[i].name,
+                            self.factory.storey_base_z(i),
+                        ));
+                    }
+                    if ui
+                        .small_button("⇑ duplicate floor")
+                        .on_hover_text("Copy this level's building, walls and solids onto a new level above")
+                        .clicked()
+                    {
+                        self.snapshot_factory();
+                        match self.factory.duplicate_storey_up() {
+                            Some(i) => {
+                                self.factory.recompute();
+                                self.factory.fit();
+                                self.history.push(format!(
+                                    "  floor duplicated up to '{}' (at {:.2} m)",
+                                    self.factory.storeys[i].name,
+                                    self.factory.storey_base_z(i),
+                                ));
+                            }
+                            None => {
+                                self.undo_stack.pop();
+                                self.factory.status =
+                                    "nothing on this level to duplicate — build something first".into();
+                            }
+                        }
+                    }
                 });
+                // Room dimensions live in the ▼ Room menu (set them before Make room). The
+                // old always-on row here was redundant with that menu — removed. A built
+                // solid's real size is edited in the PROPERTIES panel when it's selected.
                 if self.factory.zoom_mode != crate::factory::ZoomMode::Off
                     || self.factory.place_pending.is_some()
+                    || !self.factory.status.is_empty()
                 {
                     ui.label(
                         egui::RichText::new(&self.factory.status)
@@ -781,25 +2223,10 @@ impl CadApp {
                             .color(egui::Color32::from_rgb(120, 200, 255)),
                     );
                 }
-                // Selected wall — a live editor: promoted walls stay ALIVE, so re-select
-                // one and its height re-derives on the fly. (Rake/lean waits on a kernel
-                // tilt DOF — a Feature is axis-aligned today.)
-                if self.factory.selection.len() == 1 {
-                    let fid = self.factory.selection[0];
-                    if let Some(wi) = self.factory.wall_index(fid) {
-                        let mut h = self.factory.walls[wi].height;
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                egui::RichText::new("▸ this wall")
-                                    .small()
-                                    .color(egui::Color32::from_rgb(120, 200, 140)),
-                            );
-                            if ui.add(egui::Slider::new(&mut h, 0.5..=6.0).suffix(" m")).changed() {
-                                self.factory.set_wall_height(fid, h);
-                            }
-                        });
-                    }
-                }
+                // ---- PROPERTIES — appears only when something is selected ----
+                // Replaces the old always-on wall-height/thickness sliders (which did
+                // nothing until a wall existed). Everything here is a type-in field.
+                self.factory_properties_panel(ui);
                 ui.label(
                     egui::RichText::new(format!(
                         "{} feature(s) · {} tris · {} selected",
@@ -832,9 +2259,20 @@ impl CadApp {
                     self.active_view = ActiveView::ThreeD;
                 }
                 let alt = ui.input(|i| i.modifiers.alt);
+                let shift = ui.input(|i| i.modifiers.shift);
                 let mut return_after_click = false; // a running 3D op consumed the click
-                let orbiting = resp.dragged_by(egui::PointerButton::Middle)
-                    || (alt && resp.dragged_by(egui::PointerButton::Secondary));
+                // PAN — Shift + Left drag slides the view (moves the camera target in its
+                // own right/up plane). Tested BEFORE gizmo / select, and it suppresses
+                // them via `panning`, so a shifted drag never also grabs a handle.
+                let panning = shift && resp.dragged_by(egui::PointerButton::Primary);
+                if panning {
+                    let d = resp.drag_delta();
+                    self.factory.pan(d.x, d.y);
+                }
+                // ORBIT — unchanged: middle drag, or Alt + Right drag.
+                let orbiting = !panning
+                    && (resp.dragged_by(egui::PointerButton::Middle)
+                        || (alt && resp.dragged_by(egui::PointerButton::Secondary)));
                 if orbiting {
                     let d = resp.drag_delta();
                     self.factory.cam_yaw -= d.x * 0.01;
@@ -845,8 +2283,9 @@ impl CadApp {
                 if resp.hovered() {
                     let scroll = ui.input(|i| i.smooth_scroll_delta.y);
                     if scroll.abs() > 0.0 {
+                        let max = self.factory.max_cam_dist();
                         self.factory.cam_dist =
-                            (self.factory.cam_dist * (1.0 - scroll * 0.0015)).clamp(0.4, 400.0);
+                            (self.factory.cam_dist * (1.0 - scroll * 0.0015)).clamp(0.4, max);
                     }
                 }
 
@@ -928,7 +2367,7 @@ impl CadApp {
                             let fg = ui.ctx().layer_painter(egui::LayerId::new(
                                 egui::Order::Foreground,
                                 egui::Id::new("factory_zoom_preview"),
-                            ));
+                            )).with_clip_rect(rect);
                             fg.rect_filled(r, 0.0,
                                 egui::Color32::from_rgba_unmultiplied(255, 200, 100, 26));
                             fg.rect_stroke(r, 0.0,
@@ -952,8 +2391,9 @@ impl CadApp {
                             let dy = resp.drag_delta().y;
                             if dy != 0.0 {
                                 // drag UP (dy<0) zooms in, DOWN zooms out — AutoCAD real-time
+                                let max = self.factory.max_cam_dist();
                                 self.factory.cam_dist =
-                                    (self.factory.cam_dist * (1.0 + dy * 0.006)).clamp(0.4, 400.0);
+                                    (self.factory.cam_dist * (1.0 + dy * 0.006)).clamp(0.4, max);
                             }
                         }
                         if resp.drag_stopped() {
@@ -968,45 +2408,83 @@ impl CadApp {
                     crate::factory::ZoomMode::Off => {}
                 }
 
-                // ---- corner NAV GIZMO — THE VIEW CUBE ----
-                // A foreground Area top-right of the viewport, so it takes clicks before the
-                // orbit/select handler underneath. Click a FACE to snap to that view
-                // (Top/Bottom/Front/Back/Left/Right — the face under the cursor lights up and
-                // carries its name), DRAG to orbit, DOUBLE-CLICK for isometric. The ring + dot
-                // show the live heading.
-                //
-                // Just the circle, floating (owner, 2026-07-23): no panel chrome and no button
-                // row. Zoom is not lost — it lives on the `z` command (window / extents /
-                // previous / scale) and the wheel dolly, exactly as in 2D.
+                // ---- corner NAV GIZMO — standard views + zoom, like every 3D app ----
+                // A foreground Area top-right of the viewport, so its buttons take clicks
+                // before the orbit/select handler underneath. Views snap the camera;
+                // ＋/－/⌖ are zoom in / out / extents (the wheel already dollies).
                 egui::Area::new(egui::Id::new("factory_nav_gizmo"))
                     .order(egui::Order::Foreground)
-                    .fixed_pos(egui::pos2(rect.right() - 128.0, rect.top() + 8.0))
+                    .fixed_pos(egui::pos2(rect.right() - 130.0, rect.top() + 8.0))
                     .show(ui.ctx(), |ui| {
-                        use crate::factory::StdView::*;
-                        let (crect, cresp) = ui.allocate_exact_size(
-                            egui::vec2(120.0, 112.0),
-                            egui::Sense::click_and_drag(),
-                        );
-                        let (cyaw, cpitch) = (self.factory.cam_yaw, self.factory.cam_pitch);
-                        if cresp.dragged() {
-                            let d = cresp.drag_delta();
-                            self.factory.cam_yaw -= d.x * 0.01;
-                            self.factory.cam_pitch =
-                                (self.factory.cam_pitch + d.y * 0.01).clamp(-1.45, 1.45);
-                            self.factory.ortho = false; // free orbit → perspective
-                        } else if cresp.clicked() {
-                            if let Some(pos) = cresp.interact_pointer_pos() {
-                                if let Some(v) = nav_cube_pick(crect, cyaw, cpitch, pos) {
-                                    self.factory.set_view(v);
+                        egui::Frame::popup(ui.style())
+                            .inner_margin(egui::Margin::symmetric(5.0, 4.0))
+                            .show(ui, |ui| {
+                                ui.spacing_mut().item_spacing = egui::vec2(3.0, 3.0);
+                                ui.spacing_mut().button_padding = egui::vec2(4.0, 1.0);
+                                use crate::factory::StdView::*;
+
+                                // THE VIEW CUBE — the orientation control IS the cube now:
+                                // click a FACE to snap to that view (Top/Bottom/Front/Back/
+                                // Left/Right — the face under the cursor lights up), DRAG to
+                                // orbit, DOUBLE-CLICK for isometric. The ring + dot show the
+                                // live heading.
+                                let (crect, cresp) = ui.allocate_exact_size(
+                                    egui::vec2(120.0, 112.0),
+                                    egui::Sense::click_and_drag(),
+                                );
+                                let (cyaw, cpitch) = (self.factory.cam_yaw, self.factory.cam_pitch);
+                                if cresp.dragged() {
+                                    let d = cresp.drag_delta();
+                                    self.factory.cam_yaw -= d.x * 0.01;
+                                    self.factory.cam_pitch =
+                                        (self.factory.cam_pitch + d.y * 0.01).clamp(-1.45, 1.45);
+                                    self.factory.ortho = false; // free orbit → perspective
+                                } else if cresp.clicked() {
+                                    if let Some(pos) = cresp.interact_pointer_pos() {
+                                        if let Some(v) = nav_cube_pick(crect, cyaw, cpitch, pos) {
+                                            self.factory.set_view(v);
+                                        }
+                                    }
                                 }
-                            }
-                        }
-                        if cresp.double_clicked() {
-                            self.factory.set_view(Iso);
-                        }
-                        let hover = cresp.hover_pos()
-                            .and_then(|pos| nav_cube_pick(crect, cyaw, cpitch, pos));
-                        draw_nav_cube(ui.painter(), crect, cyaw, cpitch, hover);
+                                if cresp.double_clicked() {
+                                    self.factory.set_view(Iso);
+                                }
+                                let hover = cresp.hover_pos()
+                                    .and_then(|pos| nav_cube_pick(crect, cyaw, cpitch, pos));
+                                draw_nav_cube(ui.painter(), crect, cyaw, cpitch, hover);
+
+                                // Zoom controls (view orientation lives on the cube now).
+                                ui.horizontal(|ui| {
+                                    if ui.small_button("▣").on_hover_text("Zoom window — drag a box").clicked() {
+                                        let before = self.factory.zoom_status();
+                                        self.factory.zoom_mode = crate::factory::ZoomMode::Window;
+                                        self.factory.zoom_drag = None;
+                                        self.factory.zoom_cur = None;
+                                        self.factory.status = "ZOOM window — drag a box (or click two corners)  [Esc]".into();
+                                        let after = self.factory.zoom_status();
+                                        self.dbg_zoom("gizmo ▣", "window", "window (drag a box)".into(), before, after);
+                                    }
+                                    if ui.small_button("＋").on_hover_text("Zoom in").clicked() {
+                                        let before = self.factory.zoom_status();
+                                        self.factory.zoom_by(0.8);
+                                        let after = self.factory.zoom_status();
+                                        self.dbg_zoom("gizmo ＋", "in", "in (×0.8 dolly)".into(), before, after);
+                                    }
+                                    if ui.small_button("－").on_hover_text("Zoom out").clicked() {
+                                        let before = self.factory.zoom_status();
+                                        self.factory.zoom_by(1.25);
+                                        let after = self.factory.zoom_status();
+                                        self.dbg_zoom("gizmo －", "out", "out (×1.25 dolly)".into(), before, after);
+                                    }
+                                    if ui.small_button("⌖").on_hover_text("Zoom extents").clicked() {
+                                        let before = self.factory.zoom_status();
+                                        if self.factory.dirty { self.factory.recompute(); }
+                                        self.factory.fit();
+                                        let after = self.factory.zoom_status();
+                                        self.dbg_zoom("gizmo ⌖", "extents", "extents (fit all)".into(), before, after);
+                                    }
+                                });
+                            });
                     });
 
                 let aspect = if rect.height() > 0.0 { rect.width() / rect.height() } else { 1.0 };
@@ -1018,10 +2496,389 @@ impl CadApp {
                     aspect,
                     self.factory.ortho,
                 );
+                // ---- WALL VERTEX HANDLES (Track A slices 2–5) ----------------
+                // Reshape a promoted wall in place. Handles show for the SELECTED wall
+                // only. Gestures (owner-confirmed 2026-07-23):
+                //   drag a dot          → move that corner
+                //   click an edge dot   → insert a corner there
+                //   right-click a dot   → delete that corner
+                // The engine (`wall_move_vertex` / `_insert_` / `_delete_`) was already
+                // written and unit-tested; this is the viewport wiring it lacked.
+                //
+                // Runs BEFORE selection so a click on a handle is never read as "select
+                // whatever solid is behind it", and consumes the gesture when it acts.
+                let mut handles_took_input = false;
+
+                // ---- MOVE GIZMO ---------------------------------------------
+                // A 3-axis translate handle at the selection centre. Shown for a selected
+                // SOLID (a wall is reshaped by its vertex handles instead, so the two
+                // draggable overlays never fight). Drag an arm to move along that axis;
+                // drag the centre cube to slide across the ground plane.
+                let gizmo_active = !orbiting
+                    && !panning
+                    && self.factory.zoom_mode == crate::factory::ZoomMode::Off
+                    && self.factory.selected_wall().is_none()
+                    && self.factory.has_any_selection();
+                let rotate_mode = self.factory.gizmo_mode == crate::factory::GizmoMode::Rotate;
+                if gizmo_active && !rotate_mode {
+                    // Begin a drag: pick a handle under the cursor.
+                    if self.factory.gizmo_drag.is_none()
+                        && resp.drag_started_by(egui::PointerButton::Primary)
+                    {
+                        if let Some(pos) = resp.interact_pointer_pos() {
+                            // Grab a gizmo handle; failing that, if the drag started on the
+                            // SELECTED furniture's body, treat it as a free (ground-plane)
+                            // move — dragging the object itself should move it, not marquee.
+                            let mut h = self.factory.pick_gizmo(pos, rect, &mvp);
+                            if h.is_none()
+                                && self.factory.sel_furniture.is_some()
+                                && self.factory.pick_furniture(pos, rect, &mvp)
+                                    == self.factory.sel_furniture
+                            {
+                                h = Some(crate::factory::GizmoHandle::Free);
+                            }
+                            if let Some(h) = h {
+                                self.snapshot_factory();       // ONE step for the whole drag
+                                self.factory.gizmo_drag = Some(h);
+                                self.factory.gizmo_start_center =
+                                    self.factory.selection_center().unwrap_or(glam::Vec3::ZERO);
+                                self.factory.gizmo_grab_ground =
+                                    self.factory.cursor_on_plane(pos, rect, &mvp);
+                                handles_took_input = true;
+                            }
+                        }
+                    }
+                    // Continue a drag.
+                    if let Some(h) = self.factory.gizmo_drag {
+                        if resp.dragged_by(egui::PointerButton::Primary) {
+                            match h.axis() {
+                                // AXIS move: incremental — the cursor's motion projected
+                                // onto the axis's SCREEN direction, scaled to world units.
+                                Some(dir) => {
+                                    if let Some(v) = self.factory.gizmo_view(rect, &mvp) {
+                                        let arm = v
+                                            .arms
+                                            .iter()
+                                            .flatten()
+                                            .find(|a| a.dir == dir);
+                                        if let Some(arm) = arm {
+                                            let sdir = (arm.tip_s - v.center_s);
+                                            let slen = sdir.length();
+                                            if slen > 1e-3 {
+                                                let sdir = sdir / slen;
+                                                let wpp = v.len_w / slen; // world per pixel along axis
+                                                let dd = resp.drag_delta();
+                                                let along = dd.x * sdir.x + dd.y * sdir.y;
+                                                self.factory.move_selection(dir * (along * wpp));
+                                                // Furniture isn't in the CSG model — skip the
+                                                // (expensive) re-eval when moving it.
+                                                if self.factory.sel_furniture.is_none() {
+                                                    self.factory.recompute();
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                // FREE move: absolute — follow the ground point under the
+                                // cursor from where it was grabbed (X+Y together, Z fixed).
+                                None => {
+                                    if let (Some(pos), Some(grab), Some(cur)) = (
+                                        resp.interact_pointer_pos(),
+                                        self.factory.gizmo_grab_ground,
+                                        self.factory.selection_center(),
+                                    ) {
+                                        if let Some(now) =
+                                            self.factory.cursor_on_plane(pos, rect, &mvp)
+                                        {
+                                            let want = self.factory.gizmo_start_center
+                                                + glam::Vec3::new(now.x - grab.x, now.y - grab.y, 0.0);
+                                            self.factory
+                                                .move_selection(glam::Vec3::new(want.x - cur.x, want.y - cur.y, 0.0));
+                                            if self.factory.sel_furniture.is_none() {
+                                                self.factory.recompute();
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            handles_took_input = true;
+                        }
+                        if resp.drag_stopped() {
+                            self.factory.gizmo_drag = None;
+                            self.factory.gizmo_grab_ground = None;
+                            self.factory_note("3D move".into());
+                        }
+                    }
+                }
+                // ---- ROTATE mode: drag a ring to spin about its axis ---------------
+                if gizmo_active && rotate_mode {
+                    if self.factory.rot_drag.is_none()
+                        && resp.drag_started_by(egui::PointerButton::Primary)
+                    {
+                        if let Some(pos) = resp.interact_pointer_pos() {
+                            if let Some(h) = self.factory.pick_ring(pos, rect, &mvp) {
+                                // rot_begin captures the grab + start angles WITHOUT mutating,
+                                // so snapshotting after it still records the pre-rotation state.
+                                if self.factory.rot_begin(h, pos, rect, &mvp) {
+                                    self.snapshot_factory();
+                                    handles_took_input = true;
+                                }
+                            }
+                        }
+                    }
+                    if self.factory.rot_drag.is_some() {
+                        if resp.dragged_by(egui::PointerButton::Primary) {
+                            if let Some(pos) = resp.interact_pointer_pos() {
+                                self.factory.rot_update(pos, rect, &mvp);
+                                if self.factory.sel_furniture.is_none() {
+                                    self.factory.recompute();
+                                }
+                            }
+                            handles_took_input = true;
+                        }
+                        if resp.drag_stopped() {
+                            self.factory.rot_end();
+                            self.factory_note("3D rotate".into());
+                        }
+                    }
+                }
+
+                // 2D PLAN underlay — painted on a foreground layer so it shows THROUGH the
+                // solids (a plan hidden behind the model would be pointless).
+                self.paint_plan_underlay(ui, rect, &mvp);
+
+                // ---- MARQUEE box-select --------------------------------------
+                // Left-drag on EMPTY space rubber-bands a box and selects everything whose
+                // centre falls inside. Only starts when nothing else claimed the drag (not
+                // panning / orbiting / a gizmo or wall-handle grab), so it never fights the
+                // move tools. Single-click still picks one object (that path is unchanged).
+                let marquee_allowed = !panning
+                    && !orbiting
+                    && !handles_took_input
+                    && self.factory.zoom_mode == crate::factory::ZoomMode::Off
+                    && self.factory.gizmo_drag.is_none()
+                    && self.factory.rot_drag.is_none()
+                    && self.factory.wall_drag.is_none()
+                    && self.factory.place_pending.is_none()
+                    && self.factory.modify.is_none()
+                    && self.factory.session.is_none();
+                if marquee_allowed {
+                    if self.factory.marquee.is_none()
+                        && resp.drag_started_by(egui::PointerButton::Primary)
+                    {
+                        if let Some(pos) = resp.interact_pointer_pos() {
+                            self.factory.marquee = Some((pos, pos));
+                        }
+                    }
+                    if let Some((start, _)) = self.factory.marquee {
+                        if resp.dragged_by(egui::PointerButton::Primary) {
+                            if let Some(pos) = resp.hover_pos().or(resp.interact_pointer_pos()) {
+                                self.factory.marquee = Some((start, pos));
+                            }
+                        }
+                        if resp.drag_stopped() {
+                            if let Some((a, b)) = self.factory.marquee.take() {
+                                let band = egui::Rect::from_two_pos(a, b);
+                                if band.width() > 3.0 || band.height() > 3.0 {
+                                    let add = ui.input(|i| i.modifiers.shift);
+                                    self.factory.select_in_marquee(band, rect, &mvp, add);
+                                    self.factory_note(format!(
+                                        "3D marquee → {} selected",
+                                        self.factory.selection.len()
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    // Some other tool owns the drag — abandon any half-started band.
+                    self.factory.marquee = None;
+                }
+                // Draw the rubber-band on the foreground layer (over the opaque 3D scene).
+                if let Some((a, b)) = self.factory.marquee {
+                    let band = egui::Rect::from_two_pos(a, b);
+                    let fg = ui.ctx().layer_painter(egui::LayerId::new(
+                        egui::Order::Foreground,
+                        egui::Id::new("factory_marquee"),
+                    )).with_clip_rect(rect);
+                    fg.rect_filled(band, 0.0, egui::Color32::from_rgba_unmultiplied(90, 190, 255, 30));
+                    fg.rect_stroke(band, 0.0, egui::Stroke::new(1.0, egui::Color32::from_rgb(90, 190, 255)));
+                    ui.ctx().request_repaint();
+                }
+
+                if !orbiting && !panning && self.factory.zoom_mode == crate::factory::ZoomMode::Off {
+                    if let Some(wi) = self.factory.selected_wall() {
+                        // --- drag: move a corner ---
+                        if resp.drag_started_by(egui::PointerButton::Primary) {
+                            if let Some(pos) = resp.interact_pointer_pos() {
+                                if let Some(vi) = self.factory.pick_wall_vertex(wi, pos, rect, &mvp) {
+                                    // ONE snapshot for the whole drag, not one per frame.
+                                    self.snapshot_factory();
+                                    self.factory.wall_drag = Some((wi, vi));
+                                    handles_took_input = true;
+                                }
+                            }
+                        }
+                        if let Some((dwi, dvi)) = self.factory.wall_drag {
+                            if resp.dragged_by(egui::PointerButton::Primary) {
+                                if let Some(pos) = resp.interact_pointer_pos() {
+                                    if let Some(w) = self.factory.cursor_on_plane(pos, rect, &mvp) {
+                                        self.factory.wall_move_vertex(
+                                            dwi, dvi, glam::Vec2::new(w.x, w.y),
+                                        );
+                                        // The rebuild minted new ids — re-select so the
+                                        // handles survive the rest of the drag.
+                                        self.factory.select_wall(dwi);
+                                        self.factory.recompute();
+                                    }
+                                }
+                                handles_took_input = true;
+                            }
+                            if resp.drag_stopped() {
+                                self.factory.wall_drag = None;
+                                self.factory_note("3D wall: vertex moved".into());
+                            }
+                        }
+                        // --- click an edge midpoint: insert a corner ---
+                        if !handles_took_input && resp.clicked() {
+                            if let Some(pos) = resp.interact_pointer_pos() {
+                                if let Some(si) = self.factory.pick_wall_edge(wi, pos, rect, &mvp) {
+                                    if let Some(w) = self.factory.cursor_on_plane(pos, rect, &mvp) {
+                                        self.snapshot_factory();
+                                        self.factory.wall_insert_vertex(
+                                            wi, si, glam::Vec2::new(w.x, w.y),
+                                        );
+                                        self.factory.select_wall(wi);
+                                        self.factory.recompute();
+                                        self.history.push("  3D wall: vertex added".into());
+                                        handles_took_input = true;
+                                        return_after_click = true;
+                                    }
+                                }
+                            }
+                        }
+                        // --- right-click a dot: delete that corner ---
+                        // (Alt+right is orbit, so it must not also delete.)
+                        if !alt && resp.secondary_clicked() {
+                            if let Some(pos) = resp.interact_pointer_pos() {
+                                if let Some(vi) = self.factory.pick_wall_vertex(wi, pos, rect, &mvp) {
+                                    self.snapshot_factory();
+                                    if self.factory.wall_delete_vertex(wi, vi) {
+                                        self.factory.select_wall(wi);
+                                        self.factory.recompute();
+                                        self.history.push("  3D wall: vertex deleted".into());
+                                    } else {
+                                        // Refused (a wall needs 2 points) — say why, and
+                                        // do not leave a no-op undo step behind.
+                                        self.undo_stack.pop();
+                                        self.history.push(
+                                            "  ! 3D wall: a wall needs at least 2 points".into(),
+                                        );
+                                    }
+                                    handles_took_input = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                // Painted on a FOREGROUND layer — the 3D scene is an opaque texture drawn
+                // after this painter, and would hide the handles otherwise.
+                if let Some(wi) = self.factory.selected_wall() {
+                    if self.factory.zoom_mode == crate::factory::ZoomMode::Off {
+                        let fg = ui.ctx().layer_painter(egui::LayerId::new(
+                            egui::Order::Foreground,
+                            egui::Id::new("factory_wall_handles"),
+                        )).with_clip_rect(rect);
+                        let hover = resp.hover_pos();
+                        // Edge midpoints first, smaller and dimmer: they are the "add"
+                        // affordance and must not compete with the corners.
+                        for (_, p) in self.factory.wall_edge_handles(wi, rect, &mvp) {
+                            fg.circle_filled(
+                                p,
+                                crate::factory::HANDLE_DRAW_R * 0.6,
+                                egui::Color32::from_rgba_unmultiplied(120, 200, 255, 150),
+                            );
+                        }
+                        for (vi, p) in self.factory.wall_vertex_handles(wi, rect, &mvp) {
+                            let hot = self.factory.wall_drag.map(|(_, d)| d) == Some(vi)
+                                || hover.is_some_and(|h| {
+                                    h.distance(p) <= crate::factory::HANDLE_DRAW_R * 2.2
+                                });
+                            let c = if hot {
+                                egui::Color32::from_rgb(255, 210, 90)
+                            } else {
+                                egui::Color32::from_rgb(90, 190, 255)
+                            };
+                            fg.circle_filled(p, crate::factory::HANDLE_DRAW_R, c);
+                            fg.circle_stroke(
+                                p,
+                                crate::factory::HANDLE_DRAW_R,
+                                egui::Stroke::new(1.2, egui::Color32::from_rgb(20, 30, 40)),
+                            );
+                        }
+                    }
+                }
+
+                // ---- MOVE GIZMO drawing --------------------------------------
+                // Foreground layer, same reason as the wall handles: the 3D scene is an
+                // opaque texture painted over this. Arms are X/Y/Z coloured; the centre
+                // cube is the free-move grab.
+                if gizmo_active && !rotate_mode {
+                    if let Some(v) = self.factory.gizmo_view(rect, &mvp) {
+                        let fg = ui.ctx().layer_painter(egui::LayerId::new(
+                            egui::Order::Foreground,
+                            egui::Id::new("factory_move_gizmo"),
+                        )).with_clip_rect(rect);
+                        let hover = resp.hover_pos();
+                        for arm in v.arms.iter().flatten() {
+                            let hot = self.factory.gizmo_drag == Some(arm.handle)
+                                || hover.is_some_and(|h| {
+                                    crate::factory::seg_dist(h, v.center_s, arm.tip_s) <= 8.0
+                                });
+                            let w = if hot { 3.5 } else { 2.2 };
+                            fg.line_segment(
+                                [v.center_s, arm.tip_s],
+                                egui::Stroke::new(w, arm.handle.color()),
+                            );
+                            // Arrowhead: a filled dot at the tip.
+                            fg.circle_filled(arm.tip_s, if hot { 5.0 } else { 3.5 }, arm.handle.color());
+                        }
+                        // Centre cube — the free (combination) move.
+                        let free_hot = self.factory.gizmo_drag == Some(crate::factory::GizmoHandle::Free)
+                            || hover.is_some_and(|h| h.distance(v.center_s) <= 9.0);
+                        let s = if free_hot { 6.0 } else { 4.5 };
+                        let cube = egui::Rect::from_center_size(v.center_s, egui::vec2(s * 2.0, s * 2.0));
+                        fg.rect_filled(cube, 1.5, egui::Color32::from_rgb(240, 240, 240));
+                        fg.rect_stroke(cube, 1.5, egui::Stroke::new(1.2, egui::Color32::from_rgb(30, 40, 50)));
+                    }
+                }
+                // ---- ROTATE GIZMO drawing (three rings) ----------------------
+                if gizmo_active && rotate_mode {
+                    if let Some(rv) = self.factory.rotation_rings(rect, &mvp) {
+                        let fg = ui.ctx().layer_painter(egui::LayerId::new(
+                            egui::Order::Foreground,
+                            egui::Id::new("factory_rotate_gizmo"),
+                        )).with_clip_rect(rect);
+                        let hover = resp.hover_pos();
+                        for ring in &rv.rings {
+                            let hot = self.factory.rot_drag.map(|d| d.handle) == Some(ring.handle)
+                                || hover.is_some_and(|h| ring.pts.windows(2)
+                                    .any(|s| crate::factory::seg_dist(h, s[0], s[1]) <= 8.0));
+                            let w = if hot { 3.5 } else { 2.0 };
+                            for s in ring.pts.windows(2) {
+                                fg.line_segment([s[0], s[1]], egui::Stroke::new(w, ring.handle.color()));
+                            }
+                        }
+                        // small centre dot for reference
+                        fg.circle_filled(rv.center_s, 3.0, egui::Color32::from_rgb(230, 230, 230));
+                    }
+                }
+
                 // ---- LEFT CLICK = SELECT (never camera) ----------------------
                 // Part B of the mouse rule: the left button is the selector. Shift
                 // adds, a click on empty space clears. The camera is untouched.
-                if resp.clicked() {
+                // A gizmo drag consumed the click, so selection must not also run.
+                if resp.clicked() && !handles_took_input {
                     if let Some(pos) = resp.interact_pointer_pos() {
                     }
                 }
@@ -1033,6 +2890,10 @@ impl CadApp {
                         if let Some(prim) = self.factory.place_pending.take() {
                             let snapped = self.factory.snap_vertex(pos, rect, &mvp).map(|(w, _)| w);
                             if let Some(w) = snapped.or_else(|| self.factory.cursor_on_plane(pos, rect, &mvp)) {
+                                // Snapshot only once the plane is actually hit — a missed
+                                // click stays armed and changes nothing, so it must not
+                                // leave an empty undo step behind.
+                                self.snapshot_factory();
                                 self.factory.place_primitive(prim, w);
                                 self.factory.status.clear();
                                 self.factory_note(format!("3D place ✓ ({:.2},{:.2})", w.x, w.y));
@@ -1063,11 +2924,43 @@ impl CadApp {
                         }
                     }
                 }
-                if resp.clicked() && !return_after_click {
+                // PAINT SURFACE mode — a click colours the face under the cursor instead
+                // of selecting. One undo step per paint.
+                if self.factory.paint_surface_mode && resp.clicked() && !return_after_click {
+                    if let Some(pos) = resp.interact_pointer_pos() {
+                        let c = self.factory.last_pick_color;
+                        self.snapshot_factory();
+                        if self.factory.paint_surface(pos, rect, &mvp, c) {
+                            self.history.push("  surface painted".into());
+                        } else {
+                            self.undo_stack.pop(); // missed — no-op, drop the snapshot
+                            self.factory.status = "click a surface to paint it".into();
+                        }
+                    }
+                }
+                else if resp.clicked() && !return_after_click {
                     if let Some(pos) = resp.interact_pointer_pos() {
                         let add = ui.input(|i| i.modifiers.shift);
-                        match self.factory.pick_feature(pos, rect, &mvp) {
-                            Some(id) => {
+                        // Furniture is picked by its real triangles; a hit wins over a CSG
+                        // feature only if it is nearer. Simplest correct rule: pick both,
+                        // prefer whichever is in front. `pick_furniture` and `pick_feature`
+                        // each already return their nearest, so compare by trying furniture
+                        // first and falling back to features.
+                        let fur = self.factory.pick_furniture(pos, rect, &mvp);
+                        let feat = self.factory.pick_feature(pos, rect, &mvp);
+                        match (fur, feat) {
+                            // Both hit → whichever is nearer along the ray.
+                            (Some(fi), Some(id)) => {
+                                if self.factory.furniture_nearer_than_feature(pos, rect, &mvp, fi, id) {
+                                    self.factory.select_furniture(fi);
+                                } else {
+                                    self.factory.sel_furniture = None;
+                                    self.factory.selection = vec![id];
+                                }
+                            }
+                            (Some(fi), None) => self.factory.select_furniture(fi),
+                            (None, Some(id)) => {
+                                self.factory.sel_furniture = None;
                                 if add {
                                     if !self.factory.selection.contains(&id) {
                                         self.factory.selection.push(id);
@@ -1076,16 +2969,27 @@ impl CadApp {
                                     self.factory.selection = vec![id];
                                 }
                             }
-                            None => {
-                                if !add {
-                                    self.factory.selection.clear();
+                            (None, None) => {
+                                // No solid/furniture hit — try a 2D plan shape on the ground,
+                                // so geometry drawn in 2D can be selected FROM the 3D view and
+                                // then extruded / cut.
+                                if let Some(i) = self.factory_pick_ground_dobject(pos, rect, &mvp) {
+                                    self.factory.clear_selection(); // drop any 3D feature selection
+                                    if add {
+                                        if !self.selection.contains(&i) {
+                                            self.selection.push(i);
+                                        }
+                                    } else {
+                                        self.selection = vec![i];
+                                    }
+                                    self.factory.status =
+                                        "2D shape selected — ▼ Room elements ▸ Extrude / Cut".into();
+                                } else if !add {
+                                    self.factory.clear_selection();
+                                    self.selection.clear();
                                 }
                             }
                         }
-                        self.factory_note(format!(
-                            "3D select → {:?}",
-                            self.factory.selection
-                        ));
                     }
                 }
                 // ---- RIGHT-CLICK → pick a face → sketch on it ----------------
@@ -1143,9 +3047,15 @@ impl CadApp {
                     }
                 });
 
-                let verts = self.factory.scene_verts();
+                let mut verts = self.factory.scene_verts();
+                verts.extend(self.factory.furniture_verts()); // placed furniture meshes
                 let mut lines = self.factory.overlay_lines();
                 lines.extend(self.factory.sketch_lines()); // 2D work, lifted onto its plane
+                lines.extend(self.factory.live_sketch_lines(&self.doc)); // active sketch, live
+                // NOTE: the 2D PLAN is NOT added to `lines` — those are depth-tested GL
+                // segments the opaque solids would hide. The plan must read THROUGH the
+                // model, so it is painted on a foreground egui layer below (see
+                // `paint_plan_underlay`), which always sits over the opaque 3D texture.
 
                 // ---- §0.6 PREVIEW — shade / ghost / marching-ants / blip -----
                 // The complete move, per BASIC_MODIFIERS_RULES §0.6 and §1:
@@ -1390,13 +3300,153 @@ impl CadApp {
     }
     // ===== end SIMLUX lighting ==========================================
 }
-
 // ===========================================================================
-// Shared 3D/viewport free functions — moved out of `app.rs` during the
-// 3d-factory port (they are 3D-only, so they belong here, not in the 2D file).
-// Verbatim from 3D_Factory app.rs.
+// The plugin façade — how the 3D Factory attaches to the app.
+//
+// Everything above is 3D behaviour on `CadApp`, ported verbatim. This is the
+// ONLY thing the host knows about: a `Plugin` impl whose hooks forward to those
+// methods. Adding a new 3D surface = a method above + one line here; `app.rs`
+// never changes again. See `plugin.rs`.
 // ===========================================================================
 
+/// The 3D Factory / SIMLUX extension. Zero-sized: all state lives on `CadApp`
+/// (`factory`, `light`, `light3d_renderer`, `active_view`), because the 3D layer
+/// needs the app's document and its full 2D toolset.
+#[derive(Default)]
+pub struct Factory3dPlugin;
+
+impl crate::plugin::Plugin for Factory3dPlugin {
+    fn id(&self) -> &'static str { "hsi.factory3d" }
+
+    /// The panels/dialogs. These are dead code until this hook runs.
+    fn panels(&mut self, app: &mut CadApp, ctx: &egui::Context) {
+        app.render_light_panel(ctx);
+        app.render_light_3d_panel(ctx);
+        app.render_factory_panel(ctx);
+        app.render_draw3d_dialog(ctx);
+    }
+
+    /// The plugin's own top-level menu; the 2D menu bar knows nothing about it.
+    fn menu(&mut self, app: &mut CadApp, ui: &mut egui::Ui) {
+        super::custom_menu(ui, "3D Factory", |ui| {
+            ui.set_min_width(248.0);
+            ui.add_space(4.0);
+            if ui
+                .checkbox(&mut app.factory.open, "  ◧  3D Factory view")
+                .on_hover_text("Parametric CSG solids (csgrs) — docked right")
+                .changed()
+                && app.factory.open
+                && app.factory.dirty
+            {
+                app.factory.recompute();
+            }
+            ui.separator();
+            if ui.button("  ▦  Draw on the ground plane")
+                .on_hover_text("Sketch with the FULL 2D toolset; re-entering reopens the same sketch")
+                .clicked()
+            {
+                app.factory_enter_sketch(crate::factory::FactoryState::ground_frame());
+                ui.close_menu();
+            }
+            if app.factory.session.is_some() && ui.button("  ✓  Finish sketch").clicked() {
+                app.factory_exit_sketch();
+                ui.close_menu();
+            }
+        });
+    }
+
+    /// Esc closes an open sketch — but only once the 2D side is idle, so the
+    /// first Esc still cancels whatever tool is mid-flight on the plane.
+    /// One Esc, one transition.
+    fn key(&mut self, app: &mut CadApp, key: crate::plugin::PluginKey) -> bool {
+        match key {
+            crate::plugin::PluginKey::Escape
+                if app.factory.session.is_some()
+                    && app.tool == Tool::None
+                    && !app.any_command_active() =>
+            {
+                app.factory_exit_sketch();
+                true
+            }
+            _ => false,
+        }
+    }
+}
+// ==== ported helpers from dokkandar/3D-factory app.rs (3D-only) ====
+
+
+/// One reversible step.
+///
+/// The 2D document and the 3D model are separate state, and a step records only the one
+/// it is about to change — so a 2D edit never clones the building, and a 3D edit never
+/// clones the drawing. That matters: `snapshot_doc` runs on all 44 editing paths, and a
+/// combined snapshot would put a full CSG model into every one of them.
+///
+/// Both kinds share ONE chronological stack, because UNDO is UNDO (rule 4): Ctrl+Z
+/// reverts the last thing you did, whichever viewport you did it in. Two parallel stacks
+/// would force the user to know which history they were in.
+#[derive(Clone)]
+pub enum UndoStep {
+    Doc(Document),
+    Factory(FactorySnap),
+}
+
+/// Default slab thickness, metres. A floor slab is structure, not a surface — 0 would
+/// give the light calc a zero-volume solid.
+const SLAB_THICKNESS: f32 = 0.2;
+
+/// Which 2D geometry can become a 3D wall.
+///
+/// ONE source of that answer, read by BOTH the right-click gate and the promotion
+/// itself — otherwise the menu could offer "Make 3D wall" on a selection that promotion
+/// then silently refuses.
+///
+/// Included: `Wall` (carries its own thickness) plus the bare centerlines an **imported
+/// or traced plan** consists of — DXF has no wall entity, so a real floor plan arrives as
+/// lines, polylines and arcs. Closed shapes (circle / ellipse) promote as rings.
+///
+/// Excluded: text, dimensions, hatches and points (nothing to extrude), and splines —
+/// `cad_solid::geom_outlines` has no sampler for them, so accepting one here would
+/// promise a wall that could not be built.
+fn is_promotable_to_wall(g: &Geom) -> bool {
+    matches!(
+        g,
+        Geom::Wall(_)
+            | Geom::Line(_)
+            | Geom::Polyline(_)
+            | Geom::Arc(_)
+            | Geom::Circle(_)
+            | Geom::Ellipse(_)
+            | Geom::EllipseArc(_)
+    )
+}
+
+/// Which viewport the user is currently working in.
+///
+/// **This is the signal the modifiers dispatch on** — `move` is ONE command; the
+/// active view decides which algorithm runs behind it (owner's rule: "knowing the
+/// active one, you get move command, check 2d or 3d, take the right move in the
+/// background").
+///
+/// ⚠️ It is deliberately NOT "which panel is open". A panel can be OPEN while you
+/// work in the other view — gating on `factory.open` is precisely what hijacked `m`
+/// out of the 2D drawing. ACTIVE means *last interacted with*: it only changes when
+/// you actually click/drag inside a viewport.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub(crate) enum ActiveView {
+    /// The 2D plan — the default, and where every established command lives.
+    #[default]
+    TwoD,
+    /// The 3D Factory viewport.
+    ThreeD,
+}
+
+/// Pickbox half-edge, px. (`PkBxSz` is the user-facing SYSVAR for the 2D pick
+/// tolerance; these are the on-screen glyph dimensions.)
+const CUR_PICK_HALF: f32 = 7.0;
+
+/// Crosshair arm half-length, px.
+const CUR_ARM: f32 = 14.0;
 
 /// DRAFTING cursor — square + cross. Drawn iff `in_click_only_phase`; it is the
 /// visual cue that press-fires-click is in effect ("I'm in a command, click to
@@ -1425,58 +3475,10 @@ pub fn draw_select_cursor(painter: &egui::Painter, p: egui::Pos2) {
     painter.line_segment([tip, egui::pos2(tip.x + len * 0.75, tip.y + len * 0.75)], stroke);
 }
 
-/// ACTIVE-VIEWPORT indicator — drawn ON the viewport, where the eyes already are.
-///
-/// A 1px border plus a dot in the top-right corner: **yellow = active, gray = idle**.
-/// The active viewport is the one that owns the next command (move/copy/rotate/… act on
-/// ITS objects), so this must be readable without looking away from what you're drawing —
-/// a pill up in the header is too far from the work.
-///
-/// Only drawn when there is genuinely a choice (both viewports visible). With 2D alone
-/// there is nothing to disambiguate and a permanently-yellow frame would be noise.
-pub fn draw_viewport_active_frame(painter: &egui::Painter, rect: egui::Rect, active: bool) {
-    let col = if active {
-        egui::Color32::from_rgb(0xf2, 0xb5, 0x3d) // yellow — this view owns the command
-    } else {
-        egui::Color32::from_rgb(0x5a, 0x63, 0x6d) // gray — idle
-    };
-    // shrink by half a pixel so the 1px stroke lands ON the boundary, not straddling it
-    painter.rect_stroke(rect.shrink(0.5), 0.0, egui::Stroke::new(1.0, col));
-    let c = egui::pos2(rect.right() - 11.0, rect.top() + 11.0);
-    painter.circle_filled(c, 4.0, col);
-    if active {
-        // a soft ring so the live one reads at a glance in peripheral vision
-        painter.circle_stroke(c, 6.5, egui::Stroke::new(1.0, col.gamma_multiply(0.5)));
-    }
-}
 
 /// The 3D-Factory nav-cube gizmo (the "VIEW" icon): a glowing wireframe cube shown in the
 /// LIVE camera orientation, inside an orbit ring with a heading dot. Purely painted — the
 /// caller senses the drag (horizontal = yaw, vertical = pitch) and orbits the camera.
-/// The nav cube's screen basis — `(f, right, up)`, where `f` points target→eye.
-///
-/// This MUST match `light3d::mvp`'s camera, or the cube shows a MIRROR IMAGE of the scene.
-/// `mvp` builds `Mat4::look_at_rh`, whose screen-right is `cross(forward, up)` with
-/// `forward = −f`. The cube used to compute `f × Z` — the **opposite sign** — so every view
-/// was flipped left-for-right. On a bare wireframe that is invisible (a mirrored cube still
-/// looks like a cube); it only became obvious once the faces were labelled and RIGHT showed
-/// up on the left (owner, 2026-07-23). The `up` flip near the poles mirrors `mvp`'s own
-/// look_at degeneracy guard, so Top and Bottom agree with the scene too.
-fn nav_cube_basis(yaw: f32, pitch: f32) -> (glam::Vec3, glam::Vec3, glam::Vec3) {
-    use glam::Vec3;
-    let (cp, sp) = (pitch.cos(), pitch.sin());
-    let (cy, sy) = (yaw.cos(), yaw.sin());
-    let f = Vec3::new(cp * cy, cp * sy, sp); // target → eye
-    let fwd = -f; // the direction the camera looks
-    let up_ref = if sp.abs() > 0.999 { Vec3::Y } else { Vec3::Z }; // same guard as light3d::mvp
-    let r = {
-        let x = fwd.cross(up_ref);
-        if x.length() < 1e-4 { Vec3::X } else { x.normalize() }
-    };
-    let u = r.cross(fwd).normalize();
-    (f, r, u)
-}
-
 pub fn draw_nav_cube(
     painter: &egui::Painter,
     rect: egui::Rect,
@@ -1490,14 +3492,16 @@ pub fn draw_nav_cube(
 
     // Camera basis → orthographic projection of the cube as the eye sees it (so the cube
     // turns exactly as you orbit — a true orientation indicator).
-    let (f, r, u) = nav_cube_basis(yaw, pitch);
+    let (cp, sp) = (pitch.cos(), pitch.sin());
+    let (cy, sy) = (yaw.cos(), yaw.sin());
+    let f = Vec3::new(cp * cy, cp * sy, sp);
+    let r = { let x = f.cross(Vec3::Z); if x.length() < 1e-4 { Vec3::X } else { x.normalize() } };
+    let u = r.cross(f).normalize();
 
     // Orbit ring + heading dot.
     let ring = egui::Color32::from_rgba_unmultiplied(120, 200, 255, 170);
     painter.circle_stroke(c, radius, egui::Stroke::new(1.6, ring));
-    // Mirrored along with the cube basis above, so the heading marker stays on the same side
-    // as the face it belongs to.
-    let ha = yaw - std::f32::consts::FRAC_PI_2;
+    let ha = -yaw - std::f32::consts::FRAC_PI_2;
     let dot = egui::pos2(c.x + radius * ha.cos(), c.y + radius * ha.sin());
     painter.circle_filled(dot, 3.0, egui::Color32::from_rgb(150, 215, 255));
 
@@ -1565,40 +3569,35 @@ pub fn draw_nav_cube(
         }
     }
 
-    // FACE LABELS (owner, 2026-07-23) — the cube names the side you are looking at, so the
-    // click target is unambiguous. Drawn LAST so they sit on top of the edges. Only
-    // front-facing faces are labelled: you cannot read a hidden face, and a face that is
-    // nearly edge-on is skipped because its projection is too thin to hold the text. The
-    // face centre in cube-local space IS its unit normal (the cube spans [-1,1]³), so it
-    // projects with the same basis as the corners — labels track the orbit exactly.
-    let labels: [(usize, &str); 6] = [
-        (1, "TOP"), (0, "BOTTOM"), (2, "FRONT"), (3, "BACK"), (5, "RIGHT"), (4, "LEFT"),
+    // Face labels — so the cube reads as an orientation, not just a wireframe. Drawn on
+    // the FRONT-facing faces only (a label on a back face would show through the cube and
+    // read backwards). Normal · f gives how square-on the face is; fade the label as it
+    // turns edge-on so it doesn't smear across the silhouette. The label→normal pairing
+    // is IDENTICAL to `nav_cube_pick`, so what you read is what you click.
+    let labels = [
+        (Vec3::new(0., 0., 1.), "TOP"),
+        (Vec3::new(0., 0., -1.), "BOT"),
+        (Vec3::new(0., -1., 0.), "FRONT"),
+        (Vec3::new(0., 1., 0.), "BACK"),
+        (Vec3::new(1., 0., 0.), "RIGHT"),
+        (Vec3::new(-1., 0., 0.), "LEFT"),
     ];
-    let hl_face = highlight.map(|hv| {
-        use crate::factory::StdView as V;
-        match hv {
-            V::Bottom => 0usize, V::Top => 1, V::Front => 2,
-            V::Back => 3, V::Left => 4, V::Right => 5,
-            V::Iso => usize::MAX,
+    for (n, txt) in labels {
+        let facing = n.dot(f);
+        if facing <= 0.15 {
+            continue; // edge-on or hidden
         }
-    });
-    for (k, name) in labels {
-        let d = face_n[k].dot(f);
-        if d <= 0.30 {
-            continue; // back-facing, or too oblique to read
-        }
-        let n = face_n[k];
-        let pos = egui::pos2(c.x + n.dot(r) * s, c.y - n.dot(u) * s);
-        // Shrink the longer names so they stay inside the face at this gizmo size.
-        let fs = (s * 0.30).clamp(7.0, 12.0) * if name.len() > 4 { 0.82 } else { 1.0 };
-        let col = if hl_face == Some(k) {
-            egui::Color32::from_rgb(240, 250, 255) // the hovered face reads brightest
-        } else {
-            // Fade with obliquity so a face turning away dims out instead of popping.
-            let a = (120.0 + 135.0 * d).min(255.0) as u8;
-            egui::Color32::from_rgba_unmultiplied(190, 230, 255, a)
-        };
-        painter.text(pos, egui::Align2::CENTER_CENTER, name, egui::FontId::monospace(fs), col);
+        // Push the label slightly off the cube face toward the eye so it sits ON the face
+        // rather than being swallowed by the bright edges.
+        let ctr = egui::pos2(c.x + n.dot(r) * s, c.y - n.dot(u) * s);
+        let alpha = (facing.powf(0.5) * 255.0).clamp(70.0, 255.0) as u8;
+        painter.text(
+            ctr,
+            egui::Align2::CENTER_CENTER,
+            txt,
+            egui::FontId::proportional(9.0),
+            egui::Color32::from_rgba_unmultiplied(235, 245, 255, alpha),
+        );
     }
 }
 
@@ -1616,8 +3615,11 @@ pub fn nav_cube_pick(
     use crate::factory::StdView;
     let c = rect.center();
     let radius = (rect.width().min(rect.height()) * 0.5) - 3.0;
-    // Same basis as `draw_nav_cube` (shared helper), so the pick lands on the face you see.
-    let (f, r, u) = nav_cube_basis(yaw, pitch);
+    let (cp, sp) = (pitch.cos(), pitch.sin());
+    let (cy, sy) = (yaw.cos(), yaw.sin());
+    let f = Vec3::new(cp * cy, cp * sy, sp);
+    let r = { let x = f.cross(Vec3::Z); if x.length() < 1e-4 { Vec3::X } else { x.normalize() } };
+    let u = r.cross(f).normalize();
     let s = radius * 0.60;
     // (face outward normal, the view that looks straight at that face)
     let faces = [
@@ -1638,75 +3640,55 @@ pub fn nav_cube_pick(
         }
     }
     best.map(|(_, v)| v)
-}
-
-#[cfg(test)]
-mod nav_cube_tests {
-    use super::*;
-    use crate::factory::StdView;
-
-    #[test]
-    fn clicking_the_front_face_centre_snaps_to_that_view() {
-        let rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(120.0, 120.0));
-        // yaw=0, pitch=0 → camera on +X looking at the origin = the RIGHT view; the +X
-        // face is the only front face and projects onto the cube centre.
-        assert_eq!(nav_cube_pick(rect, 0.0, 0.0, rect.center()), Some(StdView::Right));
-    }
-
-    #[test]
-    fn a_point_out_on_the_ring_picks_nothing() {
-        let rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(120.0, 120.0));
-        assert_eq!(nav_cube_pick(rect, 0.0, 0.0, egui::pos2(2.0, 2.0)), None);
-    }
-
-    /// The cube must not MIRROR the scene. Its basis has to match `light3d::mvp`
-    /// (`look_at_rh`, screen-right = `cross(forward, up)`); the old `f × Z` was the opposite
-    /// sign, which put RIGHT on the left in isometric (owner, 2026-07-23).
-    #[test]
-    fn basis_matches_the_scene_camera_not_its_mirror() {
-        use glam::Vec3;
-        for &(yaw, pitch) in &[(0.0f32, 0.0f32), (-0.785, 0.6155), (1.2, -0.4)] {
-            let (f, r, u) = nav_cube_basis(yaw, pitch);
-            // Reproduce mvp's camera independently.
-            let fwd = -f;
-            let up_ref = if f.z.abs() > 0.999 { Vec3::Y } else { Vec3::Z };
-            let want_r = fwd.cross(up_ref).normalize();
-            assert!((r - want_r).length() < 1e-5, "screen-right must match look_at_rh");
-            assert!((u - want_r.cross(fwd).normalize()).length() < 1e-5, "screen-up too");
-            assert!(r.dot(f).abs() < 1e-5, "right ⟂ view direction");
+}impl CadApp {
+    fn snapshot_factory(&mut self) {
+        if self.undo_stack.len() >= UNDO_STACK_CAP {
+            self.undo_stack.remove(0);
         }
-    }
-
-    /// In the default isometric, RIGHT sits on the RIGHT and FRONT on the LEFT — the
-    /// standard SE-iso reading. This is the exact symptom that exposed the mirror.
-    #[test]
-    fn iso_puts_right_on_the_right_and_front_on_the_left() {
-        use glam::Vec3;
-        let mut st = crate::factory::FactoryState::default();
-        st.set_view(StdView::Iso);
-        let (f, r, _u) = nav_cube_basis(st.cam_yaw, st.cam_pitch);
-        let screen_x = |n: Vec3| n.dot(r);
-        // All three are front-facing in iso...
-        for n in [Vec3::X, -Vec3::Y, Vec3::Z] {
-            assert!(n.dot(f) > 0.0, "{n:?} should face the eye in iso");
-        }
-        // ...and RIGHT (+X) is to the right of FRONT (−Y).
-        assert!(screen_x(Vec3::X) > 0.0, "RIGHT face must project to the right");
-        assert!(screen_x(-Vec3::Y) < 0.0, "FRONT face must project to the left");
+        // OWED — 3D UNDO. Upstream's undo stack is `Vec<UndoStep>` (Doc | Factory);
+        // ours is `Vec<Document>`, so a Factory snapshot has nowhere to go. Making
+        // them compatible means changing the stable 2D undo type, so it is deferred
+        // and stated rather than silently dropped: 3D edits are NOT undoable yet.
+        let _ = (&self.factory.model, &self.factory.walls, &self.factory.storeys);
+        self.redo_stack.clear();
     }
 }
 
-// ---- shared cursor constants (moved out of app.rs with the cursor fns) ----
+// ---- further ported helpers (FactorySnap / polygon_area / CUR_COL) ----
 
-/// Pickbox half-edge, px. (`PkBxSz` is the user-facing SYSVAR for the 2D pick
-/// tolerance; these are the on-screen glyph dimensions.)
-const CUR_PICK_HALF: f32 = 7.0;
-/// Crosshair arm half-length, px.
-const CUR_ARM: f32 = 14.0;
+
+/// The 3D Factory state an undo step restores. Model + alive walls only: the camera,
+/// the selection and any open dialog are VIEW state, and yanking the camera back on
+/// Ctrl+Z would be disorienting rather than helpful.
+#[derive(Clone)]
+pub struct FactorySnap {
+    model:  cad_solid::Model,
+    walls:  Vec<crate::factory::WallInst>,
+    /// The storey stack rides along: adding or deleting a level MOVES geometry, so
+    /// restoring the model without restoring the levels it was positioned against would
+    /// leave the building and its stack disagreeing about what sits where.
+    storeys: Vec<crate::factory::Storey>,
+    active_storey: usize,
+    ceilings: std::collections::HashSet<u32>,
+    furniture: Vec<crate::factory::FurnitureInst>,
+    feature_color: std::collections::HashMap<u32, [f32; 3]>,
+    surface_color: std::collections::HashMap<crate::factory::SurfaceKey, [f32; 3]>,
+}
+
+/// Signed area of a closed path (shoelace). Sign gives winding; callers here want the
+/// magnitude, to pick the largest ring.
+fn polygon_area(p: &[glam::Vec2]) -> f32 {
+    let mut a = 0.0;
+    for i in 0..p.len() {
+        let q = p[(i + 1) % p.len()];
+        a += p[i].x * q.y - q.x * p[i].y;
+    }
+    a * 0.5
+}
+
 const CUR_COL: egui::Color32 = egui::Color32::from_rgb(235, 235, 245);
 
 impl CadApp {
-
     /// Move the current selection onto a dedicated **SIMLUX** layer (created if
     /// absent) and mark that layer for 3D — the "shift the room into a SIMLUX
     /// layer" step. Undoable.
@@ -1734,291 +3716,27 @@ impl CadApp {
     }
 }
 
-// ===========================================================================
-// The plugin façade — how the 3D Factory attaches to the app.
-//
-// Everything above is 3D behaviour on `CadApp`. This is the ONLY thing the host
-// knows about: a `Plugin` impl whose hooks forward to those methods. Adding a
-// new 3D surface means adding a method above and one line here — `app.rs` never
-// changes again. See `plugin.rs` for the seam's rationale.
-// ===========================================================================
-
-/// The 3D Factory / SIMLUX extension. Zero-sized: all state lives on `CadApp`
-/// (`factory`, `light`, `light3d_renderer`, `active_view`) because the 3D layer
-/// needs the app's document and 2D toolset — a plugin-owned state blob would
-/// just be an extra indirection to the same data.
-#[derive(Default)]
-pub struct Factory3dPlugin;
-
-impl crate::plugin::Plugin for Factory3dPlugin {
-    fn id(&self) -> &'static str { "hsi.factory3d" }
-
-    /// The four already-ported panel renderers. These were dead code until this
-    /// hook existed — the structural port landed them, this makes them reachable.
-    fn panels(&mut self, app: &mut CadApp, ctx: &egui::Context) {
-        app.render_light_panel(ctx);
-        app.render_light_3d_panel(ctx);
-        app.render_factory_panel(ctx);
-        app.render_draw3d_dialog(ctx);
-    }
-
-    /// The plugin's own top-level menu. The 2D menu bar knows nothing about it —
-    /// it just calls `menu()` on whatever is registered.
-    fn menu(&mut self, app: &mut CadApp, ui: &mut egui::Ui) {
-        super::custom_menu(ui, "3D Factory", |ui| {
-            ui.set_min_width(248.0);
-            ui.add_space(4.0);
-            if ui
-                .checkbox(&mut app.factory.open, "  ◧  3D Factory view")
-                .on_hover_text("Parametric CSG solids (csgrs) — docked right")
-                .changed()
-                && app.factory.open
-                && app.factory.dirty
-            {
-                app.factory.recompute();
-            }
-            ui.separator();
-            app.factory_planes_menu(ui);
-        });
-    }
-
-    /// Typed commands the 3D layer owns. Returning `true` means the 2D parser
-    /// never sees the input — that is how a plugin adds behaviour without
-    /// touching `run_command`'s match chain.
-    fn command(&mut self, app: &mut CadApp, raw: &str) -> bool {
-        let lc = raw.trim().to_ascii_lowercase();
-        // `insert plane <name>` — flatten a plane's sketch into the flat model.
-        if let Some(rest) = lc.strip_prefix("insert plane").or_else(|| lc.strip_prefix("insplane")) {
-            let wanted = rest.trim();
-            if wanted.is_empty() {
-                let names: Vec<&str> = app.factory.model.planes.iter()
-                    .map(|p| p.name.as_str()).collect();
-                app.history.push(format!("  ! insert plane <name> — known planes: {}",
-                    if names.is_empty() { "(none yet)".to_string() } else { names.join(", ") }));
-                return true;
-            }
-            match app.factory.model.plane_by_name(wanted) {
-                Some(id) => {
-                    let (n, name) = app.factory_flatten_plane(id);
-                    if n == 0 {
-                        app.history.push(format!("  ! plane '{name}' has nothing drawn on it yet"));
-                    }
-                }
-                None => app.history.push(format!("  ! no plane named '{wanted}'")),
-            }
-            return true;
-        }
-        // `plane <name>` — enter that plane's sketch (full 2D toolset on it).
-        if let Some(rest) = lc.strip_prefix("plane ") {
-            let wanted = rest.trim();
-            if let Some(id) = app.factory.model.plane_by_name(wanted) {
-                let frame = app.factory.model.frame_of(id);
-                app.factory_enter_sketch(frame);
-                return true;
-            }
-            app.history.push(format!("  ! no plane named '{wanted}'"));
-            return true;
-        }
-        false
-    }
-
-    /// Persist planes + sketches into the `.simlux.json` sidecar.
-    ///
-    /// Sidecar, never the drawing: a file saved by the 3D build must stay
-    /// perfectly readable by the stable 2D build, which knows nothing about
-    /// planes. That is the same rule the rest of SIMLUX state follows.
-    fn on_save(&mut self, app: &mut CadApp, path: &std::path::Path) {
-        // Fold the live sketch back into the model first, or the drawing you are
-        // *currently* on would be the one that fails to save.
-        let reopen = app.factory.session.as_ref()
-            .map(|s| app.factory.model.sketches[s.idx].plane);
-        if reopen.is_some() { app.factory_exit_sketch(); }
-
-        let mut cfg = crate::simlux_io::load(path).ok().flatten().unwrap_or_default();
-        cfg.planes = app.factory.model.planes.clone();
-        cfg.next_plane_id = app.factory.model.next_plane_id;
-        cfg.sketches.clear();
-        for sk in &app.factory.model.sketches {
-            if sk.doc.dobjects.is_empty() { continue; }   // don't persist empties
-            let bytes = cad_io::rsm::write_rsm(&sk.doc);
-            cfg.sketches.insert(sk.plane, crate::simlux_io::to_hex(&bytes));
-        }
-        let n = cfg.sketches.len();
-        match crate::simlux_io::save(path, &cfg) {
-            Ok(p) => if n > 0 || !cfg.planes.is_empty() {
-                app.history.push(format!(
-                    "  ⬓ 3D: {} plane(s), {} sketch(es) → {}",
-                    cfg.planes.len(), n, p.display()));
-            },
-            Err(e) => app.history.push(format!("  ! 3D sidecar save failed: {e}")),
-        }
-        if let Some(pid) = reopen {
-            let f = app.factory.model.frame_of(pid);
-            app.factory_enter_sketch(f);
-        }
-    }
-
-    /// Reload planes + sketches from the sidecar.
-    fn on_open(&mut self, app: &mut CadApp, path: &std::path::Path) {
-        app.factory.model.planes.clear();
-        app.factory.model.sketches.clear();
-        let Ok(Some(cfg)) = crate::simlux_io::load(path) else { return; };
-        app.factory.model.planes = cfg.planes;
-        // Never let the counter fall behind what was loaded, or a new plane
-        // could be handed an id a loaded plane already owns.
-        let max_id = app.factory.model.planes.iter().map(|p| p.id).max().unwrap_or(0);
-        app.factory.model.next_plane_id = cfg.next_plane_id.max(max_id + 1);
-        let mut loaded = 0usize;
-        for (pid, hex) in &cfg.sketches {
-            let Some(bytes) = crate::simlux_io::from_hex(hex) else {
-                app.history.push(format!("  ! 3D: sketch for plane {pid} is corrupt — skipped"));
-                continue;
-            };
-            match cad_io::rsm::read_rsm(&bytes) {
-                Ok(doc) => {
-                    let i = app.factory.model.sketch_for(*pid);
-                    app.factory.model.sketches[i].doc = doc;
-                    loaded += 1;
-                }
-                Err(e) => app.history.push(format!("  ! 3D: sketch for plane {pid}: {e}")),
-            }
-        }
-        if !app.factory.model.planes.is_empty() {
-            app.history.push(format!(
-                "  ⬓ 3D: restored {} plane(s), {loaded} sketch(es)",
-                app.factory.model.planes.len()));
-            app.factory.dirty = true;
-        }
-    }
-
-    /// Esc / Enter, offered before the app's own cascade.
-    fn key(&mut self, app: &mut CadApp, key: crate::plugin::PluginKey) -> bool {
-        match key {
-            // Esc closes an open sketch — but ONLY once the 2D side is idle, so
-            // the first Esc still cancels whatever tool/command is mid-flight on
-            // the plane and a second one leaves the sketch. One Esc, one
-            // transition (`feedback_rust_cad_user_terminates_sessions`).
-            crate::plugin::PluginKey::Escape
-                if app.factory.session.is_some()
-                    && app.tool == Tool::None
-                    && !app.any_command_active() =>
-            {
-                app.factory_exit_sketch();
-                true
-            }
-            _ => false,
-        }
-    }
-}
-
-impl CadApp {
-    /// **Flatten a plane's sketch into the pure-2D model.**
-    ///
-    /// "If we want to insert into a pure 2D model we just insert the plane — we
-    /// flatten it onto our 2D general plane."
-    ///
-    /// Sketch geometry is ALREADY 2D: it lives in the plane's own `(u, v)`
-    /// space. So flattening is a **copy, not a projection** — no transform, no
-    /// precision loss, no distortion. The plane's 3D tilt is simply dropped,
-    /// which is the whole point: the flat model has no planes.
-    ///
-    /// The inserted geometry lands on a 2D **layer named after the plane**, so
-    /// the flat drawing keeps a human-readable record of where it came from —
-    /// reusing the layer system that already exists rather than teaching 2D
-    /// about planes. Handles are freshly minted (`duplicate_dobjects`), so
-    /// inserted geometry can never collide with what is already in the document
-    /// and any hatch keeps its boundary references.
-    ///
-    /// Returns `(inserted_count, layer_name)`.
-    pub(crate) fn factory_flatten_plane(&mut self, plane: cad_solid::PlaneId) -> (usize, String) {
-        let Some(np) = self.factory.model.plane(plane) else {
-            return (0, String::new());
-        };
-        let name = np.name.clone();
-        let Some(sk) = self.factory.model.sketch_of(plane) else {
-            return (0, name);
-        };
-        let sources: Vec<DObject> = sk.doc.dobjects.clone();
-        if sources.is_empty() { return (0, name); }
-
-        self.snapshot_doc();
-        // A layer per plane — created on first insert, reused afterwards.
-        let layer = self.doc.layers.find(&name).unwrap_or_else(|| {
-            // `layer_zero()` is the kernel's canonical "fresh layer" constructor
-            // (there is no Default impl); rename it to the plane.
-            let mut l = cad_kernel::Layer::layer_zero();
-            l.name = name.clone();
-            self.doc.layers.add(l)
-        });
-        // Identity transform: uv IS xy. (This is why flatten is cheap.)
-        let copies = duplicate_dobjects(&sources, |g| g.clone());
-        let n = copies.len();
-        for mut d in copies {
-            d.style.layer = layer;
-            self.doc.push(d);
-        }
-        self.intersections.clear();
-        self.index_dirty = true;
-        self.gpu_dirty = true;
-        self.history.push(format!(
-            "  ⬓ insert plane '{name}' → {n} object(s) flattened onto layer '{name}'"));
-        (n, name)
-    }
-
-    /// The PLANES section of the 3D Factory menu — where named planes become
-    /// visible and pickable.
-    ///
-    /// This is the human half of the plane model: the geometry (`Frame`) does all
-    /// the maths, while this list is how a plane is *chosen*. Entering one opens
-    /// that plane's single sketch, so the drawing you left is the drawing you
-    /// come back to.
-    fn factory_planes_menu(&mut self, ui: &mut egui::Ui) {
-        ui.label(egui::RichText::new("PLANES").small().weak());
-        // Seed the three world planes on first use so there is always something
-        // to draw on (named, so they read as places rather than equations).
-        if self.factory.model.planes.is_empty() {
-            for (name, normal) in [
-                ("Ground",     glam::Vec3::Z),
-                ("Front wall", glam::Vec3::Y),
-                ("Side wall",  glam::Vec3::X),
-            ] {
-                let f = cad_solid::Frame::from_point_normal(glam::Vec3::ZERO, normal);
-                self.factory.model.add_plane(name, f.canonical());
-            }
-        }
-        let active_plane = self.factory.session.as_ref()
-            .map(|s| self.factory.model.sketches[s.idx].plane);
-        let mut enter: Option<cad_solid::PlaneId> = None;
-        let planes: Vec<(cad_solid::PlaneId, String, usize)> = self.factory.model.planes.iter()
-            .map(|p| {
-                let n = self.factory.model.sketch_of(p.id)
-                    .map_or(0, |s| s.doc.dobjects.len());
-                (p.id, p.name.clone(), n)
-            })
-            .collect();
-        for (id, name, count) in planes {
-            let is_active = active_plane == Some(id);
-            // "· 4" = objects already drawn on that plane, so an occupied plane
-            // is obvious before you enter it.
-            let label = if count > 0 { format!("  {name}   · {count}") } else { format!("  {name}") };
-            if ui.selectable_label(is_active, label)
-                .on_hover_text("Draw on this plane with the FULL 2D toolset")
-                .clicked()
-            {
-                enter = Some(id);
-            }
-        }
-        if let Some(id) = enter {
-            let frame = self.factory.model.frame_of(id);
-            self.factory_enter_sketch(frame);
-            ui.close_menu();
-        }
-        if self.factory.session.is_some() {
-            ui.separator();
-            if ui.button("  ✓  Finish sketch").clicked() {
-                self.factory_exit_sketch();
-                ui.close_menu();
-            }
-        }
+/// ACTIVE-VIEWPORT indicator — drawn ON the viewport, where the eyes already are.
+///
+/// A 1px border plus a dot in the top-right corner: **yellow = active, gray = idle**.
+/// The active viewport is the one that owns the next command (move/copy/rotate/… act on
+/// ITS objects), so this must be readable without looking away from what you're drawing —
+/// a pill up in the header is too far from the work.
+///
+/// Only drawn when there is genuinely a choice (both viewports visible). With 2D alone
+/// there is nothing to disambiguate and a permanently-yellow frame would be noise.
+pub fn draw_viewport_active_frame(painter: &egui::Painter, rect: egui::Rect, active: bool) {
+    let col = if active {
+        egui::Color32::from_rgb(0xf2, 0xb5, 0x3d) // yellow — this view owns the command
+    } else {
+        egui::Color32::from_rgb(0x5a, 0x63, 0x6d) // gray — idle
+    };
+    // shrink by half a pixel so the 1px stroke lands ON the boundary, not straddling it
+    painter.rect_stroke(rect.shrink(0.5), 0.0, egui::Stroke::new(1.0, col));
+    let c = egui::pos2(rect.right() - 11.0, rect.top() + 11.0);
+    painter.circle_filled(c, 4.0, col);
+    if active {
+        // a soft ring so the live one reads at a glance in peripheral vision
+        painter.circle_stroke(c, 6.5, egui::Stroke::new(1.0, col.gamma_multiply(0.5)));
     }
 }

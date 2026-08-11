@@ -14,7 +14,7 @@ csgrs = { git = "https://github.com/timschmidt/csgrs", rev = "5e7a37a8803d4e5661
 # `earcut`: csgrs's `sketch` module compiles unconditionally and its triangulation
 # fns are body-gated on a backend feature (earcut|delaunay). Without one they're
 # empty → type errors. earcut (earcutr) is the light choice; delaunay pulls spade.
-glam     = { version = "0.29", features = ["serde"] }   # serde: NamedPlane persists its Frame (Vec3)
+glam     = "0.29"
 nalgebra = "0.34"                        # MUST match csgrs's nalgebra (Matrix4<f64> at the CSG boundary)
 serde    = { version = "1", features = ["derive"] }
 # csgrs (pure-Rust BSP CSG) added via `cargo add` so the version pins correctly.

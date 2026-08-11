@@ -29,6 +29,10 @@ pub mod modify;
 pub struct SolidMesh {
     pub positions: Vec<[f32; 3]>,
     pub normals: Vec<[f32; 3]>,
+    /// The leading feature id of the body each TRIANGLE came from (`positions.len()/3`
+    /// entries). Lets the app colour a body by which feature it belongs to. May be empty
+    /// on meshes built without tagging (older paths); callers must tolerate that.
+    pub face_ids: Vec<u32>,
 }
 
 impl SolidMesh {
@@ -71,25 +75,57 @@ impl PlaneKind {
     }
 }
 
-/// A construction / drawing plane: a world plane pushed `offset` along its normal.
-/// (3-point arbitrary planes are S2.)
+/// An arbitrarily-oriented plane: a world origin and its in-plane `(u, v)` axes. Stored as
+/// `[f32; 3]` arrays (not `glam::Vec3`) so a `Model` serialises — glam is built here without
+/// its `serde` feature. This is what lets a sketch on ANY picked face (a tilted or curved
+/// wall) become an extrusion that rises along that face's real normal.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub struct CustomBasis {
+    pub origin: [f32; 3],
+    pub u: [f32; 3],
+    pub v: [f32; 3],
+}
+
+/// A construction / drawing plane: a world plane pushed `offset` along its normal, OR — when
+/// `custom` is set — an arbitrarily-oriented plane taken straight from a picked face's frame.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub struct Plane {
     pub kind: PlaneKind,
     pub offset: f32,
+    /// When set, OVERRIDES `kind`/`offset` with an arbitrary basis. `#[serde(default)]` so
+    /// every sidecar written before arbitrary planes existed still loads (as `None`).
+    #[serde(default)]
+    pub custom: Option<CustomBasis>,
 }
 
 impl Default for Plane {
     fn default() -> Self {
-        Self { kind: PlaneKind::XY, offset: 0.0 }
+        Self { kind: PlaneKind::XY, offset: 0.0, custom: None }
     }
 }
 
 impl Plane {
+    /// An arbitrary plane from a face frame: origin + orthonormal in-plane axes. The caller
+    /// must pass a right-handed `(u, v)` (so `u × v` is the outward normal).
+    pub fn from_basis(origin: Vec3, u: Vec3, v: Vec3) -> Self {
+        Self {
+            kind: PlaneKind::XY,
+            offset: 0.0,
+            custom: Some(CustomBasis {
+                origin: origin.to_array(),
+                u: u.normalize_or_zero().to_array(),
+                v: v.normalize_or_zero().to_array(),
+            }),
+        }
+    }
+
     /// The in-plane `(u, v)` axes. The normal is DERIVED as `u × v`, so the frame
     /// `[u | v | n]` is always right-handed (det +1) — csgrs booleans depend on
     /// consistent winding, and a mirrored (det −1) basis would flip every normal.
     pub fn axes(&self) -> (Vec3, Vec3) {
+        if let Some(c) = self.custom {
+            return (Vec3::from_array(c.u), Vec3::from_array(c.v));
+        }
         match self.kind {
             PlaneKind::XY => (Vec3::X, Vec3::Y),
             PlaneKind::XZ => (Vec3::X, Vec3::Z),
@@ -104,6 +140,9 @@ impl Plane {
 
     /// World position of the plane's local origin.
     pub fn origin(&self) -> Vec3 {
+        if let Some(c) = self.custom {
+            return Vec3::from_array(c.origin);
+        }
         self.normal() * self.offset
     }
 
@@ -115,7 +154,12 @@ impl Plane {
         let n = u.cross(v).normalize();
         let o = self.origin() + u * place.u + v * place.v + n * place.lift;
         let basis = Mat4::from_cols(u.extend(0.0), v.extend(0.0), n.extend(0.0), o.extend(1.0));
-        basis * Mat4::from_rotation_z(place.spin_deg.to_radians())
+        // Local rotation: spin about Z(=n), pitch about X(=u), roll about Y(=v). Applied
+        // before the basis maps local→world, so each angle rotates about that plane axis.
+        let rot = Mat4::from_rotation_z(place.spin_deg.to_radians())
+            * Mat4::from_rotation_x(place.pitch_deg.to_radians())
+            * Mat4::from_rotation_y(place.roll_deg.to_radians());
+        basis * rot
     }
 
     /// World point → this plane's local `(u, v)` (drops the normal component) —
@@ -134,13 +178,87 @@ impl Plane {
 }
 
 /// Pose of a primitive on its plane: in-plane `(u, v)`, `lift` along the normal,
-/// and `spin` about the normal.
+/// and rotation about the three LOCAL axes — `spin` about the normal (local Z),
+/// `pitch` about local X (= plane u), `roll` about local Y (= plane v). The two
+/// tilt angles are `#[serde(default)]` so sidecars written before 3-axis rotation
+/// still load (they read back as 0 = upright, the old behaviour).
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, Default)]
 pub struct Placement {
     pub u: f32,
     pub v: f32,
     pub lift: f32,
     pub spin_deg: f32,
+    #[serde(default)]
+    pub pitch_deg: f32,
+    #[serde(default)]
+    pub roll_deg: f32,
+}
+
+/// Twice the signed area of a closed ring (shoelace). Sign gives the winding.
+fn signed_area2(p: &[Vec2]) -> f32 {
+    let mut a = 0.0;
+    for i in 0..p.len() {
+        let q = p[(i + 1) % p.len()];
+        a += p[i].x * q.y - q.x * p[i].y;
+    }
+    a
+}
+
+/// Do two proper (non-adjacent) edges of the closed ring cross?
+///
+/// O(n²), which is right for building outlines (tens of points) and keeps the test exact
+/// rather than approximate. Adjacent edges are skipped — they legitimately share a vertex.
+fn self_intersects(p: &[Vec2]) -> bool {
+    let n = p.len();
+    let orient = |a: Vec2, b: Vec2, c: Vec2| {
+        let v = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
+        if v > 1e-9 { 1 } else if v < -1e-9 { -1 } else { 0 }
+    };
+    for i in 0..n {
+        let (a1, a2) = (p[i], p[(i + 1) % n]);
+        for j in (i + 1)..n {
+            // skip edges sharing a vertex (including the wrap pair n-1 ↔ 0)
+            if j == i || (j + 1) % n == i || (i + 1) % n == j {
+                continue;
+            }
+            let (b1, b2) = (p[j], p[(j + 1) % n]);
+            let (d1, d2) = (orient(a1, a2, b1), orient(a1, a2, b2));
+            let (d3, d4) = (orient(b1, b2, a1), orient(b1, b2, a2));
+            if d1 != d2 && d3 != d4 && d1 != 0 && d2 != 0 && d3 != 0 && d4 != 0 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Stable key into [`Model::profiles`]. Like a feature id, it is a KEY and not an index:
+/// removing a profile never renumbers the others.
+pub type ProfileId = u32;
+
+/// A closed 2D outline, stored once and referenced by [`Primitive::Extrusion`].
+///
+/// Points are `[f32; 2]`, not `glam::Vec2`, because glam is built here without its
+/// `serde` feature and a `Model` must serialize. They are CENTRED on their own bounding
+/// box, matching this module's canonical-local-coords convention (every primitive is
+/// centred on the local origin); the world position comes from the `Placement`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Profile {
+    pub id: ProfileId,
+    pub pts: Vec<[f32; 2]>,
+}
+
+/// Why a profile was refused. Reported, never swallowed: earcut's behaviour on a
+/// self-intersecting loop is undefined, and a non-watertight mesh would silently poison
+/// the light calc downstream.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ProfileError {
+    /// Fewer than 3 distinct points — no area to extrude.
+    TooFewPoints,
+    /// Zero (or near-zero) area: all points collinear.
+    Degenerate,
+    /// Two non-adjacent edges cross.
+    SelfIntersecting,
 }
 
 /// A parametric leaf shape, built in canonical local coords (footprint centred on
@@ -170,6 +288,20 @@ pub enum Primitive {
     Tube { r_outer: f32, r_inner: f32, h: f32, sides: u32 },
     /// Ellipsoid with independent radii. Rests on the plane (lifted by `rz`).
     Ellipsoid { rx: f32, ry: f32, rz: f32, segments: u32, stacks: u32 },
+    /// **Vertical extrusion of an arbitrary closed profile** — the building outline.
+    ///
+    /// The profile lives in [`Model::profiles`] and is referenced by [`ProfileId`] rather
+    /// than held inline. That indirection IS the design: a `Vec<Vec2>` in this enum would
+    /// drop `Copy` from `Primitive` **and** from [`Feature`], which is returned by value
+    /// from `translated` / `rotated` / `scaled` / `mirrored` and passed by value across
+    /// the app. An id leaves every one of those sites untouched, and matches this crate's
+    /// existing "ids are stable keys, not indices" rule.
+    ///
+    /// `w`/`d` cache the profile's extents so [`Primitive::local_aabb`] — which drives
+    /// ray-pick selection and has no access to the `Model` — stays a pure function of the
+    /// primitive. Profiles are IMMUTABLE once created (an edit mints a new one), so the
+    /// cache cannot go stale.
+    Extrusion { profile: ProfileId, h: f32, w: f32, d: f32 },
 }
 
 impl Primitive {
@@ -188,6 +320,7 @@ impl Primitive {
                     "Frustum"
                 }
             }
+            Primitive::Extrusion { .. } => "Extrusion",
             Primitive::Torus { .. } => "Torus",
             Primitive::Capsule { .. } => "Capsule",
             Primitive::Tube { .. } => "Tube",
@@ -201,6 +334,11 @@ impl Primitive {
         match *self {
             Primitive::Box { w, d, h } => (Vec3::new(-w / 2.0, -d / 2.0, 0.0), Vec3::new(w / 2.0, d / 2.0, h)),
             Primitive::Cylinder { r, h, .. } => (Vec3::new(-r, -r, 0.0), Vec3::new(r, r, h)),
+            // The cached extents exist precisely so this stays a pure function of the
+            // primitive — resolving the ProfileId here would need the Model.
+            Primitive::Extrusion { h, w, d, .. } => {
+                (Vec3::new(-w / 2.0, -d / 2.0, 0.0), Vec3::new(w / 2.0, d / 2.0, h))
+            }
             // sphere/ellipsoid are lifted so they REST on the plane
             Primitive::Sphere { r, .. } => (Vec3::new(-r, -r, 0.0), Vec3::new(r, r, 2.0 * r)),
             Primitive::Ellipsoid { rx, ry, rz, .. } => {
@@ -352,6 +490,16 @@ impl Feature {
                 *major_r = (*major_r * k).max(0.001);
                 *minor_r = (*minor_r * k).max(0.001);
             }
+            // An extrusion's SHAPE lives in the shared profile table, which this method
+            // cannot reach (it has no `&mut Model`), and profiles are immutable because
+            // they are shared between storeys — scaling one in place would silently
+            // resize every other extrusion using it. So the feature MOVES relative to the
+            // pivot but keeps its size. Scaling the height alone would distort it, which
+            // is worse than not scaling.
+            //
+            // Doing this properly means minting a scaled profile, which needs a
+            // Model-level operation rather than a Feature-level one.
+            Primitive::Extrusion { .. } => {}
             Primitive::Capsule { r, h, .. } => {
                 *r = (*r * k).max(0.001);
                 *h = (*h * k).max(0.0); // 0 is legal — that IS a sphere
@@ -475,7 +623,7 @@ pub fn coplanar_face(positions: &[[f32; 3]], start: usize) -> Vec<usize> {
 /// A free (arbitrary) construction plane: an orthonormal `(u, v)` frame at an
 /// `origin` in world space. Unlike [`Plane`] (locked to XY/XZ/YZ), a `Frame` sits
 /// on any picked surface — the basis for **sketch-on-face**.
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug)]
 pub struct Frame {
     pub origin: Vec3,
     pub u: Vec3,
@@ -502,60 +650,6 @@ impl Frame {
     pub fn from_uv(&self, uv: Vec2) -> Vec3 {
         self.origin + self.u * uv.x + self.v * uv.y
     }
-
-    /// Signed distance from the WORLD ORIGIN to this plane, along its normal.
-    /// Together with the normal this is the plane's geometric identity — it does
-    /// not depend on where inside the plane `origin` happens to sit.
-    pub fn plane_offset(&self) -> f32 {
-        self.origin.dot(self.normal())
-    }
-
-    /// The same geometric plane, re-expressed CLICK-INDEPENDENTLY: the origin is
-    /// moved to the foot of the perpendicular from the world origin, and the
-    /// axes are re-derived deterministically from the normal.
-    ///
-    /// Two picks anywhere on the same physical plane canonicalise to the *same*
-    /// frame, which is what makes coplanar dedup reliable at create time.
-    pub fn canonical(&self) -> Frame {
-        let n = self.normal();
-        Frame::from_point_normal(n * self.origin.dot(n), n)
-    }
-
-    /// Do these two frames describe the SAME physical plane? Normal direction is
-    /// ignored (a plane has no preferred side), so a face picked from either
-    /// side matches. Tolerances are geometric, not exact-float.
-    pub fn same_plane(&self, other: &Frame) -> bool {
-        const N_EPS: f32 = 1e-4;   // 1 - |n1·n2|  (parallel)
-        const D_EPS: f32 = 1e-4;   // world units  (coincident)
-        let (a, b) = (self.normal(), other.normal());
-        let dot = a.dot(b);
-        if (1.0 - dot.abs()) > N_EPS { return false; }          // not parallel
-        // Compare offsets along a COMMON normal; flip b's if it points the other way.
-        let db = if dot >= 0.0 { other.plane_offset() } else { -other.plane_offset() };
-        (self.plane_offset() - db).abs() <= D_EPS
-    }
-}
-
-/// Stable identity for a construction plane. Monotonic and NEVER reused (same
-/// discipline as kernel dobject handles), so a sketch can hold one safely across
-/// edits, saves and deletions.
-pub type PlaneId = u32;
-
-/// A construction plane as the user works with it — carrying BOTH identities,
-/// because they serve different consumers and neither can be derived from the
-/// other:
-///
-/// * `frame` — **for the machine.** Floating-point geometry; the sole authority
-///   for every calculation (uv↔world, CSG, extrusion, snapping, rendering).
-/// * `name`  — **for the human.** How the plane is picked, listed and referred
-///   to ("Floor", "North Wall"). Never used for math.
-/// * `id`    — the stable link between them, so lookup never depends on a
-///   float comparison and renaming can never orphan geometry.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct NamedPlane {
-    pub id: PlaneId,
-    pub name: String,
-    pub frame: Frame,
 }
 
 /// A 2D sketch on a [`Frame`] (typically a picked solid face). It holds a real
@@ -563,13 +657,7 @@ pub struct NamedPlane {
 /// draw / modifier / osnap code operates on it unchanged (flat sketch mode).
 #[derive(Clone)]
 pub struct Sketch {
-    /// WHICH plane this geometry belongs to — the structural tag.
-    ///
-    /// Geometry is separated by CONTAINMENT (each plane owns its own
-    /// `Document`), and this id says which plane that is. Because the whole
-    /// document is per-plane, cross-plane mixing is not even expressible: there
-    /// is no way to address a dobject except through its plane's sketch.
-    pub plane: PlaneId,
+    pub frame: Frame,
     pub doc: cad_kernel::Document,
     /// Reference geometry (the selected face's outline, in u,v) — shown faintly so
     /// the user sees WHERE they're drawing, and offered as osnap targets. Not part
@@ -578,8 +666,8 @@ pub struct Sketch {
 }
 
 impl Sketch {
-    pub fn new(plane: PlaneId) -> Self {
-        Self { plane, doc: cad_kernel::Document::default(), reference: Vec::new() }
+    pub fn new(frame: Frame) -> Self {
+        Self { frame, doc: cad_kernel::Document::default(), reference: Vec::new() }
     }
 }
 
@@ -671,87 +759,13 @@ fn polyline_path(p: &cad_kernel::Polyline) -> Vec<Vec2> {
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct Model {
     pub features: Vec<Feature>,
-    /// The named construction planes. Serialized (they are cheap and are the
-    /// identity anchor for sketches).
+    /// Closed outlines referenced by [`Primitive::Extrusion`]. Held once and shared: every
+    /// storey of the same building outline points at ONE profile, so re-extruding an
+    /// outline never duplicates its geometry.
     #[serde(default)]
-    pub planes: Vec<NamedPlane>,
-    /// Monotonic `PlaneId` source. Never decremented, so an id is never reused
-    /// even after a plane is deleted — a stale reference stays *dangling*, which
-    /// is detectable, rather than silently resolving to a different plane.
-    #[serde(default)]
-    pub next_plane_id: PlaneId,
-    /// Per-plane 2D geometry. INVARIANT: at most ONE sketch per `PlaneId` —
-    /// always go through [`Model::sketch_for`], never `push` directly.
-    /// (`skip`: `cad_kernel::Document` is not `Serialize`; sketches persist via
-    /// the RSM writer in the app's sidecar instead.)
+    pub profiles: Vec<Profile>,
     #[serde(skip)]
     pub sketches: Vec<Sketch>,
-}
-
-impl Model {
-    /// Register a new named plane and return its stable id.
-    pub fn add_plane(&mut self, name: impl Into<String>, frame: Frame) -> PlaneId {
-        // Start ids at 1 so 0 always reads as "unset" in older/partial data.
-        if self.next_plane_id == 0 { self.next_plane_id = 1; }
-        let id = self.next_plane_id;
-        self.next_plane_id += 1;
-        self.planes.push(NamedPlane { id, name: name.into(), frame });
-        id
-    }
-
-    pub fn plane(&self, id: PlaneId) -> Option<&NamedPlane> {
-        self.planes.iter().find(|p| p.id == id)
-    }
-    pub fn plane_mut(&mut self, id: PlaneId) -> Option<&mut NamedPlane> {
-        self.planes.iter_mut().find(|p| p.id == id)
-    }
-    pub fn plane_by_name(&self, name: &str) -> Option<PlaneId> {
-        self.planes.iter()
-            .find(|p| p.name.eq_ignore_ascii_case(name))
-            .map(|p| p.id)
-    }
-
-    /// The frame to compute with. Falls back to the ground plane if the id is
-    /// dangling, so a stale reference degrades to "draw on the floor" instead of
-    /// panicking mid-frame.
-    pub fn frame_of(&self, id: PlaneId) -> Frame {
-        self.plane(id).map(|p| p.frame)
-            .unwrap_or_else(|| Frame::from_point_normal(Vec3::ZERO, Vec3::Z))
-    }
-
-    /// An existing plane coincident with `frame`, if any. Geometric matching is
-    /// used ONLY here — at create time — never for lookup.
-    pub fn find_coplanar(&self, frame: &Frame) -> Option<PlaneId> {
-        self.planes.iter().find(|p| p.frame.same_plane(frame)).map(|p| p.id)
-    }
-
-    /// Resolve a picked frame to a plane: reuse the coincident one if it exists,
-    /// otherwise register a new auto-named plane (canonicalised, so the stored
-    /// frame does not depend on where the user happened to click).
-    pub fn plane_for_frame(&mut self, frame: Frame) -> PlaneId {
-        if let Some(id) = self.find_coplanar(&frame) { return id; }
-        let n = self.planes.len() + 1;
-        self.add_plane(format!("Plane {n}"), frame.canonical())
-    }
-
-    /// **The one-sketch-per-plane invariant.** Returns the index of this plane's
-    /// sketch, creating it on first use.
-    ///
-    /// This is what makes re-entering a plane resume the SAME drawing. The
-    /// previous code `push`ed a fresh empty `Sketch` on every entry, so a second
-    /// visit silently orphaned everything drawn on the first.
-    pub fn sketch_for(&mut self, plane: PlaneId) -> usize {
-        if let Some(i) = self.sketches.iter().position(|s| s.plane == plane) {
-            return i;
-        }
-        self.sketches.push(Sketch::new(plane));
-        self.sketches.len() - 1
-    }
-
-    /// This plane's sketch, if it has been drawn on yet.
-    pub fn sketch_of(&self, plane: PlaneId) -> Option<&Sketch> {
-        self.sketches.iter().find(|s| s.plane == plane)
-    }
 }
 
 impl Model {
@@ -760,6 +774,70 @@ impl Model {
         let id = self.features.iter().map(|f| f.id).max().map_or(1, |m| m + 1);
         self.features.push(Feature { id, op, plane, placement, primitive });
         id
+    }
+
+    /// Store a closed outline and return `(id, centre, w, d)`.
+    ///
+    /// The caller puts `centre` into the `Placement` (u,v) and `w`/`d` into the
+    /// `Extrusion` variant — the stored points are recentred on their own bounding box so
+    /// they obey this module's canonical-local-coords convention.
+    ///
+    /// The outline is CLOSED implicitly: a repeated final point is dropped, so the stored
+    /// ring never duplicates its first vertex. Winding is normalised to counter-clockwise
+    /// so extruded faces point consistently outward.
+    ///
+    /// Validation is refusal, not repair — see [`ProfileError`].
+    pub fn add_profile(&mut self, pts: &[Vec2]) -> Result<(ProfileId, Vec2, f32, f32), ProfileError> {
+        // Drop a repeated wrap point, then collapse consecutive duplicates.
+        let mut p: Vec<Vec2> = Vec::with_capacity(pts.len());
+        for &q in pts {
+            if p.last().is_none_or(|l: &Vec2| (*l - q).length() > 1e-6) {
+                p.push(q);
+            }
+        }
+        if p.len() > 1 && (p[0] - p[p.len() - 1]).length() <= 1e-6 {
+            p.pop();
+        }
+        if p.len() < 3 {
+            return Err(ProfileError::TooFewPoints);
+        }
+        // Self-intersection is checked BEFORE area: a symmetric bow-tie has exactly zero
+        // shoelace area, so an area-first order would report the vaguer "degenerate" for
+        // the very shape the user can actually see is crossed.
+        if self_intersects(&p) {
+            return Err(ProfileError::SelfIntersecting);
+        }
+        let area2 = signed_area2(&p);
+        if area2.abs() < 1e-8 {
+            return Err(ProfileError::Degenerate);
+        }
+        if area2 < 0.0 {
+            p.reverse(); // normalise to CCW
+        }
+        let (mut mn, mut mx) = (Vec2::splat(f32::INFINITY), Vec2::splat(f32::NEG_INFINITY));
+        for q in &p {
+            mn = mn.min(*q);
+            mx = mx.max(*q);
+        }
+        let centre = (mn + mx) * 0.5;
+        let (w, d) = (mx.x - mn.x, mx.y - mn.y);
+        let id = self.profiles.iter().map(|x| x.id).max().map_or(1, |m| m + 1);
+        self.profiles.push(Profile {
+            id,
+            pts: p.iter().map(|q| [q.x - centre.x, q.y - centre.y]).collect(),
+        });
+        Ok((id, centre, w, d))
+    }
+
+    /// Look up a profile by id. `None` for a stale id — never panics.
+    pub fn profile(&self, id: ProfileId) -> Option<&Profile> {
+        self.profiles.iter().find(|p| p.id == id)
+    }
+
+    /// World-space triangle positions (3 per triangle) of one feature's raw mesh — for
+    /// ray-pick against the real surface rather than the bounding box.
+    pub fn feature_world_positions(&self, f: &Feature) -> Vec<[f32; 3]> {
+        crate::csg::feature_world_positions(self, f)
     }
 
     /// Next free feature id.
@@ -809,13 +887,61 @@ mod tests {
         assert!(ray_aabb(Vec3::new(5.0, 0.0, -5.0), Vec3::Z, mn, mx).is_none());
     }
 
+    /// An extrusion on a CUSTOM (arbitrary) plane must rise along THAT plane's normal, not
+    /// world +Z — this is what makes "draw on a tilted face → extrude" land on the face.
+    #[test]
+    fn extrusion_on_a_custom_plane_rises_along_its_normal() {
+        // A plane whose normal is +X (u = +Y, v = +Z ⇒ u×v = +X), at the origin.
+        let plane = Plane::from_basis(Vec3::ZERO, Vec3::Y, Vec3::Z);
+        assert!((plane.normal() - Vec3::X).length() < 1e-5, "normal is +X");
+        let mut m = Model::default();
+        let (profile, centre, w, d) = m.add_profile(&[
+            Vec2::new(-0.5, -0.5), Vec2::new(0.5, -0.5),
+            Vec2::new(0.5, 0.5), Vec2::new(-0.5, 0.5),
+        ]).unwrap();
+        m.push(
+            BoolOp::Union, plane,
+            Placement { u: centre.x, v: centre.y, lift: 0.0, spin_deg: 0.0, pitch_deg: 0.0, roll_deg: 0.0 },
+            Primitive::Extrusion { profile, h: 3.0, w, d },
+        );
+        let (mn, mx) = m.eval().bounds().expect("has geometry");
+        // Extruded 3 m along +X ⇒ X spans ~0..3; the 1×1 profile stays thin in Y and Z.
+        assert!((mx[0] - mn[0] - 3.0).abs() < 0.05, "extrudes 3 m along the plane normal (+X)");
+        assert!((mx[1] - mn[1] - 1.0).abs() < 0.05 && (mx[2] - mn[2] - 1.0).abs() < 0.05,
+            "the 1×1 profile is preserved in the plane");
+    }
+
+    /// A shape drawn OFF-CENTRE on a custom plane must land at ONE world spot, not also its
+    /// mirror image — the "shows up on the opposite side too" report.
+    #[test]
+    fn custom_plane_extrusion_is_not_mirrored() {
+        // Plane normal +X (u=Y, v=Z), origin at (5,0,0).
+        let plane = Plane::from_basis(Vec3::new(5.0, 0.0, 0.0), Vec3::Y, Vec3::Z);
+        let mut m = Model::default();
+        // A 1×1 square centred at uv (2, 1).
+        let (profile, centre, w, d) = m.add_profile(&[
+            Vec2::new(1.5, 0.5), Vec2::new(2.5, 0.5),
+            Vec2::new(2.5, 1.5), Vec2::new(1.5, 1.5),
+        ]).unwrap();
+        m.push(
+            BoolOp::Union, plane,
+            Placement { u: centre.x, v: centre.y, lift: 0.0, spin_deg: 0.0, pitch_deg: 0.0, roll_deg: 0.0 },
+            Primitive::Extrusion { profile, h: 2.0, w, d },
+        );
+        let (mn, mx) = m.eval().bounds().unwrap();
+        // world = (5,0,0) + Y*2 + Z*1 = (5,2,1); extrude +X by 2 ⇒ x 5..7, y 1.5..2.5, z 0.5..1.5.
+        assert!(mn[0] > 4.9 && mx[0] < 7.1, "x spans 5..7, got {}..{}", mn[0], mx[0]);
+        assert!(mn[1] > 1.4 && mx[1] < 2.6, "y around 2, got {}..{}", mn[1], mx[1]);
+        assert!(mn[2] > 0.4 && mx[2] < 1.6, "z around 1, got {}..{}", mn[2], mx[2]);
+    }
+
     #[test]
     fn world_aabb_follows_placement_and_offset() {
         let f = Feature {
             id: 1,
             op: BoolOp::Union,
-            plane: Plane { kind: PlaneKind::XY, offset: 2.0 },
-            placement: Placement { u: 3.0, v: 0.0, lift: 0.0, spin_deg: 0.0 },
+            plane: Plane { kind: PlaneKind::XY, offset: 2.0, custom: None },
+            placement: Placement { u: 3.0, v: 0.0, lift: 0.0, spin_deg: 0.0, pitch_deg: 0.0, roll_deg: 0.0 },
             primitive: Primitive::Box { w: 2.0, d: 2.0, h: 1.0 },
         };
         let (mn, mx) = f.world_aabb();
@@ -829,7 +955,7 @@ mod tests {
             id: 1,
             op: BoolOp::Union,
             plane: Plane::default(),
-            placement: Placement { u, v, lift: 0.0, spin_deg: 0.0 },
+            placement: Placement { u, v, lift: 0.0, spin_deg: 0.0, pitch_deg: 0.0, roll_deg: 0.0 },
             primitive: Primitive::Box { w: 1.0, d: 1.0, h: 1.0 },
         }
     }
@@ -909,135 +1035,158 @@ mod tests {
 }
 
 #[cfg(test)]
-mod named_plane_tests {
+mod profile_tests {
     use super::*;
 
-    fn ground() -> Frame { Frame::from_point_normal(Vec3::ZERO, Vec3::Z) }
-
-    /// THE regression test. Entering the same plane twice must resume the SAME
-    /// sketch — the old code pushed a fresh empty Sketch on every entry, so a
-    /// second visit silently orphaned the first visit's drawing.
-    #[test]
-    fn re_entering_a_plane_resumes_the_same_sketch() {
-        let mut m = Model::default();
-        let p = m.plane_for_frame(ground());
-        let first = m.sketch_for(p);
-        // draw something
-        m.sketches[first].doc.push(cad_kernel::DObject::new(cad_kernel::Geom::Line(
-            cad_kernel::Line { a: cad_kernel::Vec2::new(0.0, 0.0), b: cad_kernel::Vec2::new(5.0, 0.0) })));
-        // leave and come back to the SAME plane
-        let again = m.sketch_for(p);
-        assert_eq!(first, again, "same plane must map to the same sketch");
-        assert_eq!(m.sketches.len(), 1, "no duplicate sketch may be created");
-        assert_eq!(m.sketches[again].doc.dobjects.len(), 1, "the drawing must still be there");
+    fn ell() -> Vec<Vec2> {
+        vec![
+            Vec2::new(0.0, 0.0), Vec2::new(4.0, 0.0), Vec2::new(4.0, 2.0),
+            Vec2::new(2.0, 2.0), Vec2::new(2.0, 4.0), Vec2::new(0.0, 4.0),
+        ]
     }
 
-    /// Picking the same physical plane at a DIFFERENT point (different click)
-    /// must resolve to the same plane id — identity is geometric, not click-based.
-    #[test]
-    fn a_second_pick_on_the_same_plane_reuses_it() {
-        let mut m = Model::default();
-        let a = m.plane_for_frame(Frame::from_point_normal(Vec3::new(3.0, 7.0, 0.0), Vec3::Z));
-        let b = m.plane_for_frame(Frame::from_point_normal(Vec3::new(-9.0, 2.0, 0.0), Vec3::Z));
-        assert_eq!(a, b, "same physical plane, different pick point → one plane");
-        assert_eq!(m.planes.len(), 1);
-    }
-
-    /// A plane picked from the other side (flipped normal) is still the SAME
-    /// plane — a plane has no preferred side.
-    #[test]
-    fn opposite_normal_is_the_same_plane() {
-        let mut m = Model::default();
-        let a = m.plane_for_frame(Frame::from_point_normal(Vec3::ZERO, Vec3::Z));
-        let b = m.plane_for_frame(Frame::from_point_normal(Vec3::ZERO, -Vec3::Z));
-        assert_eq!(a, b);
-    }
-
-    /// Parallel-but-offset planes are DIFFERENT, and each keeps its own geometry.
-    #[test]
-    fn parallel_offset_planes_stay_separate() {
-        let mut m = Model::default();
-        let floor   = m.plane_for_frame(Frame::from_point_normal(Vec3::ZERO, Vec3::Z));
-        let ceiling = m.plane_for_frame(Frame::from_point_normal(Vec3::new(0.0, 0.0, 3.0), Vec3::Z));
-        assert_ne!(floor, ceiling, "3 m apart is not the same plane");
-        let fi = m.sketch_for(floor);
-        let ci = m.sketch_for(ceiling);
-        assert_ne!(fi, ci, "each plane owns its own sketch");
-        assert_eq!(m.sketches.len(), 2);
-    }
-
-    /// Ids are never reused, so a stale reference dangles (detectable) instead of
-    /// silently resolving to a different plane.
-    #[test]
-    fn plane_ids_are_never_reused() {
-        let mut m = Model::default();
-        let a = m.add_plane("Floor", ground());
-        m.planes.retain(|p| p.id != a);            // "delete" it
-        let b = m.add_plane("Ceiling", Frame::from_point_normal(Vec3::new(0.0,0.0,3.0), Vec3::Z));
-        assert_ne!(a, b, "a deleted id must never come back");
-        assert!(m.plane(a).is_none(), "the stale id dangles");
-        // and a dangling id degrades to the ground plane rather than panicking
-        let _ = m.frame_of(a);
-    }
-
-    /// Canonicalisation is click-independent: any pick on a plane yields the
-    /// same stored frame.
-    #[test]
-    fn canonical_frame_is_click_independent() {
-        let a = Frame::from_point_normal(Vec3::new(4.0, -2.0, 5.0), Vec3::Z).canonical();
-        let b = Frame::from_point_normal(Vec3::new(-1.0, 8.0, 5.0), Vec3::Z).canonical();
-        assert!((a.origin - b.origin).length() < 1e-5, "same plane → same canonical origin");
-        assert!((a.plane_offset() - 5.0).abs() < 1e-5, "offset preserved");
-    }
-
-    /// Names are the HUMAN handle and must not affect identity/math.
-    #[test]
-    fn name_lookup_is_case_insensitive_and_separate_from_geometry() {
-        let mut m = Model::default();
-        let id = m.add_plane("Floor", ground());
-        assert_eq!(m.plane_by_name("floor"), Some(id));
-        assert_eq!(m.plane_by_name("FLOOR"), Some(id));
-        m.plane_mut(id).unwrap().name = "Ground".into();   // rename
-        assert_eq!(m.plane_by_name("Ground"), Some(id), "rename keeps the id");
-        assert!(m.plane(id).unwrap().frame.same_plane(&ground()), "rename never touches geometry");
-    }
-}
-
-#[cfg(test)]
-mod flatten_contract_tests {
-    use super::*;
-
-    /// Flatten is a COPY, not a projection: sketch geometry already lives in the
-    /// plane's (u,v), so inserting it into the flat 2D model must preserve
-    /// coordinates exactly — whatever the plane's 3D tilt.
+    /// The point of the whole design: `Primitive` and `Feature` must STAY `Copy`. A
+    /// `Vec<Vec2>` inside the enum would have dropped it from both, and `Feature` is
+    /// returned by value from `translated`/`rotated`/`scaled`/`mirrored`.
     ///
-    /// This pins the property the app's `factory_flatten_plane` relies on (it
-    /// applies the identity transform); if sketch storage ever became
-    /// world-space, this test fails and tells you flatten needs a real
-    /// projection.
+    /// This is a compile-time proof — if `Copy` were lost, this would not build.
     #[test]
-    fn sketch_coords_are_plane_local_so_flatten_is_identity() {
+    fn primitive_and_feature_are_still_copy() {
+        fn assert_copy<T: Copy>() {}
+        assert_copy::<Primitive>();
+        assert_copy::<Feature>();
+    }
+
+    /// An outline is stored once, recentred on its own bounds, and reports the extents
+    /// the `Extrusion` variant caches for `local_aabb`.
+    #[test]
+    fn a_profile_is_stored_centred_with_its_extents() {
         let mut m = Model::default();
-        // A steeply tilted plane, far from the origin — the hostile case.
-        let tilted = Frame::from_point_normal(
-            Vec3::new(12.0, -5.0, 7.0), Vec3::new(1.0, 2.0, 3.0));
-        let p = m.plane_for_frame(tilted);
-        let i = m.sketch_for(p);
-        let pt = cad_kernel::Vec2::new(2.5, -4.0);
-        m.sketches[i].doc.push(cad_kernel::DObject::new(cad_kernel::Geom::Line(
-            cad_kernel::Line { a: cad_kernel::Vec2::ZERO, b: pt })));
+        let (id, centre, w, d) = m.add_profile(&ell()).expect("an L is a valid outline");
+        assert_eq!((w, d), (4.0, 4.0));
+        assert_eq!(centre, Vec2::new(2.0, 2.0));
+        let p = m.profile(id).expect("the profile must be retrievable by id");
+        assert_eq!(p.pts.len(), 6, "6 corners, no repeated wrap point");
+        let (mut mnx, mut mxx) = (f32::INFINITY, f32::NEG_INFINITY);
+        for q in &p.pts {
+            mnx = mnx.min(q[0]);
+            mxx = mxx.max(q[0]);
+        }
+        assert!((mnx + mxx).abs() < 1e-6, "stored points must be centred on the origin");
+    }
 
-        // What flatten copies is exactly what was drawn — no transform applied.
-        let cad_kernel::Geom::Line(l) = m.sketches[i].doc.dobjects[0].geom else {
-            panic!("expected a line");
-        };
-        assert_eq!(l.b, pt, "uv coords must survive flatten untouched");
+    /// A closed ring must not keep its repeated first point, or the extrusion would carry
+    /// a zero-length edge into earcut.
+    #[test]
+    fn a_repeated_wrap_point_is_dropped() {
+        let mut m = Model::default();
+        let mut closed = ell();
+        closed.push(closed[0]);
+        let (id, ..) = m.add_profile(&closed).unwrap();
+        assert_eq!(m.profile(id).unwrap().pts.len(), 6);
+    }
 
-        // And the SAME uv still lifts to a sensible world point through the
-        // plane's frame — i.e. the 3D meaning is intact, it is just dropped.
-        let f = m.frame_of(p);
-        let w = f.from_uv(Vec2::new(pt.x as f32, pt.y as f32));
-        assert!((f.to_uv(w) - Vec2::new(pt.x as f32, pt.y as f32)).length() < 1e-4,
-            "uv -> world -> uv must round-trip");
+    /// Winding is normalised so extruded faces point consistently outward.
+    #[test]
+    fn winding_is_normalised_to_ccw() {
+        let mut m = Model::default();
+        let mut cw = ell();
+        cw.reverse();
+        let (id, ..) = m.add_profile(&cw).unwrap();
+        let pts: Vec<Vec2> =
+            m.profile(id).unwrap().pts.iter().map(|q| Vec2::new(q[0], q[1])).collect();
+        assert!(signed_area2(&pts) > 0.0, "stored winding must be CCW whatever came in");
+    }
+
+    /// Refusal, not repair. earcut's behaviour on a self-intersecting loop is undefined,
+    /// and a non-watertight mesh would silently poison the light calc downstream.
+    #[test]
+    fn bad_outlines_are_refused_with_a_reason() {
+        let mut m = Model::default();
+        assert_eq!(
+            m.add_profile(&[Vec2::ZERO, Vec2::new(1.0, 0.0)]),
+            Err(ProfileError::TooFewPoints)
+        );
+        assert_eq!(
+            m.add_profile(&[Vec2::ZERO, Vec2::new(2.0, 0.0), Vec2::new(4.0, 0.0)]),
+            Err(ProfileError::Degenerate),
+            "collinear points enclose nothing"
+        );
+        // A bow-tie: the two diagonals cross.
+        assert_eq!(
+            m.add_profile(&[
+                Vec2::new(0.0, 0.0), Vec2::new(4.0, 4.0),
+                Vec2::new(4.0, 0.0), Vec2::new(0.0, 4.0),
+            ]),
+            Err(ProfileError::SelfIntersecting)
+        );
+        assert!(m.profiles.is_empty(), "a refused outline must not be stored");
+    }
+
+    /// A convex square is NOT self-intersecting — the adjacency skip must not produce
+    /// false positives, or every legitimate outline would be rejected.
+    #[test]
+    fn an_ordinary_outline_is_not_flagged() {
+        let mut m = Model::default();
+        assert!(m
+            .add_profile(&[
+                Vec2::ZERO, Vec2::new(4.0, 0.0), Vec2::new(4.0, 4.0), Vec2::new(0.0, 4.0)
+            ])
+            .is_ok());
+        assert!(m.add_profile(&ell()).is_ok(), "an L-shape is a valid building outline");
+    }
+
+    /// Ids are KEYS, not indices — the rule the rest of this crate already follows.
+    #[test]
+    fn profile_ids_are_stable_keys() {
+        let mut m = Model::default();
+        let (a, ..) = m.add_profile(&ell()).unwrap();
+        let (b, ..) = m.add_profile(&ell()).unwrap();
+        assert_ne!(a, b);
+        assert_eq!(m.profile(a).map(|p| p.id), Some(a));
+        assert!(m.profile(999).is_none(), "a stale id resolves to None, never a panic");
+    }
+
+    /// The whole point: an L-shaped outline becomes a real solid — the shape no Box
+    /// could represent. Proven through csgrs, not just the data structures.
+    #[test]
+    fn an_l_shaped_outline_extrudes_to_a_real_solid() {
+        let mut m = Model::default();
+        let (id, centre, w, d) = m.add_profile(&ell()).unwrap();
+        m.push(
+            BoolOp::Union,
+            Plane::default(),
+            Placement { u: centre.x, v: centre.y, lift: 0.0, spin_deg: 0.0, pitch_deg: 0.0, roll_deg: 0.0 },
+            Primitive::Extrusion { profile: id, h: 3.0, w, d },
+        );
+        let mesh = m.eval();
+        assert!(mesh.tri_count() > 0, "the extrusion must produce geometry");
+        let (mn, mx) = mesh.bounds().expect("a solid has bounds");
+        assert!((mx[2] - mn[2] - 3.0).abs() < 1e-3, "it must rise to its height");
+        assert!((mx[0] - mn[0] - 4.0).abs() < 1e-3, "and span the outline's width");
+    }
+
+    /// A dangling profile id must degrade to empty geometry, never a panic — a stale id
+    /// should not take the app down.
+    #[test]
+    fn a_stale_profile_id_yields_no_geometry_and_does_not_panic() {
+        let mut m = Model::default();
+        m.push(
+            BoolOp::Union,
+            Plane::default(),
+            Placement::default(),
+            Primitive::Extrusion { profile: 404, h: 2.0, w: 1.0, d: 1.0 },
+        );
+        assert_eq!(m.eval().tri_count(), 0);
+    }
+
+    /// `local_aabb` must stay a pure function of the primitive (it drives ray-pick and
+    /// has no Model) — which is why the extents are cached in the variant.
+    #[test]
+    fn local_aabb_uses_the_cached_extents() {
+        let p = Primitive::Extrusion { profile: 1, h: 3.0, w: 4.0, d: 6.0 };
+        let (mn, mx) = p.local_aabb();
+        assert_eq!(mn, Vec3::new(-2.0, -3.0, 0.0));
+        assert_eq!(mx, Vec3::new(2.0, 3.0, 3.0));
     }
 }

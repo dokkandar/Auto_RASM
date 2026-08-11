@@ -1914,7 +1914,7 @@ pub struct CadApp {
     /// Which viewport is ACTIVE (last interacted with) — the modifier dispatch
     /// signal. NOT "which panel is open" (that hijacked `m` out of 2D).
     #[cfg(feature = "factory3d")]
-    active_view: crate::factory::ActiveView,
+    active_view: crate::app::factory3d::ActiveView,
     /// TTF text engine (font enumeration + shaping + tessellation). RefCell:
     /// `draw_dobject` gets `&CadApp`, but rendering mutates the per-glyph cache.
     /// Empty/unavailable → the CPU `painter.text` fallback stays in charge.
@@ -4323,7 +4323,7 @@ impl Default for CadApp {
             #[cfg(feature = "factory3d")]
             factory:          crate::factory::FactoryState::default(),
             #[cfg(feature = "factory3d")]
-            active_view:      crate::factory::ActiveView::TwoD,
+            active_view:      crate::app::factory3d::ActiveView::TwoD,
             font_manager: std::cell::RefCell::new(cad_text::FontManager::new()),
             sel_mask:     Vec::new(),
             last_viewport_count: 0,

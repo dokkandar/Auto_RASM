@@ -21,6 +21,7 @@ mod plugin;       // plugin host (empty without `factory3d`; costs nothing)
 #[cfg(feature = "factory3d")] mod light;        // SIMLUX lighting panel state
 #[cfg(feature = "factory3d")] mod light3d;      // offscreen-FBO OpenGL 3D viewport
 #[cfg(feature = "factory3d")] mod simlux_io;    // .simlux.json sidecar
+#[cfg(feature = "factory3d")] mod mesh_io;      // OBJ / 3DS furniture import
 // wall feature logic now lives in the `cad_wall` crate (see ARCHITECTURE.md).
 
 fn main() -> Result<(), eframe::Error> {

@@ -285,6 +285,7 @@ dependencies = [
  "glam 0.29.3",
  "glow 0.14.2",
  "image",
+ "miniz_oxide",
  "resvg",
  "serde",
  "serde_json",
@@ -1315,7 +1316,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8babf46d4c1c9d92deac9f7be466f76dfc4482b6452fc5024b5e8daf6ffeb3ee"
 dependencies = [
  "libm",
- "serde",
 ]
 
 [[package]]

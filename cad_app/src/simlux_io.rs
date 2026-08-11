@@ -13,8 +13,114 @@ use std::path::{Path, PathBuf};
 use cad_light::{IesProfile, Material, RaySettings};
 use serde::{Deserialize, Serialize};
 
-/// Everything SIMLUX persists next to a drawing.
+/// One promoted "alive wall" as it survives a save. Mirrors `factory::WallInst`, but
+/// footprint points are `[f32; 2]` rather than `glam::Vec2`: glam is built WITHOUT its
+/// `serde` feature here, and the on-disk shape should not track a maths library's
+/// representation anyway. `segments` holds the owning Box feature ids, so a restored wall
+/// stays linked to the features it built.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct WallRec {
+    pub footprint: Vec<[f32; 2]>,
+    pub segments: Vec<u32>,
+    pub thickness: f32,
+    pub height: f32,
+    pub rake_deg: f32,
+    /// Z the wall stands on. `0.0` for a sidecar written before storeys existed, which is
+    /// exactly right — everything back then stood on the ground.
+    #[serde(default)]
+    pub base_z: f32,
+}
+
+/// One building level. Mirrors `factory::Storey`. `base_z` is NOT stored — it is derived
+/// by summing the heights below, so the stack cannot be loaded non-contiguous.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct StoreyRec {
+    pub name: String,
+    pub height: f32,
+}
+
+/// The 3D Factory model as persisted. Without this a building could be modelled and then
+/// lost on close — nothing else wrote `factory.model` anywhere.
+///
+/// `cad_solid::Model` is stored DIRECTLY (it already derives `Serialize`/`Deserialize`
+/// for exactly this purpose, and its `sketches` field is `#[serde(skip)]`, so a live
+/// sketch session is deliberately not persisted). No `Debug` derive — `Model` has none,
+/// because `cad_kernel::Document` on `Sketch` is not `Debug`.
+#[derive(Clone, Serialize, Deserialize, Default)]
+pub struct FactoryDoc {
+    #[serde(default)]
+    pub model: cad_solid::Model,
+    #[serde(default)]
+    pub walls: Vec<WallRec>,
+    /// Height promoted walls rise to. `0.0` = absent (an older sidecar) — the loader
+    /// keeps its current default rather than adopting a zero-height building.
+    #[serde(default)]
+    pub wall_height: f32,
+    #[serde(default)]
+    pub building_height: f32,
+    /// The building's levels, bottom-up. EMPTY for a pre-storeys sidecar — the loader
+    /// substitutes the single ground storey rather than a building with no levels.
+    #[serde(default)]
+    pub storeys: Vec<StoreyRec>,
+    #[serde(default)]
+    pub active_storey: usize,
+    /// Feature ids that are room ceilings (separate slab objects). Persisted so the
+    /// Hide-ceilings toggle still knows which features are ceilings after a reload.
+    #[serde(default)]
+    pub ceilings: Vec<u32>,
+    /// Imported furniture MESHES — stored in the project so they can be reused.
+    #[serde(default)]
+    pub furniture_lib: Vec<FurnitureAssetRec>,
+    /// Placed furniture instances.
+    #[serde(default)]
+    pub furniture: Vec<FurnitureInstRec>,
+    /// Per-feature colour: `[feature_id, r, g, b]`.
+    #[serde(default)]
+    pub feature_colors: Vec<(u32, [f32; 3])>,
+    /// Per-surface colour: `(feature_id, nx, ny, nz, offset, rgb)` — a flat list because
+    /// the surface key is a tuple and JSON map keys must be strings.
+    #[serde(default)]
+    pub surface_colors: Vec<(u32, i32, i32, i32, i32, [f32; 3])>,
+}
+
+/// A furniture mesh as persisted (triangle soup). Mirrors `factory::FurnitureAsset`.
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+pub struct FurnitureAssetRec {
+    pub name: String,
+    pub positions: Vec<[f32; 3]>,
+    pub normals: Vec<[f32; 3]>,
+    #[serde(default)]
+    pub color: [f32; 3],
+}
+
+/// A placed furniture instance. Mirrors `factory::FurnitureInst`.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, Default)]
+pub struct FurnitureInstRec {
+    pub asset: usize,
+    pub pos: [f32; 3],
+    pub scale: f32,
+    /// Yaw about Z, degrees (kept for back-compat: old sidecars had only this).
+    pub rot_deg: f32,
+    /// Tilt about world X and Y, degrees. `#[serde(default)]` so old sidecars (which have
+    /// only `rot_deg`) still load — they read back as [0,0] = upright.
+    #[serde(default)]
+    pub rot_xy: [f32; 2],
+    pub color: [f32; 3],
+}
+
+impl FactoryDoc {
+    /// Nothing worth writing — keeps an empty `factory` block out of the sidecar of a
+    /// drawing that has no 3D model.
+    pub fn is_empty(&self) -> bool {
+        self.model.features.is_empty() && self.walls.is_empty()
+    }
+}
+
+/// Everything SIMLUX persists next to a drawing.
+///
+/// (No `Debug` derive — it now carries a [`FactoryDoc`], and `cad_solid::Model` has no
+/// `Debug`. Nothing formatted this struct.)
+#[derive(Clone, Serialize, Deserialize, Default)]
 pub struct SimluxConfig {
     /// Layer NAME → extrude height (m). Presence ⇒ "use for 3D".
     #[serde(default)]
@@ -46,40 +152,10 @@ pub struct SimluxConfig {
     /// style/linetype ids are positional. Kept out of cad_kernel's `WallStyle` (D5).
     #[serde(default)]
     pub wall_centerline: BTreeMap<String, String>,
-
-    // ---- 3D FACTORY: named planes + their per-plane 2D sketches ------------
-    /// The named construction planes (id + name + frame). Plain serde.
+    /// The 3D Factory model (solids + alive walls). `#[serde(default)]` so every sidecar
+    /// written before this existed still loads, as an empty factory.
     #[serde(default)]
-    pub planes: Vec<cad_solid::NamedPlane>,
-    /// Next free `PlaneId`. Persisted so ids stay monotonic across sessions and
-    /// a reloaded plane can never collide with a newly created one.
-    #[serde(default)]
-    pub next_plane_id: u32,
-    /// Per-plane sketch geometry, as **hex-encoded RSM bytes** keyed by PlaneId.
-    ///
-    /// Why not serde: `cad_kernel::Document` is deliberately NOT `Serialize`, so
-    /// sketches go through the same `cad_io::rsm` writer the app already trusts
-    /// for real drawings — one serializer, one set of bugs. Hex (rather than a
-    /// JSON int array) keeps the sidecar ~2x the binary size instead of ~4x, with
-    /// no extra dependency.
-    #[serde(default)]
-    pub sketches: BTreeMap<u32, String>,
-}
-
-/// Bytes → lowercase hex.
-pub fn to_hex(bytes: &[u8]) -> String {
-    let mut s = String::with_capacity(bytes.len() * 2);
-    for b in bytes { s.push_str(&format!("{b:02x}")); }
-    s
-}
-
-/// Hex → bytes. `None` on any malformed input (odd length / non-hex digit), so a
-/// corrupt sidecar drops that sketch instead of taking the drawing down with it.
-pub fn from_hex(s: &str) -> Option<Vec<u8>> {
-    if s.len() % 2 != 0 { return None; }
-    (0..s.len()).step_by(2)
-        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).ok())
-        .collect()
+    pub factory: FactoryDoc,
 }
 
 /// The sidecar path for a drawing: `foo.rsm` → `foo.simlux.json`.
@@ -104,31 +180,4 @@ pub fn save(drawing: &Path, cfg: &SimluxConfig) -> Result<PathBuf, String> {
     let text = serde_json::to_string_pretty(cfg).map_err(|e| e.to_string())?;
     std::fs::write(&p, text).map_err(|e| e.to_string())?;
     Ok(p)
-}
-
-#[cfg(test)]
-mod hex_tests {
-    use super::*;
-
-    #[test]
-    fn hex_round_trips_arbitrary_bytes() {
-        let bytes: Vec<u8> = (0..=255u8).chain([0, 0, 255, 1]).collect();
-        let hex = to_hex(&bytes);
-        assert_eq!(hex.len(), bytes.len() * 2, "hex is exactly 2 chars per byte");
-        assert_eq!(from_hex(&hex).as_deref(), Some(&bytes[..]));
-    }
-
-    #[test]
-    fn empty_round_trips() {
-        assert_eq!(to_hex(&[]), "");
-        assert_eq!(from_hex(""), Some(Vec::new()));
-    }
-
-    /// A corrupt sidecar must lose ONE sketch, not take the drawing down.
-    #[test]
-    fn malformed_hex_is_rejected_not_panicked() {
-        assert_eq!(from_hex("abc"), None, "odd length");
-        assert_eq!(from_hex("zz"), None, "non-hex digit");
-        assert_eq!(from_hex("00ff0g"), None, "non-hex digit late in the string");
-    }
 }

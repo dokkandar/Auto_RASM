@@ -26,6 +26,7 @@ cad_light  = { path = "../cad_light", optional = true }  # SIMLUX lighting engin
 glam       = { version = "0.29", optional = true }       # SIMLUX 3D camera math (same version cad_light uses)
 serde      = { version = "1", features = ["derive"], optional = true }  # SIMLUX sidecar (drawing.simlux.json)
 serde_json = { version = "1", optional = true }
+miniz_oxide = { version = "0.8", optional = true }   # zlib inflate for FBX/3DS furniture import
 # ---- end 3D-FACTORY block ---------------------------------------------------
 image      = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp", "tiff"] }
 # Base eframe features shared across platforms. The Linux windowing backends
@@ -48,4 +49,4 @@ default = []
 # The 3D Factory plugin. OFF by default, so a bare `cargo build --release`
 # produces the stable, 2D-only application exactly as `main` does — none of the
 # 3D crates are even compiled.
-factory3d = ["dep:cad_solid", "dep:cad_light", "dep:glam", "dep:serde", "dep:serde_json"]
+factory3d = ["dep:cad_solid", "dep:cad_light", "dep:glam", "dep:serde", "dep:serde_json", "dep:miniz_oxide"]
