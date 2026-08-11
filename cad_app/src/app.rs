@@ -20,10 +20,11 @@ use crate::settings::UserEnv;
 // `app`, so it can reach CadApp's private fields/helpers; its methods are
 // `pub(crate)` so call sites in this file work unchanged.
 mod pedit;
-// 3D-FACTORY BRANCH ONLY — the 3D/SIMLUX `impl CadApp` methods, hoisted OUT of
-// this file into a child module (same pattern as `pedit` above) so `app.rs`
-// keeps only fields + a few hooks. See `app/factory3d.rs` for why.
-mod factory3d;
+// 3D-FACTORY PLUGIN (feature-gated) — the 3D/SIMLUX `impl CadApp` methods,
+// hoisted OUT of this file into a child module (same pattern as `pedit` above)
+// so `app.rs` keeps only fields + a few hooks. See `app/factory3d.rs` for why.
+#[cfg(feature = "factory3d")]
+pub(crate) mod factory3d;
 
 // Soft cap on candidate-set pair count. Above this an ∩ query refuses to
 // compute (with a message), to prevent multi-second / multi-minute freezes.
@@ -1892,19 +1893,27 @@ pub struct CadApp {
     render_mode:  RenderMode,
     debug_open:   bool,
     gpu_renderer: StdArc<Mutex<GpuShapeRenderer>>,
-    // ---- 3D-FACTORY BRANCH ONLY: the whole 3D seam in app.rs is these 4 fields.
-    // All 3D *behaviour* lives in `app/factory3d.rs` + the `factory`/`light3d`
-    // modules, so merging `main` down touches almost nothing here.
+    /// Registered extensions. EMPTY in the stable 2D build — the 3D Factory
+    /// registers here only under `--features factory3d`. See `plugin.rs`.
+    pub(crate) plugins: Vec<Box<dyn crate::plugin::Plugin>>,
+    // ---- 3D-FACTORY PLUGIN (feature-gated): the whole 3D seam is these 4
+    // fields. All 3D *behaviour* lives in `app/factory3d.rs` + the `factory`/
+    // `light3d` modules, so merging `main` down touches almost nothing here —
+    // and with the feature off, none of it is compiled at all.
     /// SIMLUX lighting: engine state + Light panel (IES, materials, room
     /// height, computed lux grid). Driven by the `cad_light` crate.
+    #[cfg(feature = "factory3d")]
     light: crate::light::LightState,
     /// SIMLUX 3D viewport renderer (offscreen-FBO glow), shared into the egui
     /// PaintCallback like `gpu_renderer`.
+    #[cfg(feature = "factory3d")]
     light3d_renderer: StdArc<Mutex<crate::light3d::Scene3dRenderer>>,
     /// 3D FACTORY: the cad_solid model + its view. Reuses `light3d_renderer`.
+    #[cfg(feature = "factory3d")]
     factory: crate::factory::FactoryState,
     /// Which viewport is ACTIVE (last interacted with) — the modifier dispatch
     /// signal. NOT "which panel is open" (that hijacked `m` out of 2D).
+    #[cfg(feature = "factory3d")]
     active_view: crate::factory::ActiveView,
     /// TTF text engine (font enumeration + shaping + tessellation). RefCell:
     /// `draw_dobject` gets `&CadApp`, but rendering mutates the per-glyph cache.
@@ -4304,10 +4313,16 @@ impl Default for CadApp {
             gpu_reverted_to_cpu: false,
             debug_open:   false,
             gpu_renderer: StdArc::new(Mutex::new(GpuShapeRenderer::default())),
-            // 3D-FACTORY BRANCH ONLY (see the field decls for why this is small).
+            // Plugin host — populated by `register_plugins()` after construction.
+            plugins: Vec::new(),
+            // 3D-FACTORY PLUGIN (feature-gated; see the field decls).
+            #[cfg(feature = "factory3d")]
             light:            crate::light::LightState::new(),
+            #[cfg(feature = "factory3d")]
             light3d_renderer: StdArc::new(Mutex::new(crate::light3d::Scene3dRenderer::default())),
+            #[cfg(feature = "factory3d")]
             factory:          crate::factory::FactoryState::default(),
+            #[cfg(feature = "factory3d")]
             active_view:      crate::factory::ActiveView::TwoD,
             font_manager: std::cell::RefCell::new(cad_text::FontManager::new()),
             sel_mask:     Vec::new(),
@@ -4532,6 +4547,9 @@ impl Default for CadApp {
         if let Some(l0) = s.doc.layers.get_mut(LayerTable::LAYER_ZERO) {
             l0.name = "Base layer".into();
         }
+        // Register extensions. No-op in the stable 2D build (nothing registers);
+        // with `--features factory3d` this is where the 3D Factory attaches.
+        s.register_plugins();
         // Demo layers so the Layer panel has visible content at first
         // launch. ACI palette colors keep these out of the truecolor
         // table (per the "ACI is primary" memo + the storage refactor
@@ -36915,6 +36933,10 @@ impl eframe::App for CadApp {
         // (Text dialog moved below — rendered AFTER the left rails so a
         //  LEFT-dock lands between the Draw/Modify rails and the canvas.)
         self.render_dbg_recorder_window(ctx);
+        // PLUGIN HOOK — extension windows/dialogs. No-op in the stable 2D build
+        // (the plugin list is empty); the 3D Factory's panels render here under
+        // `--features factory3d`. See `plugin.rs`.
+        self.with_plugins(|p, app| p.panels(app, ctx));
         // FRAME-END STATE POLL — capture every transition that wasn't
         // explicitly wired. Tools, state machines, window open/close,
         // SYSVAR flips, undo depth — all get StateChange/ToolChange/

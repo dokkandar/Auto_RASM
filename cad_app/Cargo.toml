@@ -16,13 +16,17 @@ cad_wall   = { path = "../cad_wall" }
 cad_raster = { path = "../cad_raster" }
 cad_param  = { path = "../cad_param" }
 # ---- 3D-FACTORY BRANCH ONLY -------------------------------------------------
-# Additive 3D deps. Kept in one block so a `git merge main` conflict here (if the
-# dep list ever moves upstream) is a single obvious hunk rather than scattered.
-cad_solid  = { path = "../cad_solid" }   # 3D solid modeller (planes, parametric CSG via csgrs)
-cad_light  = { path = "../cad_light" }   # SIMLUX lighting engine (IES + lux + Document extrude)
-glam       = "0.29"                      # SIMLUX 3D camera math (same version cad_light uses)
-serde      = { version = "1", features = ["derive"] }   # SIMLUX sidecar (drawing.simlux.json)
-serde_json = "1"
+# Additive 3D deps, all OPTIONAL and pulled in only by the `factory3d` feature.
+# With the feature off, NONE of this is compiled or linked — the stable 2D binary
+# contains zero 3D code (verify: `nm -C target/release/rust_cad | grep -c cad_solid`
+# must be 0, and `cargo tree` must not list csgrs). Kept in one block so a
+# `git merge main` conflict here is a single obvious hunk rather than scattered.
+cad_solid  = { path = "../cad_solid", optional = true }  # 3D solid modeller (planes, parametric CSG via csgrs)
+cad_light  = { path = "../cad_light", optional = true }  # SIMLUX lighting engine (IES + lux + Document extrude)
+glam       = { version = "0.29", optional = true }       # SIMLUX 3D camera math (same version cad_light uses)
+serde      = { version = "1", features = ["derive"], optional = true }  # SIMLUX sidecar (drawing.simlux.json)
+serde_json = { version = "1", optional = true }
+# ---- end 3D-FACTORY block ---------------------------------------------------
 image      = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp", "tiff"] }
 # Base eframe features shared across platforms. The Linux windowing backends
 # (wayland/x11) are added only on Linux below — on Windows eframe uses the
@@ -38,3 +42,10 @@ resvg      = { version = "0.44", default-features = false }
 # Linux-only windowing backends (the original Arch Linux build used these).
 [target.'cfg(target_os = "linux")'.dependencies]
 eframe = { version = "0.30", default-features = false, features = ["wayland", "x11"] }
+
+[features]
+default = []
+# The 3D Factory plugin. OFF by default, so a bare `cargo build --release`
+# produces the stable, 2D-only application exactly as `main` does — none of the
+# 3D crates are even compiled.
+factory3d = ["dep:cad_solid", "dep:cad_light", "dep:glam", "dep:serde", "dep:serde_json"]

@@ -1720,3 +1720,32 @@ impl CadApp {
         self.history.push(format!("  moved {n} object(s) to layer 'SIMLUX' (now used for 3D)"));
     }
 }
+
+// ===========================================================================
+// The plugin façade — how the 3D Factory attaches to the app.
+//
+// Everything above is 3D behaviour on `CadApp`. This is the ONLY thing the host
+// knows about: a `Plugin` impl whose hooks forward to those methods. Adding a
+// new 3D surface means adding a method above and one line here — `app.rs` never
+// changes again. See `plugin.rs` for the seam's rationale.
+// ===========================================================================
+
+/// The 3D Factory / SIMLUX extension. Zero-sized: all state lives on `CadApp`
+/// (`factory`, `light`, `light3d_renderer`, `active_view`) because the 3D layer
+/// needs the app's document and 2D toolset — a plugin-owned state blob would
+/// just be an extra indirection to the same data.
+#[derive(Default)]
+pub struct Factory3dPlugin;
+
+impl crate::plugin::Plugin for Factory3dPlugin {
+    fn id(&self) -> &'static str { "hsi.factory3d" }
+
+    /// The four already-ported panel renderers. These were dead code until this
+    /// hook existed — the structural port landed them, this makes them reachable.
+    fn panels(&mut self, app: &mut CadApp, ctx: &egui::Context) {
+        app.render_light_panel(ctx);
+        app.render_light_3d_panel(ctx);
+        app.render_factory_panel(ctx);
+        app.render_draw3d_dialog(ctx);
+    }
+}
