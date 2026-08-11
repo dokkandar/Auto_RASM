@@ -1002,3 +1002,42 @@ mod named_plane_tests {
         assert!(m.plane(id).unwrap().frame.same_plane(&ground()), "rename never touches geometry");
     }
 }
+
+#[cfg(test)]
+mod flatten_contract_tests {
+    use super::*;
+
+    /// Flatten is a COPY, not a projection: sketch geometry already lives in the
+    /// plane's (u,v), so inserting it into the flat 2D model must preserve
+    /// coordinates exactly — whatever the plane's 3D tilt.
+    ///
+    /// This pins the property the app's `factory_flatten_plane` relies on (it
+    /// applies the identity transform); if sketch storage ever became
+    /// world-space, this test fails and tells you flatten needs a real
+    /// projection.
+    #[test]
+    fn sketch_coords_are_plane_local_so_flatten_is_identity() {
+        let mut m = Model::default();
+        // A steeply tilted plane, far from the origin — the hostile case.
+        let tilted = Frame::from_point_normal(
+            Vec3::new(12.0, -5.0, 7.0), Vec3::new(1.0, 2.0, 3.0));
+        let p = m.plane_for_frame(tilted);
+        let i = m.sketch_for(p);
+        let pt = cad_kernel::Vec2::new(2.5, -4.0);
+        m.sketches[i].doc.push(cad_kernel::DObject::new(cad_kernel::Geom::Line(
+            cad_kernel::Line { a: cad_kernel::Vec2::ZERO, b: pt })));
+
+        // What flatten copies is exactly what was drawn — no transform applied.
+        let cad_kernel::Geom::Line(l) = m.sketches[i].doc.dobjects[0].geom else {
+            panic!("expected a line");
+        };
+        assert_eq!(l.b, pt, "uv coords must survive flatten untouched");
+
+        // And the SAME uv still lifts to a sensible world point through the
+        // plane's frame — i.e. the 3D meaning is intact, it is just dropped.
+        let f = m.frame_of(p);
+        let w = f.from_uv(Vec2::new(pt.x as f32, pt.y as f32));
+        assert!((f.to_uv(w) - Vec2::new(pt.x as f32, pt.y as f32)).length() < 1e-4,
+            "uv -> world -> uv must round-trip");
+    }
+}

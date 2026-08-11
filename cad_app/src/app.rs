@@ -5003,6 +5003,15 @@ impl CadApp {
         let trimmed = raw.trim();
         // Any non-empty input cancels the 2-stage-Enter notice.
         self.empty_enter_count_in_select = 0;
+        // PLUGIN HOOK — offer the line to extensions before the 2D parser sees
+        // it. This is the ONLY way a plugin adds behaviour: CommandRegistry is
+        // metadata-only and execution is a hardcoded match chain. No-op in the
+        // stable 2D build.
+        {
+            let mut consumed = false;
+            self.with_plugins(|p, app| if !consumed && p.command(app, trimmed) { consumed = true; });
+            if consumed { self.refocus_cmd = true; return; }
+        }
         // A typed / chip command abandons a pending HOT-grip edit (the grip
         // relocation is click-driven, never via run_command).
         self.hot_grip = None;

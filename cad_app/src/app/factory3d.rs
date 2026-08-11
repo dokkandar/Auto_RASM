@@ -1781,9 +1781,116 @@ impl crate::plugin::Plugin for Factory3dPlugin {
             app.factory_planes_menu(ui);
         });
     }
+
+    /// Typed commands the 3D layer owns. Returning `true` means the 2D parser
+    /// never sees the input — that is how a plugin adds behaviour without
+    /// touching `run_command`'s match chain.
+    fn command(&mut self, app: &mut CadApp, raw: &str) -> bool {
+        let lc = raw.trim().to_ascii_lowercase();
+        // `insert plane <name>` — flatten a plane's sketch into the flat model.
+        if let Some(rest) = lc.strip_prefix("insert plane").or_else(|| lc.strip_prefix("insplane")) {
+            let wanted = rest.trim();
+            if wanted.is_empty() {
+                let names: Vec<&str> = app.factory.model.planes.iter()
+                    .map(|p| p.name.as_str()).collect();
+                app.history.push(format!("  ! insert plane <name> — known planes: {}",
+                    if names.is_empty() { "(none yet)".to_string() } else { names.join(", ") }));
+                return true;
+            }
+            match app.factory.model.plane_by_name(wanted) {
+                Some(id) => {
+                    let (n, name) = app.factory_flatten_plane(id);
+                    if n == 0 {
+                        app.history.push(format!("  ! plane '{name}' has nothing drawn on it yet"));
+                    }
+                }
+                None => app.history.push(format!("  ! no plane named '{wanted}'")),
+            }
+            return true;
+        }
+        // `plane <name>` — enter that plane's sketch (full 2D toolset on it).
+        if let Some(rest) = lc.strip_prefix("plane ") {
+            let wanted = rest.trim();
+            if let Some(id) = app.factory.model.plane_by_name(wanted) {
+                let frame = app.factory.model.frame_of(id);
+                app.factory_enter_sketch(frame);
+                return true;
+            }
+            app.history.push(format!("  ! no plane named '{wanted}'"));
+            return true;
+        }
+        false
+    }
+
+    /// Esc / Enter, offered before the app's own cascade.
+    fn key(&mut self, app: &mut CadApp, key: crate::plugin::PluginKey) -> bool {
+        match key {
+            // Esc closes an open sketch — the 2D tools' own Esc still cancels
+            // whatever they are mid-way through first, because the app only
+            // reaches this hook when nothing else consumed the press.
+            crate::plugin::PluginKey::Escape if app.factory.session.is_some() => {
+                app.factory_exit_sketch();
+                true
+            }
+            _ => false,
+        }
+    }
 }
 
 impl CadApp {
+    /// **Flatten a plane's sketch into the pure-2D model.**
+    ///
+    /// "If we want to insert into a pure 2D model we just insert the plane — we
+    /// flatten it onto our 2D general plane."
+    ///
+    /// Sketch geometry is ALREADY 2D: it lives in the plane's own `(u, v)`
+    /// space. So flattening is a **copy, not a projection** — no transform, no
+    /// precision loss, no distortion. The plane's 3D tilt is simply dropped,
+    /// which is the whole point: the flat model has no planes.
+    ///
+    /// The inserted geometry lands on a 2D **layer named after the plane**, so
+    /// the flat drawing keeps a human-readable record of where it came from —
+    /// reusing the layer system that already exists rather than teaching 2D
+    /// about planes. Handles are freshly minted (`duplicate_dobjects`), so
+    /// inserted geometry can never collide with what is already in the document
+    /// and any hatch keeps its boundary references.
+    ///
+    /// Returns `(inserted_count, layer_name)`.
+    pub(crate) fn factory_flatten_plane(&mut self, plane: cad_solid::PlaneId) -> (usize, String) {
+        let Some(np) = self.factory.model.plane(plane) else {
+            return (0, String::new());
+        };
+        let name = np.name.clone();
+        let Some(sk) = self.factory.model.sketch_of(plane) else {
+            return (0, name);
+        };
+        let sources: Vec<DObject> = sk.doc.dobjects.clone();
+        if sources.is_empty() { return (0, name); }
+
+        self.snapshot_doc();
+        // A layer per plane — created on first insert, reused afterwards.
+        let layer = self.doc.layers.find(&name).unwrap_or_else(|| {
+            // `layer_zero()` is the kernel's canonical "fresh layer" constructor
+            // (there is no Default impl); rename it to the plane.
+            let mut l = cad_kernel::Layer::layer_zero();
+            l.name = name.clone();
+            self.doc.layers.add(l)
+        });
+        // Identity transform: uv IS xy. (This is why flatten is cheap.)
+        let copies = duplicate_dobjects(&sources, |g| g.clone());
+        let n = copies.len();
+        for mut d in copies {
+            d.style.layer = layer;
+            self.doc.push(d);
+        }
+        self.intersections.clear();
+        self.index_dirty = true;
+        self.gpu_dirty = true;
+        self.history.push(format!(
+            "  ⬓ insert plane '{name}' → {n} object(s) flattened onto layer '{name}'"));
+        (n, name)
+    }
+
     /// The PLANES section of the 3D Factory menu — where named planes become
     /// visible and pickable.
     ///
