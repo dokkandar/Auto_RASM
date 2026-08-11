@@ -35,6 +35,93 @@ pub struct RasterImage {
     pub world_h: f64,
 }
 
+/// Where a drawing's unit came from. The distinction matters because an ASSUMED
+/// unit is a fallback nobody chose: the app must never write it out as a positive
+/// assertion (e.g. into a DXF `$INSUNITS`) or act on it destructively.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum UnitSource {
+    /// Nobody said. Every drawing made before units existed lands here.
+    #[default]
+    Assumed,
+    /// The file declared it (DXF `$INSUNITS`, or an RSM unit record).
+    Declared,
+    /// The user set it explicitly (the app's unit setting / UNITS command).
+    User,
+}
+
+/// The real-world size of one drawing unit.
+///
+/// 2D draws in whatever the user picks — architectural plans here are millimetres,
+/// so a 3 m wall is drawn 3000 long. The 3D Factory, the renderer and the lux
+/// engine are all METRES. This type is the single declaration of what a drawing's
+/// numbers mean, so the handful of 2D↔3D boundaries convert instead of guessing.
+/// Without it a millimetre plan builds a 3D model 1000× too large.
+///
+/// `metres_per_unit` is deliberately the stored direction (multiply doc → metres),
+/// because that is the direction the boundaries actually need.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct DocUnits {
+    /// Metres in one drawing unit. 1.0 = already metres; 0.001 = millimetres.
+    pub metres_per_unit: f64,
+    pub source: UnitSource,
+}
+
+impl Default for DocUnits {
+    /// **1 unit = 1 metre, assumed.** The zero-delta default: every drawing that
+    /// existed before units did behaves EXACTLY as it did, because every boundary
+    /// multiplies by 1.0. Loading a file never rescales anything — only an
+    /// explicit user action changes a drawing's unit.
+    fn default() -> Self {
+        Self { metres_per_unit: 1.0, source: UnitSource::Assumed }
+    }
+}
+
+impl DocUnits {
+    pub const MM: f64 = 0.001;
+    pub const CM: f64 = 0.01;
+    pub const M: f64 = 1.0;
+    pub const INCH: f64 = 0.0254;
+    pub const FOOT: f64 = 0.3048;
+
+    pub fn new(metres_per_unit: f64, source: UnitSource) -> Self {
+        Self { metres_per_unit, source }
+    }
+
+    /// Drawing units → metres. The direction every 2D→3D boundary needs.
+    #[inline]
+    pub fn to_metres(&self, v: f64) -> f64 { v * self.metres_per_unit }
+
+    /// Metres → drawing units. The direction every 3D→2D boundary needs.
+    #[inline]
+    pub fn from_metres(&self, v: f64) -> f64 {
+        if self.metres_per_unit.abs() > 1e-12 { v / self.metres_per_unit } else { v }
+    }
+
+    /// Short label for the UI ("mm", "m", …), or a bare ratio if non-standard.
+    pub fn label(&self) -> String {
+        match self.metres_per_unit {
+            x if (x - Self::MM).abs()   < 1e-9 => "mm".into(),
+            x if (x - Self::CM).abs()   < 1e-9 => "cm".into(),
+            x if (x - Self::M).abs()    < 1e-9 => "m".into(),
+            x if (x - Self::INCH).abs() < 1e-9 => "in".into(),
+            x if (x - Self::FOOT).abs() < 1e-9 => "ft".into(),
+            x => format!("{x} m/unit"),
+        }
+    }
+
+    /// Parse a unit name the user typed / picked. Case-insensitive.
+    pub fn from_name(s: &str) -> Option<f64> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "mm" | "millimetre" | "millimeter" => Some(Self::MM),
+            "cm" | "centimetre" | "centimeter" => Some(Self::CM),
+            "m"  | "metre" | "meter"           => Some(Self::M),
+            "in" | "inch"                      => Some(Self::INCH),
+            "ft" | "foot" | "feet"             => Some(Self::FOOT),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct Document {
     pub dobjects:    Vec<DObject>,
@@ -78,6 +165,12 @@ pub struct Document {
     pub current_color:      Color,
     pub current_linetype:   u32,
     pub current_lineweight: Lineweight,
+    /// What one drawing unit means in the real world. Defaults to
+    /// `1 unit = 1 metre, Assumed`, which is a ZERO-DELTA default: every existing
+    /// drawing behaves exactly as before because every conversion multiplies by
+    /// 1.0. Only an explicit user action (the app's unit setting) or a file that
+    /// declares its unit (DXF `$INSUNITS`) changes it.
+    pub units: DocUnits,
     // Reserved for future slices — leave the field list extensible:
     // pub ucs_list:    UcsList,
     // pub named_views: NamedViewList,
@@ -103,6 +196,7 @@ impl Default for Document {
             current_color:      Color::ByLayer,
             current_linetype:   LinetypeTable::BYLAYER,
             current_lineweight: Lineweight::ByLayer,
+            units:       DocUnits::default(),
         }
     }
 }
@@ -206,5 +300,51 @@ mod tests {
         let i = doc.push(d);
         assert!(doc.is_visible(i));
         assert!(!doc.is_selectable(i));
+    }
+}
+
+#[cfg(test)]
+mod doc_units_tests {
+    use super::*;
+
+    /// THE contract that makes adding units safe: the default is zero-delta, so
+    /// every drawing that existed before units did behaves exactly as before.
+    #[test]
+    fn default_is_metres_assumed_and_converts_by_one() {
+        let u = DocUnits::default();
+        assert_eq!(u.metres_per_unit, 1.0);
+        assert_eq!(u.source, UnitSource::Assumed);
+        assert_eq!(u.to_metres(3.0), 3.0, "no scaling for an undeclared drawing");
+        assert_eq!(Document::default().units, DocUnits::default());
+    }
+
+    /// The bug units exist to fix: a millimetre plan must not build a 3D model
+    /// 1000x too large. A 3 m wall drawn as 3000 mm is 3.0 metres.
+    #[test]
+    fn millimetre_plan_converts_to_metres() {
+        let u = DocUnits::new(DocUnits::MM, UnitSource::User);
+        assert!((u.to_metres(3000.0) - 3.0).abs() < 1e-9);
+        assert!((u.from_metres(3.0) - 3000.0).abs() < 1e-6, "and back again");
+        assert_eq!(u.label(), "mm");
+    }
+
+    #[test]
+    fn round_trips_every_supported_unit() {
+        for name in ["mm", "cm", "m", "in", "ft"] {
+            let mpu = DocUnits::from_name(name).expect("known unit");
+            let u = DocUnits::new(mpu, UnitSource::User);
+            assert_eq!(u.label(), name, "label must round-trip the name");
+            let v = 1234.5_f64;
+            assert!((u.from_metres(u.to_metres(v)) - v).abs() < 1e-6);
+        }
+        assert_eq!(DocUnits::from_name("furlong"), None);
+        assert_eq!(DocUnits::from_name("  MM "), Some(DocUnits::MM), "trim + case-insensitive");
+    }
+
+    /// A zero/degenerate ratio must not produce NaN or infinity.
+    #[test]
+    fn degenerate_ratio_is_survivable() {
+        let u = DocUnits::new(0.0, UnitSource::User);
+        assert_eq!(u.from_metres(5.0), 5.0, "falls back to identity, never divides by zero");
     }
 }
