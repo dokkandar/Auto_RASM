@@ -78,8 +78,8 @@ pub struct SketchSession {
     pub saved_doc: cad_kernel::Document,
     /// The main drawing's undo/redo history, parked while the sketch owns `doc`. Holds
     /// `UndoStep`s (not bare Documents) since undo spans 2D and 3D in one stack.
-    pub saved_undo: Vec<crate::app::UndoStep>,
-    pub saved_redo: Vec<crate::app::UndoStep>,
+    pub saved_undo: Vec<cad_kernel::Document>,
+    pub saved_redo: Vec<cad_kernel::Document>,
 }
 
 /// Daylight settings the user edits (▼ Environment) — where/when the building is, so the sun can be

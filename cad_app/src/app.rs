@@ -25,6 +25,12 @@ mod pedit;
 // so `app.rs` keeps only fields + a few hooks. See `app/factory3d.rs` for why.
 #[cfg(feature = "factory3d")]
 pub(crate) mod factory3d;
+// The 3D types the gated CadApp fields are declared with live in that child
+// module; bring their names into scope so the field declarations read normally.
+#[cfg(feature = "factory3d")]
+pub(crate) use factory3d::{ArchTab, BusyMsg, BusyOp, BusyKind, DoorPreview, HandleChoice, InsertDialog,
+                InsertLive, LoadPayload, MaterialsFactoryState, PendingInsert, RadState,
+                SavePayload, UndoStep};
 
 // Soft cap on candidate-set pair count. Above this an ∩ query refuses to
 // compute (with a message), to prevent multi-second / multi-minute freezes.
@@ -1915,6 +1921,281 @@ pub struct CadApp {
     /// signal. NOT "which panel is open" (that hijacked `m` out of 2D).
     #[cfg(feature = "factory3d")]
     active_view: crate::app::factory3d::ActiveView,
+
+    // ---- fresh-main 3D fields (76). One gated block: their doc calls this seam
+    // "take both sides, order is irrelevant" — these are additive by nature, and
+    // keeping them together means a future merge conflict here is one hunk.
+    #[cfg(feature = "factory3d")]
+    #[allow(dead_code)]
+    pub(crate) __f3d: (),
+    #[cfg(feature = "factory3d")]
+    /// Which widget held the keyboard at the START of this frame, before any panel drew.
+    ///
+    /// The global Enter/Space cascade consults this to tell "the user pressed Enter at the command
+    /// prompt" from "the user finished typing a number into a field". Captured early because a
+    /// field that commits on Enter gives up focus while it is being drawn, so by the time the
+    /// cascade runs the answer would be None — passing the guard exactly when it is needed.
+    #[cfg(feature = "factory3d")]
+    focus_at_frame_start: Option<egui::Id>,
+    /// Command-bar docking state (docked region vs floating), driven by the
+    /// unified dock host (see dock.rs) — the same engine the Inspector uses.
+    /// Defaults to floating lower-left; drag its header to an edge to dock
+    /// (Bottom = the AutoCAD-style command strip), drag out to float again.
+    #[cfg(feature = "factory3d")]
+    cmd_dock_state:      crate::dock::DockState,
+    /// 3D-Factory PERF MONITOR (recorder tap). Previous opaque render buffer, so a rebuild
+    /// (scene changed — e.g. a furniture import) is detected by `Arc` identity; the instant
+    /// of the previous 3D frame, for the whole-frame delta; and a throttle so `slow-frame`
+    /// events can't flood the dump. Purely diagnostic — all `None` until the 3D view paints.
+    #[cfg(feature = "factory3d")]
+    factory_perf_prev: Option<StdArc<Vec<crate::light3d::V3>>>,
+    #[cfg(feature = "factory3d")]
+    factory_perf_last_frame: Option<std::time::Instant>,
+    #[cfg(feature = "factory3d")]
+    factory_perf_last_slow: Option<std::time::Instant>,
+    /// LOCAL mesh of the furniture currently being dragged (instance idx + baked verts), built
+    /// once per drag and drawn via a GPU model matrix so a move/rotate keeps full form without
+    /// re-transforming vertices each frame. `None` when not dragging furniture.
+    /// Cache of furniture LOCAL meshes (baked once, keyed by asset+colour), handed to the
+    /// renderer which uploads each to its own GPU buffer once. Furniture is then drawn with
+    /// just a model matrix — never CPU-transformed on import/move/rotate, however heavy.
+    #[cfg(feature = "factory3d")]
+    furniture_gpu_meshes: std::collections::HashMap<u64, StdArc<Vec<crate::light3d::V3>>>,
+    /// Per-key TEXTURED furniture meshes (box-projected UVs), cached like `furniture_gpu_meshes`
+    /// so a textured piece is built once and drawn from a persistent GPU buffer thereafter.
+    #[cfg(feature = "factory3d")]
+    furniture_tex_meshes: std::collections::HashMap<u64, StdArc<Vec<crate::light3d::TexVtx>>>,
+    /// Per-key TRANSLUCENT furniture meshes (glass panes), cached like `furniture_gpu_meshes`
+    /// so the see-through triangles are built once and drawn from a persistent GPU buffer.
+    #[cfg(feature = "factory3d")]
+    furniture_transp_meshes: std::collections::HashMap<u64, StdArc<Vec<crate::light3d::V3A>>>,
+    /// Clipboard-texture pixels shared into the GL paint closure as `Arc` (cheap per-frame
+    /// clone, no pixel copy). The renderer uploads each to a GL texture once, keyed by index.
+    #[cfg(feature = "factory3d")]
+    texture_rgba: std::collections::HashMap<usize, StdArc<Vec<u8>>>,
+    /// Version of the opaque CSG buffer's GPU upload, bumped only when the scene actually
+    /// changes — so a static scene isn't re-uploaded every frame.
+    #[cfg(feature = "factory3d")]
+    factory_scene_ver: u64,
+    /// The **Insert Block** dialog (bare `insert`). `None` when closed.
+    #[cfg(feature = "factory3d")]
+    insert_dialog:   Option<InsertDialog>,
+    /// Armed by the Insert dialog's "Pick ⊕" — next canvas click sets the
+    /// insertion point and reopens the dialog.
+    #[cfg(feature = "factory3d")]
+    insert_dialog_pick: bool,
+    /// Set when the Insert dialog is committed — the next canvas click places
+    /// this configured block at the clicked insertion point (with live shade).
+    #[cfg(feature = "factory3d")]
+    pending_insert:  Option<PendingInsert>,
+    /// Insert-dialog "↔" distance pick for a smart parameter: (param index,
+    /// FIRST point once captured). Two clicks → their distance = the value.
+    #[cfg(feature = "factory3d")]
+    insert_param_pick: Option<(usize, Option<Vec2>)>,
+    /// LIVE parametric insertion — base fixed, dragging sets each parameter with
+    /// a live-deforming preview. `None` unless mid-insert of a smart block.
+    #[cfg(feature = "factory3d")]
+    insert_live:     Option<InsertLive>,
+    /// A pointer gesture on the plan that belongs to the SIMLUX lighting layout (placing a point,
+    /// or dragging a fixture). Latched from press to release, because the drafting canvas decides
+    /// what a click meant at RELEASE time: without the latch, dropping a light point on press
+    /// would still let the release select whatever entity was underneath.
+    #[cfg(feature = "factory3d")]
+    light_gesture: bool,
+    /// True when the drawing has edits not yet written to disk. Set on every snapshot (an edit),
+    /// cleared on open/save. Drives the close-confirmation prompt so an accidental window-close
+    /// can't silently discard work.
+    #[cfg(feature = "factory3d")]
+    unsaved: bool,
+    /// While `true`, the "You have unsaved changes" modal is showing (a window/menu close was
+    /// vetoed and is waiting on the user's Save / Don't Save / Cancel choice).
+    #[cfg(feature = "factory3d")]
+    close_confirm: bool,
+    /// Architecture generator modal (staircase / spiral / ramp): open flag, active tab, and the
+    /// live parameter sets. Kept on the app so edits persist while the dialog is open.
+    #[cfg(feature = "factory3d")]
+    arch_modal_open: bool,
+    /// The ☀ Sun / daylight settings window is open.
+    #[cfg(feature = "factory3d")]
+    sun_modal_open: bool,
+    /// The 🎨 Materials Factory (node-based material editor) window is open.
+    #[cfg(feature = "factory3d")]
+    materials_open: bool,
+    /// Materials Factory authoring state (per-material node graphs + canvas interaction).
+    #[cfg(feature = "factory3d")]
+    materials: MaterialsFactoryState,
+    /// The ⏺ Render (path tracer) window is open.
+    #[cfg(feature = "factory3d")]
+    render_modal_open: bool,
+    /// The running/finished path-trace job, its live preview texture, and the last pass uploaded.
+    #[cfg(feature = "factory3d")]
+    pt_job: Option<crate::pathtrace::RenderJob>,
+    /// The GPU render job (fragment-shader tracer), stepped from the UI thread each frame.
+    #[cfg(feature = "factory3d")]
+    pt_gpu: Option<crate::pathtrace_gpu::GpuTracer>,
+    /// The app's glow context, captured from eframe each frame — the GPU tracer renders on it.
+    #[cfg(feature = "factory3d")]
+    pt_gl: Option<StdArc<eframe::glow::Context>>,
+    #[cfg(feature = "factory3d")]
+    pt_preview: Option<egui::TextureHandle>,
+    #[cfg(feature = "factory3d")]
+    pt_last_pass: u32,
+    /// Radiance render size choice (same table as the path tracer's `pt_res`).
+    #[cfg(feature = "factory3d")]
+    rad_res: u32,
+    /// When the folder-picker confirms: run the pipeline (true) or export only (false).
+    #[cfg(feature = "factory3d")]
+    rad_run_after_pick: bool,
+    /// A background Radiance pipeline run + its result window state.
+    #[cfg(feature = "factory3d")]
+    rad_job: Option<StdArc<Mutex<RadState>>>,
+    #[cfg(feature = "factory3d")]
+    rad_started: Option<std::time::Instant>,
+    #[cfg(feature = "factory3d")]
+    rad_preview: Option<egui::TextureHandle>,
+    #[cfg(feature = "factory3d")]
+    rad_loaded: bool,
+    /// Render settings chosen in the dialog.
+    #[cfg(feature = "factory3d")]
+    pt_device: crate::pathtrace::Device,
+    #[cfg(feature = "factory3d")]
+    pt_res: u32,
+    #[cfg(feature = "factory3d")]
+    pt_passes: u32,
+    /// Run the à-trous denoiser on the CPU tracer's preview and saved PNG.
+    #[cfg(feature = "factory3d")]
+    pt_denoise: bool,
+    /// Which material a pending folder pick is loading a PBR texture set into (the folder dialog is
+    /// modal and asynchronous, so the target has to outlive the click that started it).
+    #[cfg(feature = "factory3d")]
+    texset_target: Option<usize>,
+    /// True while the file picker was opened by ▼ FBC scene import rather than ▼ Furniture — the
+    /// two share one dialog but place their result very differently.
+    #[cfg(feature = "factory3d")]
+    scene_import_pending: bool,
+    /// One-shot: on the first frame, auto-load the villa test model (opt-in — see the autoload
+    /// site for why it is no longer on by default).
+    #[cfg(feature = "factory3d")]
+    villa_autoloaded: bool,
+    /// `SIMLUX_REPAIR=<drawing>` — open that file and run `repaircuts` + `diag` on it, once.
+    ///
+    /// 0 = not looked at · 1 = open issued, waiting · 2 = finished · 3 = not requested.
+    ///
+    /// This exists because the repair was run twice against a STALE BUILD without anyone
+    /// noticing. The older binary keyed the repair on a signature that none of the failing cuts
+    /// carried any more, so it correctly reported "no shallow cuts found" and did nothing — which
+    /// reads exactly like success. Running it from the same binary that was just built removes
+    /// that whole class of confusion.
+    ///
+    /// It deliberately does NOT save. Opening and repairing are recoverable; overwriting a 304 MB
+    /// project from a startup flag is not, and this project has already lost work to an automatic
+    /// write once.
+    #[cfg(feature = "factory3d")]
+    startup_repair: u8,
+    #[cfg(feature = "factory3d")]
+    arch_tab: ArchTab,
+    #[cfg(feature = "factory3d")]
+    arch_stair: cad_solid::architecture::StairParams,
+    #[cfg(feature = "factory3d")]
+    arch_spiral: cad_solid::architecture::SpiralParams,
+    #[cfg(feature = "factory3d")]
+    arch_ramp: cad_solid::architecture::RampParams,
+    #[cfg(feature = "factory3d")]
+    arch_dogleg: cad_solid::dogleg::DoglegInput,
+    #[cfg(feature = "factory3d")]
+    arch_dogleg_treads: bool,
+    #[cfg(feature = "factory3d")]
+    arch_spiral_csg: cad_solid::spiral::SpiralInput,
+    #[cfg(feature = "factory3d")]
+    arch_door: cad_solid::door::DoorInput,
+    /// The swappable door-handle library, loaded once on first use, plus the decoded preview tiles
+    /// and the chosen handle/finish. Empty when the asset folder is not on this machine.
+    #[cfg(feature = "factory3d")]
+    handle_lib: Option<crate::handles::HandleLibrary>,
+    #[cfg(feature = "factory3d")]
+    handle_tex: std::collections::HashMap<String, egui::TextureHandle>,
+    #[cfg(feature = "factory3d")]
+    handle_sel: String,
+    #[cfg(feature = "factory3d")]
+    handle_finish: String,
+    /// Whether the Handles dialog is open (opened from the Door panel).
+    #[cfg(feature = "factory3d")]
+    handle_dialog: bool,
+    /// The "look at it before you insert it" window for the parametric door.
+    #[cfg(feature = "factory3d")]
+    door_preview: DoorPreview,
+    /// What the parametric door is made of, per component.
+    #[cfg(feature = "factory3d")]
+    door_mats: crate::door_mat::DoorMaterials,
+    #[cfg(feature = "factory3d")]
+    arch_helical: cad_solid::architecture::HelicalRampParams,
+    #[cfg(feature = "factory3d")]
+    arch_cupboard: cad_solid::cupboard::CupboardInput,
+    #[cfg(feature = "factory3d")]
+    arch_kitchen: cad_solid::kitchen::KitchenInput,
+    #[cfg(feature = "factory3d")]
+    arch_cabin: cad_solid::cabin::CabinInput,
+    #[cfg(feature = "factory3d")]
+    arch_sweep: cad_solid::sweeplight::SweepInput,
+    #[cfg(feature = "factory3d")]
+    arch_desk: cad_solid::desk::DeskInput,
+    #[cfg(feature = "factory3d")]
+    arch_couch: cad_solid::couch::CouchInput,
+    /// Set when the user chose "Save and close": the async save is running, and [`Self::apply_saved`]
+    /// will close the window once the bytes are on disk.
+    #[cfg(feature = "factory3d")]
+    close_after_save: bool,
+    /// One-shot: send the real close command next frame (the point where `ctx` is available), with
+    /// `unsaved` already cleared so the close isn't vetoed again.
+    #[cfg(feature = "factory3d")]
+    pending_close: bool,
+    /// Autosave: silently re-save the CURRENT file in the background every few minutes when there
+    /// are unsaved edits. Only ever writes to an already-saved `.dxf`/`.rsm`, never an untitled
+    /// doc.
+    ///
+    /// **OFF at every start, and deliberately not remembered.** It is the only thing in the app
+    /// that writes over a user's file with no user action at all, and it destroyed a project:
+    /// undoing past an open left the app holding its empty startup state while still pointed at
+    /// the real file, and three minutes later autosave committed that emptiness to disk. The
+    /// undo bug is fixed, but the asymmetry stands — a bug reachable only through an explicit
+    /// save is a bad afternoon, the same bug reachable through a timer is a lost project.
+    ///
+    /// So it starts off every session and the user turns it on when they want it. Persisting the
+    /// choice would defeat the point: the whole risk is it being on when nobody is thinking
+    /// about it.
+    #[cfg(feature = "factory3d")]
+    autosave_on: bool,
+    /// The background autosave worker's result channel while one is running (`None` = idle).
+    #[cfg(feature = "factory3d")]
+    autosave_rx: Option<std::sync::mpsc::Receiver<BusyMsg>>,
+    /// When the last autosave fired — the interval timer.
+    #[cfg(feature = "factory3d")]
+    last_autosave: std::time::Instant,
+    /// Monotonic edit counter, bumped on every snapshot (2D or 3D). An autosave records the value
+    /// it captured; on completion it clears `unsaved` ONLY if the counter is unchanged — so an edit
+    /// made WHILE the save ran is not mistaken for saved.
+    #[cfg(feature = "factory3d")]
+    edit_seq: u64,
+    /// The `edit_seq` value captured when the running autosave was spawned.
+    #[cfg(feature = "factory3d")]
+    autosave_seq: u64,
+    /// A pending load/save shown behind a modal progress overlay (see [`BusyOp`]).
+    #[cfg(feature = "factory3d")]
+    busy: Option<BusyOp>,
+    /// Last measured open / save durations (ms), so the overlay's time estimate self-calibrates.
+    #[cfg(feature = "factory3d")]
+    last_load_ms: u64,
+    #[cfg(feature = "factory3d")]
+    last_save_ms: u64,
+    /// APP-LAYER wall-style extension: wall-style id → centerline linetype id. Kept here
+    /// (not in cad_kernel's `WallStyle`) so core stays byte-identical to RUST_CAD. A style
+    /// absent from the map draws no centerline (faces only). Sidecar-persisted.
+    #[cfg(feature = "factory3d")]
+    wall_centerline_ltype:   std::collections::HashMap<u32, u32>,
+    /// AutoCAD offset Layer mode: false = Current layer (default),
+    /// true = Source layer. Toggle with `l` cycling.
+    #[cfg(feature = "factory3d")]
+    offset_layer_src: bool,
     /// TTF text engine (font enumeration + shaping + tessellation). RefCell:
     /// `draw_dobject` gets `&CadApp`, but rendering mutates the per-glyph cache.
     /// Empty/unavailable → the CPU `painter.text` fallback stays in charge.
@@ -2979,7 +3260,14 @@ pub struct BlockTaskRec {
 
 /// Open vs Save As for the in-app file browser.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum FileDialogMode { Open, Save, ImportImage, ImportRaster }
+pub enum FileDialogMode {
+    Open, Save, ImportImage, ImportRaster,
+    // 3D-FACTORY: import paths the Factory owns. Gated, so the stable 2D enum is
+    // unchanged when the feature is off.
+    #[cfg(feature = "factory3d")] ImportObj,
+    #[cfg(feature = "factory3d")] ImportIes,
+    #[cfg(feature = "factory3d")] ImportTexture,
+}
 
 /// Pure-Rust file browser (no native-dialog dependency — `std::fs` only).
 /// Lists directories + .dxf/.rsm files, lets the user navigate, type/pick
@@ -4324,6 +4612,160 @@ impl Default for CadApp {
             factory:          crate::factory::FactoryState::default(),
             #[cfg(feature = "factory3d")]
             active_view:      crate::app::factory3d::ActiveView::TwoD,
+            #[cfg(feature = "factory3d")]
+            __f3d: (),
+            #[cfg(feature = "factory3d")]
+            focus_at_frame_start: None,
+            #[cfg(feature = "factory3d")]
+            cmd_dock_state:      crate::dock::DockState::Floating(egui::pos2(360.0, 560.0)),
+            #[cfg(feature = "factory3d")]
+            factory_perf_prev:       None,
+            #[cfg(feature = "factory3d")]
+            factory_perf_last_frame: None,
+            #[cfg(feature = "factory3d")]
+            factory_perf_last_slow:  None,
+            #[cfg(feature = "factory3d")]
+            furniture_gpu_meshes:    std::collections::HashMap::new(),
+            #[cfg(feature = "factory3d")]
+            furniture_tex_meshes:    std::collections::HashMap::new(),
+            #[cfg(feature = "factory3d")]
+            furniture_transp_meshes: std::collections::HashMap::new(),
+            #[cfg(feature = "factory3d")]
+            texture_rgba:            std::collections::HashMap::new(),
+            #[cfg(feature = "factory3d")]
+            factory_scene_ver:       0,
+            #[cfg(feature = "factory3d")]
+            light_gesture: false,
+            #[cfg(feature = "factory3d")]
+            unsaved: false,
+            #[cfg(feature = "factory3d")]
+            close_confirm: false,
+            #[cfg(feature = "factory3d")]
+            arch_modal_open: false,
+            #[cfg(feature = "factory3d")]
+            sun_modal_open: false,
+            #[cfg(feature = "factory3d")]
+            materials_open: false,
+            #[cfg(feature = "factory3d")]
+            materials: MaterialsFactoryState::default(),
+            #[cfg(feature = "factory3d")]
+            render_modal_open: false,
+            #[cfg(feature = "factory3d")]
+            pt_job: None,
+            #[cfg(feature = "factory3d")]
+            pt_gpu: None,
+            #[cfg(feature = "factory3d")]
+            pt_gl: None,
+            #[cfg(feature = "factory3d")]
+            pt_preview: None,
+            #[cfg(feature = "factory3d")]
+            pt_last_pass: 0,
+            #[cfg(feature = "factory3d")]
+            rad_res: 2, // 1280×960 — a good accuracy/time default for rpict
+            #[cfg(feature = "factory3d")]
+            rad_run_after_pick: false,
+            #[cfg(feature = "factory3d")]
+            rad_job: None,
+            #[cfg(feature = "factory3d")]
+            rad_started: None,
+            #[cfg(feature = "factory3d")]
+            rad_preview: None,
+            #[cfg(feature = "factory3d")]
+            rad_loaded: false,
+            #[cfg(feature = "factory3d")]
+            pt_device: crate::pathtrace::Device::Gpu, // falls back to CPU if the driver refuses
+            #[cfg(feature = "factory3d")]
+            pt_res: 1,
+            #[cfg(feature = "factory3d")]
+            pt_passes: 64,
+            #[cfg(feature = "factory3d")]
+            pt_denoise: true,
+            #[cfg(feature = "factory3d")]
+            texset_target: None,
+            #[cfg(feature = "factory3d")]
+            scene_import_pending: false,
+            #[cfg(feature = "factory3d")]
+            villa_autoloaded: false,
+            #[cfg(feature = "factory3d")]
+            startup_repair: 0,
+            #[cfg(feature = "factory3d")]
+            arch_tab: ArchTab::Staircase,
+            #[cfg(feature = "factory3d")]
+            arch_stair: cad_solid::architecture::StairParams::default(),
+            #[cfg(feature = "factory3d")]
+            arch_spiral: cad_solid::architecture::SpiralParams::default(),
+            #[cfg(feature = "factory3d")]
+            arch_ramp: cad_solid::architecture::RampParams::default(),
+            #[cfg(feature = "factory3d")]
+            arch_dogleg: cad_solid::dogleg::DoglegInput::default(),
+            #[cfg(feature = "factory3d")]
+            arch_dogleg_treads: true,
+            #[cfg(feature = "factory3d")]
+            arch_spiral_csg: cad_solid::spiral::SpiralInput::default(),
+            #[cfg(feature = "factory3d")]
+            arch_door: cad_solid::door::DoorInput::default(),
+            #[cfg(feature = "factory3d")]
+            handle_lib: None,
+            #[cfg(feature = "factory3d")]
+            handle_tex: std::collections::HashMap::new(),
+            #[cfg(feature = "factory3d")]
+            handle_sel: String::new(),
+            #[cfg(feature = "factory3d")]
+            handle_finish: String::new(),
+            #[cfg(feature = "factory3d")]
+            handle_dialog: false,
+            #[cfg(feature = "factory3d")]
+            door_preview: DoorPreview { zoom: 1.0, ..DoorPreview::default() },
+            #[cfg(feature = "factory3d")]
+            door_mats: crate::door_mat::DoorMaterials::default(),
+            #[cfg(feature = "factory3d")]
+            arch_helical: cad_solid::architecture::HelicalRampParams::default(),
+            #[cfg(feature = "factory3d")]
+            arch_cupboard: cad_solid::cupboard::CupboardInput::default(),
+            #[cfg(feature = "factory3d")]
+            arch_kitchen: cad_solid::kitchen::KitchenInput::default(),
+            #[cfg(feature = "factory3d")]
+            arch_cabin: cad_solid::cabin::CabinInput::default(),
+            #[cfg(feature = "factory3d")]
+            arch_sweep: cad_solid::sweeplight::SweepInput::default(),
+            #[cfg(feature = "factory3d")]
+            arch_desk: cad_solid::desk::DeskInput::default(),
+            #[cfg(feature = "factory3d")]
+            arch_couch: cad_solid::couch::CouchInput::default(),
+            #[cfg(feature = "factory3d")]
+            close_after_save: false,
+            #[cfg(feature = "factory3d")]
+            pending_close: false,
+            #[cfg(feature = "factory3d")]
+            autosave_on: false, // OFF every start — see the field's docs
+            #[cfg(feature = "factory3d")]
+            autosave_rx: None,
+            #[cfg(feature = "factory3d")]
+            last_autosave: std::time::Instant::now(),
+            #[cfg(feature = "factory3d")]
+            edit_seq: 0,
+            #[cfg(feature = "factory3d")]
+            autosave_seq: 0,
+            #[cfg(feature = "factory3d")]
+            busy: None,
+            #[cfg(feature = "factory3d")]
+            last_load_ms: 1200, // seeded; self-calibrates after the first real open/save
+            #[cfg(feature = "factory3d")]
+            last_save_ms: 400,
+            #[cfg(feature = "factory3d")]
+            insert_dialog:   None,
+            #[cfg(feature = "factory3d")]
+            insert_dialog_pick: false,
+            #[cfg(feature = "factory3d")]
+            pending_insert:  None,
+            #[cfg(feature = "factory3d")]
+            insert_param_pick: None,
+            #[cfg(feature = "factory3d")]
+            insert_live:     None,
+            #[cfg(feature = "factory3d")]
+            wall_centerline_ltype:   std::collections::HashMap::new(),
+            #[cfg(feature = "factory3d")]
+            offset_layer_src:    false,
             font_manager: std::cell::RefCell::new(cad_text::FontManager::new()),
             sel_mask:     Vec::new(),
             last_viewport_count: 0,
@@ -20603,6 +21045,17 @@ impl CadApp {
                         FileDialogMode::Open =>
                             lname.ends_with(".dxf") || lname.ends_with(".rsm")
                             || lname.ends_with(".dwg"),
+                        // 3D-FACTORY import filters (gated with the variants).
+                        #[cfg(feature = "factory3d")]
+                        FileDialogMode::ImportObj =>
+                            [".obj", ".3ds", ".fbx", ".gltf", ".glb"].iter().any(|x| lname.ends_with(x)),
+                        #[cfg(feature = "factory3d")]
+                        FileDialogMode::ImportIes =>
+                            lname.ends_with(".ies") || lname.ends_with(".ldt"),
+                        #[cfg(feature = "factory3d")]
+                        FileDialogMode::ImportTexture =>
+                            ["png","jpg","jpeg","bmp","tif","tiff","hdr","exr"].iter()
+                                .any(|x| lname.ends_with(&format!(".{x}"))),
                         FileDialogMode::ImportImage | FileDialogMode::ImportRaster =>
                             ["png", "jpg", "jpeg", "bmp", "tif", "tiff"]
                                 .iter().any(|x| lname.ends_with(&format!(".{x}"))),
@@ -20630,6 +21083,9 @@ impl CadApp {
             _ if pst_io == Some(false) => "Load Plot Style Table  ·  .pst",
             FileDialogMode::Open => "Open  .dxf / .rsm / .dwg",
             FileDialogMode::ImportImage  => "Open Image  ·  raster → vector",
+            #[cfg(feature = "factory3d")] FileDialogMode::ImportObj     => "Import Mesh  ·  .obj / .3ds / .fbx / .gltf",
+            #[cfg(feature = "factory3d")] FileDialogMode::ImportIes     => "Import Photometry  ·  .ies / .ldt",
+            #[cfg(feature = "factory3d")] FileDialogMode::ImportTexture => "Import Texture  ·  image",
             FileDialogMode::ImportRaster => "Open Image  ·  raster underlay",
             FileDialogMode::Save => "Save As",
         };
@@ -20717,6 +21173,8 @@ impl CadApp {
                             ui.label(match dlg.mode {
                                 FileDialogMode::Open => "Type  ",
                                 FileDialogMode::ImportImage | FileDialogMode::ImportRaster => "Type  ",
+                                #[cfg(feature = "factory3d")] FileDialogMode::ImportObj | FileDialogMode::ImportIes
+                                    | FileDialogMode::ImportTexture => "Type  ",
                                 FileDialogMode::Save => "Format",
                             });
                             let before = dlg.ext.clone();
@@ -20743,6 +21201,9 @@ impl CadApp {
                                 .hint_text(match dlg.mode {
                                     FileDialogMode::Open => "pick a file above",
                                     FileDialogMode::ImportImage | FileDialogMode::ImportRaster => "pick an image above",
+                                    #[cfg(feature = "factory3d")] FileDialogMode::ImportObj => "pick a mesh above",
+                                    #[cfg(feature = "factory3d")] FileDialogMode::ImportIes => "pick a photometry file above",
+                                    #[cfg(feature = "factory3d")] FileDialogMode::ImportTexture => "pick an image above",
                                     FileDialogMode::Save => "drawing name",
                                 }));
                         });
@@ -20757,6 +21218,8 @@ impl CadApp {
                                 let label = match dlg.mode {
                                     FileDialogMode::Open => "Open",
                                     FileDialogMode::ImportImage | FileDialogMode::ImportRaster => "Open",
+                                    #[cfg(feature = "factory3d")] FileDialogMode::ImportObj | FileDialogMode::ImportIes
+                                        | FileDialogMode::ImportTexture => "Import",
                                     FileDialogMode::Save => "Save",
                                 };
                                 if ui.button(label).clicked() { do_confirm = true; }
@@ -20985,6 +21448,24 @@ impl CadApp {
                 FileDialogMode::ImportRaster => {
                     let path = dlg.dir.join(name);
                     self.import_raster_underlay(&path.to_string_lossy());
+                }
+                // 3D-FACTORY imports. The Factory owns what happens to the file;
+                // the dialog only picks it. Each forwards to the ported handler.
+                #[cfg(feature = "factory3d")]
+                FileDialogMode::ImportObj => {
+                    let path = dlg.dir.join(name);
+                    self.import_furniture_obj(&path.to_string_lossy());
+                }
+                #[cfg(feature = "factory3d")]
+                FileDialogMode::ImportIes => {
+                    let path = dlg.dir.join(name);
+                    self.light.ies_path = path.to_string_lossy().to_string();
+                    self.history.push(format!("  ⬓ photometry: {}", path.display()));
+                }
+                #[cfg(feature = "factory3d")]
+                FileDialogMode::ImportTexture => {
+                    let path = dlg.dir.join(name);
+                    self.load_texture_from_file(&path.to_string_lossy());
                 }
                 FileDialogMode::Save => {
                     // Ensure the chosen extension; if the name already ends

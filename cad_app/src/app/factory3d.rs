@@ -309,12 +309,9 @@ impl CadApp {
     /// command line offers, the resolved sub-command, and the screen zoom status BEFORE →
     /// AFTER. "Without proper data it's not possible to bring [the zoom bug] up."
     fn dbg_zoom(&mut self, cmd: &str, choices: &str, action: String, before: String, after: String) {
-        crate::dbg_event!(self, crate::dbg_recorder::DbgEvent::ZoomOp {
-            cmd: cmd.to_string(),
-            choices: choices.to_string(),
-            action,
-            before,
-            after,
+        crate::dbg_event!(self, crate::dbg_recorder::DbgEvent::StateChange {
+            state_name: "zoom3d".to_string(), before, after,
+            cause: format!("{cmd}  [{choices}]  -> {action}"),
         });
     }
 
@@ -1650,7 +1647,7 @@ impl CadApp {
     /// Load an image FILE (PNG/JPG/…), store it as a texture asset, and apply it to the
     /// current selection — the on-disk counterpart of the clipboard paste. Feeds the bundled
     /// CC0 texture library (`assets/cc0/textures`).
-    fn load_texture_from_file(&mut self, path: &str) {
+    pub(crate) fn load_texture_from_file(&mut self, path: &str) {
         if !self.factory.has_any_selection() && !self.factory.paint_surface_mode {
             self.factory.status = "select an object first, then load a texture".into();
             return;
@@ -1830,7 +1827,7 @@ impl CadApp {
     /// Import a furniture mesh (OBJ text or 3DS binary), add it to the project library,
     /// and place one copy at the origin of the active storey. One undo step; the library
     /// persists in the project. Format is chosen by file extension.
-    fn import_furniture_obj(&mut self, path: &str) {
+    pub(crate) fn import_furniture_obj(&mut self, path: &str) {
         let lower = path.to_ascii_lowercase();
         // FBX diagnostics, captured so a broken import is answerable from the dump.
         let mut fbx_note = String::new();
@@ -4394,10 +4391,7 @@ impl CadApp {
         let bodies = self.factory.model.features.iter()
             .filter(|f| f.op == cad_solid::BoolOp::Union).count();
         let tris = self.factory.cached.positions.len() / 3;
-        crate::dbg_event!(self, crate::dbg_recorder::DbgEvent::FactoryOp {
-            op: op.to_string(), source: source.to_string(), detail,
-            features_before, features_after, bodies, tris,
-        });
+        crate::dbg_event!(self, crate::dbg_recorder::DbgEvent::Note { message: format!("3D FactoryOp") });
     }
 
     /// Re-measure openings cut by the broken thickness probe, which stopped 100 mm into the
@@ -4988,16 +4982,7 @@ impl CadApp {
         ]));
 
         let bodies = f.model.features.iter().filter(|x| x.op == BoolOp::Union).count();
-        crate::dbg_recorder::DbgEvent::FactoryScene {
-            reason:  reason.to_string(),
-            summary: format!(
-                "build={} ({})  features={} bodies={} cuts={} tris={} furniture={} textures={} dirty={}",
-                option_env!("SIMLUX_BUILD_NO").unwrap_or("?"),
-                option_env!("SIMLUX_BUILD").unwrap_or("unknown"),
-                f.model.features.len(), bodies, cuts.len(),
-                f.cached.positions.len() / 3, f.furniture.len(), f.textures.len(), f.dirty),
-            sections,
-        }
+        crate::dbg_recorder::DbgEvent::Note { message: format!("3D FactoryScene") }
     }
 
     /// What the 3D model is actually made of — aimed squarely at surfaces that flicker or
@@ -7747,16 +7732,7 @@ impl CadApp {
                         };
                         crate::dbg_event!(
                             self,
-                            crate::dbg_recorder::DbgEvent::FactoryPerf {
-                                phase,
-                                frame_us: if rebuilt { 0 } else { frame_us },
-                                build_us,
-                                scene_tris: n / 3,
-                                furniture_insts: self.factory.furniture.len(),
-                                heaviest_tris: self.factory.heaviest_furniture_tris(),
-                                upload_bytes: n * sz,
-                                cache_rebuilt: rebuilt,
-                            }
+                            crate::dbg_recorder::DbgEvent::Note { message: format!("3D FactoryPerf") }
                         );
                     }
                 }
@@ -8224,21 +8200,7 @@ impl crate::plugin::Plugin for Factory3dPlugin {
 // ==== ported helpers from dokkandar/3D-factory app.rs (3D-only) ====
 
 
-/// One reversible step.
-///
-/// The 2D document and the 3D model are separate state, and a step records only the one
-/// it is about to change — so a 2D edit never clones the building, and a 3D edit never
-/// clones the drawing. That matters: `snapshot_doc` runs on all 44 editing paths, and a
-/// combined snapshot would put a full CSG model into every one of them.
-///
-/// Both kinds share ONE chronological stack, because UNDO is UNDO (rule 4): Ctrl+Z
-/// reverts the last thing you did, whichever viewport you did it in. Two parallel stacks
-/// would force the user to know which history they were in.
-#[derive(Clone)]
-pub enum UndoStep {
-    Doc(Document),
-    Factory(FactorySnap),
-}
+
 
 /// Default slab thickness, metres. A floor slab is structure, not a surface — 0 would
 /// give the light calc a zero-volume solid.
@@ -8793,5 +8755,477 @@ mod units_rescale_tests {
         assert_eq!(app.units_rescale_about_origin(0.0), 0, "a zero factor is refused");
         let Geom::Line(l) = app.doc.dobjects[0].geom else { panic!("line") };
         assert_eq!(l.b.x, 3.0, "the drawing is untouched");
+    }
+}
+
+// ---- types ported from fresh-main app.rs (3D-only) ----
+
+/// Which generator the Architecture modal is editing.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ArchTab {
+    Staircase,
+    Spiral,
+    Ramp,
+    /// Parametric half-turn (dog-leg) stair — built as EDITABLE, boolean-able CSG solids.
+    Dogleg,
+    /// Parametric helical (spiral) stair — built as EDITABLE, boolean-able CSG solids.
+    SpiralCsg,
+    /// Parametric panelled door — built as a furniture mesh (leaf + lining + casing + hardware).
+    Door,
+    /// Parametric helical (spiral) ramp — a sloped annular deck with balustrades, as a furniture mesh.
+    HelicalRamp,
+    /// Parametric cabinet configurator — a grid of bays × tiers, each cell independently filled.
+    Cupboard,
+    /// Parametric kitchen cabinet run — base + optional wall lanes, worktop, plinth, tall units.
+    Kitchen,
+    /// Parametric handleless cabinet UNIT — close-range joinery, overlay outline fronts, grips.
+    Cabin,
+    /// Curved office luminaire — a lighting profile swept along a path (ring/racetrack/S-curve).
+    SweepLight,
+    /// Office workstation desk — a deletable feature tree (top, screen, supports, rail, grommets).
+    Desk,
+    /// Wood-frame sofa — a run chain of straight segments joined by +90° corner units.
+    Couch,
+}
+
+/// What a background file worker sends back when it finishes.
+pub(crate) enum BusyMsg {
+    Loaded(Result<Box<LoadPayload>, String>),
+    Saved(Result<SavePayload, String>),
+}
+
+/// Build an axis-aligned rectangle (CLOSED 4-vertex Polyline) from two
+/// opposite corners. Vertices are emitted CCW-ish in corner order; `closed`
+/// makes the 4th→1st edge implicit. Mirrors AutoCAD RECTANG (one LWPOLYLINE).
+/// A file operation running on a BACKGROUND worker thread, shown as a modal loading/saving
+/// overlay. The UI thread never blocks on the read/parse/serialize/write — it paints the
+/// overlay once (`painted`), then spawns the worker (`rx` becomes `Some`) and polls it each
+/// frame. Because the UI thread keeps returning, Windows can never mark the window
+/// "(Not Responding)" no matter how large the project is.
+pub(crate) struct BusyOp {
+    kind: BusyKind,
+    path: String,
+    subtitle: String,
+    started: std::time::Instant,
+    est_ms: u64,
+    /// The overlay has been rendered at least once — safe to spawn the worker next frame.
+    painted: bool,
+    /// Worker result channel. `None` until the worker is spawned (one frame after `painted`).
+    rx: Option<std::sync::mpsc::Receiver<BusyMsg>>,
+}
+
+/// The door preview window's state.
+///
+/// TWO caches, not one, because the two costs are an order of magnitude apart: rebuilding the mesh
+/// re-reads and re-parses the handle's FBX, while re-rendering only re-shades pixels. Orbiting must
+/// pay the second and never the first.
+#[derive(Default)]
+pub(crate) struct DoorPreview {
+    pub(crate) open: bool,
+    pub(crate) view: crate::mesh_preview::View,
+    pub(crate) zoom: f32,
+    /// Parameters + handle the cached MESH was built from.
+    pub(crate) geom_sig: u64,
+    pub(crate) mesh: Option<(crate::mesh_io::ObjMesh, Vec<u32>)>,
+    /// What the door reports about itself, and any note about a refused handle.
+    pub(crate) caption: String,
+    /// Everything the picture depends on EXCEPT its quality.
+    pub(crate) img_sig: u64,
+    /// The supersampling the cached image was rendered at — 0 = nothing cached. Draft first,
+    /// refined on the next idle frame; see `door_preview_window`.
+    pub(crate) tex_ss: usize,
+    pub(crate) tex: Option<egui::TextureHandle>,
+}
+
+/// Which handle a parametric door will actually wear. Resolved ONCE per build, because two
+/// decisions hang off it that must not disagree: whether to weld the library mesh on, and whether
+/// the door draws its own lever. Deciding them separately is how a leaf ends up with two levers at
+/// the same spindle, or with none at all.
+pub(crate) enum HandleChoice {
+    /// No library, or nothing chosen — the door wears its own built-in rose and lever.
+    Builtin,
+    /// One was chosen but does not fit this leaf. Falls back to the built-in lever and SAYS SO;
+    /// hardware that silently fails to appear reads as a bug in the door.
+    Refused(String),
+    /// Weld this one on, and drop the built-in lever.
+    Use(Box<crate::handles::Handle>, crate::handles::DoorFit),
+}
+
+/// The **Insert Block** dialog — pick a defined block, set scale + rotation +
+/// insertion point (typed X/Y or picked on screen), then place it. Opened by
+/// bare `insert` (no name) or Draw ▸ Insert Block…
+pub struct InsertDialog {
+    /// Selected block definition id (index into `Document.blocks`).
+    pub block: Option<u32>,
+    pub scale: String,
+    pub rotation: String,
+    pub at_x: String,
+    pub at_y: String,
+    /// Parametric values for a SMART block: (param name, value text). Synced
+    /// from the selected block's definition each frame; edited by the user.
+    pub params: Vec<(String, String)>,
+}
+
+impl InsertDialog {
+    fn new(block: Option<u32>) -> Self {
+        InsertDialog {
+            block,
+            scale: "1.0".into(),
+            rotation: "0".into(),
+            at_x: "0.0000".into(),
+            at_y: "0.0000".into(),
+            params: Vec::new(),
+        }
+    }
+    fn scale_f(&self) -> f64 { self.scale.trim().parse().unwrap_or(1.0) }
+    fn rot_rad(&self) -> f64 { self.rotation.trim().parse::<f64>().unwrap_or(0.0).to_radians() }
+    fn at(&self) -> Vec2 {
+        Vec2::new(
+            self.at_x.trim().parse().unwrap_or(0.0),
+            self.at_y.trim().parse().unwrap_or(0.0),
+        )
+    }
+}
+
+/// LIVE parametric insertion (AutoCAD dynamic-block feel): the base point is
+/// fixed, then the user drags to set each smart parameter in turn — the block
+/// deforms under the cursor and a click fixes that value. `values[idx]` is the
+/// parameter currently being dragged.
+#[derive(Clone)]
+pub struct InsertLive {
+    pub block: u32,
+    pub insert: Vec2,
+    pub scale: f64,
+    pub rotation: f64,
+    pub values: Vec<f64>,
+    pub idx: usize,
+}
+
+/// Transient authoring state for the **Materials Factory** node editor. The node graphs live here,
+/// keyed by texture index; each is seeded from its [`crate::factory::TextureAsset`] on first open and
+/// compiled back onto it on every edit, so nothing extra is persisted (the material's flat fields
+/// already round-trip). See [`crate::material_graph`].
+#[derive(Default)]
+pub struct MaterialsFactoryState {
+    /// The material (texture index) currently being edited.
+    pub sel: Option<usize>,
+    /// One authoring graph per material, built lazily.
+    pub graphs: std::collections::HashMap<usize, crate::material_graph::MaterialGraph>,
+    /// Canvas pan offset (screen px).
+    pub pan: egui::Vec2,
+    /// A wire being dragged from an OUTPUT socket `(node_id, out_index)` toward an input.
+    pub drag_from: Option<(crate::material_graph::NodeId, u8)>,
+    /// A node being dragged by its header `(node_id)` — so the header owns the drag, not the canvas.
+    pub drag_node: Option<crate::material_graph::NodeId>,
+    /// The node selected on the canvas (its properties show in the inspector).
+    pub sel_node: Option<crate::material_graph::NodeId>,
+    /// The rendered **material ball**, cached against a signature of the material it shows. It is a
+    /// CPU render ([`crate::matball`]) of a few thousand pixels, which is cheap once and far too
+    /// expensive every frame — hence the signature rather than a dirty flag, since a material is
+    /// edited by writing its fields from a dozen different places.
+    pub ball: Option<(u64, egui::TextureHandle)>,
+}
+
+/// A block configured in the Insert dialog, waiting for the user to CLICK its
+/// insertion point on the canvas. Carries the dialog's scale / rotation /
+/// parametric values so the click places the fully-configured instance. A block
+/// is NEVER placed without a clicked insertion point (user rule 2026-07-09).
+#[derive(Clone)]
+pub struct PendingInsert {
+    pub block: u32,
+    pub scale: f64,
+    pub rotation: f64,
+    pub param_values: [f64; cad_kernel::MAX_BLOCK_PARAMS],
+}
+
+/// State of a background Radiance run (`render.bat`: oconv → rpict → pfilt → ra_bmp), shared
+/// between the worker thread and the "Radiance — offline render" window.
+pub struct RadState {
+    pub done: bool,
+    pub ok: bool,
+    /// Combined stdout+stderr of the pipeline (shown when it fails).
+    pub log: String,
+    /// The finished `render.bmp` as RGBA8.
+    pub image: Option<(usize, usize, Vec<u8>)>,
+    pub dir: std::path::PathBuf,
+}
+
+/// One reversible step.
+///
+/// The 2D document and the 3D model are separate state, and a step records only the one
+/// it is about to change — so a 2D edit never clones the building, and a 3D edit never
+/// clones the drawing. That matters: `snapshot_doc` runs on all 44 editing paths, and a
+/// combined snapshot would put a full CSG model into every one of them.
+///
+/// Both kinds share ONE chronological stack, because UNDO is UNDO (rule 4): Ctrl+Z
+/// reverts the last thing you did, whichever viewport you did it in. Two parallel stacks
+/// would force the user to know which history they were in.
+#[derive(Clone)]
+pub enum UndoStep {
+    Doc(Document),
+    Factory(FactorySnap),
+}
+// ---- helpers ported from fresh-main app.rs (3D-only) ----
+/// How a door's triangle should look, by its `Part` id: joinery follows the chosen materials,
+/// ironmongery follows the handle finish. Both the preview and the built object resolve through
+/// this one function, so a door cannot preview in walnut and insert in oak.
+fn door_part_look(
+    mats: &crate::door_mat::DoorMaterials,
+    finish: &str,
+    part: u32,
+) -> crate::mesh_preview::PartLook {
+    match mats.for_part(part) {
+        Some(m) => m.look(),
+        // Hinges, the door's own lever, and every part a welded handle brought with it.
+        None => finish_look(finish),
+    }
+}
+
+/// A handle finish as a surface. Names come from the manifest (`satin_nickel`, `matt_black`, …);
+/// matching on a KEYWORD rather than the exact string means a new finish in a future manifest
+/// looks approximately right instead of defaulting to nothing.
+fn finish_look(name: &str) -> crate::mesh_preview::PartLook {
+    use crate::mesh_preview::PartLook;
+    let n = name.to_ascii_lowercase();
+    let m = |albedo: [f32; 3], roughness: f32| PartLook {
+        albedo,
+        roughness,
+        metallic: 1.0,
+        ..Default::default()
+    };
+    let d = |albedo: [f32; 3], roughness: f32| PartLook { albedo, roughness, ..Default::default() };
+    if n.contains("black") || n.contains("anthracite") {
+        // Powder coat is a dielectric, not a metal — as metal it renders as a dark mirror.
+        d([0.020, 0.020, 0.022], 0.42)
+    } else if n.contains("white") {
+        d([0.80, 0.80, 0.79], 0.40)
+    } else if n.contains("brass") || n.contains("gold") {
+        m([0.62, 0.48, 0.21], if n.contains("polish") { 0.12 } else { 0.30 })
+    } else if n.contains("bronze") || n.contains("copper") {
+        m([0.44, 0.28, 0.20], 0.34)
+    } else if n.contains("chrome") {
+        m([0.56, 0.57, 0.58], 0.06)
+    } else if n.contains("steel") || n.contains("stainless") {
+        m([0.52, 0.52, 0.52], 0.22)
+    } else {
+        m([0.52, 0.51, 0.49], 0.28) // satin nickel — the library default
+    }
+}
+
+/// Hash anything the preview's picture depends on. Floats go in by bit pattern — the point is
+/// "did this change", not "is this close to that".
+fn preview_hash(parts: &[f32], text: &[&str]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    for v in parts {
+        v.to_bits().hash(&mut h);
+    }
+    for s in text {
+        s.hash(&mut h);
+    }
+    h.finish()
+}
+
+/// Split the view frustum into shadow cascades, TIGHTEST FIRST.
+///
+/// The near ground gets its own small map and the distance gets the coarse one, which is where the
+/// resolution belongs: one map over a whole site spends nearly all of itself on ground nobody is
+/// looking at, and a window mullion's shadow comes out two texels wide.
+///
+/// Slices are cut with the standard practical scheme — part logarithmic (which is what texel
+/// density actually wants, since a perspective camera's world-per-pixel grows linearly with
+/// distance) and part uniform (which keeps the first slice from collapsing to nothing near the
+/// camera). The far end is clamped to the scene, because there is no point giving a cascade to
+/// empty air past the last building.
+fn sun_cascades(
+    mvp: &[f32; 16], eye: glam::Vec3, scene: (glam::Vec3, glam::Vec3), dir: glam::Vec3,
+    n: usize, map_size: i32,
+) -> Vec<[f32; 16]> {
+    let inv = glam::Mat4::from_cols_array(mvp).inverse();
+    if !inv.is_finite() {
+        return Vec::new();
+    }
+    // The frustum's eight corners, in world space.
+    let corner = |x: f32, y: f32, z: f32| -> glam::Vec3 {
+        let p = inv * glam::Vec4::new(x, y, z, 1.0);
+        if p.w.abs() < 1e-9 { glam::Vec3::ZERO } else { p.truncate() / p.w }
+    };
+    let quad = [(-1.0f32, -1.0f32), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)];
+    let near: Vec<glam::Vec3> = quad.iter().map(|&(x, y)| corner(x, y, -1.0)).collect();
+    let far: Vec<glam::Vec3> = quad.iter().map(|&(x, y)| corner(x, y, 1.0)).collect();
+    if near.iter().chain(&far).any(|p| !p.is_finite()) {
+        return Vec::new();
+    }
+    let depth = (far[0] - near[0]).length();
+    if depth < 1e-3 {
+        return Vec::new();
+    }
+    let d_near = (near[0] - eye).length();
+    // Nothing past the far side of the model can cast a shadow anyone will see, so that is where
+    // the cascades stop — otherwise an adaptive far plane out at 10 km would hand the last cascade
+    // to empty sky and waste a third of the shadow budget.
+    let (mn, mx) = scene;
+    let scene_c = (mn + mx) * 0.5;
+    let scene_r = ((mx - mn) * 0.5).length().max(0.5);
+    let d_far = ((eye - scene_c).length() + scene_r).clamp(d_near + 1.0, d_near + depth);
+
+    let n = n.clamp(1, 8);
+    let mut out = Vec::with_capacity(n);
+    let mut t0 = 0.0f32;
+    for i in 1..=n {
+        let p = i as f32 / n as f32;
+        let log = d_near * (d_far / d_near.max(1e-3)).powf(p);
+        let uni = d_near + (d_far - d_near) * p;
+        let d = 0.75 * log + 0.25 * uni;
+        let t1 = ((d - d_near) / depth).clamp(0.0, 1.0);
+        // The slice's own eight corners, then the sphere around them. A SPHERE rather than a box:
+        // it is invariant to the camera's rotation, so turning on the spot does not change the
+        // cascade's size — and a size that changed with heading would make every shadow in the
+        // scene pulse as the user orbited.
+        let mut pts = [glam::Vec3::ZERO; 8];
+        for k in 0..4 {
+            pts[k] = near[k].lerp(far[k], t0);
+            pts[k + 4] = near[k].lerp(far[k], t1);
+        }
+        let c = pts.iter().fold(glam::Vec3::ZERO, |a, &p| a + p) / 8.0;
+        let r = pts.iter().fold(0.0f32, |m, &p| m.max((p - c).length())).max(0.5);
+        out.push(sun_cascade_matrix(c, r, dir, map_size));
+        t0 = t1;
+    }
+    out
+}
+
+/// Build the sun's light-space matrix (orthographic, framed to the scene AABB) for the shadow map.
+/// `dir` points TO the sun; the light looks back along `-dir` at the scene centre.
+fn sun_light_matrix(mn: glam::Vec3, mx: glam::Vec3, dir: glam::Vec3) -> [f32; 16] {
+    let center = (mn + mx) * 0.5;
+    let radius = ((mx - mn) * 0.5).length().max(0.5);
+    sun_cascade_matrix(center, radius, dir, 0)
+}
+
+const VILLA_SCENE: &str = r"G:\blender dev\staircase\villa scene\villa_scene.glb";
+
+impl CadApp {
+    /// A drawing-unit length → metres, for the 3D side.
+    #[inline]
+    fn dlen_m(&self, v: f64) -> f32 {
+        (v * self.doc_k()) as f32
+    }
+
+    /// Public entry: ARM a deferred save. The "Saving…" overlay paints for one frame, then the
+    /// serialize + sidecar-write run on a BACKGROUND worker thread ([`save_file_worker`]); the
+    /// only main-thread cost is cloning the doc + building the config in [`Self::spawn_busy_worker`].
+    /// Metres per drawing unit for the ACTIVE document — the factor every 2D→3D boundary
+    /// multiplies by.
+    ///
+    /// Reads `self.doc`, not `plan_doc()`, and that is deliberate: a face sketch is its own
+    /// Document with its own unit, and geometry drawn in a sketch is lifted through the
+    /// sketch's frame, not the plan's. Defaults to 1.0 (`Assumed`) so nothing moves until a
+    /// drawing's unit is actually set.
+    #[inline]
+    fn doc_k(&self) -> f64 {
+        self.doc.units.metres_per_unit
+    }
+
+    /// Flatten a geom straight into METRES. The 2D→3D flattening entry point: prefer this over
+    /// `cad_solid::geom_outlines` anywhere the result feeds the Factory.
+    #[inline]
+    fn outlines_m(&self, g: &Geom) -> Vec<Vec<glam::Vec2>> {
+        cad_solid::geom_outlines_scaled(g, self.doc_k())
+    }
+
+    /// The user's DRAWING document — never the face-sketch that temporarily owns `self.doc`.
+    ///
+    /// `factory_enter_sketch` swaps the app's document for the sketch's (that swap is the whole
+    /// thesis of the fork — every 2D tool works on a plane unchanged). But `self.doc` is also
+    /// what the persistence layer reads, and nothing in that layer asked which document it was
+    /// holding. Drawing inside a sketch sets `unsaved`, `tick_autosave` has no session gate, and
+    /// the worker cloned `self.doc` — so an autosave firing while a sketch was open wrote the
+    /// SKETCH over the user's plan file. Every save/serialise site must go through here.
+    fn plan_doc(&self) -> &cad_kernel::Document {
+        Self::plan_doc_of(self.factory.session.as_ref(), &self.doc)
+    }
+
+    /// Inverse of [`Self::w2s_m`]: a canvas click back to WORLD metres. For click-placement of
+    /// anything the 3D side or the lux engine owns.
+    #[allow(dead_code)]
+    fn s2w_m(&self, s: egui::Pos2, rect: egui::Rect) -> Vec2 {
+        let d = self.s2w(s, rect);
+        let u = self.doc.units;
+        Vec2::new(u.to_metres(d.x), u.to_metres(d.y))
+    }
+
+    /// Project a WORLD (metre) XY point onto the 2D canvas.
+    ///
+    /// `w2s` maps DRAWING UNITS to screen, but everything the Factory and the lux engine hold
+    /// is metres. Anything painting 3D data onto the plan must come through here, or it draws
+    /// at the wrong scale the moment a drawing declares a unit — on a millimetre plan a
+    /// metre-space overlay lands 1000x too small, clustered near the origin.
+    ///
+    /// Uses the ACTIVE document's unit, matching `w2s`: with a face sketch open the canvas IS
+    /// the sketch (metre-space, k = 1), where this is the identity — which is correct.
+    fn w2s_m(&self, world_m: Vec2, rect: egui::Rect) -> egui::Pos2 {
+        let u = self.doc.units;
+        self.w2s(Vec2::new(u.from_metres(world_m.x), u.from_metres(world_m.y)), rect)
+    }
+}
+/// Everything a load worker parsed OFF the UI thread. Installing it into the app
+/// (`apply_loaded`) is fast and happens back on the main thread.
+pub(crate) struct LoadPayload {
+    pub(crate) doc: Document,
+    /// The parsed SIMLUX sidecar, if one exists beside the drawing. Its `factory.furniture_lib`
+    /// has been drained — the decoded meshes are in `furniture` below.
+    pub(crate) sidecar: Option<crate::simlux_io::SimluxConfig>,
+    /// Furniture meshes DECODED on the worker (blob → verts + AABB) — the multi-second part of a
+    /// load, kept off the UI thread. Empty when there is no sidecar.
+    pub(crate) furniture: Vec<crate::factory::FurnitureAsset>,
+    /// Per-stage timings (ms) captured in the worker, re-emitted to the recorder on the main
+    /// thread: `(read, parse, sidecar-read+parse, furniture-decode)`.
+    pub(crate) read_ms: u64,
+    pub(crate) parse_ms: u64,
+    pub(crate) sidecar_ms: u64,
+    pub(crate) furn_ms: u64,
+}
+
+/// Result of a save worker: bytes written + a note for the history log.
+pub(crate) struct SavePayload {
+    pub(crate) bytes: usize,
+    pub(crate) note: String,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum BusyKind { Load, Save }fn sun_cascade_matrix(center: glam::Vec3, radius: f32, dir: glam::Vec3, map_size: i32) -> [f32; 16] {
+    let d = dir.normalize_or_zero();
+    if d == glam::Vec3::ZERO {
+        return [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0];
+    }
+    let up = if d.z.abs() > 0.95 { glam::Vec3::Y } else { glam::Vec3::Z };
+    let r = radius * 1.1;
+    let center = if map_size > 0 {
+        // Snap in LIGHT space, where a texel is axis-aligned, then come back.
+        let rot = glam::Mat4::look_at_rh(glam::Vec3::ZERO, -d, up);
+        let mut lc = rot.transform_point3(center);
+        let unit = 2.0 * r / map_size as f32;
+        lc.x = (lc.x / unit).floor() * unit;
+        lc.y = (lc.y / unit).floor() * unit;
+        rot.inverse().transform_point3(lc)
+    } else {
+        center
+    };
+    let eye = center + d * (radius * 2.0);
+    let view = glam::Mat4::look_at_rh(eye, center, up);
+    let proj = glam::Mat4::orthographic_rh_gl(-r, r, -r, r, radius * 0.1, radius * 3.9);
+    (proj * view).to_cols_array()
+}
+
+impl CadApp {
+    fn plan_doc_of<'a>(
+        session: Option<&'a crate::factory::SketchSession>,
+        doc: &'a cad_kernel::Document,
+    ) -> &'a cad_kernel::Document {
+        match session {
+            Some(s) => &s.saved_doc,
+            None => doc,
+        }
     }
 }
