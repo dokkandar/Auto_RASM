@@ -17,7 +17,18 @@ use cad_kernel::Vec2 as KVec2;
 use glam::{Mat4, Quat, Vec2, Vec3};
 use serde::{Deserialize, Serialize};
 
+pub mod architecture; // staircase / spiral / ramp generators → SolidMesh
+pub mod dogleg; // parametric half-turn (dog-leg) staircase → editable CSG parts
+pub mod spiral; // parametric helical (spiral) staircase → editable CSG parts
+pub mod door; // parametric panelled door (leaf + lining + casing + hardware) → SolidMesh
+pub mod cupboard; // parametric cabinet configurator (grid of bays × tiers) → SolidMesh + per-part material
+pub mod kitchen; // parametric kitchen cabinet run (base + optional wall lanes, worktop, plinth) → SolidMesh
+pub mod cabin; // parametric handleless cabinet UNIT (close-range joinery: overlay fronts, grips, pin rows) → SolidMesh
+pub mod sweeplight; // curved office luminaires: a lighting profile swept along a path (RMF sweep) → SolidMesh
+pub mod desk; // parametric office workstation desk as a deletable feature tree → SolidMesh
+pub mod couch; // parametric run-chain sofa (straight / L / U sectionals) → SolidMesh
 mod csg;
+pub mod meshcut; // subtract a drawn prism from a finished MESH (furniture / architecture / apertures)
 pub mod dbg_recorder; // copied VERBATIM from cad_app (identical to RUST_CAD's recorder)
 pub mod draw;
 pub mod modify;
@@ -194,6 +205,33 @@ pub struct Placement {
     pub roll_deg: f32,
 }
 
+/// Multiply every LENGTH in a primitive by `k`, leaving segment/stack counts (which are
+/// topology, not size) and the shared-table ids alone. Split out of [`Model::rescale`] so the
+/// exhaustive match is in one place and a newly added primitive fails to compile until its
+/// dimensions are handled here.
+fn scale_primitive(p: &mut Primitive, k: f32) {
+    match p {
+        Primitive::Box { w, d, h } => { *w *= k; *d *= k; *h *= k; }
+        Primitive::Cylinder { r, h, .. } => { *r *= k; *h *= k; }
+        Primitive::Sphere { r, .. } => *r *= k,
+        Primitive::Frustum { r_bottom, r_top, h, .. } => { *r_bottom *= k; *r_top *= k; *h *= k; }
+        Primitive::Torus { major_r, minor_r, .. } => { *major_r *= k; *minor_r *= k; }
+        Primitive::Capsule { r, h, .. } => { *r *= k; *h *= k; }
+        Primitive::Tube { r_outer, r_inner, h, .. } => { *r_outer *= k; *r_inner *= k; *h *= k; }
+        Primitive::Ellipsoid { rx, ry, rz, .. } => { *rx *= k; *ry *= k; *rz *= k; }
+        // `w`/`d` are a CACHE of the profile's extents (see the variant's docs). The profile
+        // itself is scaled once in `Model::rescale`; these must track it or `local_aabb` —
+        // which ray-pick and the selection highlight both use — reports the old size.
+        Primitive::Extrusion { h, w, d, .. } => { *h *= k; *w *= k; *d *= k; }
+        // Same: cached local AABB of a swept solid, scaled to match its profile and path.
+        Primitive::Sweep { bmin, bmax, .. } => {
+            for v in bmin.iter_mut().chain(bmax.iter_mut()) {
+                *v *= k;
+            }
+        }
+    }
+}
+
 /// Twice the signed area of a closed ring (shoelace). Sign gives the winding.
 fn signed_area2(p: &[Vec2]) -> f32 {
     let mut a = 0.0;
@@ -246,6 +284,19 @@ pub type ProfileId = u32;
 pub struct Profile {
     pub id: ProfileId,
     pub pts: Vec<[f32; 2]>,
+}
+
+/// Stable key into [`Model::paths`] — same "key not index" rule as [`ProfileId`].
+pub type PathId = u32;
+
+/// An OPEN 3D polyline referenced by [`Primitive::Sweep`] — the route a cross-section is
+/// swept along. Unlike a [`Profile`] it is NOT closed and NOT recentred: it carries the
+/// tube's position in the primitive's local frame (the sweep places the centred profile at
+/// each of these points). Points are `[f32; 3]` for the same serde reason as `Profile`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Path {
+    pub id: PathId,
+    pub pts: Vec<[f32; 3]>,
 }
 
 /// Why a profile was refused. Reported, never swallowed: earcut's behaviour on a
@@ -302,6 +353,12 @@ pub enum Primitive {
     /// primitive. Profiles are IMMUTABLE once created (an edit mints a new one), so the
     /// cache cannot go stale.
     Extrusion { profile: ProfileId, h: f32, w: f32, d: f32 },
+    /// **Sweep** — a closed cross-section (`profile`) swept along an open path (`path`),
+    /// the section kept perpendicular to the path (csgrs `Sketch::sweep`). Both live in the
+    /// shared tables and are referenced by id (keeps `Primitive` `Copy`, same as
+    /// [`Primitive::Extrusion`]). `bmin`/`bmax` cache the local AABB so [`Primitive::local_aabb`]
+    /// stays a pure function without the `Model` (a swept solid's bounds aren't a simple box).
+    Sweep { profile: ProfileId, path: PathId, bmin: [f32; 3], bmax: [f32; 3] },
 }
 
 impl Primitive {
@@ -321,6 +378,7 @@ impl Primitive {
                 }
             }
             Primitive::Extrusion { .. } => "Extrusion",
+            Primitive::Sweep { .. } => "Sweep",
             Primitive::Torus { .. } => "Torus",
             Primitive::Capsule { .. } => "Capsule",
             Primitive::Tube { .. } => "Tube",
@@ -339,6 +397,8 @@ impl Primitive {
             Primitive::Extrusion { h, w, d, .. } => {
                 (Vec3::new(-w / 2.0, -d / 2.0, 0.0), Vec3::new(w / 2.0, d / 2.0, h))
             }
+            // Cached at creation — the swept solid's true bounds (path bbox ± section reach).
+            Primitive::Sweep { bmin, bmax, .. } => (Vec3::from(bmin), Vec3::from(bmax)),
             // sphere/ellipsoid are lifted so they REST on the plane
             Primitive::Sphere { r, .. } => (Vec3::new(-r, -r, 0.0), Vec3::new(r, r, 2.0 * r)),
             Primitive::Ellipsoid { rx, ry, rz, .. } => {
@@ -500,6 +560,9 @@ impl Feature {
             // Doing this properly means minting a scaled profile, which needs a
             // Model-level operation rather than a Feature-level one.
             Primitive::Extrusion { .. } => {}
+            // Same as Extrusion: shape lives in the shared profile/path tables, so it moves
+            // relative to the pivot but keeps its size.
+            Primitive::Sweep { .. } => {}
             Primitive::Capsule { r, h, .. } => {
                 *r = (*r * k).max(0.001);
                 *h = (*h * k).max(0.0); // 0 is legal — that IS a sphere
@@ -620,10 +683,94 @@ pub fn coplanar_face(positions: &[[f32; 3]], start: usize) -> Vec<usize> {
     face
 }
 
+/// Group a triangle soup into `(face_groups, body_groups)`, one id per triangle:
+/// * `face_groups[t]` — a maximal **coplanar-connected** region (triangles reachable through shared
+///   edges whose normal matches the seed's), i.e. one flat surface. Used for "paint this face".
+/// * `body_groups[t]` — a **connected component** (triangles reachable through shared edges, any
+///   normal), i.e. one welded sub-part. Used for "paint this whole piece".
+///
+/// Ids are dense (0..n). `positions` is the flat soup (3 verts per tri). Vertices are welded onto a
+/// grid so coincident-but-noisy edges still match — the same welding [`coplanar_face`] uses.
+pub fn surface_groups(positions: &[[f32; 3]]) -> (Vec<u32>, Vec<u32>) {
+    use std::collections::HashMap;
+    let ntri = positions.len() / 3;
+    let key = |p: [f32; 3]| -> (i64, i64, i64) {
+        let q = 1.0e4;
+        ((p[0] as f64 * q).round() as i64, (p[1] as f64 * q).round() as i64, (p[2] as f64 * q).round() as i64)
+    };
+    let edge = |t: usize, e: usize| {
+        let (mut a, mut b) = (key(positions[3 * t + e]), key(positions[3 * t + (e + 1) % 3]));
+        if a > b {
+            std::mem::swap(&mut a, &mut b);
+        }
+        (a, b)
+    };
+    let normal = |t: usize| -> Vec3 {
+        let a = Vec3::from(positions[3 * t]);
+        let b = Vec3::from(positions[3 * t + 1]);
+        let c = Vec3::from(positions[3 * t + 2]);
+        (b - a).cross(c - a).normalize_or_zero()
+    };
+    let mut edges: HashMap<((i64, i64, i64), (i64, i64, i64)), Vec<usize>> = HashMap::new();
+    for t in 0..ntri {
+        for e in 0..3 {
+            edges.entry(edge(t, e)).or_default().push(t);
+        }
+    }
+    // Connected components (bodies): any shared edge bridges.
+    let mut body = vec![u32::MAX; ntri];
+    let mut bid = 0u32;
+    for s in 0..ntri {
+        if body[s] != u32::MAX {
+            continue;
+        }
+        let mut stack = vec![s];
+        body[s] = bid;
+        while let Some(t) = stack.pop() {
+            for e in 0..3 {
+                if let Some(adj) = edges.get(&edge(t, e)) {
+                    for &nt in adj {
+                        if body[nt] == u32::MAX {
+                            body[nt] = bid;
+                            stack.push(nt);
+                        }
+                    }
+                }
+            }
+        }
+        bid += 1;
+    }
+    // Coplanar-connected regions (faces): a shared edge bridges only if the normal matches the seed.
+    let mut face = vec![u32::MAX; ntri];
+    let mut fid = 0u32;
+    for s in 0..ntri {
+        if face[s] != u32::MAX {
+            continue;
+        }
+        let n0 = normal(s);
+        let mut stack = vec![s];
+        face[s] = fid;
+        while let Some(t) = stack.pop() {
+            for e in 0..3 {
+                if let Some(adj) = edges.get(&edge(t, e)) {
+                    for &nt in adj {
+                        if face[nt] == u32::MAX && normal(nt).dot(n0) > 0.999 {
+                            face[nt] = fid;
+                            stack.push(nt);
+                        }
+                    }
+                }
+            }
+        }
+        fid += 1;
+    }
+    (face, body)
+}
+
 /// A free (arbitrary) construction plane: an orthonormal `(u, v)` frame at an
 /// `origin` in world space. Unlike [`Plane`] (locked to XY/XZ/YZ), a `Frame` sits
 /// on any picked surface — the basis for **sketch-on-face**.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Frame {
     pub origin: Vec3,
     pub u: Vec3,
@@ -674,25 +821,42 @@ impl Sketch {
 /// Flatten a kernel geom into uv-space polyline paths (each inner `Vec` is one
 /// path; closed shapes include the wrap point). Reuses the kernel's own geometry
 /// (arc/ellipse samplers + DXF bulge). Point returns a small cross (two paths).
+///
+/// Output is in DRAWING UNITS — the caller decides what those mean. Use
+/// [`geom_outlines_scaled`] to flatten straight into metres for the 3D side.
 pub fn geom_outlines(g: &cad_kernel::Geom) -> Vec<Vec<Vec2>> {
+    geom_outlines_scaled(g, 1.0)
+}
+
+/// Flatten as [`geom_outlines`], but multiply every coordinate by `k` (metres per drawing
+/// unit) on the way out.
+///
+/// The multiply happens in **f64, before the f32 cast**, and that ordering is the point of
+/// this function rather than scaling the returned `Vec2`s. An architectural plan sits at
+/// coordinates like X = 3_619_000 mm; in f32 the spacing there is ~0.25, so a plan flattened
+/// first and scaled afterwards would already have lost a quarter-millimetre of precision per
+/// point. Scaling first yields 3619.0 m held to ~0.0002 m.
+pub fn geom_outlines_scaled(g: &cad_kernel::Geom, k: f64) -> Vec<Vec<Vec2>> {
     use cad_kernel::Geom as G;
     match g {
-        G::Line(l) => vec![vec![gvec(l.a), gvec(l.b)]],
-        G::Circle(c) => vec![circle_path(c.center, c.radius, 64)],
-        G::Arc(a) => vec![arc_path(a.center, a.radius, a.start_angle, a.sweep_angle, 48)],
+        G::Line(l) => vec![vec![gvec(l.a, k), gvec(l.b, k)]],
+        G::Circle(c) => vec![circle_path(c.center, c.radius, 64, k)],
+        G::Arc(a) => vec![arc_path(a.center, a.radius, a.start_angle, a.sweep_angle, 48, k)],
         G::Ellipse(e) => {
             let n = 72;
-            vec![(0..=n).map(|i| gvec(e.point_at(std::f64::consts::TAU * i as f64 / n as f64))).collect()]
+            vec![(0..=n).map(|i| gvec(e.point_at(std::f64::consts::TAU * i as f64 / n as f64), k)).collect()]
         }
         G::EllipseArc(ea) => {
             let n = 48;
             vec![(0..=n)
-                .map(|i| gvec(ea.ellipse.point_at(ea.start_param + ea.sweep_param * i as f64 / n as f64)))
+                .map(|i| gvec(ea.ellipse.point_at(ea.start_param + ea.sweep_param * i as f64 / n as f64), k))
                 .collect()]
         }
-        G::Polyline(p) => vec![polyline_path(p)],
+        G::Polyline(p) => vec![polyline_path(p, k)],
         G::Point(pt) => {
-            let c = gvec(pt.location);
+            let c = gvec(pt.location, k);
+            // The cross is a MARKER, so its size belongs to the output space, not the drawing's
+            // — it is not multiplied by `k`. Unchanged at k = 1; a sane 15 cm at k = 0.001.
             let s = 0.15;
             vec![
                 vec![c - Vec2::new(s, 0.0), c + Vec2::new(s, 0.0)],
@@ -704,30 +868,30 @@ pub fn geom_outlines(g: &cad_kernel::Geom) -> Vec<Vec<Vec2>> {
 }
 
 #[inline]
-fn gvec(p: KVec2) -> Vec2 {
-    Vec2::new(p.x as f32, p.y as f32)
+fn gvec(p: KVec2, k: f64) -> Vec2 {
+    Vec2::new((p.x * k) as f32, (p.y * k) as f32)
 }
 
-fn circle_path(c: KVec2, r: f64, n: usize) -> Vec<Vec2> {
+fn circle_path(c: KVec2, r: f64, n: usize, k: f64) -> Vec<Vec2> {
     (0..=n)
         .map(|i| {
             let t = std::f64::consts::TAU * i as f64 / n as f64;
-            gvec(KVec2::new(c.x + r * t.cos(), c.y + r * t.sin()))
+            gvec(KVec2::new(c.x + r * t.cos(), c.y + r * t.sin()), k)
         })
         .collect()
 }
 
-fn arc_path(c: KVec2, r: f64, start: f64, sweep: f64, n: usize) -> Vec<Vec2> {
+fn arc_path(c: KVec2, r: f64, start: f64, sweep: f64, n: usize, k: f64) -> Vec<Vec2> {
     (0..=n)
         .map(|i| {
             let t = start + sweep * i as f64 / n as f64;
-            gvec(KVec2::new(c.x + r * t.cos(), c.y + r * t.sin()))
+            gvec(KVec2::new(c.x + r * t.cos(), c.y + r * t.sin()), k)
         })
         .collect()
 }
 
 /// Flatten a (possibly bulged / closed) polyline into a single uv path.
-fn polyline_path(p: &cad_kernel::Polyline) -> Vec<Vec2> {
+fn polyline_path(p: &cad_kernel::Polyline, k: f64) -> Vec<Vec2> {
     let n = p.vertices.len();
     if n == 0 {
         return Vec::new();
@@ -738,18 +902,18 @@ fn polyline_path(p: &cad_kernel::Polyline) -> Vec<Vec2> {
         let a = p.vertices[i];
         let b = p.vertices[(i + 1) % n];
         if a.bulge.abs() < 1e-9 {
-            path.push(gvec(a.pos));
+            path.push(gvec(a.pos, k));
         } else if let Some((c, r, sa, sw)) = cad_kernel::bulge_arc(a.pos, b.pos, a.bulge) {
             let steps = 16;
-            for k in 0..steps {
-                let t = sa + sw * k as f64 / steps as f64;
-                path.push(gvec(KVec2::new(c.x + r * t.cos(), c.y + r * t.sin())));
+            for j in 0..steps {
+                let t = sa + sw * j as f64 / steps as f64;
+                path.push(gvec(KVec2::new(c.x + r * t.cos(), c.y + r * t.sin()), k));
             }
         } else {
-            path.push(gvec(a.pos));
+            path.push(gvec(a.pos, k));
         }
     }
-    path.push(gvec(p.vertices[if p.closed { 0 } else { n - 1 }].pos));
+    path.push(gvec(p.vertices[if p.closed { 0 } else { n - 1 }].pos, k));
     path
 }
 
@@ -764,6 +928,10 @@ pub struct Model {
     /// outline never duplicates its geometry.
     #[serde(default)]
     pub profiles: Vec<Profile>,
+    /// Open polylines referenced by [`Primitive::Sweep`] — the sweep paths. Same shared-table
+    /// pattern as `profiles`.
+    #[serde(default)]
+    pub paths: Vec<Path>,
     #[serde(skip)]
     pub sketches: Vec<Sketch>,
 }
@@ -834,6 +1002,86 @@ impl Model {
         self.profiles.iter().find(|p| p.id == id)
     }
 
+    /// Store an OPEN sweep path and return `(id, bbox_min, bbox_max)`. Unlike a profile the
+    /// path is NOT recentred (it carries the tube's position) and NOT closed. Consecutive
+    /// duplicate points are dropped; `None` if fewer than 2 distinct points remain.
+    pub fn add_path(&mut self, pts: &[Vec3]) -> Option<(PathId, Vec3, Vec3)> {
+        let mut p: Vec<Vec3> = Vec::with_capacity(pts.len());
+        for &q in pts {
+            if p.last().is_none_or(|l: &Vec3| (*l - q).length() > 1e-6) {
+                p.push(q);
+            }
+        }
+        if p.len() < 2 {
+            return None;
+        }
+        let (mut mn, mut mx) = (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY));
+        for q in &p {
+            mn = mn.min(*q);
+            mx = mx.max(*q);
+        }
+        let id = self.paths.iter().map(|x| x.id).max().map_or(1, |m| m + 1);
+        self.paths.push(Path { id, pts: p.iter().map(|q| [q.x, q.y, q.z]).collect() });
+        Some((id, mn, mx))
+    }
+
+    /// Look up a sweep path by id. `None` for a stale id — never panics.
+    pub fn path(&self, id: PathId) -> Option<&Path> {
+        self.paths.iter().find(|p| p.id == id)
+    }
+
+    /// Scale the WHOLE model uniformly about the world origin.
+    ///
+    /// This is the operation [`Feature::scaled`] cannot be: that one deliberately refuses to
+    /// touch `Extrusion` / `Sweep`, because their shapes live in the shared profile and path
+    /// tables and resizing one entry would silently resize every other feature referencing it.
+    /// Here that objection disappears — every consumer is being scaled by the same factor, so
+    /// scaling each shared entry exactly once is not just safe, it is the only correct way to
+    /// do it. (Scaling per-feature would multiply a shared profile once per reference.)
+    ///
+    /// Scales every LENGTH and leaves every direction, angle and segment count alone:
+    /// placements, plane offsets and custom-basis origins, all primitive dimensions, and the
+    /// shared tables. Basis vectors `u`/`v` are unit directions and must NOT be scaled, or the
+    /// plane stops being orthonormal and every solid on it shears.
+    ///
+    /// Callers are responsible for anything living OUTSIDE the model that is keyed on world
+    /// coordinates — notably per-face paint keys, which quantise a plane offset.
+    pub fn rescale(&mut self, k: f32) {
+        if !(k.is_finite() && k > 0.0) || (k - 1.0).abs() < f32::EPSILON {
+            return;
+        }
+        // Shared tables FIRST and ONCE each — see the note above.
+        for pr in &mut self.profiles {
+            for p in &mut pr.pts {
+                p[0] *= k;
+                p[1] *= k;
+            }
+        }
+        for pa in &mut self.paths {
+            for p in &mut pa.pts {
+                p[0] *= k;
+                p[1] *= k;
+                p[2] *= k;
+            }
+        }
+        for f in &mut self.features {
+            f.placement.u *= k;
+            f.placement.v *= k;
+            f.placement.lift *= k;
+            // The plane's POSITION scales; its orientation does not.
+            f.plane.offset *= k;
+            if let Some(c) = f.plane.custom.as_mut() {
+                c.origin = [c.origin[0] * k, c.origin[1] * k, c.origin[2] * k];
+            }
+            scale_primitive(&mut f.primitive, k);
+        }
+        // Sketches are live UI state (not persisted), but a stale metre-space sketch sitting
+        // beside a rescaled solid would draw in the wrong place until it was reopened.
+        for sk in &mut self.sketches {
+            sk.frame.origin *= k;
+        }
+    }
+
     /// World-space triangle positions (3 per triangle) of one feature's raw mesh — for
     /// ray-pick against the real surface rather than the bounding box.
     pub fn feature_world_positions(&self, f: &Feature) -> Vec<[f32; 3]> {
@@ -875,6 +1123,39 @@ impl Model {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn surface_groups_split_bodies_and_faces() {
+        // Two SEPARATE unit cubes (12 tris each) far apart → 2 bodies, 6 flat faces each = 12.
+        let cube = |o: [f32; 3], out: &mut Vec<[f32; 3]>| {
+            let v = |x: f32, y: f32, z: f32| [o[0] + x, o[1] + y, o[2] + z];
+            // 8 corners, 6 faces × 2 tris.
+            let c = [
+                v(0.0, 0.0, 0.0), v(1.0, 0.0, 0.0), v(1.0, 1.0, 0.0), v(0.0, 1.0, 0.0),
+                v(0.0, 0.0, 1.0), v(1.0, 0.0, 1.0), v(1.0, 1.0, 1.0), v(0.0, 1.0, 1.0),
+            ];
+            let quad = |a: usize, b: usize, cc: usize, d: usize, out: &mut Vec<[f32; 3]>| {
+                out.extend_from_slice(&[c[a], c[b], c[cc], c[a], c[cc], c[d]]);
+            };
+            quad(0, 1, 2, 3, out); // bottom
+            quad(4, 5, 6, 7, out); // top
+            quad(0, 1, 5, 4, out); // front
+            quad(3, 2, 6, 7, out); // back
+            quad(0, 3, 7, 4, out); // left
+            quad(1, 2, 6, 5, out); // right
+        };
+        let mut pos: Vec<[f32; 3]> = Vec::new();
+        cube([0.0, 0.0, 0.0], &mut pos);
+        cube([10.0, 0.0, 0.0], &mut pos);
+        let (face, body) = surface_groups(&pos);
+        assert_eq!(face.len(), pos.len() / 3);
+        let nbody = body.iter().copied().max().unwrap() + 1;
+        let nface = face.iter().copied().max().unwrap() + 1;
+        assert_eq!(nbody, 2, "two disjoint cubes → two bodies");
+        assert_eq!(nface, 12, "each cube has 6 flat faces → 12 total");
+        // Every triangle of cube 0 shares one body id, distinct from cube 1's.
+        assert_ne!(body[0], body[body.len() - 1], "the two cubes are different bodies");
+    }
 
     #[test]
     fn ray_hits_box_ahead_and_misses_beside() {
@@ -933,6 +1214,85 @@ mod tests {
         assert!(mn[0] > 4.9 && mx[0] < 7.1, "x spans 5..7, got {}..{}", mn[0], mx[0]);
         assert!(mn[1] > 1.4 && mx[1] < 2.6, "y around 2, got {}..{}", mn[1], mx[1]);
         assert!(mn[2] > 0.4 && mx[2] < 1.6, "z around 1, got {}..{}", mn[2], mx[2]);
+    }
+
+    /// A whole-model rescale must shrink the evaluated geometry by exactly `k`.
+    #[test]
+    fn rescaling_the_model_scales_the_built_geometry() {
+        let mut m = Model::default();
+        m.push(
+            BoolOp::Union, Plane::default(), Placement::default(),
+            Primitive::Box { w: 3000.0, d: 1000.0, h: 2700.0 },
+        );
+        let (mn0, mx0) = m.eval().bounds().unwrap();
+        assert!((mx0[0] - mn0[0] - 3000.0).abs() < 1.0, "starts 3000 wide");
+        m.rescale(0.001);
+        let (mn, mx) = m.eval().bounds().unwrap();
+        assert!((mx[0] - mn[0] - 3.0).abs() < 0.01, "3000 units → 3 m, got {}", mx[0] - mn[0]);
+        assert!((mx[2] - mn[2] - 2.7).abs() < 0.01, "height came with it");
+    }
+
+    /// THE subtle one. Profiles are SHARED — several storeys of a building point at one
+    /// outline. Scaling per-feature would multiply that profile once per reference, so a
+    /// two-storey building would come out 1000x too small on a x0.001 rescale. `rescale`
+    /// must touch each shared entry exactly once.
+    #[test]
+    fn a_shared_profile_is_scaled_exactly_once() {
+        let mut m = Model::default();
+        let (profile, centre, w, d) = m.add_profile(&[
+            Vec2::new(0.0, 0.0), Vec2::new(1000.0, 0.0),
+            Vec2::new(1000.0, 1000.0), Vec2::new(0.0, 1000.0),
+        ]).unwrap();
+        // TWO features referencing the SAME profile — the storey pattern.
+        for lift in [0.0_f32, 1000.0] {
+            m.push(
+                BoolOp::Union, Plane::default(),
+                Placement { u: centre.x, v: centre.y, lift, spin_deg: 0.0, pitch_deg: 0.0, roll_deg: 0.0 },
+                Primitive::Extrusion { profile, h: 1000.0, w, d },
+            );
+        }
+        m.rescale(0.001);
+        let (mn, mx) = m.eval().bounds().unwrap();
+        // 1000-unit footprint → 1 m; two 1000-tall storeys stacked → 2 m.
+        assert!((mx[0] - mn[0] - 1.0).abs() < 0.01,
+            "footprint scaled ONCE (got {}, would be 0.001 if scaled twice)", mx[0] - mn[0]);
+        assert!((mx[2] - mn[2] - 2.0).abs() < 0.01, "both storeys, {} tall", mx[2] - mn[2]);
+    }
+
+    /// Rescaling must not shear anything: a custom plane's basis vectors are DIRECTIONS, so
+    /// only its origin moves. Scaling `u`/`v` would break orthonormality.
+    #[test]
+    fn rescaling_moves_a_custom_plane_without_distorting_it() {
+        let mut m = Model::default();
+        m.push(
+            BoolOp::Union,
+            Plane::from_basis(Vec3::new(1000.0, 0.0, 0.0), Vec3::Y, Vec3::Z),
+            Placement::default(),
+            Primitive::Box { w: 100.0, d: 100.0, h: 100.0 },
+        );
+        m.rescale(0.001);
+        let p = m.features[0].plane;
+        let c = p.custom.expect("still a custom plane");
+        assert_eq!(c.origin, [1.0, 0.0, 0.0], "origin moved");
+        assert_eq!(c.u, [0.0, 1.0, 0.0], "u is a direction — unchanged");
+        assert_eq!(c.v, [0.0, 0.0, 1.0], "v is a direction — unchanged");
+        assert!((p.normal().length() - 1.0).abs() < 1e-6, "still orthonormal");
+    }
+
+    /// A no-op factor must be exactly that, and a nonsensical one must be refused rather
+    /// than silently collapsing the model to a point.
+    #[test]
+    fn rescale_refuses_nonsense_factors() {
+        let mut m = Model::default();
+        m.push(BoolOp::Union, Plane::default(), Placement::default(),
+            Primitive::Box { w: 2.0, d: 2.0, h: 2.0 });
+        for bad in [0.0_f32, -1.0, f32::NAN, f32::INFINITY, 1.0] {
+            m.rescale(bad);
+            match m.features[0].primitive {
+                Primitive::Box { w, .. } => assert_eq!(w, 2.0, "factor {bad} left it alone"),
+                _ => unreachable!(),
+            }
+        }
     }
 
     #[test]

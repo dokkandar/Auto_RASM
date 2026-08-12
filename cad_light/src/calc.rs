@@ -8,7 +8,9 @@ use rayon::prelude::*;
 
 use crate::ies::IesProfile;
 use crate::rt::{cosine_sample, Ray, Rng, RtScene, Tri};
-use crate::types::{CalcPlane, LuxGrid, Luminaire, Material, MaterialId, Mesh, RaySettings, Vertex};
+use crate::types::{
+    CalcPlane, LuxGrid, Luminaire, Maintenance, Material, MaterialId, Mesh, RaySettings, Vertex,
+};
 
 const EPS: f32 = 1e-3;
 
@@ -16,17 +18,152 @@ fn v3(v: Vertex) -> Vec3 {
     v.to_vec3()
 }
 
-struct Ctx<'a> {
-    scene: &'a RtScene,
+/// A scene prepared for measurement: geometry, luminaires, materials and settings, with the BVH
+/// already built.
+///
+/// This is the engine's one primitive — illuminance at a point, facing a direction, including
+/// interreflection. Nearly every quantity a lighting report contains is that same integral asked
+/// with a different normal or averaged over a different set of them: vertical illuminance is one
+/// direction, cylindrical is the mean over azimuth, scalar is the mean over the whole sphere, and a
+/// diffuse surface's luminance is its illuminance times `ρ/π`. None of them needs new physics, and
+/// none of them should rebuild the BVH — hence a reusable evaluator rather than a function per
+/// metric.
+pub struct Evaluator<'a> {
+    scene: RtScene,
     luminaires: &'a [Luminaire],
     profiles: &'a HashMap<String, IesProfile>,
     materials: &'a [Material],
-    settings: &'a RaySettings,
+    settings: RaySettings,
+    /// Applied to every value this evaluator returns, so a maintained scene stays maintained
+    /// whichever quantity is asked for.
+    maintenance: f64,
 }
 
-impl Ctx<'_> {
+impl<'a> Evaluator<'a> {
+    pub fn new(
+        meshes: &[Mesh],
+        luminaires: &'a [Luminaire],
+        profiles: &'a HashMap<String, IesProfile>,
+        materials: &'a [Material],
+        settings: RaySettings,
+        maintenance: Maintenance,
+    ) -> Self {
+        Evaluator {
+            scene: RtScene::new(build_tris(meshes)),
+            luminaires,
+            profiles,
+            materials,
+            settings,
+            maintenance: maintenance.factor(),
+        }
+    }
+
     fn reflectance(&self, id: MaterialId) -> f64 {
         self.materials.iter().find(|m| m.id == id).map(|m| m.reflectance as f64).unwrap_or(0.5)
+    }
+
+    /// A deterministic RNG for a point, so the same query always gives the same answer.
+    ///
+    /// Monte-Carlo results that wobble between runs are impossible to review: a designer who
+    /// re-runs a calculation and gets 497 lx instead of 499 cannot tell a change they made from
+    /// sampling noise.
+    fn rng_at(&self, p: Vec3, salt: u64) -> Rng {
+        let q = |f: f32| (f as f64 * 8192.0) as i64 as u64;
+        let h = q(p.x)
+            .wrapping_mul(0x9E3779B9_7F4A7C15)
+            ^ q(p.y).wrapping_mul(0xC2B2AE3D_27D4EB4F)
+            ^ q(p.z).wrapping_mul(0x1656_67B1_9E37_79F9)
+            ^ salt.wrapping_mul(0xD1B5_4A32_D192_ED03);
+        Rng::seeded(h | 1)
+    }
+
+    /// Illuminance (lux) at `point` on a plane whose normal is `normal`.
+    pub fn illuminance(&self, point: Vec3, normal: Vec3) -> f64 {
+        let mut rng = self.rng_at(point, normal.x.to_bits() as u64);
+        illuminance_split(self, point, normal, self.settings.max_bounces, &mut rng).total()
+            * self.maintenance
+    }
+
+    /// Illuminance at `point`, as `(direct, indirect)`.
+    pub fn illuminance_parts(&self, point: Vec3, normal: Vec3) -> (f64, f64) {
+        let mut rng = self.rng_at(point, normal.x.to_bits() as u64);
+        let s = illuminance_split(self, point, normal, self.settings.max_bounces, &mut rng);
+        (s.direct * self.maintenance, s.indirect * self.maintenance)
+    }
+
+    /// **Vertical illuminance** `E_v` on a vertical plane facing `azimuth_deg` (0° = +X).
+    ///
+    /// What a wall, a whiteboard or a face turned that way receives. EN 12464 sets requirements on
+    /// it for exactly those, and a scheme optimised only for the horizontal work plane routinely
+    /// misses them — downlights put light on desks and very little on anything upright.
+    pub fn vertical(&self, point: Vec3, azimuth_deg: f64) -> f64 {
+        let a = azimuth_deg.to_radians();
+        self.illuminance(point, Vec3::new(a.cos() as f32, a.sin() as f32, 0.0))
+    }
+
+    /// **Cylindrical illuminance** `E_z` — the mean illuminance on an infinitesimal vertical
+    /// cylinder, which is the mean of the vertical illuminance over every azimuth.
+    ///
+    /// That equivalence is the definition, not an approximation: the average illuminance over the
+    /// cylinder's curved surface is by construction the average of the planar illuminance of the
+    /// surface elements making it up, and those elements' normals sweep the horizon uniformly. So
+    /// it is computed by sampling azimuths rather than by a formula taken on trust.
+    ///
+    /// It is the standard measure of how well a space renders faces and solid objects — a room can
+    /// hold 500 lx on the desks and still feel flat and cave-like, and `E_z` is the number that
+    /// says so.
+    pub fn cylindrical(&self, point: Vec3) -> f64 {
+        const N: u32 = 24;
+        let mut sum = 0.0;
+        for i in 0..N {
+            sum += self.vertical(point, 360.0 * i as f64 / N as f64);
+        }
+        sum / N as f64
+    }
+
+    /// **Semi-cylindrical illuminance** `E_sc` facing `azimuth_deg`.
+    ///
+    /// The mean over the half of the horizon the surface faces — the light reaching a face looking
+    /// that way, which is what facial-recognition criteria in circulation and security areas are
+    /// written against. Directional by nature: facing a luminaire and facing away from it give
+    /// different answers, which is the whole point of the measure.
+    pub fn semi_cylindrical(&self, point: Vec3, azimuth_deg: f64) -> f64 {
+        const N: u32 = 16;
+        let mut sum = 0.0;
+        for i in 0..N {
+            // Mid-points of N equal slices spanning the facing half, −90°..+90°.
+            let off = -90.0 + 180.0 * (i as f64 + 0.5) / N as f64;
+            sum += self.vertical(point, azimuth_deg + off);
+        }
+        sum / N as f64
+    }
+
+    /// **Scalar (spherical) illuminance** `E_s` — the mean planar illuminance over every possible
+    /// orientation, i.e. the light density at the point regardless of which way anything faces.
+    ///
+    /// Sampled over a deterministic Fibonacci sphere rather than randomly, so the answer is stable
+    /// between runs and the quadrature error is a fixed small bias instead of per-call noise.
+    pub fn scalar(&self, point: Vec3) -> f64 {
+        const N: u32 = 64;
+        let ga = std::f64::consts::PI * (3.0 - 5.0f64.sqrt()); // golden angle
+        let mut sum = 0.0;
+        for i in 0..N {
+            let z = 1.0 - 2.0 * (i as f64 + 0.5) / N as f64;
+            let r = (1.0 - z * z).max(0.0).sqrt();
+            let th = ga * i as f64;
+            let n = Vec3::new((r * th.cos()) as f32, (r * th.sin()) as f32, z as f32);
+            sum += self.illuminance(point, n);
+        }
+        sum / N as f64
+    }
+
+    /// **Luminance** (cd/m²) of a diffuse surface at `point` facing `normal`, with reflectance `ρ`.
+    ///
+    /// `L = ρ·E/π` — exact for a Lambertian surface, which is what this engine's materials are.
+    /// EN 12464-1 puts floors on the room's surfaces, not only on the work plane, and this is the
+    /// quantity those clauses are written in.
+    pub fn luminance(&self, point: Vec3, normal: Vec3, reflectance: f64) -> f64 {
+        reflectance * self.illuminance(point, normal) / PI
     }
 }
 
@@ -45,10 +182,10 @@ fn intensity_toward(prof: &IesProfile, lum: &Luminaire, point: Vec3) -> f64 {
 }
 
 /// Direct illuminance (lux) at a surface point with the given outward `normal`.
-fn direct(ctx: &Ctx, point: Vec3, normal: Vec3) -> f64 {
+fn direct(ev: &Evaluator, point: Vec3, normal: Vec3) -> f64 {
     let mut e = 0.0;
-    for lum in ctx.luminaires {
-        let Some(prof) = ctx.profiles.get(&lum.profile) else {
+    for lum in ev.luminaires {
+        let Some(prof) = ev.profiles.get(&lum.profile) else {
             continue;
         };
         let lpos = v3(lum.position);
@@ -65,7 +202,7 @@ fn direct(ctx: &Ctx, point: Vec3, normal: Vec3) -> f64 {
         if intensity <= 0.0 {
             continue;
         }
-        if ctx.settings.shadows && ctx.scene.occluded(point + normal * EPS, lpos) {
+        if ev.settings.shadows && ev.scene.occluded(point + normal * EPS, lpos) {
             continue;
         }
         e += intensity * cos_inc / (dist as f64 * dist as f64);
@@ -73,28 +210,83 @@ fn direct(ctx: &Ctx, point: Vec3, normal: Vec3) -> f64 {
     e
 }
 
-/// Total illuminance (direct + up to `bounces` diffuse reflections) at a point.
-fn illuminance(ctx: &Ctx, point: Vec3, normal: Vec3, bounces: u32, rng: &mut Rng) -> f64 {
-    let e = direct(ctx, point, normal);
-    if bounces == 0 {
-        return e;
+/// Illuminance at a point, kept as its two components.
+///
+/// The split exists only at the point being MEASURED. Deeper in the recursion a reflecting surface
+/// contributes its whole illuminance, direct and interreflected alike, because from the receiving
+/// point's view every bit of it arrives by reflection.
+#[derive(Clone, Copy, Default)]
+struct Split {
+    direct: f64,
+    indirect: f64,
+}
+
+impl Split {
+    fn total(&self) -> f64 {
+        self.direct + self.indirect
     }
-    let n = ctx.settings.rays_per_point.max(1);
+}
+
+/// Illuminance at a point, split into the light straight from the luminaires and the light that
+/// arrived off the room's own surfaces.
+///
+/// Worth separating because no summary statistic reveals it: a room carried by interreflection is
+/// the one that collapses when the client repaints in a darker colour, and its average lux looks
+/// exactly like a directly-lit room's.
+///
+/// The indirect term is a PATH sum, not a branching tree. The previous form spawned
+/// `rays_per_point` fresh rays at every bounce, each of which spawned that many again — so the cost
+/// was `rays^bounces`. Measured at the shipped default of 64 rays, each extra bounce multiplied the
+/// time by about forty: bounce 3 took 615 ms on a twelve-by-twelve grid in a bare box, which puts
+/// bounce 5 at a quarter of an hour and bounce 6 somewhere past half a day — and the UI offers
+/// eight. Nobody could have run those settings; the app would simply have stopped responding.
+///
+/// Continuing ONE ray per sample instead makes the cost `rays × bounces`, and the estimator is the
+/// same one: at each vertex the path carries a throughput of the reflectances so far and collects
+/// the direct light there, which is the expansion of the recursion above, term by term. For a
+/// single bounce the two are algebraically identical.
+///
+/// `interreflection_matches_the_closed_form_for_an_enclosure` is what checks the result rather
+/// than the reasoning: it lands within 0.2% of the radiosity answer for a closed room.
+///
+/// The `π` that appeared twice — dividing to turn illuminance into Lambertian radiance, multiplying
+/// to integrate the cosine-weighted hemisphere — cancels, so it is absent here by cancellation and
+/// not by omission.
+fn illuminance_split(ev: &Evaluator, point: Vec3, normal: Vec3, bounces: u32, rng: &mut Rng) -> Split {
+    let e = direct(ev, point, normal);
+    if bounces == 0 {
+        return Split { direct: e, indirect: 0.0 };
+    }
+    let n = ev.settings.rays_per_point.max(1);
     let mut acc = 0.0;
     for _ in 0..n {
-        let w = cosine_sample(normal, rng);
-        let Some(hit) = ctx.scene.closest_hit(&Ray { o: point + normal * EPS, d: w }) else {
-            continue;
-        };
-        let rho = ctx.reflectance(hit.material);
-        if rho <= 0.0 {
-            continue;
+        // One path, walked to `bounces` vertices.
+        let mut throughput = 1.0;
+        let mut o = point;
+        let mut nrm = normal;
+        for _ in 0..bounces {
+            let w = cosine_sample(nrm, rng);
+            let Some(hit) = ev.scene.closest_hit(&Ray { o: o + nrm * EPS, d: w }) else {
+                break; // the ray left the room: nothing further can come back along it
+            };
+            let rho = ev.reflectance(hit.material);
+            if rho <= 0.0 {
+                break; // a perfect absorber ends the path
+            }
+            let wn = if hit.normal.dot(w) < 0.0 { hit.normal } else { -hit.normal };
+            throughput *= rho;
+            acc += throughput * direct(ev, hit.point, wn);
+            o = hit.point;
+            nrm = wn;
         }
-        let wn = if hit.normal.dot(w) < 0.0 { hit.normal } else { -hit.normal };
-        let e_surface = illuminance(ctx, hit.point, wn, bounces - 1, rng);
-        acc += rho * e_surface / PI;
     }
-    e + acc * PI / n as f64
+    Split { direct: e, indirect: acc / n as f64 }
+}
+
+/// Total illuminance (direct + up to `bounces` diffuse reflections) at a point.
+#[allow(dead_code)]
+fn illuminance(ev: &Evaluator, point: Vec3, normal: Vec3, bounces: u32, rng: &mut Rng) -> f64 {
+    illuminance_split(ev, point, normal, bounces, rng).total()
 }
 
 fn build_tris(meshes: &[Mesh]) -> Vec<Tri> {
@@ -114,8 +306,11 @@ fn build_tris(meshes: &[Mesh]) -> Vec<Tri> {
     tris
 }
 
-/// Compute the lux grid over `plane`, given the scene meshes, luminaires, their
-/// IES profiles, and materials. The plane faces up (+Z). rayon-parallel.
+/// Compute the INITIAL lux grid over `plane` — no maintenance allowance.
+///
+/// Kept at its original signature so existing callers are unaffected. New work should call
+/// [`calculate_maintained`]: what a designer quotes, and what EN 12464-1 sets limits on, is the
+/// MAINTAINED illuminance, and this function's answer is the day-one condition.
 pub fn calculate(
     meshes: &[Mesh],
     luminaires: &[Luminaire],
@@ -124,25 +319,46 @@ pub fn calculate(
     plane: &CalcPlane,
     settings: &RaySettings,
 ) -> LuxGrid {
-    let scene = RtScene::new(build_tris(meshes));
-    let ctx = Ctx { scene: &scene, luminaires, profiles, materials, settings };
+    calculate_maintained(meshes, luminaires, profiles, materials, plane, settings, Maintenance::INITIAL)
+}
+
+/// Compute the MAINTAINED lux grid over `plane`, with the direct/indirect split.
+///
+/// The maintenance factor is applied to every cell here rather than left to the caller, so the grid
+/// is maintained lux by construction and no two readers can disagree about whether it has been
+/// applied. `LuxGrid::maintenance` records what was used.
+///
+/// Applying it as a scale on the result is exact: illuminance is linear in emitted flux, and all
+/// four sub-factors reduce flux (or the room's return of it) by a constant. The plane faces up
+/// (+Z). rayon-parallel.
+pub fn calculate_maintained(
+    meshes: &[Mesh],
+    luminaires: &[Luminaire],
+    profiles: &HashMap<String, IesProfile>,
+    materials: &[Material],
+    plane: &CalcPlane,
+    settings: &RaySettings,
+    maintenance: Maintenance,
+) -> LuxGrid {
+    let ev = Evaluator::new(meshes, luminaires, profiles, materials, *settings, maintenance);
     let cols = plane.cols.max(1);
     let rows = plane.rows.max(1);
-    let bounces = settings.max_bounces;
     let normal = Vec3::Z;
     let count = (cols * rows) as usize;
+    let mf = maintenance.factor();
 
-    let values: Vec<f64> = (0..count)
+    let parts: Vec<(f64, f64)> = (0..count)
         .into_par_iter()
         .map(|i| {
             let (col, row) = (i as u32 % cols, i as u32 / cols);
-            let p = v3(plane.sample_point(col, row));
-            let mut rng = Rng::seeded((i as u64).wrapping_mul(0x9E3779B9_7F4A7C15) ^ 0xD1B54A3);
-            illuminance(&ctx, p, normal, bounces, &mut rng)
+            ev.illuminance_parts(v3(plane.sample_point(col, row)), normal)
         })
         .collect();
 
-    LuxGrid::from_values(cols, rows, values)
+    let direct: Vec<f64> = parts.iter().map(|(d, _)| *d).collect();
+    let indirect: Vec<f64> = parts.iter().map(|(_, i)| *i).collect();
+    let values: Vec<f64> = parts.iter().map(|(d, i)| d + i).collect();
+    LuxGrid::from_parts(cols, rows, values, direct, indirect, mf)
 }
 
 #[cfg(test)]
@@ -193,5 +409,387 @@ mod tests {
         let (m1, pr1, l1, pl1, s1) = scene(1);
         let b = calculate(&m1, &l1, &pr1, &default_materials(), &pl1, &s1);
         assert!(b.avg > d.avg * 1.02, "indirect {} > direct {}", b.avg, d.avg);
+    }
+
+    /// The maintenance factor scales EVERY cell by exactly its own product, and the grid records
+    /// what was applied — so a reader can never be in doubt whether a figure is maintained.
+    ///
+    /// Illuminance is linear in emitted flux, so this is an identity and not an approximation;
+    /// asserting it exactly is what makes the shortcut of scaling the result legitimate.
+    #[test]
+    fn maintenance_scales_every_cell_by_its_factor() {
+        let (m, pr, l, pl, s) = scene(1);
+        let initial = calculate(&m, &l, &pr, &default_materials(), &pl, &s);
+        let mf = Maintenance { llmf: 0.95, lsf: 1.0, lmf: 0.90, rsmf: 0.94 };
+        let kept = calculate_maintained(&m, &l, &pr, &default_materials(), &pl, &s, mf);
+
+        assert!((initial.maintenance - 1.0).abs() < 1e-12, "calculate() is the INITIAL condition");
+        assert!((kept.maintenance - mf.factor()).abs() < 1e-12);
+        assert!((mf.factor() - 0.8037).abs() < 1e-3, "0.95 x 1.0 x 0.90 x 0.94, got {}", mf.factor());
+
+        assert_eq!(initial.values.len(), kept.values.len());
+        for (i, (a, b)) in initial.values.iter().zip(kept.values.iter()).enumerate() {
+            assert!(
+                (b - a * mf.factor()).abs() < 1e-9,
+                "cell {i}: maintained {b} should be initial {a} x {}",
+                mf.factor()
+            );
+        }
+        // …and therefore the design is DIMmer, which is the entire point.
+        assert!(kept.avg < initial.avg, "maintained {} < initial {}", kept.avg, initial.avg);
+    }
+
+    /// The split is exhaustive: direct + indirect is the value, cell for cell. If it were not, one
+    /// of the two would be quietly wrong and the ratio would still look plausible.
+    #[test]
+    fn direct_and_indirect_sum_to_the_total() {
+        let (m, pr, l, pl, s) = scene(2);
+        let g = calculate_maintained(&m, &l, &pr, &default_materials(), &pl, &s, Maintenance::INITIAL);
+        assert_eq!(g.direct.len(), g.values.len());
+        assert_eq!(g.indirect.len(), g.values.len());
+        for i in 0..g.values.len() {
+            assert!(
+                (g.direct[i] + g.indirect[i] - g.values[i]).abs() < 1e-9,
+                "cell {i}: {} + {} != {}",
+                g.direct[i], g.indirect[i], g.values[i]
+            );
+        }
+        let f = g.direct_fraction().expect("the split was computed");
+        assert!(f > 0.0 && f < 1.0, "a bounced room is lit by both, got direct fraction {f}");
+    }
+
+    /// With no bounces there is nothing indirect — the split's zero point, and the check that it
+    /// is measuring reflection rather than manufacturing a ratio.
+    #[test]
+    fn without_bounces_every_lux_is_direct() {
+        let (m, pr, l, pl, s) = scene(0);
+        let g = calculate_maintained(&m, &l, &pr, &default_materials(), &pl, &s, Maintenance::INITIAL);
+        assert!(g.indirect.iter().all(|&v| v == 0.0));
+        assert!((g.direct_fraction().unwrap() - 1.0).abs() < 1e-12);
+    }
+
+    /// An ISOTROPIC point source: `I` candela in every direction, so its flux is exactly `4πI`.
+    ///
+    /// Needed for the closed-form check below, where the answer depends on knowing the emitted
+    /// lumens exactly rather than to within a quadrature error.
+    fn isotropic(i: f64) -> IesProfile {
+        let va: Vec<f64> = (0..=36).map(|k| k as f64 * 5.0).collect(); // 0..180
+        let n = va.len();
+        IesProfile {
+            name: "isotropic".into(),
+            photometry: PhotometryType::C,
+            lumens: 4.0 * PI * i,
+            multiplier: 1.0,
+            vertical_angles: va,
+            horizontal_angles: vec![0.0],
+            candela: vec![vec![i; n]],
+            watts: 0.0,
+            width: 0.0,
+            length: 0.0,
+            height: 0.0,
+        }
+    }
+
+    /// **The engine against physics, not against itself.**
+    ///
+    /// Every other test here checks that the tracer agrees with its own assumptions. This one
+    /// checks it against a result derived independently of any of the code: for a CLOSED enclosure
+    /// of area `A` and uniform reflectance `ρ`, containing a source of flux `Φ`, radiosity theory
+    /// gives the average illuminance over the enclosure's surfaces in closed form.
+    ///
+    /// At equilibrium the flux arriving on the walls is the flux emitted plus the fraction the
+    /// walls send back — `Φᵢ = Φ + ρΦᵢ` — so `Φᵢ = Φ/(1−ρ)` and
+    ///
+    /// ```text
+    ///     E_avg = Φ / (A · (1 − ρ))
+    /// ```
+    ///
+    /// This is the integrating-sphere relation, and it holds for any closed shape, not just a
+    /// sphere. If the Monte-Carlo interreflection has a wrong constant, a missing `π`, a
+    /// double-counted cosine or a mis-normalised sample weight, the number will not land here — and
+    /// none of those errors is visible in a picture or in "the average went up when I added a
+    /// bounce", which is all the previous tests could show.
+    ///
+    /// It is only affordable to run because the path rewrite above made ten bounces cheap; with the
+    /// old branching form this test would have taken longer than the age of the universe.
+    #[test]
+    fn interreflection_matches_the_closed_form_for_an_enclosure() {
+        const RHO: f32 = 0.5;
+        const I: f64 = 1000.0;
+        let (w, d, h) = (4.0f32, 4.0f32, 3.0f32);
+
+        let meshes = extrude::box_room(w, d, h);
+        // ONE reflectance everywhere — the closed form assumes a uniform enclosure.
+        let mats: Vec<Material> = (0..3)
+            .map(|id| Material { id, name: format!("s{id}"), reflectance: RHO, color: [1.0; 3] })
+            .collect();
+        let mut profiles = HashMap::new();
+        profiles.insert("iso".to_string(), isotropic(I));
+        let lums = vec![Luminaire {
+            id: 1,
+            profile: "iso".into(),
+            position: Vertex::new(w / 2.0, d / 2.0, h / 2.0), // centred, so nothing self-shadows
+            rotation_deg: 0.0,
+            dimming: 1.0,
+        }];
+
+        let flux = 4.0 * PI * I;
+        let area = 2.0 * (w * d) as f64 + 2.0 * (w * h) as f64 + 2.0 * (d * h) as f64;
+        let expected = flux / (area * (1.0 - RHO as f64));
+
+        // Ten bounces: the truncated series leaves ρ¹¹ ≈ 0.05% on the table, far inside tolerance.
+        let settings = RaySettings { rays_per_point: 256, max_bounces: 10, shadows: true };
+        let ev = Evaluator::new(&meshes, &lums, &profiles, &mats, settings, Maintenance::INITIAL);
+
+        // Area-weighted average over all six faces, each sampled on its own grid. The faces have
+        // different areas, so an unweighted mean would quietly answer a different question.
+        let faces: [(Vec3, Vec3, Vec3, Vec3); 6] = [
+            // (corner, edge u, edge v, INWARD normal)
+            (Vec3::ZERO, Vec3::X * w, Vec3::Y * d, Vec3::Z),                       // floor
+            (Vec3::new(0.0, 0.0, h), Vec3::X * w, Vec3::Y * d, -Vec3::Z),           // ceiling
+            (Vec3::ZERO, Vec3::X * w, Vec3::Z * h, Vec3::Y),                        // y = 0
+            (Vec3::new(0.0, d, 0.0), Vec3::X * w, Vec3::Z * h, -Vec3::Y),           // y = d
+            (Vec3::ZERO, Vec3::Y * d, Vec3::Z * h, Vec3::X),                        // x = 0
+            (Vec3::new(w, 0.0, 0.0), Vec3::Y * d, Vec3::Z * h, -Vec3::X),           // x = w
+        ];
+        const N: u32 = 12;
+        let (mut flux_sum, mut area_sum) = (0.0, 0.0);
+        for (corner, edge_u, edge_v, normal) in faces {
+            let face_area = (edge_u.length() * edge_v.length()) as f64;
+            let mut e_sum = 0.0;
+            for iu in 0..N {
+                for iv in 0..N {
+                    let fu = (iu as f32 + 0.5) / N as f32;
+                    let fv = (iv as f32 + 0.5) / N as f32;
+                    let p = corner + edge_u * fu + edge_v * fv;
+                    e_sum += ev.illuminance(p, normal);
+                }
+            }
+            // Mean illuminance on this face, times its area = flux it receives.
+            flux_sum += (e_sum / (N * N) as f64) * face_area;
+            area_sum += face_area;
+        }
+        let measured = flux_sum / area_sum;
+
+        let err = (measured - expected).abs() / expected;
+        assert!(
+            err < 0.01,
+            "enclosure average {measured:.1} lx vs closed form {expected:.1} lx ({:.1}% off).\n\
+             Φ = {flux:.0} lm, A = {area:.0} m², ρ = {RHO}",
+            err * 100.0
+        );
+    }
+
+    /// The DEFAULT bounce count is high enough to have converged.
+    ///
+    /// A default that stops early does not look wrong — it just reports less light than the room
+    /// has, consistently, in every project. Doubling it must therefore barely move the answer; if
+    /// it moves a lot, the default is truncating the series and every result is low.
+    #[test]
+    fn the_default_bounce_count_has_converged() {
+        let (m, pr, l, mut pl, _) = scene(0);
+        pl.cols = 16;
+        pl.rows = 16;
+        let mats = default_materials();
+        let base = RaySettings::default();
+        let deeper = RaySettings { max_bounces: base.max_bounces * 2, ..base };
+
+        let a = calculate(&m, &l, &pr, &mats, &pl, &base);
+        let b = calculate(&m, &l, &pr, &mats, &pl, &deeper);
+        let gap = (b.avg - a.avg).abs() / b.avg;
+        assert!(
+            gap < 0.03,
+            "the default ({} bounces, {:.1} lx) should be within 3% of {} bounces ({:.1} lx); \
+             it is {:.1}% out",
+            base.max_bounces, a.avg, deeper.max_bounces, b.avg, gap * 100.0
+        );
+        // …and one bounce is NOT enough, which is why the default moved.
+        let one = calculate(&m, &l, &pr, &mats, &pl, &RaySettings { max_bounces: 1, ..base });
+        assert!(
+            one.avg < a.avg * 0.9,
+            "one bounce ({:.1} lx) materially under-reads the converged room ({:.1} lx)",
+            one.avg, a.avg
+        );
+    }
+
+    /// A bare isotropic source in empty space, so every metric has a closed form to be checked
+    /// against. No geometry at all: nothing to reflect off, nothing to occlude.
+    fn free_field(i: f64) -> (Vec<Mesh>, HashMap<String, IesProfile>, Vec<Luminaire>, RaySettings) {
+        let mut profiles = HashMap::new();
+        profiles.insert("iso".to_string(), isotropic(i));
+        let lums = vec![Luminaire {
+            id: 1,
+            profile: "iso".into(),
+            position: Vertex::new(0.0, 0.0, 0.0),
+            rotation_deg: 0.0,
+            dimming: 1.0,
+        }];
+        (Vec::new(), profiles, lums, RaySettings { rays_per_point: 1, max_bounces: 0, shadows: false })
+    }
+
+    /// **Each directional quantity against its closed form**, for a point source at distance `d`
+    /// with intensity `I`. Every one of these is derived from the definition, not copied from a
+    /// table, and they are the checks that distinguish a correct implementation from a plausible
+    /// one — a swapped sine, a missing `π` or a half-range integrated over the wrong half all give
+    /// answers that look perfectly reasonable on screen.
+    ///
+    /// * planar, facing the source:      `E = I/d²`
+    /// * scalar (spherical):             `E_s = I/(4d²)`   — a quarter, because averaging
+    ///   `max(n·ω, 0)` over all orientations of `n` gives ¼
+    /// * cylindrical, source on the horizon: `E_z = I/(πd²)` — averaging `max(cos φ, 0)` over
+    ///   azimuth gives `1/π`
+    /// * cylindrical, source overhead:   `E_z = 0` — a vertical cylinder presents no projected
+    ///   area to a source directly above it
+    #[test]
+    fn the_directional_quantities_match_their_closed_forms() {
+        const I: f64 = 1000.0;
+        const D: f32 = 2.0;
+        let (m, pr, l, s) = free_field(I);
+        let ev = Evaluator::new(&m, &l, &pr, &[], s, Maintenance::INITIAL);
+        let e_perp = I / (D as f64 * D as f64); // 250 lx
+
+        // The source sits at the origin; measure at distance D along +X.
+        let p = Vec3::new(D, 0.0, 0.0);
+        let close = |got: f64, want: f64, what: &str| {
+            let err = (got - want).abs() / want.max(1e-9);
+            assert!(err < 0.02, "{what}: got {got:.2}, expected {want:.2} ({:.1}% out)", err * 100.0);
+        };
+
+        // Planar, facing straight back at the source.
+        close(ev.illuminance(p, -Vec3::X), e_perp, "planar facing the source");
+        // …and facing away from it: nothing, since the source is behind the plane.
+        assert!(ev.illuminance(p, Vec3::X) < 1e-9, "a plane facing away receives nothing");
+
+        // Scalar: a quarter of the perpendicular illuminance.
+        close(ev.scalar(p), e_perp / 4.0, "scalar illuminance");
+
+        // Cylindrical with the source on the horizon: 1/π of it.
+        close(ev.cylindrical(p), e_perp / PI, "cylindrical, source on the horizon");
+
+        // Cylindrical with the source directly overhead: zero, at every height.
+        let below = Vec3::new(0.0, 0.0, -D);
+        assert!(
+            ev.cylindrical(below) < 1e-6,
+            "a vertical cylinder under a source presents no area to it, got {}",
+            ev.cylindrical(below)
+        );
+        // …while the horizontal plane there gets the full I/d².
+        close(ev.illuminance(below, Vec3::Z), e_perp, "horizontal under the source");
+    }
+
+    /// Semi-cylindrical illuminance is DIRECTIONAL: facing the source and facing away give
+    /// different answers, and their mean is the full cylindrical value.
+    ///
+    /// The mean is the sharp part. Two halves of the horizon average to the whole, so if the
+    /// half-range were integrated over the wrong span or normalised by the wrong constant, this
+    /// identity would break while each individual number still looked sensible.
+    #[test]
+    fn semi_cylindrical_faces_a_direction_and_averages_to_cylindrical() {
+        const I: f64 = 1000.0;
+        let (m, pr, l, s) = free_field(I);
+        let ev = Evaluator::new(&m, &l, &pr, &[], s, Maintenance::INITIAL);
+        let p = Vec3::new(2.0, 0.0, 0.0); // source is at the origin, i.e. toward azimuth 180°
+
+        let toward = ev.semi_cylindrical(p, 180.0);
+        let away = ev.semi_cylindrical(p, 0.0);
+        assert!(toward > away, "facing the source ({toward:.1}) must beat facing away ({away:.1})");
+        assert!(away < 1e-6, "facing away from the only source, a half-cylinder sees nothing");
+
+        let mean = 0.5 * (toward + away);
+        let cyl = ev.cylindrical(p);
+        let err = (mean - cyl).abs() / cyl;
+        assert!(err < 0.02, "the two halves ({mean:.2}) should average to cylindrical ({cyl:.2})");
+    }
+
+    /// Luminance of a diffuse surface is `ρE/π`, and it tracks the illuminance that produced it.
+    #[test]
+    fn diffuse_luminance_is_reflectance_times_illuminance_over_pi() {
+        const I: f64 = 1000.0;
+        let (m, pr, l, s) = free_field(I);
+        let ev = Evaluator::new(&m, &l, &pr, &[], s, Maintenance::INITIAL);
+        let p = Vec3::new(0.0, 0.0, -2.0);
+        let e = ev.illuminance(p, Vec3::Z);
+        let l70 = ev.luminance(p, Vec3::Z, 0.70);
+        assert!((l70 - 0.70 * e / PI).abs() < 1e-9);
+        // A darker surface returns proportionally less.
+        let l20 = ev.luminance(p, Vec3::Z, 0.20);
+        assert!((l20 / l70 - 0.20 / 0.70).abs() < 1e-9);
+    }
+
+    /// The maintenance factor reaches EVERY quantity, not just the horizontal grid.
+    ///
+    /// It would be easy to apply it in `calculate` alone and leave the wall and face measures at
+    /// the initial condition — and a report mixing the two would be wrong in a way nothing on the
+    /// page would reveal.
+    #[test]
+    fn maintenance_reaches_every_quantity_not_only_the_work_plane() {
+        const I: f64 = 1000.0;
+        let (m, pr, l, s) = free_field(I);
+        let mf = Maintenance { llmf: 0.9, lsf: 1.0, lmf: 0.9, rsmf: 1.0 };
+        let initial = Evaluator::new(&m, &l, &pr, &[], s, Maintenance::INITIAL);
+        let kept = Evaluator::new(&m, &l, &pr, &[], s, mf);
+        let p = Vec3::new(2.0, 0.0, 0.0);
+        let f = mf.factor();
+        for (a, b, what) in [
+            (initial.illuminance(p, -Vec3::X), kept.illuminance(p, -Vec3::X), "planar"),
+            (initial.cylindrical(p), kept.cylindrical(p), "cylindrical"),
+            (initial.semi_cylindrical(p, 180.0), kept.semi_cylindrical(p, 180.0), "semi-cylindrical"),
+            (initial.scalar(p), kept.scalar(p), "scalar"),
+            (initial.luminance(p, -Vec3::X, 0.5), kept.luminance(p, -Vec3::X, 0.5), "luminance"),
+        ] {
+            assert!((b - a * f).abs() < 1e-9, "{what}: {b} should be {a} x {f}");
+        }
+    }
+
+    /// Asking twice gives the same answer. Monte-Carlo results that wobble between runs cannot be
+    /// reviewed — a designer re-running a calculation must be able to tell a change they made from
+    /// sampling noise.
+    #[test]
+    fn the_same_query_twice_gives_the_same_answer() {
+        let (m, pr, l, mut pl, _) = scene(0);
+        pl.cols = 6;
+        pl.rows = 6;
+        let mats = default_materials();
+        let s = RaySettings { rays_per_point: 32, max_bounces: 3, shadows: true };
+        let ev = Evaluator::new(&m, &l, &pr, &mats, s, Maintenance::INITIAL);
+        let p = Vec3::new(2.0, 2.0, 0.8);
+        assert_eq!(ev.illuminance(p, Vec3::Z), ev.illuminance(p, Vec3::Z));
+        assert_eq!(ev.cylindrical(p), ev.cylindrical(p));
+        let a = calculate(&m, &l, &pr, &mats, &pl, &s);
+        let b = calculate(&m, &l, &pr, &mats, &pl, &s);
+        assert_eq!(a.values, b.values, "the whole grid is reproducible, not just one point");
+    }
+
+    /// How the cost of a bounce actually scales. Run with:
+    ///   `cargo test -p cad_light bounce_cost -- --ignored --nocapture`
+    #[test]
+    #[ignore = "measurement: --ignored --nocapture"]
+    fn bounce_cost_scaling() {
+        let (m, pr, l, mut pl, mut s) = scene(0);
+        pl.cols = 12;
+        pl.rows = 12;
+        s.rays_per_point = 64;
+        let mats = default_materials();
+        let mut prev: Option<f64> = None;
+        for b in 0..=6u32 {
+            s.max_bounces = b;
+            let t = std::time::Instant::now();
+            let g = calculate(&m, &l, &pr, &mats, &pl, &s);
+            let ms = t.elapsed().as_secs_f64() * 1000.0;
+            let ratio = prev.map(|p| format!("{:.1}x", ms / p)).unwrap_or_else(|| "-".into());
+            println!("bounces {b}: {ms:9.1} ms  ({ratio:>6})  avg {:.1} lx", g.avg);
+            prev = Some(ms.max(0.01));
+        }
+    }
+
+    /// U₁ can never exceed U₀, because the average can never exceed the maximum. A cheap invariant
+    /// that catches the two being swapped — which is easy to do and hard to spot, since both are
+    /// small numbers between 0 and 1.
+    #[test]
+    fn diversity_is_never_kinder_than_uniformity() {
+        let (m, pr, l, pl, s) = scene(1);
+        let g = calculate(&m, &l, &pr, &default_materials(), &pl, &s);
+        assert!(g.u1() <= g.u0() + 1e-12, "U1 {} must be <= U0 {}", g.u1(), g.u0());
+        assert!(g.u0() > 0.0 && g.u0() <= 1.0);
     }
 }

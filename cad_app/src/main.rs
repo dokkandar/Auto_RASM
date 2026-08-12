@@ -22,6 +22,24 @@ mod plugin;       // plugin host (empty without `factory3d`; costs nothing)
 #[cfg(feature = "factory3d")] mod light3d;      // offscreen-FBO OpenGL 3D viewport
 #[cfg(feature = "factory3d")] mod simlux_io;    // .simlux.json sidecar
 #[cfg(feature = "factory3d")] mod mesh_io;      // OBJ / 3DS furniture import
+// ---- fresh-main: renderer, materials, assets (all 3D-only, all gated) --------
+#[cfg(feature = "factory3d")] mod assets;
+#[cfg(feature = "factory3d")] mod color;
+#[cfg(feature = "factory3d")] mod door_mat;
+#[cfg(feature = "factory3d")] mod env;
+#[cfg(feature = "factory3d")] mod env_map;
+#[cfg(feature = "factory3d")] mod handles;
+#[cfg(feature = "factory3d")] mod matball;
+#[cfg(feature = "factory3d")] mod material_graph;
+#[cfg(feature = "factory3d")] mod mesh_preview;
+#[cfg(feature = "factory3d")] mod pathtrace;
+#[cfg(feature = "factory3d")] mod pathtrace_gpu;
+#[cfg(feature = "factory3d")] mod proc_tex;
+#[cfg(feature = "factory3d")] mod radiance_export;
+#[cfg(feature = "factory3d")] mod render_probe;
+#[cfg(feature = "factory3d")] mod report_figs;
+#[cfg(feature = "factory3d")] mod solar;
+#[cfg(feature = "factory3d")] mod texture_set;
 // wall feature logic now lives in the `cad_wall` crate (see ARCHITECTURE.md).
 
 fn main() -> Result<(), eframe::Error> {

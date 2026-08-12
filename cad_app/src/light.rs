@@ -9,13 +9,174 @@
 use std::collections::HashMap;
 
 use cad_light::{
-    bbox, calculate as calc_lux, default_materials, extrude, extrude_handles, parse_ies, CalcPlane,
-    IesProfile, LuxGrid, Luminaire, Material, Mesh, PhotometryType, RaySettings, Vertex,
+    bbox, calculate_maintained as calc_lux, default_materials, extrude, extrude_handles,
+    installation_summary, parse_ies, parse_ldt, CalcPlane, IesProfile, Installation, LuxGrid,
+    Luminaire, Maintenance, Material, Mesh, PhotometryType, RaySettings, Vertex,
 };
 use cad_kernel::Document;
 
 /// Key for the always-available synthetic luminaire (works before any IES import).
 pub const BUILTIN: &str = "Built-in downlight (1000 cd)";
+
+/// A placed point that has no fitting on it yet.
+///
+/// The workflow is deliberately two-step — mark WHERE the lights go, then say WHICH fitting goes
+/// in each spot — because that is the order the decisions are actually made: the layout comes from
+/// the room and the fitting comes from a catalogue, often after the layout is agreed. An empty
+/// profile name is the honest representation of "not chosen yet": the engine skips it (an unknown
+/// profile contributes nothing), the marker is drawn hollow, and the toolbar says how many are
+/// still waiting rather than quietly substituting a light the user never picked.
+pub const UNASSIGNED: &str = "";
+
+/// Pick radius for a luminaire marker on the 2D plan, in SCREEN pixels.
+///
+/// Screen-space, not world-space: a fixture must be as easy to grab zoomed out as zoomed in, and
+/// this is the same reasoning the grip pick radius (`GrpHvR`) already follows.
+pub const PICK_PX: f32 = 11.0;
+
+/// A drag in progress on the plan: which fixtures, and where they were when it started.
+///
+/// Positions are captured at PRESS so the drag is always measured from the original pose. Applying
+/// per-frame deltas instead accumulates rounding, and a drag that is nudged back to where it began
+/// would not land back on the same coordinates.
+#[derive(Clone, Debug)]
+pub struct LumDrag {
+    /// `(id, x, y)` at press time — every selected fixture moves together.
+    pub start: Vec<(u32, f32, f32)>,
+    /// Plan point (metres) the drag began at.
+    pub from: (f32, f32),
+    /// Set once the pointer has actually moved, so a press-and-release stays a click.
+    pub moved: bool,
+}
+
+/// Turn the 3D Factory's evaluated solid into lighting geometry.
+///
+/// SIMLUX used to build its scene by EXTRUDING THE 2D DOCUMENT — every closed outline pulled up to
+/// one room height. That is a fair stand-in for a bare plan and completely wrong once a building
+/// exists in the Factory: the extrusion has no window or door openings, no floor slabs at their
+/// real levels, no curved or sloped surfaces, and no storeys. A lighting result is only as good as
+/// the room it was given, so the calculation was solving a shoebox that merely shared a footprint
+/// with the model on screen.
+///
+/// Triangles are bucketed by ORIENTATION into the engine's three standing materials — up-facing is
+/// floor (0.20), down-facing is ceiling (0.70), the rest are walls (0.50), which is what
+/// `default_materials()` already defines and what a designer would assume. Reading reflectance
+/// from each surface's own colour is the obvious next step; orientation is the honest starting
+/// point, because a number guessed from an albedo texture is not more truthful, only more precise.
+///
+/// Returns empty when the model is empty, so the caller falls back to the extrusion and a
+/// 2D-only project keeps working exactly as before.
+pub fn meshes_from_factory(f: &crate::factory::FactoryState) -> Vec<Mesh> {
+    let pos = &f.cached.positions;
+    if pos.len() < 3 {
+        return Vec::new();
+    }
+    // One bucket per material, so the engine sees three meshes and not thousands.
+    let mut buckets: [Vec<Vertex>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+    for tri in pos.chunks_exact(3) {
+        let (a, b, c) = (
+            glam::Vec3::from(tri[0]),
+            glam::Vec3::from(tri[1]),
+            glam::Vec3::from(tri[2]),
+        );
+        let n = (b - a).cross(c - a).normalize_or_zero();
+        if n.length_squared() < 0.5 {
+            continue; // degenerate sliver: it can only add noise to the trace
+        }
+        // 0.7 ≈ 45°, so a surface is floor or ceiling only when it is nearer flat than upright.
+        // A sloped ceiling therefore reads as a wall, which is the conservative way round.
+        let id = if n.z > 0.7 { 0 } else if n.z < -0.7 { 2 } else { 1 };
+        for p in [a, b, c] {
+            buckets[id].push(Vertex::new(p.x, p.y, p.z));
+        }
+    }
+    let mut out = Vec::new();
+    for (id, verts) in buckets.into_iter().enumerate() {
+        if verts.is_empty() {
+            continue;
+        }
+        // Already a per-triangle soup, so the indices are just 0,1,2,3,… Welding would save a
+        // little memory and cost the sharp edges that the BVH is perfectly happy to keep.
+        let triangles = (0..verts.len() as u32 / 3)
+            .map(|t| cad_light::Triangle { a: t * 3, b: t * 3 + 1, c: t * 3 + 2 })
+            .collect();
+        out.push(Mesh { vertices: verts, triangles, material: id as u32 });
+    }
+    out
+}
+
+/// Plan-view extent `(min_x, min_y, max_x, max_y)` of lighting geometry, or `None` if empty.
+///
+/// The counterpart to `cad_light::bbox`, which measures the 2D DOCUMENT. Once the room comes from
+/// the 3D model those two answer different questions: a drawing contains dimensions, notes and a
+/// title block that are not part of the building, and a survey plan puts the whole thing
+/// kilometres from the origin.
+pub fn mesh_bbox(meshes: &[Mesh]) -> Option<(f32, f32, f32, f32)> {
+    let mut b: Option<(f32, f32, f32, f32)> = None;
+    for m in meshes {
+        for v in &m.vertices {
+            b = Some(match b {
+                None => (v.x, v.y, v.x, v.y),
+                Some((x0, y0, x1, y1)) => (x0.min(v.x), y0.min(v.y), x1.max(v.x), y1.max(v.y)),
+            });
+        }
+    }
+    b
+}
+
+/// Height of the CEILING over `(x, y)`, searching upward from `from_z`.
+///
+/// A luminaire hangs from whatever is above it, and that is not one number. The array mounted
+/// everything at a single `mount_height`, which is only right in a box: a real building has a
+/// lower ceiling over the entrance than over the hall, soffits round the perimeter, and slopes.
+/// One height for all of them buries some fixtures in the slab above and leaves others floating a
+/// metre below the ceiling — and the lux result then describes that, not the design.
+///
+/// "Ceiling" means the nearest DOWN-FACING surface above the point: the underside of something. An
+/// up-facing triangle at the same height is the TOP of that slab, seen from the floor above, and
+/// fixing a luminaire to it would put it inside the structure.
+///
+/// `None` when nothing is overhead — an outdoor area, or a point outside the footprint — so the
+/// caller keeps its own default instead of inventing a height.
+pub fn ceiling_above(meshes: &[Mesh], x: f32, y: f32, from_z: f32) -> Option<f32> {
+    let origin = glam::Vec3::new(x, y, from_z);
+    let up = glam::Vec3::Z;
+    let mut best: Option<f32> = None;
+    for m in meshes {
+        for t in &m.triangles {
+            let (a, b, c) = (
+                m.vertices[t.a as usize].to_vec3(),
+                m.vertices[t.b as usize].to_vec3(),
+                m.vertices[t.c as usize].to_vec3(),
+            );
+            // Down-facing only: a ray straight up hits both faces of a slab, and the underside is
+            // the one a luminaire can be fixed to.
+            let n = (b - a).cross(c - a);
+            if n.z >= 0.0 {
+                continue;
+            }
+            if let Some(d) = cad_solid::ray_triangle(origin, up, a, b, c) {
+                if d > 1e-3 && best.is_none_or(|z| d < z) {
+                    best = Some(d);
+                }
+            }
+        }
+    }
+    best.map(|d| from_z + d)
+}
+
+/// Height of the lighting geometry (max z − min z), or `None` if empty.
+pub fn mesh_height(meshes: &[Mesh]) -> Option<f32> {
+    let mut lo = f32::INFINITY;
+    let mut hi = f32::NEG_INFINITY;
+    for m in meshes {
+        for v in &m.vertices {
+            lo = lo.min(v.z);
+            hi = hi.max(v.z);
+        }
+    }
+    (hi > lo).then(|| hi - lo)
+}
 
 /// A cosine (Lambertian) downlight: I(γ) = 1000·cos γ cd, axially symmetric.
 fn builtin_downlight() -> IesProfile {
@@ -49,6 +210,9 @@ pub struct LightAction {
     pub remove_layer: Option<u32>,
     /// Move the current selection onto the dedicated SIMLUX layer + use it for 3D.
     pub shift_to_simlux: bool,
+    /// Open the file browser to import a photometric file — the same gesture as importing
+    /// furniture, because it is the same kind of act: bringing a manufacturer's product in.
+    pub import_photometry: bool,
 }
 
 /// One imported source layer of the room: the drafted dobjects on `layer_id`,
@@ -84,13 +248,46 @@ pub struct LightState {
     pub cell_size: f32,
     /// Ray-tracer controls.
     pub settings: RaySettings,
+    /// The maintenance factor the result is quoted at (EN 12464-1 / CIE 97).
+    ///
+    /// SIMLUX used to compute INITIAL illuminance and present it as the answer, which overstates a
+    /// design by the whole of this factor — around 20% — and can turn a scheme that fails into one
+    /// that appears to pass. Every lux figure the app now reports is maintained.
+    pub maintenance: Maintenance,
+    /// Connected load of the last calculation — filled in by [`LightState::calculate`].
+    pub installation: Option<Installation>,
+    /// Height the cylindrical illuminance is measured at — eye level. 1.2 m is the seated figure
+    /// EN 12464-1 uses; 1.6 m is standing.
+    pub eye_height: f32,
+    /// Mean CYLINDRICAL illuminance at eye height, from the last calculation.
+    ///
+    /// The measure of whether a space renders faces and solid objects. A room can hold 500 lx on
+    /// the desks and still read as flat and cave-like, and this is the only number that says so —
+    /// EN 12464-1 asks for at least 50 lx in most occupied spaces, and more where faces matter.
+    pub cylindrical_avg: Option<f64>,
     /// Placed luminaires (P4); empty ⇒ auto-place one at room centre.
     pub luminaires: Vec<Luminaire>,
     pub auto_center_light: bool,
     /// When set, canvas clicks drop a luminaire (P4 placement mode).
     pub place_mode: bool,
+    /// Ids of the selected fixtures. Selection is what "assign a fitting", "delete" and "drag"
+    /// all act on, so it is the one piece of state the whole editing flow shares.
+    pub selected: Vec<u32>,
+    /// Fixture under the pointer, refreshed each frame by the canvas handler — the marker lights
+    /// up before it is pressed, so it is clear WHAT will be grabbed.
+    pub hover: Option<u32>,
+    /// A drag in progress, if any.
+    pub drag: Option<LumDrag>,
     /// Monotonic id source for placed luminaires.
     pub next_id: u32,
+    /// Rows/columns for the ▼ Luminaires grid array — the usual way a room is lit.
+    pub array_rows: u32,
+    pub array_cols: u32,
+    /// Mount fixtures to the ceiling found ABOVE each point, rather than one fixed height.
+    /// A real building has soffits, steps and slopes; one height suits only a box.
+    pub mount_to_ceiling: bool,
+    /// Drop below that ceiling — 0 is surface-mounted, 0.3 a short pendant.
+    pub ceiling_drop: f32,
     /// Mounting height for newly placed fixtures (defaults to room height).
     pub mount_height: f32,
     /// Last computed grid + its plane + extruded scene.
@@ -138,17 +335,32 @@ impl LightState {
         Self {
             window_open: false,
             profiles,
-            active_profile: BUILTIN.to_string(),
+            // NOT the built-in. Starting with a fitting already chosen makes the second step of
+            // the workflow invisible: every point silently becomes a generic downlight and the
+            // user never learns that a fitting is something they pick. Empty means "not chosen",
+            // which is the truth on a fresh project.
+            active_profile: UNASSIGNED.to_string(),
             materials: default_materials(),
             room_height: 3.0,
             room: Vec::new(),
             plane_height: 0.8,
             cell_size: 0.25,
             settings: RaySettings::default(),
+            maintenance: Maintenance::default(),
+            installation: None,
+            eye_height: 1.2,
+            cylindrical_avg: None,
             luminaires: Vec::new(),
             auto_center_light: true,
             place_mode: false,
+            selected: Vec::new(),
+            hover: None,
+            drag: None,
             next_id: 1,
+            array_rows: 3,
+            array_cols: 4,
+            mount_to_ceiling: true,
+            ceiling_drop: 0.0,
             mount_height: 3.0,
             grid: None,
             plane: None,
@@ -156,7 +368,8 @@ impl LightState {
             show_overlay: true,
             scale_max: None,
             ies_path: String::new(),
-            last_msg: "Draw a room, set the height, then Calculate.".to_string(),
+            last_msg: "① Import your light files · ② click the plan to mark where they go · ③ pick a fitting for them."
+                .to_string(),
             view3d_open: false,
             simlux_mode: false,
             simlux_fit_pending: false,
@@ -176,44 +389,430 @@ impl LightState {
             .max(1e-3)
     }
 
-    fn import_ies(&mut self) {
-        let path = self.ies_path.trim().trim_matches('"').to_string();
-        if path.is_empty() {
-            self.last_msg = "Enter a .ies file path first.".to_string();
-            return;
-        }
-        match std::fs::read_to_string(&path) {
-            Ok(text) => match parse_ies(&text) {
-                Ok(mut prof) => {
-                    if prof.name.trim().is_empty() {
-                        prof.name = std::path::Path::new(&path)
-                            .file_stem()
-                            .map(|s| s.to_string_lossy().into_owned())
-                            .unwrap_or_else(|| "IES".to_string());
-                    }
-                    let key = prof.name.clone();
-                    self.active_profile = key.clone();
-                    self.profiles.insert(key.clone(), prof);
-                    self.last_msg = format!("Loaded IES '{key}'.");
-                }
-                Err(e) => self.last_msg = format!("IES parse error: {e}"),
-            },
-            Err(e) => self.last_msg = format!("Read error: {e}"),
+    /// The fitting a NEW point should get: the chosen one, or nothing.
+    fn default_profile(&self) -> String {
+        if self.profiles.contains_key(&self.active_profile) {
+            self.active_profile.clone()
+        } else {
+            UNASSIGNED.to_string()
         }
     }
 
-    /// Drop a luminaire at plan position (x, y) on the mounting plane.
-    pub fn add_luminaire_at(&mut self, x: f32, y: f32) {
+    /// Fixtures that still have no fitting on them.
+    pub fn unassigned_count(&self) -> usize {
+        self.luminaires
+            .iter()
+            .filter(|l| !self.profiles.contains_key(&l.profile))
+            .count()
+    }
+
+    /// True when this fixture has a real fitting behind it — the marker is drawn solid, and the
+    /// engine will actually emit from it.
+    pub fn is_assigned(&self, l: &Luminaire) -> bool {
+        self.profiles.contains_key(&l.profile)
+    }
+
+    /// Mounting height for a point on the plan: the ceiling above it, less the drop.
+    ///
+    /// Shared by every placement path — single click, grid array, and the re-mount after a drag —
+    /// so a fixture moved under a lower soffit ends up exactly where the array would have put it.
+    /// The search starts at the WORK PLANE, which is inside the room by definition; starting at
+    /// the floor would catch the floor slab's own underside from the storey below.
+    pub fn mount_z_at(&self, x: f32, y: f32) -> (f32, bool) {
+        match (self.mount_to_ceiling, ceiling_above(&self.meshes, x, y, self.plane_height)) {
+            (true, Some(zc)) => (zc - self.ceiling_drop, true),
+            _ => (self.mount_height, false),
+        }
+    }
+
+    /// The fixture nearest `(x, y)` within `tol` metres, or `None`.
+    ///
+    /// Nearest rather than first-within-tolerance: on a tight pitch two markers overlap, and
+    /// grabbing whichever happens to be earlier in the list is how a drag moves the wrong light.
+    pub fn pick_at(&self, x: f32, y: f32, tol: f32) -> Option<u32> {
+        let mut best: Option<(f32, u32)> = None;
+        for l in &self.luminaires {
+            let (dx, dy) = (l.position.x - x, l.position.y - y);
+            let d2 = dx * dx + dy * dy;
+            if d2 <= tol * tol && best.is_none_or(|(b, _)| d2 < b) {
+                best = Some((d2, l.id));
+            }
+        }
+        best.map(|(_, id)| id)
+    }
+
+    /// Drop a light POINT at `(x, y)` — step ② of the workflow. Returns its id.
+    ///
+    /// The point carries whatever fitting is currently chosen, which is usually nothing: marking
+    /// out a layout does not require having decided on a product yet.
+    pub fn place_point(&mut self, x: f32, y: f32) -> u32 {
+        let (z, on_ceiling) = self.mount_z_at(x, y);
         let id = self.next_id;
         self.next_id += 1;
+        let profile = self.default_profile();
         self.luminaires.push(Luminaire {
             id,
-            profile: self.active_profile.clone(),
-            position: Vertex::new(x, y, self.mount_height),
+            profile: profile.clone(),
+            position: Vertex::new(x, y, z),
             rotation_deg: 0.0,
             dimming: 1.0,
         });
-        self.last_msg = format!("Placed fixture #{id} at ({x:.2}, {y:.2}) — press Calculate.");
+        self.selected = vec![id];
+        let what = if profile.is_empty() {
+            "no fitting yet".to_string()
+        } else {
+            profile.clone()
+        };
+        self.last_msg = format!(
+            "Point #{id} at ({x:.2}, {y:.2}) · {z:.2} m{} · {what} — {} point(s) placed.",
+            if on_ceiling { " (ceiling)" } else { "" },
+            self.luminaires.len(),
+        );
+        id
+    }
+
+    /// Select one fixture. `additive` (Shift/Ctrl) toggles it into the existing selection.
+    pub fn select(&mut self, id: u32, additive: bool) {
+        if additive {
+            if let Some(i) = self.selected.iter().position(|&s| s == id) {
+                self.selected.remove(i);
+            } else {
+                self.selected.push(id);
+            }
+        } else {
+            self.selected = vec![id];
+        }
+    }
+
+    pub fn clear_selection(&mut self) {
+        self.selected.clear();
+    }
+
+    pub fn select_all(&mut self) {
+        self.selected = self.luminaires.iter().map(|l| l.id).collect();
+    }
+
+    /// Start dragging. A press on an UNSELECTED fixture selects it first, so a drag always moves
+    /// what is under the pointer rather than a selection made earlier and forgotten.
+    pub fn begin_drag(&mut self, id: u32, at: (f32, f32)) {
+        if !self.selected.contains(&id) {
+            self.selected = vec![id];
+        }
+        let start = self
+            .luminaires
+            .iter()
+            .filter(|l| self.selected.contains(&l.id))
+            .map(|l| (l.id, l.position.x, l.position.y))
+            .collect();
+        self.drag = Some(LumDrag { start, from: at, moved: false });
+    }
+
+    /// Move the dragged fixtures so the grabbed one follows the pointer.
+    pub fn drag_to(&mut self, at: (f32, f32)) {
+        let Some(d) = self.drag.as_mut() else { return };
+        let (dx, dy) = (at.0 - d.from.0, at.1 - d.from.1);
+        if dx.abs() > 1e-4 || dy.abs() > 1e-4 {
+            d.moved = true;
+        }
+        let start = d.start.clone();
+        for (id, x0, y0) in start {
+            if let Some(l) = self.luminaires.iter_mut().find(|l| l.id == id) {
+                l.position.x = x0 + dx;
+                l.position.y = y0 + dy;
+            }
+        }
+    }
+
+    /// Finish a drag: re-mount every fixture that moved, and report. Returns whether anything
+    /// actually moved (a press-and-release that never moved is a click, and stays a selection).
+    ///
+    /// The re-mount is the point of doing this at the END rather than per frame: `ceiling_above`
+    /// walks the whole model, so dragging across a 500k-triangle building would cost that on every
+    /// frame — and the height is only interesting once the fixture has landed somewhere.
+    pub fn end_drag(&mut self) -> bool {
+        let Some(d) = self.drag.take() else { return false };
+        if !d.moved {
+            return false;
+        }
+        let ids: Vec<u32> = d.start.iter().map(|(id, _, _)| *id).collect();
+        let mut zlo = f32::INFINITY;
+        let mut zhi = f32::NEG_INFINITY;
+        for id in &ids {
+            let Some((x, y)) = self
+                .luminaires
+                .iter()
+                .find(|l| l.id == *id)
+                .map(|l| (l.position.x, l.position.y))
+            else {
+                continue;
+            };
+            let (z, _) = self.mount_z_at(x, y);
+            if let Some(l) = self.luminaires.iter_mut().find(|l| l.id == *id) {
+                l.position.z = z;
+            }
+            zlo = zlo.min(z);
+            zhi = zhi.max(z);
+        }
+        let height = if (zhi - zlo).abs() < 1e-3 {
+            format!("{zlo:.2} m")
+        } else {
+            format!("{zlo:.2}–{zhi:.2} m")
+        };
+        self.last_msg = format!(
+            "Moved {} fixture(s) — now at {height}. Re-run Calculate to update the result.",
+            ids.len()
+        );
+        true
+    }
+
+    /// Delete the selected fixtures. Returns how many went.
+    pub fn delete_selected(&mut self) -> usize {
+        let before = self.luminaires.len();
+        let sel = std::mem::take(&mut self.selected);
+        self.luminaires.retain(|l| !sel.contains(&l.id));
+        let n = before - self.luminaires.len();
+        if n > 0 {
+            self.last_msg = format!("Deleted {n} fixture(s) — {} left.", self.luminaires.len());
+        }
+        self.drag = None;
+        n
+    }
+
+    /// Put `name` on the fixtures that should get it — step ③.
+    ///
+    /// Targets, in order: the SELECTION if there is one, else every point still waiting for a
+    /// fitting, else nothing (the fitting simply becomes the default for the next point placed).
+    /// That order is what makes one click do the obvious thing in each of the three situations a
+    /// user is actually in — some points picked out, a fresh layout to fill, or setting up before
+    /// placing anything.
+    pub fn assign_profile(&mut self, name: &str) -> usize {
+        self.active_profile = name.to_string();
+        let known: Vec<String> = self.profiles.keys().cloned().collect();
+        let targets: Vec<u32> = if !self.selected.is_empty() {
+            self.selected.clone()
+        } else {
+            self.luminaires
+                .iter()
+                .filter(|l| !known.contains(&l.profile))
+                .map(|l| l.id)
+                .collect()
+        };
+        for l in self.luminaires.iter_mut() {
+            if targets.contains(&l.id) {
+                l.profile = name.to_string();
+            }
+        }
+        let n = targets.len();
+        self.last_msg = if n == 0 {
+            format!("'{name}' is now the fitting for new points — click the plan to place them.")
+        } else if !self.selected.is_empty() {
+            format!("Assigned '{name}' to {n} selected fixture(s) — press Calculate.")
+        } else {
+            format!("Assigned '{name}' to {n} point(s) that had none — press Calculate.")
+        };
+        n
+    }
+
+    /// Forget an imported fitting. Fixtures that used it fall back to unassigned rather than
+    /// silently pointing at a profile that no longer exists.
+    pub fn remove_profile(&mut self, name: &str) {
+        if name == BUILTIN {
+            return; // the built-in is generated, not imported — there is nothing to remove
+        }
+        self.profiles.remove(name);
+        let mut orphaned = 0;
+        for l in self.luminaires.iter_mut() {
+            if l.profile == name {
+                l.profile = UNASSIGNED.to_string();
+                orphaned += 1;
+            }
+        }
+        if self.active_profile == name {
+            self.active_profile = UNASSIGNED.to_string();
+        }
+        self.last_msg = if orphaned > 0 {
+            format!("Removed '{name}' — {orphaned} fixture(s) now need a fitting.")
+        } else {
+            format!("Removed '{name}'.")
+        };
+    }
+
+    /// Load a photometric file — IES (`.ies`) or EULUMDAT (`.ldt`).
+    ///
+    /// The FORMAT IS CHOSEN BY CONTENT, with the extension only as a tie-break. Manufacturers
+    /// rename these files constantly, and a `.ies` that is really EULUMDAT should still load
+    /// rather than produce a parse error the user cannot act on.
+    ///
+    /// Manufacturer files are also routinely Latin-1, not UTF-8 — degree signs in luminaire names
+    /// are near-universal ("PULSE MG - 14°"). `read_to_string` rejects those outright, so the
+    /// bytes are read raw and mapped, which is exact for the printable range either format uses.
+    fn import_photometry(&mut self) {
+        let path = self.ies_path.trim().trim_matches('"').to_string();
+        self.load_photometry(&path);
+    }
+
+    /// Import the photometric file at `path` into the library, and make it the chosen fitting.
+    ///
+    /// Public because the file browser calls it: photometry is imported the way furniture is,
+    /// through the same picker, rather than by typing a path into a box.
+    pub fn load_photometry(&mut self, path: &str) -> bool {
+        let path = path.trim().trim_matches('"').to_string();
+        if path.is_empty() {
+            self.last_msg = "Enter a .ies or .ldt file path first.".to_string();
+            return false;
+        }
+        let bytes = match std::fs::read(&path) {
+            Ok(b) => b,
+            Err(e) => {
+                self.last_msg = format!("Read error: {e}");
+                return false;
+            }
+        };
+        let text: String = match String::from_utf8(bytes.clone()) {
+            Ok(s) => s,
+            Err(_) => bytes.iter().map(|&b| b as char).collect(),
+        };
+
+        // IES announces itself: every LM-63 file carries a TILT= line. EULUMDAT has no marker at
+        // all, being a bare list of values, so it is what remains.
+        let looks_ies = text.lines().take(60).any(|l| l.trim_start().starts_with("TILT="));
+        let ext_ldt = std::path::Path::new(&path)
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("ldt"));
+        let (parsed, kind) = if looks_ies && !ext_ldt {
+            (parse_ies(&text), "IES")
+        } else {
+            match parse_ldt(&text) {
+                // A file that is neither still deserves the better of the two errors, so try the
+                // other reader before giving up.
+                Err(e_ldt) => match parse_ies(&text) {
+                    Ok(p) => (Ok(p), "IES"),
+                    Err(_) => (Err(e_ldt), "EULUMDAT"),
+                },
+                ok => (ok, "EULUMDAT"),
+            }
+        };
+
+        match parsed {
+            Ok(mut prof) => {
+                if prof.name.trim().is_empty() {
+                    prof.name = std::path::Path::new(&path)
+                        .file_stem()
+                        .map(|s| s.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| kind.to_string());
+                }
+                let key = prof.name.clone();
+                // Report the photometry, not just the name: a wrong flux or a peak in the wrong
+                // place is visible here and nowhere else until the whole calculation looks odd.
+                let detail = format!(
+                    "{:.0} lm, {:.0} W, peak {:.0} cd",
+                    prof.lumens.max(0.0),
+                    prof.watts,
+                    prof.peak_candela(),
+                );
+                self.profiles.insert(key.clone(), prof);
+                self.ies_path = path.clone();
+                // An import makes it the chosen fitting AND fills in any points already marked
+                // out — importing a file right after laying out a grid is the common order, and
+                // having to click the fitting again afterwards is a step with no decision in it.
+                let n = self.assign_profile(&key);
+                self.last_msg = if n > 0 {
+                    format!("Loaded {kind} '{key}' ({detail}) → {n} fixture(s).")
+                } else {
+                    format!("Loaded {kind} '{key}' — {detail}. Click the plan to place it.")
+                };
+                return true;
+            }
+            Err(e) => self.last_msg = format!("{kind} parse error: {e}"),
+        }
+        false
+    }
+
+    /// Drop a luminaire at plan position (x, y) on the mounting plane.
+    /// Lay out a regular grid of luminaires over `bounds`, inset from the walls.
+    ///
+    /// The way lighting is actually designed, and the thing that was missing. Placing fixtures one
+    /// click at a time is fine for a feature light and hopeless for a room: a gym wants a 6x4 array
+    /// on a regular pitch, and getting there by hand is twenty-four clicks that will not be evenly
+    /// spaced. The spacing convention is the standard one — fixtures sit at the CENTRE of each
+    /// cell, so the gap to the wall is half the gap between fixtures, which is what gives an even
+    /// wash rather than hot edges.
+    ///
+    /// Returns how many were placed.
+    pub fn add_luminaire_grid(
+        &mut self,
+        bounds: (f32, f32, f32, f32),
+        rows: u32,
+        cols: u32,
+    ) -> usize {
+        let (x0, y0, x1, y1) = bounds;
+        let (rows, cols) = (rows.max(1), cols.max(1));
+        let (w, d) = (x1 - x0, y1 - y0);
+        if w <= 0.0 || d <= 0.0 {
+            self.last_msg = "No room bounds yet — build or import geometry first.".into();
+            return 0;
+        }
+        let (dx, dy) = (w / cols as f32, d / rows as f32);
+        let mut n = 0;
+        let mut found_ceiling = 0usize;
+        let (mut zlo, mut zhi) = (f32::INFINITY, f32::NEG_INFINITY);
+        let profile = self.default_profile();
+        let mut placed = Vec::new();
+        for r in 0..rows {
+            for c in 0..cols {
+                let x = x0 + dx * (c as f32 + 0.5);
+                let y = y0 + dy * (r as f32 + 0.5);
+                // Each fixture finds ITS OWN ceiling — see `mount_z_at`.
+                let (z, on_ceiling) = self.mount_z_at(x, y);
+                if on_ceiling {
+                    found_ceiling += 1;
+                }
+                zlo = zlo.min(z);
+                zhi = zhi.max(z);
+                let id = self.next_id;
+                self.next_id += 1;
+                self.luminaires.push(Luminaire {
+                    id,
+                    profile: profile.clone(),
+                    position: Vertex::new(x, y, z),
+                    rotation_deg: 0.0,
+                    dimming: 1.0,
+                });
+                placed.push(id);
+                n += 1;
+            }
+        }
+        // The new array IS the selection, so the next act — choosing a fitting for it, nudging it,
+        // deleting it because the pitch was wrong — needs no further picking.
+        self.selected = placed;
+        // Report the SPREAD of mounting heights, not just one number: on a stepped ceiling that
+        // spread is the useful fact, and it is the only sign that some fixtures found no ceiling
+        // and fell back.
+        let height = if (zhi - zlo).abs() < 1e-3 {
+            format!("{zlo:.2} m")
+        } else {
+            format!("{zlo:.2}–{zhi:.2} m")
+        };
+        let missed = n - found_ceiling;
+        self.last_msg = format!(
+            "Placed {n} points ({rows}×{cols}) at {height}, {dx:.2} × {dy:.2} m pitch{}{}",
+            if self.mount_to_ceiling && missed > 0 {
+                format!(" · {missed} found no ceiling and used {:.2} m", self.mount_height)
+            } else {
+                String::new()
+            },
+            if profile.is_empty() {
+                " — now pick a fitting for them in ▼ Fittings."
+            } else {
+                " — press Calculate."
+            },
+        );
+        n
+    }
+
+    /// Plan-view bounds of the current lighting geometry, for laying out an array.
+    pub fn room_bounds(&self) -> Option<(f32, f32, f32, f32)> {
+        mesh_bbox(&self.meshes)
     }
 
     /// Import (Phase B) every drafted dobject on `layer_id` into the room, at
@@ -249,11 +848,45 @@ impl LightState {
     }
 
     /// Run the lux engine on `doc` and store the grid + plane + scene.
-    pub fn calculate(&mut self, doc: &Document) {
-        let Some((min_x, min_y, max_x, max_y)) = bbox(doc) else {
+    /// The ONE geometry source, shared by the 3D view and the calculation.
+    ///
+    /// These were two separate expressions that happened to agree — until the view learned about
+    /// the Factory model and the calculation did not, at which point the picture would have shown
+    /// the real building while the numbers described an extruded footprint. A lighting result that
+    /// disagrees with the room on screen is worse than no result, because nothing about it looks
+    /// wrong.
+    fn scene_meshes(
+        &self,
+        doc: &Document,
+        factory: Option<&crate::factory::FactoryState>,
+    ) -> Vec<Mesh> {
+        let from_3d = factory.map(meshes_from_factory).unwrap_or_default();
+        if !from_3d.is_empty() {
+            return from_3d;
+        }
+        if self.room.is_empty() {
+            extrude(doc, self.room_height)
+        } else {
+            let mut m = Vec::new();
+            for g in &self.room {
+                m.extend(extrude_handles(doc, &g.handles, g.height));
+            }
+            m
+        }
+    }
+
+    pub fn calculate(&mut self, doc: &Document, factory: Option<&crate::factory::FactoryState>) {
+        let meshes = self.scene_meshes(doc, factory);
+        // The calculation plane must cover whatever is actually being lit. With a 3D model that is
+        // the MODEL's footprint, which need not match the 2D drawing's at all — a plan carries
+        // dimensions, notes and title blocks that are not part of the building, and a building can
+        // sit anywhere relative to them.
+        let bounds = if meshes.is_empty() { None } else { mesh_bbox(&meshes) };
+        let Some((min_x, min_y, max_x, max_y)) = bounds.or_else(|| bbox(doc)) else {
             self.grid = None;
             self.plane = None;
-            self.last_msg = "No geometry — draw walls / a closed room first.".to_string();
+            self.last_msg = "No geometry — draw a closed room, or build one in the 3D Factory."
+                .to_string();
             return;
         };
         let (w, d) = ((max_x - min_x).max(1e-3), (max_y - min_y).max(1e-3));
@@ -266,22 +899,16 @@ impl LightState {
             cols,
             rows,
         };
-        // Phase C: build the room from imported per-layer groups (each at its
-        // own height); fall back to extruding the whole document when nothing
-        // has been imported yet, so the legacy one-click flow still works.
-        let meshes = if self.room.is_empty() {
-            extrude(doc, self.room_height)
-        } else {
-            let mut m = Vec::new();
-            for g in &self.room {
-                m.extend(extrude_handles(doc, &g.handles, g.height));
-            }
-            m
-        };
         let lums = if self.luminaires.is_empty() && self.auto_center_light {
             vec![Luminaire {
                 id: 1,
-                profile: self.active_profile.clone(),
+                // A stand-in light needs a real profile behind it or the "first look" it exists to
+                // give is a black room; the built-in is what that means.
+                profile: if self.profiles.contains_key(&self.active_profile) {
+                    self.active_profile.clone()
+                } else {
+                    BUILTIN.to_string()
+                },
                 position: Vertex::new(0.5 * (min_x + max_x), 0.5 * (min_y + max_y), self.room_height),
                 rotation_deg: 0.0,
                 dimming: 1.0,
@@ -289,10 +916,62 @@ impl LightState {
         } else {
             self.luminaires.clone()
         };
-        let grid = calc_lux(&meshes, &lums, &self.profiles, &self.materials, &plane, &self.settings);
+        let grid = calc_lux(
+            &meshes,
+            &lums,
+            &self.profiles,
+            &self.materials,
+            &plane,
+            &self.settings,
+            self.maintenance,
+        );
+        // MEAN CYLINDRICAL ILLUMINANCE at eye height — how well the space renders faces and solid
+        // objects, which the horizontal grid cannot report at any resolution.
+        //
+        // On a COARSE sub-grid deliberately: every point costs 24 azimuth evaluations, so measuring
+        // it at the work plane's resolution would multiply the whole calculation by twenty-four to
+        // refine a single room-average figure that a 12 × 12 sample already settles.
+        self.cylindrical_avg = {
+            let ev = cad_light::Evaluator::new(
+                &meshes,
+                &lums,
+                &self.profiles,
+                &self.materials,
+                self.settings,
+                self.maintenance,
+            );
+            const N: u32 = 12;
+            let mut sum = 0.0;
+            for r in 0..N {
+                for c in 0..N {
+                    let x = min_x + w * (c as f32 + 0.5) / N as f32;
+                    let y = min_y + d * (r as f32 + 0.5) / N as f32;
+                    sum += ev.cylindrical(glam::Vec3::new(x, y, self.eye_height));
+                }
+            }
+            Some(sum / (N * N) as f64)
+        };
+        // What the scheme costs to run, over the area actually assessed. The calculation plane's
+        // extent, not the true floor area — for an L-shaped room those differ, and the honest thing
+        // is to say which one the density is per, which the UI does.
+        self.installation =
+            Some(installation_summary(&lums, &self.profiles, (w * d) as f64));
+        // A point with no fitting emits nothing, and a result computed from half a layout looks
+        // exactly like a result computed from all of it. Say so, on the same line as the numbers.
+        let waiting = self.unassigned_count();
         self.last_msg = format!(
-            "{}×{} grid · avg {:.0} · min {:.0} · max {:.0} lx",
-            cols, rows, grid.avg, grid.min, grid.max
+            "{}×{} grid · avg {:.0} · min {:.0} · max {:.0} lx maintained (MF {:.2}) · U₀ {:.2}{}",
+            cols,
+            rows,
+            grid.avg,
+            grid.min,
+            grid.max,
+            grid.maintenance,
+            grid.u0(),
+            match waiting {
+                0 => String::new(),
+                n => format!("  ⚠ {n} point(s) have no fitting and emit nothing — pick one in ▼ Fittings"),
+            },
         );
         self.grid = Some(grid);
         self.plane = Some(plane);
@@ -310,22 +989,29 @@ impl LightState {
     /// calc, so the right-hand 3D view tracks whatever is drawn/imported on the
     /// left 2D plan. Cheap (geometry only). Fits the orbit camera ONCE, the
     /// first frame after the workspace is entered (`simlux_fit_pending`).
-    pub fn rebuild_live_meshes(&mut self, doc: &Document) {
-        self.meshes = if self.room.is_empty() {
-            extrude(doc, self.room_height)
-        } else {
-            let mut m = Vec::new();
-            for g in &self.room {
-                m.extend(extrude_handles(doc, &g.handles, g.height));
-            }
-            m
-        };
+    /// Rebuild the lighting geometry. `factory` is the 3D model, when there is one.
+    ///
+    /// The Factory model WINS whenever it holds anything: it is the real building, with its
+    /// openings, slabs and storeys, and the 2D extrusion is a footprint pulled to a single height.
+    /// The extrusion stays as the fallback so a plan-only project is unaffected — that is still a
+    /// perfectly good way to get a first lux figure before any 3D work exists.
+    pub fn rebuild_live_meshes_with(
+        &mut self,
+        doc: &Document,
+        factory: Option<&crate::factory::FactoryState>,
+    ) {
+        self.meshes = self.scene_meshes(doc, factory);
+        // Frame what is actually THERE. Framing from the 2D drawing pointed the camera at the
+        // plan's extent — title block, dimensions and all — which with a 3D model loaded is not
+        // where the building is, and on a survey plan sited kilometres from the origin is not
+        // even close.
         if self.simlux_fit_pending {
-            if let Some((min_x, min_y, max_x, max_y)) = bbox(doc) {
+            let scene = mesh_bbox(&self.meshes).or_else(|| bbox(doc));
+            if let Some((min_x, min_y, max_x, max_y)) = scene {
                 let (w, d) = ((max_x - min_x).max(1e-3), (max_y - min_y).max(1e-3));
-                self.cam_target =
-                    [0.5 * (min_x + max_x), 0.5 * (min_y + max_y), 0.5 * self.room_height];
-                let diag = (w * w + d * d + self.room_height * self.room_height).sqrt();
+                let h = mesh_height(&self.meshes).unwrap_or(self.room_height);
+                self.cam_target = [0.5 * (min_x + max_x), 0.5 * (min_y + max_y), 0.5 * h];
+                let diag = (w * w + d * d + h * h).sqrt();
                 self.cam_dist = (diag * 1.3).max(3.0);
                 self.simlux_fit_pending = false;
             }
@@ -369,6 +1055,9 @@ impl LightState {
             // Likewise the 3D Factory model: `light` doesn't own it, so it stays empty
             // here and the caller fills it from `factory.to_persist()`.
             factory: Default::default(),
+            luminaires: self.luminaires.clone(),
+            next_luminaire_id: self.next_id,
+            maintenance: Some(self.maintenance),
         }
     }
 
@@ -379,13 +1068,34 @@ impl LightState {
         for (k, v) in cfg.ies_library {
             self.profiles.insert(k, v);
         }
-        if self.profiles.contains_key(&cfg.active_profile) {
+        // An EMPTY active profile is a real state — "no fitting chosen yet" — so it restores as
+        // written. Anything else has to name a fitting that is actually in the library.
+        if cfg.active_profile.is_empty() || self.profiles.contains_key(&cfg.active_profile) {
             self.active_profile = cfg.active_profile;
+        }
+        // The placed layout. A fixture whose fitting did not come back with the library is left
+        // unassigned — visible as a hollow marker and counted in the toolbar — rather than kept
+        // pointing at a name that resolves to nothing and silently emits no light.
+        if !cfg.luminaires.is_empty() {
+            self.luminaires = cfg.luminaires;
+            for l in self.luminaires.iter_mut() {
+                if !self.profiles.contains_key(&l.profile) {
+                    l.profile = UNASSIGNED.to_string();
+                }
+            }
+            self.selected.clear();
+            self.drag = None;
+            let highest = self.luminaires.iter().map(|l| l.id).max().unwrap_or(0);
+            self.next_id = cfg.next_luminaire_id.max(highest + 1);
         }
         if !cfg.materials.is_empty() {
             self.materials = cfg.materials;
         }
         self.settings = cfg.settings;
+        // A project saved before maintenance existed was quoted at the INITIAL condition. Restore
+        // it that way: adopting today's default would silently change every number in a result the
+        // user has already read, reported, or issued.
+        self.maintenance = cfg.maintenance.unwrap_or(Maintenance::INITIAL);
         if cfg.room_height > 0.0 {
             self.room_height = cfg.room_height;
         }
@@ -410,6 +1120,355 @@ impl LightState {
     }
 
     /// Draw the panel body. Returns actions the app must run (they need `&Document`).
+    /// The SIMLUX toolbar — the same shape as the 3D Factory's, and for the same reason.
+    ///
+    /// The lighting controls were a tall stack of numbered sections in a side panel, so getting a
+    /// fixture into a room meant reading the whole column to find out which step you were on. The
+    /// Factory solved this already: grouped `▼` menus on one wrapped row, with the state that
+    /// matters on a line underneath. Matching it means one thing to learn, not two.
+    ///
+    /// Grouped by the QUESTION being answered, not by the code behind it, and ordered by the
+    /// order the questions come up:
+    ///   Fittings — which real products are available, imported from the manufacturer's files
+    ///   Luminaires — where they go, and which fitting is in each spot
+    ///   Calculation — how the answer is worked out
+    ///   Surfaces — what the room is made of
+    ///   Display — how the result is drawn
+    pub fn toolbar_ui(&mut self, ui: &mut egui::Ui) -> LightAction {
+        let mut action = LightAction::default();
+        ui.horizontal_wrapped(|ui| {
+            // ---- ① the LIBRARY of imported fittings -------------------------------------
+            //
+            // First on the bar because it is first in the workflow, and because a photometric
+            // file is a product brought into the project exactly as a piece of furniture is.
+            let waiting = self.unassigned_count();
+            let fittings = self.profiles.len();
+            ui.menu_button("▼ Fittings", |ui| {
+                if ui
+                    .button("📂  Import light file…")
+                    .on_hover_text("IES (.ies) or EULUMDAT (.ldt) from the manufacturer — the same picker furniture uses")
+                    .clicked()
+                {
+                    action.import_photometry = true;
+                    ui.close_menu();
+                }
+                ui.separator();
+                ui.label(
+                    egui::RichText::new(if waiting > 0 {
+                        format!("click a fitting → the {waiting} point(s) with none")
+                    } else if !self.selected.is_empty() {
+                        format!("click a fitting → the {} selected", self.selected.len())
+                    } else {
+                        "click a fitting → use it for new points".to_string()
+                    })
+                    .small()
+                    .weak(),
+                );
+                // Sorted, because a HashMap would reorder the list on every repaint and the entry
+                // under the cursor would not be the one that gets clicked.
+                let mut names: Vec<String> = self.profiles.keys().cloned().collect();
+                names.sort();
+                let mut assign: Option<String> = None;
+                let mut drop: Option<String> = None;
+                for n in &names {
+                    let active = *n == self.active_profile;
+                    let used = self.luminaires.iter().filter(|l| l.profile == *n).count();
+                    let detail = self.profiles.get(n).map(|p| {
+                        if p.lumens > 0.0 {
+                            format!("{:.0} lm · {:.0} W · peak {:.0} cd", p.lumens, p.watts, p.peak_candela())
+                        } else {
+                            format!("peak {:.0} cd", p.peak_candela())
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        let label = if used > 0 { format!("{n}   ({used})") } else { n.clone() };
+                        if ui
+                            .selectable_label(active, label)
+                            .on_hover_text(detail.unwrap_or_default())
+                            .clicked()
+                        {
+                            assign = Some(n.clone());
+                        }
+                        if *n != BUILTIN && ui.small_button("✕").on_hover_text("Remove from the library").clicked() {
+                            drop = Some(n.clone());
+                        }
+                    });
+                }
+                if let Some(n) = assign {
+                    self.assign_profile(&n);
+                    ui.close_menu();
+                }
+                if let Some(n) = drop {
+                    self.remove_profile(&n);
+                }
+                if names.len() <= 1 {
+                    ui.separator();
+                    ui.label(
+                        egui::RichText::new("Only the built-in is loaded.\nImport a manufacturer file to light\nthe real product.")
+                            .small()
+                            .weak(),
+                    );
+                }
+            })
+            .response
+            .on_hover_text(format!("{fittings} fitting(s) in the library"));
+
+            // ---- ② where the lights go, ③ what goes in each spot -----------------------
+            ui.menu_button("▼ Luminaires", |ui| {
+                ui.label(egui::RichText::new("place").small().weak());
+                let placing = self.place_mode;
+                if ui
+                    .selectable_label(placing, if placing { "◉ Placing — click the plan (Esc to stop)" } else { "＋ Place points on the plan" })
+                    .on_hover_text("Click the 2D plan to mark each spot. Points stay editable: drag to move, click to select, Del to delete.")
+                    .clicked()
+                {
+                    self.place_mode = !placing;
+                    if self.place_mode {
+                        self.last_msg = "Click the plan to mark each light position · drag a marker to move it · Esc to stop.".into();
+                    }
+                    ui.close_menu();
+                }
+                ui.separator();
+                ui.label(
+                    egui::RichText::new(format!("selection — {} of {}", self.selected.len(), self.luminaires.len()))
+                        .small()
+                        .weak(),
+                );
+                ui.horizontal(|ui| {
+                    if ui.button("All").clicked() {
+                        self.select_all();
+                    }
+                    if ui.button("None").clicked() {
+                        self.clear_selection();
+                    }
+                    let can_del = !self.selected.is_empty();
+                    if ui
+                        .add_enabled(can_del, egui::Button::new("🗑 Delete"))
+                        .on_hover_text("Del also does this while the plan has focus")
+                        .clicked()
+                    {
+                        self.delete_selected();
+                    }
+                });
+                ui.separator();
+                ui.label(egui::RichText::new("array — the usual way to light a room").small().weak());
+                ui.horizontal(|ui| {
+                    ui.add(egui::DragValue::new(&mut self.array_rows).range(1..=40).prefix("rows "));
+                    ui.add(egui::DragValue::new(&mut self.array_cols).range(1..=40).prefix("cols "));
+                });
+                if ui
+                    .button("⊞  Lay out grid over the room")
+                    .on_hover_text("Fixtures at the centre of each cell, so the gap to the wall is half the gap between fixtures")
+                    .clicked()
+                {
+                    if let Some(b) = self.room_bounds() {
+                        let (rows, cols) = (self.array_rows, self.array_cols);
+                        self.add_luminaire_grid(b, rows, cols);
+                    } else {
+                        self.last_msg = "No room yet — build one in the 3D Factory, or draw a closed outline.".into();
+                    }
+                    ui.close_menu();
+                }
+                ui.separator();
+                ui.label(egui::RichText::new("mounting").small().weak());
+                ui.checkbox(&mut self.mount_to_ceiling, "follow the ceiling")
+                    .on_hover_text("Each fixture finds the ceiling above its own position — soffits, steps and slopes all mount correctly. Off: everything at one height.");
+                ui.horizontal(|ui| {
+                    if self.mount_to_ceiling {
+                        ui.label("drop below it");
+                        ui.add(egui::DragValue::new(&mut self.ceiling_drop).speed(0.02).suffix(" m").range(0.0..=5.0))
+                            .on_hover_text("0 = surface-mounted · 0.3 = a short pendant");
+                    } else {
+                        ui.label("mount at");
+                        ui.add(egui::DragValue::new(&mut self.mount_height).speed(0.05).suffix(" m").range(0.1..=30.0));
+                    }
+                });
+                ui.checkbox(&mut self.auto_center_light, "auto-place one at the centre if none")
+                    .on_hover_text("A convenience for a first look; turn it off once you place fixtures yourself");
+                ui.separator();
+                if ui.button("🗑  Remove all fixtures").clicked() {
+                    let n = self.luminaires.len();
+                    self.luminaires.clear();
+                    self.selected.clear();
+                    self.drag = None;
+                    self.last_msg = format!("Removed {n} fixture(s).");
+                    ui.close_menu();
+                }
+            });
+
+            ui.menu_button("▼ Calculation", |ui| {
+                egui::Grid::new("simlux_calc_grid").num_columns(2).spacing([8.0, 4.0]).show(ui, |ui| {
+                    ui.label("work plane").on_hover_text("Height above the floor the lux is measured at — 0.8 m is the usual desk height");
+                    ui.add(egui::DragValue::new(&mut self.plane_height).speed(0.05).suffix(" m").range(0.0..=10.0));
+                    ui.end_row();
+                    ui.label("grid cell").on_hover_text("Target spacing of the measurement grid; finer is slower");
+                    ui.add(egui::DragValue::new(&mut self.cell_size).speed(0.05).suffix(" m").range(0.05..=5.0));
+                    ui.end_row();
+                    ui.label("eye height").on_hover_text("Height the cylindrical illuminance Ez is measured at — 1.2 m seated, 1.6 m standing");
+                    ui.add(egui::DragValue::new(&mut self.eye_height).speed(0.05).suffix(" m").range(0.3..=2.5));
+                    ui.end_row();
+                    ui.label("bounces").on_hover_text("Indirect light: 0 is direct only, which under-reads a bright room badly");
+                    ui.add(egui::DragValue::new(&mut self.settings.max_bounces).range(0..=8));
+                    ui.end_row();
+                    ui.label("rays").on_hover_text("Samples per point for the indirect term — more is smoother and slower");
+                    ui.add(egui::DragValue::new(&mut self.settings.rays_per_point).range(1..=4096));
+                    ui.end_row();
+                });
+                ui.separator();
+                // MAINTENANCE. Every illuminance a designer quotes is the maintained one — what
+                // the scheme still delivers at the end of the cleaning cycle, not on day one.
+                ui.label(
+                    egui::RichText::new(format!("maintenance factor — MF {:.2}", self.maintenance.factor()))
+                        .small()
+                        .strong(),
+                );
+                egui::Grid::new("simlux_mf_grid").num_columns(2).spacing([8.0, 4.0]).show(ui, |ui| {
+                    let mut row = |ui: &mut egui::Ui, label: &str, tip: &str, v: &mut f64| {
+                        ui.label(label).on_hover_text(tip);
+                        ui.add(egui::DragValue::new(v).speed(0.005).range(0.1..=1.0).fixed_decimals(2));
+                        ui.end_row();
+                    };
+                    row(ui, "LLMF", "Lamp lumen maintenance — output left after the operating interval, from the luminaire's data sheet", &mut self.maintenance.llmf);
+                    row(ui, "LSF", "Lamp survival — the fraction still lit. 1.00 for LED with spot replacement", &mut self.maintenance.lsf);
+                    row(ui, "LMF", "Luminaire maintenance — dirt on the optic, set by the cleaning interval and room cleanliness", &mut self.maintenance.lmf);
+                    row(ui, "RSMF", "Room surface maintenance — the room's own surfaces darkening", &mut self.maintenance.rsmf);
+                });
+                ui.horizontal(|ui| {
+                    if ui.button("Clean office (0.80)").clicked() {
+                        self.maintenance = Maintenance::default();
+                    }
+                    if ui
+                        .button("Initial (1.00)")
+                        .on_hover_text("Day-one condition. Useful for comparison — NOT what a scheme is submitted at.")
+                        .clicked()
+                    {
+                        self.maintenance = Maintenance::INITIAL;
+                    }
+                });
+                ui.label(
+                    egui::RichText::new(
+                        "Defaults are a clean interior on a 3-year cycle.\nSet all four from the data sheet + CIE 97 for a submission.",
+                    )
+                    .small()
+                    .weak(),
+                );
+            });
+
+            ui.menu_button("▼ Surfaces", |ui| {
+                ui.label(egui::RichText::new("reflectance — how much light a surface returns").small().weak());
+                egui::Grid::new("simlux_mat_grid").num_columns(2).spacing([8.0, 4.0]).show(ui, |ui| {
+                    for m in &mut self.materials {
+                        ui.label(&m.name);
+                        ui.add(egui::DragValue::new(&mut m.reflectance).speed(0.01).range(0.0..=1.0));
+                        ui.end_row();
+                    }
+                });
+                ui.label(
+                    egui::RichText::new("Surfaces are sorted by which way they face:\nup = floor, down = ceiling, upright = wall.")
+                        .small().weak(),
+                );
+            });
+
+            ui.menu_button("▼ Display", |ui| {
+                ui.checkbox(&mut self.floor_heatmap, "false-colour on the floor");
+            });
+
+            ui.separator();
+            if ui
+                .button("⚡ Calculate")
+                .on_hover_text("Trace the room and compute the lux grid")
+                .clicked()
+            {
+                action.calculate = true;
+            }
+        });
+
+        // The state line, exactly as the Factory reports features/tris/selection: what is loaded,
+        // and what the last answer was.
+        ui.horizontal_wrapped(|ui| {
+            let small = |t: String| egui::RichText::new(t).small().weak();
+            ui.label(
+                egui::RichText::new(format!("{} fixture(s)", self.luminaires.len()))
+                    .small()
+                    .strong(),
+            );
+            if !self.selected.is_empty() {
+                ui.label(
+                    egui::RichText::new(format!("· {} selected", self.selected.len()))
+                        .small()
+                        .color(egui::Color32::from_rgb(120, 190, 255)),
+                );
+            }
+            // The one number that explains a dark result, kept on screen rather than only in the
+            // message that the next status line overwrites.
+            let waiting = self.unassigned_count();
+            if waiting > 0 {
+                ui.label(
+                    egui::RichText::new(format!("· {waiting} need a fitting"))
+                        .small()
+                        .color(egui::Color32::from_rgb(230, 170, 90)),
+                )
+                .on_hover_text("Points with no fitting emit nothing. ▼ Fittings → click one.");
+            }
+            ui.label(small(format!(
+                "· {}",
+                if self.active_profile.is_empty() { "no fitting chosen" } else { &self.active_profile }
+            )));
+            if self.place_mode {
+                ui.label(
+                    egui::RichText::new("· PLACING — click the plan")
+                        .small()
+                        .strong()
+                        .color(egui::Color32::from_rgb(255, 214, 90)),
+                );
+            }
+            if let Some(g) = self.grid.as_ref() {
+                ui.label(small(format!("· avg {:.0} lx", g.avg)));
+                ui.label(small(format!("· min {:.0}", g.min)));
+                ui.label(small(format!("· max {:.0}", g.max)));
+                // Which condition the figures are for. A lux number without this is ambiguous, and
+                // the ambiguity always flatters the design.
+                ui.label(
+                    egui::RichText::new(if g.maintenance < 0.999 {
+                        format!("· maintained MF {:.2}", g.maintenance)
+                    } else {
+                        "· INITIAL (MF 1.00)".to_string()
+                    })
+                    .small()
+                    .color(if g.maintenance < 0.999 {
+                        egui::Color32::from_rgb(150, 200, 150)
+                    } else {
+                        egui::Color32::from_rgb(230, 170, 90)
+                    }),
+                )
+                .on_hover_text(
+                    "EN 12464 limits are on MAINTAINED illuminance. ▼ Calculation → maintenance factor.",
+                );
+                // UNIFORMITY. EN 12464 specifies U0 = Emin/Eavg, and a scheme is judged on it as
+                // much as on the average — 500 lx at U0 = 0.2 is a room with dark patches, and
+                // nothing in min/avg/max on its own says that.
+                if g.avg > 0.0 {
+                    let u0 = g.min / g.avg;
+                    ui.label(
+                        egui::RichText::new(format!("· U₀ {u0:.2}"))
+                            .small()
+                            .color(if u0 >= 0.6 {
+                                egui::Color32::from_rgb(120, 200, 120)
+                            } else if u0 >= 0.4 {
+                                egui::Color32::from_rgb(220, 190, 100)
+                            } else {
+                                egui::Color32::from_rgb(220, 130, 120)
+                            }),
+                    )
+                    .on_hover_text("Uniformity Emin/Eavg. EN 12464 asks 0.60 for most work areas, 0.40 for circulation.");
+                }
+            } else {
+                ui.label(small("· not calculated".into()));
+            }
+        });
+        action
+    }
+
     pub fn panel_ui(&mut self, ui: &mut egui::Ui, layers: &[(u32, String)]) -> LightAction {
         let mut action = LightAction::default();
         ui.set_min_width(260.0);
@@ -502,14 +1561,23 @@ impl LightState {
                 }
             });
         ui.horizontal(|ui| {
-            ui.label("IES:");
+            if ui
+                .button("📂  Import light file…")
+                .on_hover_text("IES (.ies) or EULUMDAT (.ldt)")
+                .clicked()
+            {
+                action.import_photometry = true;
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.label("path:");
             ui.add(
                 egui::TextEdit::singleline(&mut self.ies_path)
                     .desired_width(150.0)
                     .hint_text(r"C:\path\to\file.ies"),
             );
             if ui.button("Load").clicked() {
-                self.import_ies();
+                self.import_photometry();
             }
         });
         ui.checkbox(&mut self.auto_center_light, "Auto-place one at room centre if none placed");
@@ -523,30 +1591,59 @@ impl LightState {
         });
         let place_label = if self.place_mode { "◉ Placing… click the plan" } else { "＋ Place on plan" };
         if ui.selectable_label(self.place_mode, place_label)
-            .on_hover_text("Toggle, then click points on the 2D plan to drop fixtures. Esc / untoggle to stop.")
+            .on_hover_text("Toggle, then click points on the 2D plan to drop fixtures. Drag a marker to move it. Esc / untoggle to stop.")
             .clicked()
         {
             self.place_mode = !self.place_mode;
         }
         ui.add(egui::Slider::new(&mut self.mount_height, 0.0..=8.0).text("Mount height (m)"));
         if !self.luminaires.is_empty() {
-            let mut remove: Option<usize> = None;
-            egui::ScrollArea::vertical().max_height(120.0).show(ui, |ui| {
-                for (i, l) in self.luminaires.iter_mut().enumerate() {
+            // The list is a SELECTION view, not a read-out: clicking a row selects that fixture on
+            // the plan, which is how you find #17 in a grid of forty identical markers.
+            let mut remove: Option<u32> = None;
+            let mut click: Option<u32> = None;
+            let known: Vec<String> = self.profiles.keys().cloned().collect();
+            let selected = self.selected.clone();
+            egui::ScrollArea::vertical().max_height(160.0).show(ui, |ui| {
+                for l in self.luminaires.iter_mut() {
+                    let sel = selected.contains(&l.id);
+                    let fitted = known.contains(&l.profile);
                     ui.horizontal(|ui| {
-                        ui.label(format!("#{}  ({:.1}, {:.1}, {:.1})", l.id, l.position.x, l.position.y, l.position.z));
+                        let label = format!(
+                            "#{}  ({:.1}, {:.1}, {:.1})  {}",
+                            l.id,
+                            l.position.x,
+                            l.position.y,
+                            l.position.z,
+                            if fitted { l.profile.as_str() } else { "— no fitting —" },
+                        );
+                        let text = if fitted {
+                            egui::RichText::new(label)
+                        } else {
+                            egui::RichText::new(label).color(egui::Color32::from_rgb(230, 170, 90))
+                        };
+                        if ui.selectable_label(sel, text).clicked() {
+                            click = Some(l.id);
+                        }
                         if ui.small_button("✕").clicked() {
-                            remove = Some(i);
+                            remove = Some(l.id);
                         }
                         ui.add(egui::Slider::new(&mut l.dimming, 0.0..=1.0).text("dim"));
                     });
                 }
             });
-            if let Some(i) = remove {
-                self.luminaires.remove(i);
+            if let Some(id) = click {
+                let additive = ui.input(|i| i.modifiers.shift || i.modifiers.ctrl);
+                self.select(id, additive);
+            }
+            if let Some(id) = remove {
+                self.luminaires.retain(|l| l.id != id);
+                self.selected.retain(|&s| s != id);
             }
             if ui.button("Clear all fixtures").clicked() {
                 self.luminaires.clear();
+                self.selected.clear();
+                self.drag = None;
             }
         }
 
@@ -617,10 +1714,95 @@ impl LightState {
         // ---- Results ----------------------------------------------------
         if let Some(g) = &self.grid {
             ui.separator();
-            let uo = if g.avg > 0.0 { g.min / g.avg } else { 0.0 };
-            ui.label(format!("Average   {:.0} lx", g.avg));
-            ui.label(format!("Min / Max   {:.0} / {:.0} lx", g.min, g.max));
-            ui.label(format!("Uniformity Uo (min/avg)   {:.2}", uo));
+            ui.label(
+                egui::RichText::new(if g.maintenance < 0.999 {
+                    format!("Results — MAINTAINED (MF {:.2})", g.maintenance)
+                } else {
+                    "Results — INITIAL (no maintenance allowance)".to_string()
+                })
+                .strong(),
+            );
+            egui::Grid::new("simlux_results").num_columns(2).spacing([12.0, 3.0]).show(ui, |ui| {
+                let mut row = |ui: &mut egui::Ui, k: &str, v: String| {
+                    ui.label(egui::RichText::new(k).small().weak());
+                    ui.label(v);
+                    ui.end_row();
+                };
+                row(ui, "Average  Eavg", format!("{:.0} lx", g.avg));
+                row(ui, "Minimum  Emin", format!("{:.0} lx", g.min));
+                row(ui, "Maximum  Emax", format!("{:.0} lx", g.max));
+                row(ui, "Median", format!("{:.0} lx", g.median()));
+                // Percentiles say what the average cannot: 500 lx average is a different room
+                // when a tenth of it sits at 450 than when it sits at 150.
+                row(ui, "10th / 90th pct", format!("{:.0} / {:.0} lx", g.percentile(10.0), g.percentile(90.0)));
+                row(ui, "Uniformity  U₀ = Emin/Eavg", format!("{:.2}", g.u0()));
+                row(ui, "Diversity  U₁ = Emin/Emax", format!("{:.2}", g.u1()));
+                if let Some(f) = g.direct_fraction() {
+                    row(ui, "Direct / indirect", format!("{:.0}% / {:.0}%", f * 100.0, (1.0 - f) * 100.0));
+                }
+                if let Some(ez) = self.cylindrical_avg {
+                    row(
+                        ui,
+                        &format!("Cylindrical  Ez @ {:.1} m", self.eye_height),
+                        format!("{ez:.0} lx"),
+                    );
+                }
+            });
+            // Ez is the one number that says whether the space renders faces. A room can hold its
+            // average on the desks and still read as flat, and nothing else on this panel shows it.
+            if let Some(ez) = self.cylindrical_avg {
+                let (verdict, col) = if ez >= 150.0 {
+                    ("good modelling — faces read well", egui::Color32::from_rgb(120, 200, 120))
+                } else if ez >= 50.0 {
+                    ("meets the usual 50 lx minimum", egui::Color32::from_rgb(220, 190, 100))
+                } else {
+                    ("below 50 lx — the space will read flat", egui::Color32::from_rgb(220, 130, 120))
+                };
+                ui.label(egui::RichText::new(format!("Ez {ez:.0} lx · {verdict}")).small().color(col));
+            }
+            // EN 12464-1 judges a workplace on U₀, and a scheme can meet its average and still
+            // fail here — so say which it is rather than leaving the reader to compare.
+            let u0 = g.u0();
+            let (verdict, col) = if u0 >= 0.60 {
+                ("meets 0.60 (work areas)", egui::Color32::from_rgb(120, 200, 120))
+            } else if u0 >= 0.40 {
+                ("meets 0.40 (circulation) — below 0.60 for work areas", egui::Color32::from_rgb(220, 190, 100))
+            } else {
+                ("below 0.40 — fails EN 12464 uniformity", egui::Color32::from_rgb(220, 130, 120))
+            };
+            ui.label(egui::RichText::new(format!("U₀ {u0:.2} · {verdict}")).small().color(col));
+
+            if let Some(i) = &self.installation {
+                ui.add_space(4.0);
+                ui.label(egui::RichText::new("Installation").strong());
+                egui::Grid::new("simlux_energy").num_columns(2).spacing([12.0, 3.0]).show(ui, |ui| {
+                    let mut row = |ui: &mut egui::Ui, k: &str, v: String| {
+                        ui.label(egui::RichText::new(k).small().weak());
+                        ui.label(v);
+                        ui.end_row();
+                    };
+                    row(ui, "Fixtures", format!("{}", i.count));
+                    row(ui, "Connected load", format!("{:.0} W", i.total_watts));
+                    row(ui, "Power density", format!("{:.2} W/m²", i.power_density));
+                    row(ui, "Installed flux", format!("{:.0} lm", i.total_lumens));
+                    if i.efficacy > 0.0 {
+                        row(ui, "Efficacy", format!("{:.0} lm/W", i.efficacy));
+                    }
+                    row(ui, "Assessed area", format!("{:.1} m²", i.area_m2));
+                });
+                // A density computed from half the fixtures looks exactly like one computed from
+                // all of them, so an incomplete file has to announce itself.
+                if i.missing_watts > 0 || i.missing_lumens > 0 {
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "⚠ {} fitting(s) declare no wattage, {} no flux — the figures above exclude them.",
+                            i.missing_watts, i.missing_lumens
+                        ))
+                        .small()
+                        .color(egui::Color32::from_rgb(230, 170, 90)),
+                    );
+                }
+            }
             legend_bar(ui, self.scale_ceiling());
         }
 
@@ -682,4 +1864,526 @@ pub fn legend_bar(ui: &mut egui::Ui, max: f64) {
         ui.add_space(180.0);
         ui.label(format!("{max:.0} lx"));
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A box built in the Factory becomes lighting geometry, split by orientation.
+    ///
+    /// The SIMLUX scene used to be the 2D document extruded to one height — a footprint with no
+    /// openings, no slabs at their real levels and no storeys. With a building in the Factory that
+    /// is the wrong room, and a lighting result is only as good as the room it was given.
+    #[test]
+    fn the_factory_model_becomes_lighting_geometry() {
+        let mut f = crate::factory::FactoryState::default();
+        f.model.push(
+            cad_solid::BoolOp::Union,
+            cad_solid::Plane::default(),
+            cad_solid::Placement::default(),
+            cad_solid::Primitive::Box { w: 6.0, d: 4.0, h: 3.0 },
+        );
+        f.recompute();
+
+        let meshes = meshes_from_factory(&f);
+        assert!(!meshes.is_empty(), "a solid box must produce lighting geometry");
+
+        // A closed box has all three orientations, and each must land in its own material so the
+        // engine's floor/wall/ceiling reflectances (0.20 / 0.50 / 0.70) actually apply.
+        let mats: std::collections::HashSet<u32> = meshes.iter().map(|m| m.material).collect();
+        assert!(mats.contains(&0), "an up-facing surface must be FLOOR");
+        assert!(mats.contains(&1), "the sides must be WALL");
+        assert!(mats.contains(&2), "a down-facing surface must be CEILING");
+
+        // Every triangle index must be in range, or the ray tracer walks off the end of a vertex
+        // list — a crash rather than a wrong answer, but only on someone else's model.
+        for m in &meshes {
+            for t in &m.triangles {
+                for i in [t.a, t.b, t.c] {
+                    assert!((i as usize) < m.vertices.len(),
+                        "index {i} is past the {} vertices of material {}", m.vertices.len(), m.material);
+                }
+            }
+        }
+    }
+
+    /// An EMPTY model falls back to the 2D extrusion, so a plan-only project is untouched.
+    #[test]
+    fn an_empty_factory_leaves_the_2d_workflow_alone() {
+        let f = crate::factory::FactoryState::default();
+        assert!(meshes_from_factory(&f).is_empty(),
+            "nothing modelled means nothing to hand over — the extrusion must stay in charge");
+    }
+
+    /// The bounds come from the GEOMETRY, not the drawing.
+    ///
+    /// The calculation plane and the camera used to be framed from the 2D document's extent,
+    /// which includes dimensions, notes and a title block, and on a survey plan sits kilometres
+    /// from the building. With the room coming from the model, those are different questions.
+    #[test]
+    fn scene_bounds_measure_the_model_not_the_drawing() {
+        let mut f = crate::factory::FactoryState::default();
+        f.model.push(
+            cad_solid::BoolOp::Union,
+            cad_solid::Plane::from_basis(
+                glam::Vec3::new(3500.0, -6850.0, 0.0), glam::Vec3::X, glam::Vec3::Y),
+            cad_solid::Placement::default(),
+            cad_solid::Primitive::Box { w: 6.0, d: 4.0, h: 3.0 },
+        );
+        f.recompute();
+        let meshes = meshes_from_factory(&f);
+
+        let (x0, y0, x1, y1) = mesh_bbox(&meshes).expect("a box has bounds");
+        assert!((x1 - x0 - 6.0).abs() < 0.01, "width should be 6 m, got {}", x1 - x0);
+        assert!((y1 - y0 - 4.0).abs() < 0.01, "depth should be 4 m, got {}", y1 - y0);
+        assert!(x0 > 3000.0, "…and it must be found where the building actually is, not at the origin");
+        let h = mesh_height(&meshes).expect("a box has height");
+        assert!((h - 3.0).abs() < 0.01, "height should be 3 m, got {h}");
+    }
+}
+
+#[cfg(test)]
+mod array_tests {
+    use super::*;
+
+    /// A grid array lays fixtures at CELL CENTRES, so the gap to the wall is half the gap between
+    /// fixtures.
+    ///
+    /// This is the standard spacing convention and the reason the tool exists: placing 24 fittings
+    /// by hand is 24 clicks that will not be evenly spaced, and putting them at cell CORNERS
+    /// instead pushes the outer row against the wall, which over-lights the perimeter and leaves
+    /// the middle short.
+    #[test]
+    fn a_grid_array_centres_fixtures_in_their_cells() {
+        let mut s = LightState::new();
+        s.mount_height = 3.0;
+        s.luminaires.clear();
+
+        // A 12 x 8 m room, 2 rows x 3 cols => 4 m x 4 m pitch, 2 m to each wall.
+        let n = s.add_luminaire_grid((0.0, 0.0, 12.0, 8.0), 2, 3);
+        assert_eq!(n, 6, "2 rows x 3 cols is 6 fixtures");
+        assert_eq!(s.luminaires.len(), 6);
+
+        let xs: Vec<f32> = {
+            let mut v: Vec<f32> = s.luminaires.iter().map(|l| l.position.x).collect();
+            v.sort_by(f32::total_cmp);
+            v.dedup_by(|a, b| (*a - *b).abs() < 1e-4);
+            v
+        };
+        assert_eq!(xs.len(), 3, "three distinct columns, got {xs:?}");
+        assert!((xs[0] - 2.0).abs() < 1e-3, "first column at half a pitch from the wall, got {}", xs[0]);
+        assert!((xs[1] - 6.0).abs() < 1e-3);
+        assert!((xs[2] - 10.0).abs() < 1e-3, "last column symmetric to the first, got {}", xs[2]);
+
+        // Every one is at the mounting height, not the floor.
+        assert!(s.luminaires.iter().all(|l| (l.position.z - 3.0).abs() < 1e-6),
+            "fixtures must sit at the mount height");
+        // …and they all carry the active photometry, or the array would be lit by nothing.
+        assert!(s.luminaires.iter().all(|l| l.profile == s.active_profile));
+    }
+
+    /// A degenerate room is refused rather than filled with fixtures stacked on one spot.
+    #[test]
+    fn an_empty_room_places_nothing() {
+        let mut s = LightState::new();
+        s.luminaires.clear();
+        assert_eq!(s.add_luminaire_grid((5.0, 5.0, 5.0, 5.0), 3, 3), 0);
+        assert!(s.luminaires.is_empty(), "no room means no array");
+        assert!(s.last_msg.contains("bounds"), "and it should say why: {}", s.last_msg);
+    }
+}
+
+#[cfg(test)]
+mod mounting_tests {
+    use super::*;
+
+    /// Two bays at different ceiling heights, sharing a floor. Bay A spans x 0..6 with its ceiling
+    /// at 4 m; bay B spans x 6..12 at 2.5 m — the shape of an entrance soffit beside a hall.
+    pub(super) fn stepped_room() -> Vec<Mesh> {
+        let quad = |z: f32, x0: f32, x1: f32, down: bool| -> Mesh {
+            // Wound so the normal points DOWN when `down`, which is what marks an underside.
+            let v = |x: f32, y: f32| Vertex::new(x, y, z);
+            let (a, b, c, d) = if down {
+                (v(x0, 0.0), v(x0, 8.0), v(x1, 8.0), v(x1, 0.0))
+            } else {
+                (v(x0, 0.0), v(x1, 0.0), v(x1, 8.0), v(x0, 8.0))
+            };
+            Mesh {
+                vertices: vec![a, b, c, d],
+                triangles: vec![
+                    cad_light::Triangle { a: 0, b: 1, c: 2 },
+                    cad_light::Triangle { a: 0, b: 2, c: 3 },
+                ],
+                material: if down { 2 } else { 0 },
+            }
+        };
+        vec![
+            quad(0.0, 0.0, 12.0, false), // floor, up-facing
+            quad(4.0, 0.0, 6.0, true),   // high ceiling over bay A
+            quad(2.5, 6.0, 12.0, true),  // low ceiling over bay B
+        ]
+    }
+
+    /// The ceiling is found PER POINT, and it is the underside — not the floor, and not the top of
+    /// the slab seen from above.
+    #[test]
+    fn each_point_finds_the_ceiling_above_it() {
+        let m = stepped_room();
+        let a = ceiling_above(&m, 3.0, 4.0, 0.8).expect("bay A has a ceiling");
+        let b = ceiling_above(&m, 9.0, 4.0, 0.8).expect("bay B has a ceiling");
+        assert!((a - 4.0).abs() < 1e-3, "bay A ceiling is 4 m, got {a}");
+        assert!((b - 2.5).abs() < 1e-3, "bay B ceiling is 2.5 m, got {b}");
+        // Outside the footprint there is nothing overhead, and inventing a height would be worse
+        // than saying so.
+        assert!(ceiling_above(&m, 50.0, 4.0, 0.8).is_none(), "nothing overhead outside the room");
+    }
+
+    /// An UP-facing surface is not a ceiling. A ray cast upward crosses both faces of a slab, and
+    /// hanging a luminaire from the top one would put it inside the structure.
+    #[test]
+    fn the_top_of_a_slab_is_not_a_ceiling() {
+        let up_only = vec![Mesh {
+            vertices: vec![
+                Vertex::new(0.0, 0.0, 3.0), Vertex::new(6.0, 0.0, 3.0),
+                Vertex::new(6.0, 6.0, 3.0), Vertex::new(0.0, 6.0, 3.0),
+            ],
+            triangles: vec![
+                cad_light::Triangle { a: 0, b: 1, c: 2 },
+                cad_light::Triangle { a: 0, b: 2, c: 3 },
+            ],
+            material: 0,
+        }];
+        assert!(ceiling_above(&up_only, 3.0, 3.0, 0.8).is_none(),
+            "an up-facing surface overhead is the TOP of a slab, not a ceiling");
+    }
+
+    /// The array follows the stepped ceiling instead of putting everything at one height.
+    ///
+    /// One mounting height is right only in a box. Across a step it buries some fixtures in the
+    /// slab above and leaves the rest hanging a metre low — and the lux figures then describe
+    /// that, not the design, with nothing on screen to say so.
+    #[test]
+    fn the_array_mounts_each_fixture_to_its_own_ceiling() {
+        let mut s = LightState::new();
+        s.luminaires.clear();
+        s.meshes = stepped_room();
+        s.mount_to_ceiling = true;
+        s.ceiling_drop = 0.0;
+        s.plane_height = 0.8;
+
+        // 1 row x 4 cols over 0..12 => x at 1.5, 4.5, 7.5, 10.5: two under each bay.
+        assert_eq!(s.add_luminaire_grid((0.0, 0.0, 12.0, 8.0), 1, 4), 4);
+        let mut by_x: Vec<(f32, f32)> =
+            s.luminaires.iter().map(|l| (l.position.x, l.position.z)).collect();
+        by_x.sort_by(|a, b| a.0.total_cmp(&b.0));
+        assert!((by_x[0].1 - 4.0).abs() < 1e-3, "x=1.5 is under the high bay, got z={}", by_x[0].1);
+        assert!((by_x[1].1 - 4.0).abs() < 1e-3, "x=4.5 is under the high bay, got z={}", by_x[1].1);
+        assert!((by_x[2].1 - 2.5).abs() < 1e-3, "x=7.5 is under the low bay, got z={}", by_x[2].1);
+        assert!((by_x[3].1 - 2.5).abs() < 1e-3, "x=10.5 is under the low bay, got z={}", by_x[3].1);
+        assert!(s.last_msg.contains("2.50–4.00 m"),
+            "the message should report the SPREAD on a stepped ceiling: {}", s.last_msg);
+    }
+
+    /// A pendant drop hangs below whatever it is fixed to, per fixture.
+    #[test]
+    fn a_pendant_drop_is_measured_from_each_ceiling() {
+        let mut s = LightState::new();
+        s.luminaires.clear();
+        s.meshes = stepped_room();
+        s.mount_to_ceiling = true;
+        s.ceiling_drop = 0.5;
+        s.plane_height = 0.8;
+        s.add_luminaire_grid((0.0, 0.0, 12.0, 8.0), 1, 2);
+        let mut z: Vec<f32> = s.luminaires.iter().map(|l| l.position.z).collect();
+        z.sort_by(f32::total_cmp);
+        assert!((z[0] - 2.0).abs() < 1e-3, "0.5 m below the 2.5 m ceiling, got {}", z[0]);
+        assert!((z[1] - 3.5).abs() < 1e-3, "0.5 m below the 4 m ceiling, got {}", z[1]);
+    }
+
+    /// Turning it OFF restores one fixed height — the old behaviour, kept for a designer who wants
+    /// a uniform mounting plane regardless of what the ceiling does.
+    #[test]
+    fn a_fixed_height_is_still_available() {
+        let mut s = LightState::new();
+        s.luminaires.clear();
+        s.meshes = stepped_room();
+        s.mount_to_ceiling = false;
+        s.mount_height = 3.2;
+        s.add_luminaire_grid((0.0, 0.0, 12.0, 8.0), 1, 4);
+        assert!(s.luminaires.iter().all(|l| (l.position.z - 3.2).abs() < 1e-6),
+            "with the toggle off every fixture sits at the set height");
+    }
+}
+
+/// Placing, picking, moving and fitting out the light points.
+///
+/// The workflow these cover is the one the user asked for: mark the spots first, choose the
+/// product afterwards, and be able to change your mind about either. Before this, "place" was a
+/// checkbox no click handler read, and a placed fixture could not be moved at all.
+#[cfg(test)]
+mod placement_tests {
+    use super::*;
+
+    fn room() -> LightState {
+        let mut s = LightState::new();
+        s.luminaires.clear();
+        s.mount_to_ceiling = false;
+        s.mount_height = 3.0;
+        s
+    }
+
+    /// A real fitting, so "assigned" can be told from "not".
+    fn fitting(name: &str) -> IesProfile {
+        let mut p = builtin_downlight();
+        p.name = name.to_string();
+        p
+    }
+
+    /// A fresh project has NO fitting chosen, so a placed point is a mark on the plan and nothing
+    /// more. Starting with the built-in already active would make step ③ invisible: every point
+    /// would silently become a generic downlight the user never picked.
+    #[test]
+    fn a_new_point_starts_without_a_fitting() {
+        let mut s = room();
+        assert_eq!(s.active_profile, UNASSIGNED, "nothing is chosen on a fresh project");
+        let id = s.place_point(2.0, 3.0);
+        assert_eq!(s.luminaires.len(), 1);
+        assert_eq!(s.unassigned_count(), 1, "the point is waiting for a fitting");
+        assert_eq!(s.selected, vec![id], "and it is selected, ready to be fitted out");
+        assert!(!s.is_assigned(&s.luminaires[0]));
+    }
+
+    /// Step ③: choosing a fitting fills in the points that have none.
+    #[test]
+    fn choosing_a_fitting_fills_in_the_points_that_have_none() {
+        let mut s = room();
+        s.profiles.insert("Downlight 3000K".into(), fitting("Downlight 3000K"));
+        s.place_point(1.0, 1.0);
+        s.place_point(2.0, 1.0);
+        s.place_point(3.0, 1.0);
+        s.clear_selection(); // nothing picked out — so it should reach every waiting point
+        assert_eq!(s.assign_profile("Downlight 3000K"), 3);
+        assert_eq!(s.unassigned_count(), 0);
+        assert!(s.luminaires.iter().all(|l| l.profile == "Downlight 3000K"));
+    }
+
+    /// …but a SELECTION wins over "everything unassigned". Re-fitting part of a layout is the
+    /// normal second act of a design, and it must not touch the rest.
+    #[test]
+    fn a_selection_narrows_the_assignment_to_it() {
+        let mut s = room();
+        s.profiles.insert("A".into(), fitting("A"));
+        s.profiles.insert("B".into(), fitting("B"));
+        let a = s.place_point(1.0, 1.0);
+        let b = s.place_point(2.0, 1.0);
+        let c = s.place_point(3.0, 1.0);
+        s.clear_selection();
+        s.assign_profile("A");
+        s.select(b, false);
+        s.select(c, true);
+        assert_eq!(s.assign_profile("B"), 2);
+        let by = |id: u32| s.luminaires.iter().find(|l| l.id == id).unwrap().profile.clone();
+        assert_eq!(by(a), "A", "the unselected fixture keeps its fitting");
+        assert_eq!(by(b), "B");
+        assert_eq!(by(c), "B");
+    }
+
+    /// Picking takes the NEAREST marker, not the first one within reach. On a tight pitch two
+    /// markers overlap, and grabbing whichever came first in the list moves the wrong light.
+    #[test]
+    fn picking_takes_the_nearest_marker() {
+        let mut s = room();
+        let far = s.place_point(0.0, 0.0);
+        let near = s.place_point(0.30, 0.0);
+        assert_eq!(s.pick_at(0.25, 0.0, 0.5), Some(near), "0.25 is nearer the 0.30 marker");
+        assert_eq!(s.pick_at(0.05, 0.0, 0.5), Some(far));
+        assert_eq!(s.pick_at(5.0, 5.0, 0.5), None, "nothing within reach");
+    }
+
+    /// A fixture can be MOVED — the thing that was impossible before. The drag carries the whole
+    /// selection, so a grid can be nudged as one.
+    #[test]
+    fn a_drag_moves_every_selected_fixture_together() {
+        let mut s = room();
+        let a = s.place_point(1.0, 1.0);
+        let b = s.place_point(3.0, 1.0);
+        s.select(a, false);
+        s.select(b, true);
+        s.begin_drag(a, (1.0, 1.0));
+        s.drag_to((1.5, 2.0));
+        assert!(s.end_drag(), "the drag moved something");
+        let pos = |id: u32| {
+            let l = s.luminaires.iter().find(|l| l.id == id).unwrap();
+            (l.position.x, l.position.y)
+        };
+        assert_eq!(pos(a), (1.5, 2.0));
+        assert_eq!(pos(b), (3.5, 2.0), "the other selected fixture moved by the same delta");
+    }
+
+    /// Pressing on an UNSELECTED marker grabs that one alone — a drag always moves what is under
+    /// the pointer, not a selection made earlier and forgotten about.
+    #[test]
+    fn pressing_an_unselected_marker_grabs_only_it() {
+        let mut s = room();
+        let a = s.place_point(1.0, 1.0);
+        let b = s.place_point(3.0, 1.0);
+        s.select(a, false);
+        s.begin_drag(b, (3.0, 1.0));
+        s.drag_to((4.0, 1.0));
+        s.end_drag();
+        assert_eq!(s.selected, vec![b]);
+        let by = |id: u32| s.luminaires.iter().find(|l| l.id == id).unwrap().position.x;
+        assert_eq!(by(a), 1.0, "the previously selected fixture stayed put");
+        assert_eq!(by(b), 4.0);
+    }
+
+    /// A press that never moves is a CLICK: it selects, and reports that nothing moved, so the
+    /// same gesture serves both "pick this one" and "move this one".
+    #[test]
+    fn a_press_without_motion_is_a_selection_not_a_move() {
+        let mut s = room();
+        let a = s.place_point(1.0, 1.0);
+        s.begin_drag(a, (1.0, 1.0));
+        assert!(!s.end_drag(), "nothing moved");
+        assert_eq!(s.selected, vec![a], "but it is now selected");
+        let l = &s.luminaires[0];
+        assert_eq!((l.position.x, l.position.y), (1.0, 1.0));
+    }
+
+    /// Dropping a fixture under a different ceiling RE-MOUNTS it. A light dragged from the hall to
+    /// under the soffit belongs to the soffit; keeping the old height would bury it in the slab.
+    #[test]
+    fn a_dropped_fixture_re_mounts_to_the_ceiling_it_landed_under() {
+        let mut s = room();
+        s.meshes = super::mounting_tests::stepped_room();
+        s.mount_to_ceiling = true;
+        s.plane_height = 0.8;
+        let id = s.place_point(3.0, 4.0); // under the 4 m bay
+        assert!((s.luminaires[0].position.z - 4.0).abs() < 1e-3);
+        s.begin_drag(id, (3.0, 4.0));
+        s.drag_to((9.0, 4.0)); // over into the 2.5 m bay
+        assert!(s.end_drag());
+        assert!((s.luminaires[0].position.z - 2.5).abs() < 1e-3,
+            "it should hang from the low ceiling it was dropped under, got {}",
+            s.luminaires[0].position.z);
+    }
+
+    /// Deleting removes exactly the selection and nothing else.
+    #[test]
+    fn delete_removes_the_selection_only() {
+        let mut s = room();
+        let a = s.place_point(1.0, 1.0);
+        let b = s.place_point(2.0, 1.0);
+        let c = s.place_point(3.0, 1.0);
+        s.select(a, false);
+        s.select(c, true);
+        assert_eq!(s.delete_selected(), 2);
+        assert_eq!(s.luminaires.len(), 1);
+        assert_eq!(s.luminaires[0].id, b);
+        assert!(s.selected.is_empty());
+    }
+
+    /// Removing a fitting from the library leaves its fixtures UNASSIGNED — visible and counted —
+    /// rather than pointing at a name that resolves to nothing and silently emits no light.
+    #[test]
+    fn removing_a_fitting_leaves_its_fixtures_needing_one() {
+        let mut s = room();
+        s.profiles.insert("A".into(), fitting("A"));
+        s.place_point(1.0, 1.0);
+        s.place_point(2.0, 1.0);
+        s.clear_selection();
+        s.assign_profile("A");
+        assert_eq!(s.unassigned_count(), 0);
+        s.remove_profile("A");
+        assert_eq!(s.unassigned_count(), 2, "both fixtures now need a fitting");
+        assert_eq!(s.active_profile, UNASSIGNED);
+    }
+
+    /// The built-in is generated rather than imported, so it cannot be removed — the library is
+    /// never empty and there is always something to light a room with.
+    #[test]
+    fn the_builtin_fitting_cannot_be_removed() {
+        let mut s = room();
+        s.remove_profile(BUILTIN);
+        assert!(s.profiles.contains_key(BUILTIN));
+    }
+
+    /// Ids keep counting up across a save/reopen. Restarting at #1 would hand two fixtures the
+    /// same id, and every id-keyed operation — select, drag, delete — would then hit both.
+    #[test]
+    fn reopening_a_project_keeps_the_layout_and_the_id_sequence() {
+        let mut s = room();
+        s.profiles.insert("A".into(), fitting("A"));
+        s.place_point(1.0, 1.0);
+        s.place_point(2.0, 1.0);
+        s.clear_selection();
+        s.assign_profile("A");
+        let doc = Document::default();
+        let cfg = s.to_config(&doc);
+        assert_eq!(cfg.luminaires.len(), 2, "the layout is written to the sidecar");
+
+        let mut reopened = LightState::new();
+        reopened.luminaires.clear();
+        reopened.apply_config(cfg, &doc);
+        assert_eq!(reopened.luminaires.len(), 2);
+        assert_eq!(reopened.unassigned_count(), 0, "the fitting came back with the library");
+        let next = reopened.place_point(9.0, 9.0);
+        assert!(next > 2, "a new point gets a fresh id, not one already in use");
+    }
+
+    /// A NEW project computes maintained illuminance. This is the setting that decides whether
+    /// every lux figure the app reports is submittable or 20% optimistic, so it is pinned.
+    #[test]
+    fn a_new_project_is_quoted_at_a_maintenance_factor() {
+        let s = LightState::new();
+        let mf = s.maintenance.factor();
+        assert!(mf < 1.0, "a fresh project must not report INITIAL lux as the answer, got {mf}");
+        assert!((0.78..=0.82).contains(&mf), "the shipped default is about 0.80, got {mf}");
+    }
+
+    /// …but a project saved BEFORE maintenance existed comes back at the initial condition.
+    ///
+    /// Adopting today's default on load would silently restate every number in a result the user
+    /// has already read and possibly issued — a 20% change to a document they believe they are
+    /// merely reopening.
+    #[test]
+    fn an_older_project_reopens_at_the_condition_it_was_calculated_at() {
+        let doc = Document::default();
+        let mut s = LightState::new();
+        let mut cfg = s.to_config(&doc);
+        cfg.maintenance = None; // as written by a build that predates the factor
+        s.apply_config(cfg, &doc);
+        assert_eq!(s.maintenance.factor(), 1.0, "restored as INITIAL, not silently maintained");
+    }
+
+    /// A maintenance factor set by the user round-trips a save.
+    #[test]
+    fn the_maintenance_factor_survives_a_save() {
+        let doc = Document::default();
+        let mut s = LightState::new();
+        s.maintenance = Maintenance { llmf: 0.88, lsf: 0.99, lmf: 0.85, rsmf: 0.92 };
+        let want = s.maintenance.factor();
+        let cfg = s.to_config(&doc);
+        let mut reopened = LightState::new();
+        reopened.apply_config(cfg, &doc);
+        assert!((reopened.maintenance.factor() - want).abs() < 1e-12);
+        assert!((reopened.maintenance.llmf - 0.88).abs() < 1e-12, "the sub-factors, not just the product");
+    }
+
+    /// A fixture whose fitting did NOT come back comes in unassigned, so the toolbar can say so.
+    #[test]
+    fn a_missing_fitting_comes_back_as_unassigned() {
+        let mut s = room();
+        s.profiles.insert("Gone".into(), fitting("Gone"));
+        s.place_point(1.0, 1.0);
+        s.clear_selection();
+        s.assign_profile("Gone");
+        let doc = Document::default();
+        let mut cfg = s.to_config(&doc);
+        cfg.ies_library.clear(); // the library entry went missing
+        let mut reopened = LightState::new();
+        reopened.apply_config(cfg, &doc);
+        assert_eq!(reopened.unassigned_count(), 1);
+    }
 }
